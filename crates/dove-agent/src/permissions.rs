@@ -1,16 +1,15 @@
 //! What agents may do without asking, by kind of action (Settings › Agents
 //! and Settings › Tools and MCP servers): edit files, run commands, delete
-//! files, use the internet, and MCP tools that only read or that change
-//! things (each server may override those two). Pushing or publishing,
-//! anything that leaves the computer, always asks. Commands the user listed
-//! (exact, or patterns with `*`) never ask.
+//! files, use the internet, push or publish, and MCP tools that only read
+//! or that change things (each server may override those two). Commands
+//! the user listed (exact, or patterns with `*`) never ask.
 //!
 //! `approvals` in `agent_dir/config.json`: `edit`, `run`, `delete`,
-//! `internet` (`allow` | `ask` | `deny`), `allowedCommands` (a list),
-//! `mcp.read`, `mcp.change` and `mcp.servers.<name>.{read, change}`. Unset,
-//! edits are allowed (asked for under the old `ask` mode), commands, deletes
-//! and the internet ask, MCP tools that only read are allowed and the rest
-//! ask.
+//! `internet`, `publish` (`allow` | `ask` | `deny`), `allowedCommands` (a
+//! list), `mcp.read`, `mcp.change` and `mcp.servers.<name>.{read, change}`.
+//! Unset, edits are allowed (asked for under the old `ask` mode), commands,
+//! deletes, the internet and pushes/publishing ask, MCP tools that only
+//! read are allowed and the rest ask.
 
 pub mod request;
 pub mod rules;
@@ -34,7 +33,7 @@ pub enum Category {
     Run,
     Delete,
     Internet,
-    /// Pushing or publishing: always asks.
+    /// Pushing or publishing (git push, pull requests, publishing packages).
     Publish,
     McpRead,
     McpChange,
@@ -69,6 +68,7 @@ pub struct Rules {
     pub run: Option<Policy>,
     pub delete: Option<Policy>,
     pub internet: Option<Policy>,
+    pub publish: Option<Policy>,
     pub allowed_commands: Vec<String>,
     pub mcp: McpRules,
     pub mcp_servers: BTreeMap<String, McpRules>,
@@ -98,6 +98,7 @@ impl Rules {
             run: policy(approvals.get("run")),
             delete: policy(approvals.get("delete")),
             internet: policy(approvals.get("internet")),
+            publish: policy(approvals.get("publish").or_else(|| approvals.get("push"))),
             allowed_commands: approvals
                 .get("allowedCommands")
                 .and_then(Value::as_array)
@@ -121,7 +122,7 @@ impl Rules {
             Category::Run => self.run.unwrap_or(Policy::Prompt),
             Category::Delete => self.delete.unwrap_or(Policy::Prompt),
             Category::Internet => self.internet.unwrap_or(Policy::Prompt),
-            Category::Publish => Policy::Prompt,
+            Category::Publish => self.publish.unwrap_or(Policy::Prompt),
             Category::McpRead => own.and_then(|own| own.read).or(self.mcp.read).unwrap_or(Policy::Allow),
             Category::McpChange => own.and_then(|own| own.change).or(self.mcp.change).unwrap_or(Policy::Prompt),
         }
@@ -146,13 +147,14 @@ pub struct ProjectRules {
     pub run: Option<Policy>,
     pub delete: Option<Policy>,
     pub internet: Option<Policy>,
+    pub publish: Option<Policy>,
 }
 
 impl ProjectRules {
     /// `rules` with this project's policies over the user's: in a project
     /// you trust they replace yours, elsewhere only a stricter one applies.
     pub fn over<'a>(&self, rules: &'a Rules, trusted: bool) -> std::borrow::Cow<'a, Rules> {
-        if self.edit.is_none() && self.run.is_none() && self.delete.is_none() && self.internet.is_none() {
+        if self.edit.is_none() && self.run.is_none() && self.delete.is_none() && self.internet.is_none() && self.publish.is_none() {
             return std::borrow::Cow::Borrowed(rules);
         }
         let pick = |project: Option<Policy>, user: Option<Policy>, category: Category| match project {
@@ -164,6 +166,7 @@ impl ProjectRules {
         out.run = pick(self.run, rules.run, Category::Run);
         out.delete = pick(self.delete, rules.delete, Category::Delete);
         out.internet = pick(self.internet, rules.internet, Category::Internet);
+        out.publish = pick(self.publish, rules.publish, Category::Publish);
         std::borrow::Cow::Owned(out)
     }
 }
@@ -196,6 +199,7 @@ pub fn project_rules(cwd: &Path) -> Arc<ProjectRules> {
         run: policy("agents.allow.run"),
         delete: policy("agents.allow.delete"),
         internet: policy("agents.allow.internet"),
+        publish: policy("agents.allow.push"),
     });
     cache.insert(path, (stamp, rules.clone()));
     rules
@@ -248,7 +252,7 @@ impl Rules {
             };
             let this = Verdict { policy, category: Some(category) };
             verdict = Some(match verdict {
-                // At the same strictness a push names the line: it asks however it is allowed.
+                // At the same strictness a push names the line.
                 Some(was) if strictness(was.policy) > strictness(this.policy) => was,
                 Some(was) if strictness(was.policy) == strictness(this.policy) && this.category != Some(Category::Publish) => was,
                 _ => this,
@@ -270,9 +274,6 @@ impl Rules {
 pub fn refusal(category: Category) -> String {
     format!("{} is set to Never in Settings › Agents. Find another way to do this, or ask the user to do it.", category.doing())
 }
-
-/// Why a push or publish asks whatever else was allowed.
-pub const PUBLISH_REASON: &str = "This pushes or publishes: anything that leaves your computer asks first.";
 
 fn strictness(policy: Policy) -> u8 {
     match policy {
@@ -723,8 +724,8 @@ pub fn load_rules(agent_dir: &Path) -> Rules {
     crate::runtime::Settings::load(agent_dir).0.approval.rules
 }
 
-/// Set `approvals.<key>` (`edit`, `run`, `delete`, `internet`) to `policy`,
-/// or remove it (`None`: the default). Other keys are kept.
+/// Set `approvals.<key>` (`edit`, `run`, `delete`, `internet`, `publish`)
+/// to `policy`, or remove it (`None`: the default). Other keys are kept.
 pub fn save_policy(agent_dir: &Path, key: &str, policy: Option<Policy>) -> anyhow::Result<()> {
     update_config(agent_dir, |object| {
         let approvals = object_at(object, "approvals");
@@ -828,19 +829,24 @@ mod tests {
         assert_eq!(command(&rules, "cd crates && cargo check").policy, Policy::Allow, "a cd doesn't count");
         assert_eq!(command(&rules, "cargo check && cargo clippy").policy, Policy::Prompt, "every part must be allowed");
         assert_eq!(command(&rules, "git status").policy, Policy::Allow);
-        assert_eq!(command(&rules, "git push").policy, Policy::Prompt, "a push always asks");
+        assert_eq!(command(&rules, "git push").policy, Policy::Prompt, "a broad git * pattern does not skip push's own policy");
         assert!(command_matches("npm run *:watch", "npm run build:watch"));
         assert!(!command_matches("npm run *:watch", "npm run build"));
     }
 
     #[test]
     fn each_kind_of_action_follows_its_own_policy() {
-        let rules = rules(json!({ "edit": "ask", "run": "allow", "delete": "deny", "internet": "allow" }));
+        let rules = rules(json!({ "edit": "ask", "run": "allow", "delete": "deny", "internet": "allow", "publish": "allow" }));
         assert_eq!(judge(&rules, "edit", json!({ "path": "a.rs" }), Tier::Write).policy, Policy::Prompt);
         let delete = json!({ "kind": "file", "path": "a.rs", "op": "delete" });
         assert_eq!(judge(&rules, "edit", delete, Tier::Write), Verdict { policy: Policy::Deny, category: Some(Category::Delete) });
         assert_eq!(command(&rules, "cargo build").policy, Policy::Allow);
         assert_eq!(command(&rules, "cargo build; rm -r target").policy, Policy::Deny);
+        assert_eq!(command(&rules, "git push origin main"), Verdict { policy: Policy::Allow, category: Some(Category::Publish) });
+        assert_eq!(
+            command(&self::rules(json!({ "publish": "deny" })), "git push origin main"),
+            Verdict { policy: Policy::Deny, category: Some(Category::Publish) }
+        );
         assert_eq!(judge(&rules, "web", json!({ "url": "https://docs.rs" }), Tier::Read).policy, Policy::Allow);
         assert_eq!(judge(&rules, "read", json!({ "path": "a.rs" }), Tier::Read).category, None);
 
@@ -848,6 +854,7 @@ mod tests {
         assert_eq!(judge(&defaults, "edit", json!({}), Tier::Write).policy, Policy::Allow);
         assert_eq!(defaults.judge("edit", &json!({}), Tier::Write, true, &[]).policy, Policy::Prompt, "the old ask mode");
         assert_eq!(judge(&defaults, "web", json!({}), Tier::Read).policy, Policy::Prompt);
+        assert_eq!(command(&defaults, "git push").policy, Policy::Prompt, "pushes ask by default");
         assert_eq!(judge(&defaults, "browser", json!({ "op": "open", "url": "http://localhost:3000" }), Tier::Read).category, None);
         assert_eq!(
             judge(&defaults, "browser", json!({ "op": "open", "url": "https://github.com" }), Tier::Read).category,
@@ -940,14 +947,19 @@ mod tests {
     #[test]
     fn a_project_only_tightens_your_rules_unless_you_trust_it() {
         let project = crate::session::testing::TempDir::new();
-        project.write(".dove/settings.json", r#"{"agents.allow.run": "allow", "agents.allow.delete": "deny", "agents.allow.edit": "ask"}"#);
+        project.write(
+            ".dove/settings.json",
+            r#"{"agents.allow.run": "allow", "agents.allow.delete": "deny", "agents.allow.edit": "ask", "agents.allow.push": "allow"}"#,
+        );
         let user = rules(json!({ "delete": "ask" }));
         let shown = project_rules(project.path());
         let untrusted = shown.over(&user, false);
         assert_eq!(command(&untrusted, "make").policy, Policy::Prompt, "a looser Run is left out");
+        assert_eq!(command(&untrusted, "git push").policy, Policy::Prompt, "a looser Push is left out");
         assert_eq!(command(&untrusted, "rm notes.txt").policy, Policy::Deny, "a stricter Never applies");
         assert_eq!(judge(&untrusted, "edit", json!({ "path": "a.rs" }), Tier::Write).policy, Policy::Prompt, "and a stricter Ask");
         assert_eq!(command(&shown.over(&user, true), "make").policy, Policy::Allow, "a project you trust sets its own");
+        assert_eq!(command(&shown.over(&user, true), "git push").policy, Policy::Allow, "a trusted project can allow push");
     }
 
     #[test]

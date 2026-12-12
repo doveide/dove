@@ -281,7 +281,7 @@ impl RulesView {
             (default, Scope::User)
         };
         let deleted = format!("they go to {}", dove_os::trash::NAME);
-        let kinds: [(&'static str, IconName, Filter, &str, &str, &str); 4] = [
+        let kinds: [(&'static str, IconName, Filter, &str, &str, &str); 5] = [
             (
                 ids::ALLOW_EDIT,
                 IconName::Pencil,
@@ -293,6 +293,14 @@ impl RulesView {
             (ids::ALLOW_RUN, IconName::Terminal, Filter::Commands, "Any command", "runs without asking", "Any other command"),
             (ids::ALLOW_DELETE, IconName::Trash, Filter::Files, "Delete files in this project", &deleted, "Delete files in the project"),
             (ids::ALLOW_INTERNET, IconName::Globe, Filter::Internet, "Any website", "looks things up without asking", "Any other website"),
+            (
+                ids::ALLOW_PUSH,
+                IconName::ArrowUp,
+                Filter::Git,
+                "Push, publish or open a pull request",
+                "sends changes without asking",
+                "Push, publish or open a pull request",
+            ),
         ];
         for (id, icon, kind, allowed, note, asks) in kinds {
             let (value, scope) = policy(id);
@@ -335,14 +343,6 @@ impl RulesView {
             Filter::Git,
         ));
         out.push(fixed(Group::Asks, IconName::FolderOpen, "Edit or delete files outside the project", None, None, Filter::Files));
-        out.push(fixed(
-            Group::BuiltIn,
-            IconName::ArrowUp,
-            "Push, publish or open a pull request",
-            Some("always asks, even with Always allow on"),
-            None,
-            Filter::Git,
-        ));
         out.push(fixed(
             Group::BuiltIn,
             IconName::Key,

@@ -65,6 +65,18 @@ const INTERNET: &[Choice] = &[
     never("The agent works with what is on this computer."),
 ];
 
+const PUSH_CONFIRM: Confirm = Confirm {
+    title: "Let agents push and publish without asking?",
+    body: "Code pushed to a remote, pull requests and published packages are visible to others right away.",
+    button: "Allow",
+};
+
+const PUSH: &[Choice] = &[
+    ask("The agent waits for you. You see what it pushes or publishes first."),
+    allow("Pushes and publishes without asking.").confirm(&PUSH_CONFIRM),
+    never("The agent has to leave pushing and publishing to you."),
+];
+
 const COMPACT: &[Choice] = &[
     Choice::new(Def::Str("80"), "At 80%").desc("Earlier: more room for long answers."),
     Choice::new(Def::Str("90"), "At 90%"),
@@ -111,10 +123,12 @@ pub const SETTINGS: &[Setting] = &[
         .icon(IconName::Globe)
         .project()
         .on_change(sync_agent_config),
-    Setting::new("agents.allow.push", Page::Agents, SECTION, "Push or publish", Def::Null, Control::Custom(ui::always_asks))
-        .desc("Anything that leaves your computer asks first. This can't be changed.")
-        .words("permissions git push publish release")
-        .icon(IconName::ArrowUp),
+    Setting::new(ids::ALLOW_PUSH, Page::Agents, SECTION, "Push or publish", Def::Str("ask"), Control::Select(PUSH))
+        .desc("Git pushes, pull requests and publishing packages.")
+        .words("permissions git push publish release pr")
+        .icon(IconName::ArrowUp)
+        .project()
+        .on_change(sync_agent_config),
     Setting::new(
         "agents.allow.note",
         Page::Agents,
@@ -262,10 +276,11 @@ mod tests {
 
     #[test]
     fn every_permission_offers_ask_allow_and_never() {
-        for choices in [EDIT, RUN, DELETE, INTERNET] {
+        for choices in [EDIT, RUN, DELETE, INTERNET, PUSH] {
             let values: Vec<_> = choices.iter().map(|choice| choice.value).collect();
             assert_eq!(values, [Def::Str("ask"), Def::Str("allow"), Def::Str("deny")]);
         }
         assert!(DELETE[1].confirm.is_some(), "deleting without asking needs a second click");
+        assert!(PUSH[1].confirm.is_some(), "pushing without asking needs a second click");
     }
 }

@@ -158,13 +158,13 @@ pub struct ApprovalPolicy {
     pub per_tool: HashMap<String, Policy>,
     /// What may happen without asking, by kind of action
     /// ([`permissions`]): applies unless the session's mode is Always
-    /// allow (a Never still refuses, a push still asks).
+    /// allow (a Never still refuses).
     pub rules: Rules,
     /// The agent's folder: all projects' added rules
     /// ([`permissions::rules`]) and the record of what ran without asking.
     pub agent_dir: Option<std::path::PathBuf>,
-    /// A push or publish goes by the mode like any command instead of
-    /// always asking (`flock --allow-push`, for runs nobody answers).
+    /// Allow pushes and publishing without asking for this run
+    /// (`flock --allow-push`), even when Push or publish is Ask or Never.
     pub allow_publish: bool,
     /// Where a worker in its own copy of the project reads the project's
     /// rules: the lead's folder, so both follow the same rules. `None`:
@@ -237,13 +237,12 @@ impl ApprovalPolicy {
 
     /// A Never rule wins, unless the user allowed this command once after
     /// it stopped it; a `deny` policy wins; a safety override always asks,
-    /// whatever was granted, and so does a push or publish; then the
-    /// user's one-time allow, `allow` and session grants; then `prompt`;
-    /// then the call's kind of action: Never refuses, Always allow (the
-    /// mode `yolo`) allows, an edit outside the project asks, else its
-    /// policy. The project's own rules count as [`rules::Added::load`]
-    /// and [`permissions::trust`] say. What runs without asking is
-    /// recorded ([`permissions::rules::record`]).
+    /// whatever was granted; then the user's one-time allow, `allow` and
+    /// session grants; then `prompt`; then the call's kind of action:
+    /// Never refuses, Always allow (the mode `yolo`) allows, an edit
+    /// outside the project asks, else its policy. The project's own rules
+    /// count as [`rules::Added::load`] and [`permissions::trust`] say.
+    /// What runs without asking is recorded ([`permissions::rules::record`]).
     pub fn decide_call(&self, tool: &str, args: &Value, tier: &ToolTier, cwd: Option<&std::path::Path>) -> Decision {
         let policy = self.per_tool.get(tool).copied();
         let project_dir = self.project.as_deref().or(cwd);
@@ -279,8 +278,8 @@ impl ApprovalPolicy {
         let mut commands = if trusted { project.commands.clone() } else { Vec::new() };
         commands.extend(added.allowed_commands().cloned());
         let mut verdict = project.over(&self.rules, trusted).judge(tool, args, tier.tier, mode == ApprovalMode::AlwaysAsk, &commands);
-        if verdict.category == Some(permissions::Category::Publish) && !self.allow_publish {
-            return Decision::Prompt { reason: Some(permissions::PUBLISH_REASON.to_owned()) };
+        if self.allow_publish && verdict.category == Some(permissions::Category::Publish) {
+            verdict.policy = Policy::Allow;
         }
         if let Some(once) = once {
             self.record(tool, args, cwd, Some(permissions::Category::Run), Some(once.pattern));
@@ -430,20 +429,24 @@ mod tests {
     }
 
     #[test]
-    fn always_allow_skips_ask_but_not_never_or_a_push() {
+    fn always_allow_skips_ask_including_push_but_not_never() {
         let mut policy = ApprovalPolicy::new(ApprovalMode::Write);
         policy.rules = Rules::from_json(Some(&json!({ "delete": "deny", "allowedCommands": ["cargo check"] })));
         let bash = |line: &str| json!({ "command": line });
         let exec = tier(Tier::Exec);
         assert_eq!(policy.decide_call("bash", &bash("cargo check"), &exec, None), Decision::Allow, "an allowed command");
         assert_eq!(policy.decide_call("bash", &bash("cargo clippy"), &exec, None), Decision::Prompt { reason: None });
+        assert_eq!(policy.decide_call("bash", &bash("git push"), &exec, None), Decision::Prompt { reason: None }, "push asks by default");
         assert!(matches!(policy.decide_call("bash", &bash("rm -r target"), &exec, None), Decision::Deny(_)));
         policy.set_session_mode(Some(ApprovalMode::Yolo));
         assert_eq!(policy.decide_call("bash", &bash("cargo clippy"), &exec, None), Decision::Allow, "Always allow");
+        assert_eq!(policy.decide_call("bash", &bash("git push"), &exec, None), Decision::Allow, "Always allow lets push through");
         assert!(matches!(policy.decide_call("bash", &bash("rm -r target"), &exec, None), Decision::Deny(_)), "Never stays");
-        policy.grant("bash");
-        let push = policy.decide_call("bash", &bash("git push"), &exec, None);
-        assert!(matches!(push, Decision::Prompt { reason: Some(_) }), "a push asks whatever was allowed");
+        policy.rules.publish = Some(Policy::Deny);
+        assert!(
+            matches!(policy.decide_call("bash", &bash("git push"), &exec, None), Decision::Deny(_)),
+            "Push set to Never still refuses under Always allow"
+        );
     }
 
     #[test]
@@ -590,15 +593,18 @@ mod tests {
     }
 
     #[test]
-    fn a_push_allowed_for_the_run_goes_by_the_mode() {
-        let mut policy = ApprovalPolicy::new(ApprovalMode::Yolo);
-        let (push, exec) = (json!({ "command": "git push origin main" }), tier(Tier::Exec));
-        assert!(matches!(policy.decide_call("bash", &push, &exec, None), Decision::Prompt { reason: Some(_) }), "not allowed: it asks");
+    fn push_follows_its_setting_mode_and_allow_publish_flag() {
+        let mut policy = ApprovalPolicy::new(ApprovalMode::Write);
+        let (push, pr, exec) = (json!({ "command": "git push origin main" }), json!({ "command": "gh pr create" }), tier(Tier::Exec));
+        assert_eq!(policy.decide_call("bash", &push, &exec, None), Decision::Prompt { reason: None }, "default is Ask");
+        policy.rules.publish = Some(Policy::Allow);
+        assert_eq!(policy.decide_call("bash", &push, &exec, None), Decision::Allow, "Allow lets push run under Ask mode");
+        assert_eq!(policy.decide_call("bash", &pr, &exec, None), Decision::Allow);
+        policy.rules.publish = Some(Policy::Deny);
+        assert!(matches!(policy.decide_call("bash", &push, &exec, None), Decision::Deny(_)), "Never refuses");
         policy.allow_publish = true;
-        assert_eq!(policy.decide_call("bash", &push, &exec, None), Decision::Allow, "yolo runs it");
-        assert_eq!(policy.decide_call("bash", &json!({ "command": "gh pr create" }), &exec, None), Decision::Allow);
-        policy.mode = ApprovalMode::Write;
-        assert_eq!(policy.decide_call("bash", &push, &exec, None), Decision::Prompt { reason: None }, "write asks as for any command");
+        assert_eq!(policy.decide_call("bash", &push, &exec, None), Decision::Allow, "--allow-push overrides for the run");
+        assert_eq!(policy.decide_call("bash", &pr, &exec, None), Decision::Allow);
     }
 
     #[test]
@@ -685,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn a_one_time_allow_still_asks_for_a_push_or_a_critical_command() {
+    fn a_one_time_allow_still_asks_for_a_critical_command() {
         let agent_dir = crate::session::testing::TempDir::new();
         let mut policy = ApprovalPolicy::new(ApprovalMode::AlwaysAsk);
         policy.agent_dir = Some(agent_dir.path().to_path_buf());
@@ -702,8 +708,12 @@ mod tests {
         };
         let bash = |line: &str| json!({ "command": line });
         allow_once("git push origin");
-        let push = policy.decide_call("bash", &bash("git push origin"), &tier(Tier::Exec), None);
-        assert!(matches!(push, Decision::Prompt { reason: Some(_) }), "a push still asks: {push:?}");
+        assert_eq!(
+            policy.decide_call("bash", &bash("git push origin"), &tier(Tier::Exec), None),
+            Decision::Allow,
+            "one-time allow lets a push through once"
+        );
+        assert!(matches!(policy.decide_call("bash", &bash("git push origin"), &tier(Tier::Exec), None), Decision::Deny(_)), "used up");
         allow_once("rm -rf build");
         let critical = ToolTier { tier: Tier::Exec, override_reason: Some("Deletes a folder".into()) };
         assert_eq!(

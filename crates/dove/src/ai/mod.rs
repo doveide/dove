@@ -47,6 +47,7 @@ pub mod ids {
     pub const ALLOW_RUN: &str = "agents.allow.run";
     pub const ALLOW_DELETE: &str = "agents.allow.delete";
     pub const ALLOW_INTERNET: &str = "agents.allow.internet";
+    pub const ALLOW_PUSH: &str = "agents.allow.push";
     pub const ALLOWED_COMMANDS: &str = "agents.allowed_commands";
     pub const COMPACT: &str = "agents.compact";
     pub const TOOLS_READ: &str = "tools.read";
@@ -174,6 +175,7 @@ const SYNCED: &[Synced] = &[
     Synced { id: ids::ALLOW_RUN, path: &["approvals", "run"], to_config: same, from_config: policy_of },
     Synced { id: ids::ALLOW_DELETE, path: &["approvals", "delete"], to_config: same, from_config: policy_of },
     Synced { id: ids::ALLOW_INTERNET, path: &["approvals", "internet"], to_config: same, from_config: policy_of },
+    Synced { id: ids::ALLOW_PUSH, path: &["approvals", "publish"], to_config: same, from_config: policy_of },
     Synced { id: ids::ALLOWED_COMMANDS, path: &["approvals", "allowedCommands"], to_config: same, from_config: list_of },
     Synced { id: ids::TOOLS_READ, path: &["approvals", "mcp", "read"], to_config: same, from_config: policy_of },
     Synced { id: ids::TOOLS_CHANGE, path: &["approvals", "mcp", "change"], to_config: same, from_config: policy_of },

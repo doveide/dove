@@ -715,9 +715,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   with role and model, their progress and results, agent messages, per-agent and total usage
   and cost, and the session id. `--json` prints one event per line; exit code 0 when the turn
   finishes, 1 when it fails, and with `--json` the last line's `Exited` carries that code and why. In `ask`/`write` mode approvals are asked on stdin. A push or
-  publish (`git push`, `gh pr create`, `npm publish`) always asks, and a run without input
-  refuses it, unless `--allow-push` lets it go by `--approve` like any command (so `yolo` runs
-  it). A guard's pause (Continue, change approach, or stop?) that a run without input can't
+  publish (`git push`, `gh pr create`, `npm publish`) follows `approvals.publish` and `--approve` like any other category (`yolo` runs it unless set to `deny`), and `--allow-push` allows pushes and publishing without asking for the run. A guard's pause (Continue, change approach, or stop?) that a run without input can't
   answer takes its unattended answer and the transcript says which: Continue under `yolo`,
   which asks for nothing, Stop under `write` and `ask`. A provider that asks Flock to slow
   down is waited out without asking. `--then 400
@@ -909,8 +907,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     what, effort, what gets sent (files never sent, the project's file list), and spending (this
     month and a monthly budget that pauses paid tasks or just tells you).
   - **Agents:** what new tasks start in (Ask or Always allow), what agents may do without asking
-    (edit files, run commands, delete files, use the internet: Allow, Ask or Never; deleting asks
-    to confirm; pushing or publishing always asks; dove 0.1.2's "Ask", which asked before edits
+    (edit files, run commands, delete files, use the internet, push or publish: Allow, Ask or Never;
+    deleting and pushing or publishing ask to confirm; dove 0.1.2's "Ask", which asked before edits
     too, becomes Edit files: Ask), allowed commands (`cargo test *`, the command as written: one
     with `$(…)` or backticks in it asks), the team's
     model per role and roles of your own, context warning level, tasks at once (more wait for a
@@ -925,10 +923,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     Never rules apply) and all projects, with where each rule came
     from and how often it let a call through; find, filter (Commands, Internet, Files, Git), add,
     edit and remove rules (one command or website per line; an edited rule keeps where it came
-    from and whether it allows once), and see what agents ran without asking this week. Built in: pushing
-    or opening a pull request always asks, even with Always allow on; edits outside the project
-    and changes to the rules themselves ask; your providers' API keys are never put in an
-    agent's commands.
+    from and whether it allows once), and see what agents ran without asking this week. Built in:
+    edits outside the project and changes to the rules themselves ask; your providers' API keys are
+    never put in an agent's commands.
   - **An agent asks permission:** each request says what it wants (run a command, install a
     package, edit a file, edit outside the project, delete files, use the internet, push or open
     a pull request, an MCP tool, your computer), why in the agent's own words, and what it would
@@ -956,7 +953,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     settings.rs 4 s") over the outline of its reply, or the outline alone while it only
     thinks; never an empty chat over Stop. While it waits on you only its card shows.
     Switching a task to Always allow while it waits lets the waiting call run when Always allow
-    allows it (a push still asks); a guard's pause or a question keeps waiting for you. A
+    allows it; a guard's pause or a question keeps waiting for you. A
     guard's pause shows in the chat as "Paused: same failing command ×3" with who it paused,
     what tripped it, and Stop, Change approach and Continue. A message you steer (Ctrl+Enter,
     ⌘⏎ on macOS) while it waits answers the pause: the held step never runs, the agent reads
@@ -1722,7 +1719,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 - When git leaves both sides of a merge in a flow file, its card and the code editor's banner offer Solve the merge: both sides as graphs, pick a side for each change (changes only one of you made are already in), then Save the merge and commit it.
 - Opening a `.dove/flows` file in the code editor shows "This is a Dove flow." with Open as a graph.
 - Triggers of every flow in an open project's `.dove/flows` are armed once you said yes for the project; besides On schedule and On PR comment, On merge, On issue and On PR fire (read through `gh` every two minutes, filtered by the node's branch or label), one run per item, with `{pr}` or `{issue}` in the prompt. Turned-off nodes don't fire.
-- A project whose `.dove` folder has flows that start on their own, or rules that let agents run commands, reach sites or take a kind of action without asking (`.dove/permissions.json`, `agents.allowed_commands` and `agents.allow.*` in `.dove/settings.json`), asks once: "Use ‹project›'s own flows and rules?", listing them. Until you pick Use them, they stay off and only its Never rules apply; Keep them off is remembered too, and Settings › Projects changes the answer. The answer is kept on this computer, never in the project. Choosing Always allow for the project while they are off asks the same question. Allow this once, after a Never rule stopped a command, lets that exact command through once in any project; a push or a command that always asks still asks.
+- A project whose `.dove` folder has flows that start on their own, or rules that let agents run commands, reach sites or take a kind of action without asking (`.dove/permissions.json`, `agents.allowed_commands` and `agents.allow.*` in `.dove/settings.json`), asks once: "Use ‹project›'s own flows and rules?", listing them. Until you pick Use them, they stay off and only its Never rules apply; Keep them off is remembered too, and Settings › Projects changes the answer. The answer is kept on this computer, never in the project. Choosing Always allow for the project while they are off asks the same question. Allow this once, after a Never rule stopped a command, lets that exact command through once in any project; a command with a critical safety override still asks.
 - A flow someone else made (added from a link, a file, a paste, or pulled into the project) asks once before its first run, task or trigger: where it came from and what it will do (models and what a run costs, tools, commands, files). Run it remembers the answer; Cancel drops that run.
 - When a git pull changes a project flow someone else edited, the bell says who changed which flow and what (from which commit), with See what changed, which opens the flow on its Versions tab. An open Versions tab picks up a pull, a save or a restore by itself, and so does the flow open in the editor: with nothing unsaved it shows the new version, unsaved edits go on top of it, and when both changed the same thing saving stops (the header says so) instead of writing over it.
 - Add a flow shows what needs you: nodes without a key or with a missing tool are outlined in yellow in its preview, which follows the models you pick. A dialog taller than the window scrolls.

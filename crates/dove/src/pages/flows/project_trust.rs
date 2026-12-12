@@ -57,6 +57,7 @@ pub fn brings(root: &Path, flows: Vec<String>) -> Brings {
         (project.run, "run commands"),
         (project.delete, "delete files"),
         (project.internet, "use the internet"),
+        (project.publish, "push or publish"),
     ];
     out.kinds = kinds.into_iter().filter(|(policy, _)| *policy == Some(dove_agent::Policy::Allow)).map(|(_, kind)| kind).collect();
     for list in [&mut out.flows, &mut out.commands, &mut out.sites] {
@@ -256,8 +257,7 @@ mod tests {
         rules::add(&file, rule(rules::Target::Command, rules::Effect::Allow, "cargo bench *")).unwrap();
         rules::add(&file, rule(rules::Target::Command, rules::Effect::Deny, "git clean *")).unwrap();
         rules::add(&file, rule(rules::Target::Site, rules::Effect::Allow, "docs.rs")).unwrap();
-        let settings =
-            r#"{ "agents.allowed_commands": ["make *", "cargo bench *"], "agents.allow.run": "allow", "agents.allow.delete": "deny" }"#;
+        let settings = r#"{ "agents.allowed_commands": ["make *", "cargo bench *"], "agents.allow.run": "allow", "agents.allow.delete": "deny", "agents.allow.push": "allow" }"#;
         std::fs::write(root.join(".dove").join("settings.json"), settings).unwrap();
         let found = brings(&root, vec!["Review on save".to_owned()]);
         assert_eq!(found.commands, ["cargo bench *", "make *"], "allows only, each once");
@@ -267,7 +267,7 @@ mod tests {
             words,
             [
                 "Start flows on their own, on a file save or a schedule: Review on save",
-                "Let agents run commands without asking",
+                "Let agents run commands, push or publish without asking",
                 "Let agents run without asking: cargo bench *, make *",
                 "Let agents reach without asking: docs.rs",
             ]

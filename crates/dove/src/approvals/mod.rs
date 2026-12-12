@@ -325,13 +325,12 @@ pub fn choices(
             out.extend(task());
             (None, out)
         }
-        RequestKind::Edit | RequestKind::Delete => {
-            let (id, what, icon) = if request.kind == RequestKind::Edit {
-                (crate::ai::ids::ALLOW_EDIT, "Editing files", IconName::Pencil)
-            } else {
-                (crate::ai::ids::ALLOW_DELETE, "Deleting files", IconName::Trash)
+        RequestKind::Edit | RequestKind::Delete | RequestKind::Push => {
+            let (id, what, noun, icon) = match request.kind {
+                RequestKind::Edit => (crate::ai::ids::ALLOW_EDIT, "Editing files", "Edits", IconName::Pencil),
+                RequestKind::Delete => (crate::ai::ids::ALLOW_DELETE, "Deleting files", "Deletes", IconName::Trash),
+                _ => (crate::ai::ids::ALLOW_PUSH, "Pushing or publishing", "Pushes and publishing", IconName::ArrowUp),
             };
-            let noun = if request.kind == RequestKind::Edit { "Edits" } else { "Deletes" };
             let out: Vec<Choice> = [
                 Choice {
                     icon,

@@ -568,11 +568,22 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_asks_as_a_push_even_when_bash_is_allowed() {
-        let policy = ApprovalPolicy::new(ApprovalMode::Yolo);
-        policy.grant("bash");
+    fn a_pull_request_follows_the_push_policy_and_mode() {
+        let mut policy = ApprovalPolicy::new(ApprovalMode::Write);
+        policy.rules = crate::permissions::Rules::from_json(Some(&serde_json::json!({ "run": "allow" })));
         let tier = ToolTier { tier: Tier::Exec, override_reason: None };
-        let decision = policy.decide_call("bash", &serde_json::json!({ "command": PR_COMMAND }), &tier, None);
-        assert!(matches!(decision, Decision::Prompt { reason: Some(_) }), "{decision:?}");
+        let args = serde_json::json!({ "command": PR_COMMAND });
+        assert_eq!(
+            policy.decide_call("bash", &args, &tier, None),
+            Decision::Prompt { reason: None },
+            "asks as a push even when Run is Allow"
+        );
+        policy.rules.publish = Some(crate::approval::Policy::Allow);
+        assert_eq!(policy.decide_call("bash", &args, &tier, None), Decision::Allow, "runs when Push or publish is Allow");
+        policy.rules.publish = None;
+        policy.set_session_mode(Some(ApprovalMode::Yolo));
+        assert_eq!(policy.decide_call("bash", &args, &tier, None), Decision::Allow, "runs under Always allow");
+        policy.rules.publish = Some(crate::approval::Policy::Deny);
+        assert!(matches!(policy.decide_call("bash", &args, &tier, None), Decision::Deny(_)), "refused when Push or publish is Never");
     }
 }

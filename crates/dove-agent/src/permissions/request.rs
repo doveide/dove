@@ -262,7 +262,7 @@ fn release(words: &[String]) -> bool {
 
 /// A push or publish: what it sends, as git tells it.
 fn push(line: &str, parts: &[(Vec<String>, Category)], cwd: Option<&Path>) -> PermissionRequest {
-    let mut facts = vec![fact(FactMark::Lock, "Pushing always asks. This can't be turned off.")];
+    let mut facts = vec![fact(FactMark::Outside, "Sends changes off your computer")];
     let git_push = parts.iter().find(|(words, _)| {
         let (name, args) = command_words(words);
         name == "git" && args.iter().any(|arg| arg == "push")
@@ -282,7 +282,7 @@ fn push(line: &str, parts: &[(Vec<String>, Category)], cwd: Option<&Path>) -> Pe
         _ => None,
     };
     if git_push.is_none() && pull_request.is_none() {
-        facts[0] = fact(FactMark::Lock, "Publishing always asks. This can't be turned off.");
+        facts[0] = fact(FactMark::Outside, "Publishes changes off your computer");
     }
     let push = match (info, pull_request) {
         (None, None) => None,
@@ -826,11 +826,12 @@ mod tests {
     }
 
     #[test]
-    fn a_push_says_it_always_asks_and_names_the_pull_request() {
+    fn a_push_describes_what_it_sends_and_names_the_pull_request() {
         let request = run("git push origin feat/x && gh pr create --title \"Make the gutter debounce configurable\"");
         assert_eq!(request.kind, RequestKind::Push);
-        assert_eq!(request.facts[0].text, "Pushing always asks. This can't be turned off.");
+        assert_eq!(request.facts[0], fact(FactMark::Outside, "Sends changes off your computer"));
         assert_eq!(request.push.and_then(|push| push.pull_request).as_deref(), Some("Make the gutter debounce configurable"));
+        assert_eq!(run("npm publish").facts[0], fact(FactMark::Outside, "Publishes changes off your computer"));
         assert_eq!(parse_shortstat(" 4 files changed, 38 insertions(+), 11 deletions(-)"), (4, 38, 11));
         assert_eq!(parse_shortstat(" 1 file changed, 2 deletions(-)"), (1, 0, 2));
     }

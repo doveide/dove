@@ -1,9 +1,9 @@
 //! The pieces of Settings › AI and models, Agents and Tools and MCP servers
 //! that the row kit doesn't have: model selects that open the
 //! [`picker`], the starred models, the permission section's header,
-//! "Always asks", and the team's rows (each role's model and its
-//! definition, roles of your own, Add a role). Spending moved to Settings ›
-//! Spending ([`crate::spending`]).
+//! and the team's rows (each role's model and its definition, roles of
+//! your own, Add a role). Spending moved to Settings › Spending
+//! ([`crate::spending`]).
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -426,21 +426,6 @@ pub fn team_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         &t,
     )
     .into_any_element()
-}
-
-/// "Push or publish: Always asks", which no setting changes.
-pub fn always_asks(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
-    let t = tokens(cx);
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .px(px(4.))
-        .py(px(4.))
-        .child(Icon::new(IconName::Eye).size(px(15.)).text_color(t.yellow))
-        .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_secondary).child("Always asks"))
-        .into_any_element()
 }
 
 // ----- Providers' names -----

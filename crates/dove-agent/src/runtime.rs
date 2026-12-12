@@ -51,7 +51,7 @@ pub struct RuntimeDeps {
 pub struct Overrides {
     /// `approvals.mode`.
     pub approval: Option<ApprovalMode>,
-    /// Pushes and publishing go by the mode instead of always asking
+    /// Allow pushes and publishing without asking for this run
     /// (`flock --allow-push`).
     pub allow_publish: bool,
     /// `roles` entries, `(role, selector)`, replacing configured ones.

@@ -378,7 +378,7 @@ pub enum RequestKind {
     EditOutside,
     Delete,
     Internet,
-    /// A push or publish: always asks.
+    /// A push or publish.
     Push,
     Mcp,
     /// Driving the mouse and keyboard.

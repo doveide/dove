@@ -49,8 +49,8 @@ options:
   --routing MODE         inherit (agents use the lead's model) or mixed (tiers by role)
   --approve MODE         yolo (default), write (ask before commands), ask (ask before edits and commands);
                          with no input a paused guard continues under yolo and stops the run otherwise
-  --allow-push           pushes and publishing (git push, gh pr create, npm publish, …) go by --approve
-                         like any command; without it they always ask, and a run without input refuses them
+  --allow-push           allow pushes and publishing (git push, gh pr create, npm publish, …) without
+                         asking, even when Push or publish is Ask or Never
   --json                 print every event as one JSON object per line (a flow's as {\"flow\": …})
   --resume ID            continue a saved session
   --max-turns N          stop after N model requests in this prompt
@@ -113,7 +113,7 @@ struct Cli {
     roles: Vec<(String, String)>,
     routing: Option<Routing>,
     approve: Option<ApprovalMode>,
-    /// `--allow-push`: pushes and publishing go by the mode.
+    /// `--allow-push`: allow pushes and publishing without asking for this run.
     allow_push: bool,
     json: bool,
     resume: Option<String>,
