@@ -23,7 +23,10 @@ use std::{
 use dove_llm::Json;
 use rmcp::{
     RoleClient, ServiceError,
-    model::{CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, ServerResult},
+    model::{
+        CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, ContentBlock, GetPromptRequestParams,
+        PromptMessage, ResourceContents, Role as McpRole, ServerResult,
+    },
     service::{Peer, PeerRequestOptions},
 };
 use serde_json::Map;
@@ -107,6 +110,23 @@ pub struct McpToolInfo {
     pub schema: Json,
 }
 
+/// One argument of an MCP prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpPromptArgument {
+    pub name: String,
+    pub description: Option<String>,
+    pub required: bool,
+}
+
+/// One prompt offered by a connected MCP server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpPromptInfo {
+    pub server: String,
+    pub name: String,
+    pub description: String,
+    pub arguments: Vec<McpPromptArgument>,
+}
+
 /// Messages to a server's supervisor.
 pub(super) enum Command {
     /// Connect again now, forgetting earlier failures (a sign-in or
@@ -158,6 +178,7 @@ struct Server {
     /// Connect attempts finished so far (calls wait for the next one).
     attempts: u64,
     tools: Vec<Arc<McpTool>>,
+    prompts: Vec<McpPromptInfo>,
     instructions: Option<String>,
     live: Option<Live>,
     commands: Option<mpsc::UnboundedSender<Command>>,
@@ -194,6 +215,7 @@ impl McpHub {
                     settled,
                     attempts: 0,
                     tools: Vec::new(),
+                    prompts: Vec::new(),
                     instructions: None,
                     live: None,
                     commands: None,
@@ -319,6 +341,68 @@ impl McpHub {
             out.extend(tools);
         }
         out
+    }
+
+    /// Every prompt offered by connected servers, servers in config order
+    /// and prompts by name.
+    pub fn prompt_list(&self) -> Vec<McpPromptInfo> {
+        let state = self.inner.lock();
+        if state.closed {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for server in &state.servers {
+            if server.status != McpStatus::Connected {
+                continue;
+            }
+            let mut prompts = server.prompts.clone();
+            prompts.sort_by(|a, b| a.name.cmp(&b.name));
+            out.extend(prompts);
+        }
+        out
+    }
+
+    /// Fetch and render an MCP prompt's messages into plain text for the
+    /// agent composer. Blocking; call off the UI thread.
+    pub fn get_prompt(
+        &self,
+        server: &str,
+        prompt_name: &str,
+        arguments: Option<Map<String, Json>>,
+        limit: Duration,
+    ) -> Result<String, String> {
+        let (peer, handle) = {
+            let state = self.inner.lock();
+            if state.closed {
+                return Err(SHUT_DOWN.to_owned());
+            }
+            let Some(handle) = state.runtime.clone() else {
+                return Err("the MCP runtime is not running".to_owned());
+            };
+            let Some(entry) = state.servers.iter().find(|entry| entry.config.name == server) else {
+                return Err(format!("no MCP server named `{server}` is configured for this project"));
+            };
+            let Some(live) = &entry.live else {
+                return Err(format!("MCP server `{server}` is not connected"));
+            };
+            (live.peer.clone(), handle)
+        };
+        let mut params = GetPromptRequestParams::new(prompt_name.to_owned());
+        if let Some(args) = arguments
+            && !args.is_empty()
+        {
+            params = params.with_arguments(args);
+        }
+        let (tx, rx) = std_mpsc::channel::<Result<String, String>>();
+        handle.spawn(async move {
+            let outcome = match tokio::time::timeout(limit, peer.get_prompt(params)).await {
+                Ok(Ok(result)) => Ok(render_prompt_messages(&result.messages)),
+                Ok(Err(error)) => Err(human_error(&error.to_string())),
+                Err(_) => Err("fetching the MCP prompt timed out".to_owned()),
+            };
+            let _ = tx.send(outcome);
+        });
+        rx.recv().unwrap_or_else(|_| Err(SHUT_DOWN.to_owned()))
     }
 
     /// Run `server`'s tool `tool` (its own name) for a flow node or a
@@ -580,6 +664,7 @@ impl Inner {
             let caller = Caller(Arc::downgrade(self));
             let server = &mut state.servers[index];
             server.tools = bridge(&server.config, &connection.tools, &caller);
+            server.prompts = convert_prompts(&server.config.name, &connection.prompts);
             server.instructions = connection.instructions.clone();
             server.live = Some(Live { peer: connection.peer.clone(), progress: connection.progress.clone(), generation });
             server.config.name.clone()
@@ -593,7 +678,7 @@ impl Inner {
         self.update(index, |server| server.live = None);
     }
 
-    fn set_tools(self: &Arc<Self>, index: usize, tools: &[Json]) {
+    fn set_tools(self: &Arc<Self>, index: usize, tools: &[Json], prompts: Option<&[rmcp::model::Prompt]>) {
         let name = {
             let mut state = self.lock();
             if state.closed {
@@ -602,6 +687,9 @@ impl Inner {
             let caller = Caller(Arc::downgrade(self));
             let server = &mut state.servers[index];
             server.tools = bridge(&server.config, tools, &caller);
+            if let Some(prompts) = prompts {
+                server.prompts = convert_prompts(&server.config.name, prompts);
+            }
             server.config.name.clone()
         };
         self.changed.notify_all();
@@ -1113,10 +1201,25 @@ async fn serve(
                 Some(Command::Wake) => {},
                 Some(Command::Relist) => {
                     let limit = if config.timeout.is_zero() { CONNECTING_WAIT } else { config.timeout };
+                    let prompts = if peer.peer_info().is_some_and(|info| info.capabilities.prompts.is_some()) {
+                        match tokio::time::timeout(limit, peer.list_all_prompts()).await {
+                            Ok(Ok(prompts)) => Some(prompts),
+                            Ok(Err(error)) => {
+                                log::debug!("MCP server {}: listing its changed prompts failed: {error}", config.name);
+                                None
+                            }
+                            Err(_) => {
+                                log::debug!("MCP server {}: listing its changed prompts timed out", config.name);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     match tokio::time::timeout(limit, peer.list_all_tools()).await {
                         Ok(Ok(tools)) => {
                             let tools: Vec<Json> = tools.iter().filter_map(|tool| serde_json::to_value(tool).ok()).collect();
-                            inner.set_tools(index, &tools);
+                            inner.set_tools(index, &tools, prompts.as_deref());
                         },
                         Ok(Err(error)) => log::warn!("MCP server {}: listing its changed tools failed: {error}", config.name),
                         Err(_) => log::warn!("MCP server {}: listing its changed tools timed out", config.name),
@@ -1246,6 +1349,64 @@ fn remove_groups(text: &str, open: char, close: char, drop: impl Fn(&str) -> boo
     }
     out.push_str(rest);
     out
+}
+
+fn convert_prompts(server: &str, prompts: &[rmcp::model::Prompt]) -> Vec<McpPromptInfo> {
+    prompts
+        .iter()
+        .map(|prompt| McpPromptInfo {
+            server: server.to_owned(),
+            name: prompt.name.clone(),
+            description: prompt
+                .description
+                .as_deref()
+                .or(prompt.title.as_deref())
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            arguments: prompt
+                .arguments
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|arg| McpPromptArgument {
+                    name: arg.name.clone(),
+                    description: arg.description.clone(),
+                    required: arg.required.unwrap_or(false),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn render_prompt_messages(messages: &[PromptMessage]) -> String {
+    let mut parts = Vec::new();
+    for msg in messages {
+        let piece = match &msg.content {
+            ContentBlock::Text(text) => text.text.clone(),
+            ContentBlock::Resource(embedded) => match &embedded.resource {
+                ResourceContents::TextResourceContents { uri, text, .. } => format!("[{uri}]\n{text}"),
+                ResourceContents::BlobResourceContents { uri, mime_type, .. } => {
+                    format!("[resource: {uri} ({})]", mime_type.as_deref().unwrap_or("binary"))
+                }
+                _ => continue,
+            },
+            ContentBlock::ResourceLink(resource) => format!("[resource: {}]", resource.uri),
+            ContentBlock::Image(image) => format!("[image: {}]", image.mime_type),
+            ContentBlock::Audio(audio) => format!("[audio: {}]", audio.mime_type),
+            _ => continue,
+        };
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match msg.role {
+            McpRole::Assistant => parts.push(format!("Assistant context:\n{trimmed}")),
+            McpRole::User => parts.push(trimmed.to_owned()),
+        }
+    }
+    parts.join("\n\n")
 }
 
 #[cfg(test)]

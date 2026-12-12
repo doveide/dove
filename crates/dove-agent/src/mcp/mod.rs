@@ -17,5 +17,5 @@ pub use config::{
     McpServerConfig, McpTransport, NewServer, allow_project_server, command_line, load_mcp_configs, new_server_config, save_server,
     set_server_enabled, split_command_line,
 };
-pub use hub::{McpAuth, McpChange, McpHub, McpStatus, McpToolInfo};
+pub use hub::{McpAuth, McpChange, McpHub, McpPromptArgument, McpPromptInfo, McpStatus, McpToolInfo};
 pub use naming::{mcp_tool_name, server_title, tool_words};

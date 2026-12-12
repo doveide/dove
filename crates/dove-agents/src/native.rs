@@ -384,6 +384,48 @@ pub fn mcp_tools(cwd: &Path) -> anyhow::Result<Vec<McpServerTools>> {
     Ok(servers)
 }
 
+/// Prompts advertised by already-connected MCP servers for `cwd`.
+/// Non-blocking relative to server startup: uses a running session's hub
+/// when one exists and returns empty otherwise so typing `/` never stalls.
+pub fn mcp_prompts(cwd: &Path) -> Vec<dove_agent::McpPromptInfo> {
+    let Ok(runtime) = runtime() else { return Vec::new() };
+    let configs = load_mcp_configs(cwd, &runtime.agent_dir);
+    if configs.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
+    let running = runtime
+        .hubs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .rev()
+        .filter_map(Weak::upgrade)
+        .find(|hub| hub.statuses().into_iter().map(|(name, _)| name).collect::<Vec<_>>() == names);
+    running.map(|hub| hub.prompt_list()).unwrap_or_default()
+}
+
+/// Fetch and render one MCP prompt for `cwd`. Blocking: call off the UI thread.
+pub fn get_mcp_prompt(
+    cwd: &Path,
+    server: &str,
+    prompt_name: &str,
+    arguments: Option<serde_json::Map<String, serde_json::Value>>,
+) -> anyhow::Result<String> {
+    let runtime = runtime()?;
+    let Some((hub, own)) = project_hub(&runtime, cwd) else {
+        anyhow::bail!("no MCP servers are configured for this project");
+    };
+    if own {
+        hub.wait_ready(MCP_LIST_WAIT);
+    }
+    let result = hub.get_prompt(server, prompt_name, arguments, MCP_LIST_WAIT);
+    if own {
+        hub.shutdown(MCP_SHUTDOWN);
+    }
+    result.map_err(anyhow::Error::msg)
+}
+
 /// The MCP hub for `cwd`'s servers: a running session's that runs exactly
 /// them (`false`), else a new short-lived one (`true`: shut it down after).
 /// `None` when the project has no MCP servers.

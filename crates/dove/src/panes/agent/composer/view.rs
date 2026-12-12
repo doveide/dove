@@ -15,7 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{COMPOSER_CONTEXT, Chip, Composer, SteerBox, keys, voice};
+use super::{COMPOSER_CONTEXT, Chip, Composer, SteerBox, keys, slash, voice};
 use crate::{
     kit::Control as _,
     motion,
@@ -36,6 +36,7 @@ impl Render for Composer {
             .key_context(COMPOSER_CONTEXT)
             .when(self.dictation.is_some(), |this| this.track_focus(&focus))
             .capture_action(cx.listener(Self::paste))
+            .capture_key_down(cx.listener(Self::capture_key_down))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed));
@@ -187,9 +188,9 @@ impl Composer {
     }
 
     /// The `@name` offers while an `@` is typed first, and the slash
-    /// commands while a `/` is.
+    /// commands popup while a `/` is.
     fn render_mentions(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.slash_matches.is_empty() {
+        if self.slash_popup_open() {
             return Some(self.render_slash(t, cx));
         }
         if self.mention_matches.is_empty() {
@@ -217,28 +218,177 @@ impl Composer {
         Some(h_flex().w_full().gap(px(6.)).flex_wrap().children(pills).into_any_element())
     }
 
-    /// A pill per slash command `/` starts: `/resume  Resume an earlier chat`.
+    /// Grouped, keyboard-navigable slash command popup above the composer:
+    /// left scrollable list of grouped items (with source badge and argument
+    /// hint), right detail pane showing the highlighted command's description.
     fn render_slash(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let hover = t.hover_bg;
-        let pills = self.slash_matches.iter().enumerate().map(|(ix, (name, about))| {
-            let picked: &'static str = name;
-            h_flex()
-                .id(("composer-slash", ix))
-                .control(gpui_kit::accesskit::Role::Button, format!("/{name}: {about}"), t)
+        let hover_bg = t.hover_bg;
+        let selected_bg = t.veil(0x18);
+        let groups = slash::grouped(&self.slash_matches);
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.slash_matches.len() + groups.len());
+        for (group_ix, (group, items)) in groups.into_iter().enumerate() {
+            rows.push(
+                div()
+                    .id(("composer-slash-group", group_ix))
+                    .px(px(8.))
+                    .pt(if group_ix == 0 { px(4.) } else { px(8.) })
+                    .pb(px(2.))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_muted)
+                    .child(SharedString::from(group.to_uppercase()))
+                    .into_any_element(),
+            );
+            for (flat_ix, cmd) in items {
+                let is_selected = flat_ix == self.slash_selected;
+                let picked = cmd.clone();
+                let hint = cmd.argument_hint.clone();
+                let source = cmd.source.clone();
+                let invoke_label = SharedString::from(format!("/{}", cmd.invoke_name));
+                rows.push(
+                    h_flex()
+                        .id(("composer-slash", flat_ix))
+                        .control(gpui_kit::accesskit::Role::Button, format!("/{}: {}", cmd.invoke_name, cmd.description), t)
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(is_selected, |this| this.bg(selected_bg))
+                        .when(!is_selected, |this| this.hover(move |style| style.bg(hover_bg)))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(6.))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(t.mono_font.clone())
+                                        .text_size(px(12.))
+                                        .text_color(if is_selected { t.text } else { t.text_secondary })
+                                        .child(invoke_label),
+                                )
+                                .children(hint.map(|hint| {
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(t.mono_font.clone())
+                                        .text_size(px(11.))
+                                        .text_color(t.text_muted)
+                                        .child(SharedString::from(hint))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(t.veil(0x0d))
+                                .text_size(px(10.))
+                                .text_color(t.text_muted)
+                                .child(SharedString::from(source)),
+                        )
+                        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                            if this.slash_selected != flat_ix {
+                                this.slash_selected = flat_ix;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.pick_slash(picked.clone(), false, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let list = v_flex()
+            .id("composer-slash-list")
+            .flex_1()
+            .min_w_0()
+            .max_h(px(228.))
+            .overflow_y_scroll()
+            .track_scroll(&self.slash_scroll)
+            .p(px(4.))
+            .gap(px(1.))
+            .children(rows);
+
+        let detail = self.slash_matches.get(self.slash_selected).map(|cmd| {
+            v_flex()
+                .w(px(160.))
                 .flex_none()
-                .gap(px(8.))
-                .px(px(8.))
-                .py(px(2.))
-                .rounded(px(20.))
-                .bg(t.raised_bg)
-                .text_size(px(11.5))
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child(div().font_family(t.mono_font.clone()).text_color(t.text_secondary).child(SharedString::from(format!("/{name}"))))
-                .child(div().text_color(t.text_muted).child(*about))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.complete_slash(picked, window, cx)))
+                .min_w_0()
+                .overflow_hidden()
+                .border_l_1()
+                .border_color(t.veil(0x16))
+                .p(px(10.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text)
+                        .child(SharedString::from(format!("/{}", cmd.invoke_name))),
+                )
+                .children(cmd.argument_hint.clone().map(|hint| {
+                    div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(hint))
+                }))
+                .child(
+                    div().text_size(px(10.5)).text_color(t.text_muted).child(SharedString::from(format!("{} · {}", cmd.group, cmd.source))),
+                )
+                .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(SharedString::from(cmd.description.clone())))
+                .when(cmd.has_shell_injection, |this| {
+                    this.child(
+                        div()
+                            .pt(px(4.))
+                            .text_size(px(10.5))
+                            .text_color(t.yellow)
+                            .child("Embedded shell commands are not run automatically."),
+                    )
+                })
         });
-        h_flex().w_full().gap(px(6.)).flex_wrap().children(pills).into_any_element()
+
+        let footer = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px(px(10.))
+            .py(px(5.))
+            .border_t_1()
+            .border_color(t.veil(0x14))
+            .text_size(px(10.5))
+            .text_color(t.text_muted)
+            .child("↑↓ move · Tab complete · Enter pick · Esc close");
+
+        v_flex()
+            .id("composer-slash-popup")
+            .w_full()
+            .mb(px(6.))
+            .rounded(px(10.))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow(vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.22),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(16.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .overflow_hidden()
+            .child(h_flex().w_full().min_w_0().items_stretch().child(list).children(detail))
+            .child(footer)
+            .into_any_element()
     }
 
     /// Pinned file and selection chips, then attachments, then "+".

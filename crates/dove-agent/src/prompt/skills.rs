@@ -32,12 +32,34 @@ const MAX_DESCRIPTION_CHARS: usize = 1024;
 const PROJECT_ROOTS: [&str; 2] = [".dove/skills", ".agents/skills"];
 
 // ===== compat =====
-// Other agents' skill folders dove has always read, after its own roots:
-// `.agent/skills` (singular) in the project, and `.agents/skills` and
-// `.agent/skills` in the user's home.
+// Other agents' skill folders dove reads after its own roots:
+// `.agent/skills` (singular) in the project, `.agents/skills` and
+// `.agent/skills` in the user's home, plus Claude Code, Codex, Cursor,
+// OpenCode, and GitHub Copilot skill folders.
 /// `(relative path, under the home instead of the project)`.
-const COMPAT_ROOTS: [(&str, bool); 3] = [(".agent/skills", false), (".agents/skills", true), (".agent/skills", true)];
+const COMPAT_ROOTS: [(&str, bool); 13] = [
+    (".agent/skills", false),
+    (".agents/skills", true),
+    (".agent/skills", true),
+    (".claude/skills", false),
+    (".codex/skills", false),
+    (".cursor/skills", false),
+    (".github/skills", false),
+    (".opencode/skills", false),
+    (".claude/skills", true),
+    (".codex/skills", true),
+    (".cursor/skills", true),
+    (".github/skills", true),
+    (".config/opencode/skills", true),
+];
 // ===== end compat =====
+
+/// Whether a skill came from the project or from a user-wide folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillScope {
+    Project,
+    Global,
+}
 
 /// One skill as the prompt lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +69,10 @@ pub struct Skill {
     pub description: String,
     /// Its `SKILL.md`.
     pub path: PathBuf,
+    pub scope: SkillScope,
+    /// When `true`, offered in `/` for explicit invocation but omitted from
+    /// the model's system prompt.
+    pub disable_model_invocation: bool,
 }
 
 /// What [`discover_skills`] found.
@@ -60,15 +86,16 @@ pub struct FoundSkills {
 /// The skill folders for an agent in `cwd`, by precedence (see the module
 /// docs). `home` holds the compat roots; `agent_dir` is dove's agent
 /// directory.
-fn roots(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<PathBuf> {
+fn roots(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<(PathBuf, SkillScope)> {
     let dirs = project_dirs(cwd);
-    let mut roots: Vec<PathBuf> = PROJECT_ROOTS.iter().flat_map(|root| dirs.iter().map(move |dir| dir.join(root))).collect();
-    roots.push(agent_dir.join("skills"));
+    let mut roots: Vec<(PathBuf, SkillScope)> =
+        PROJECT_ROOTS.iter().flat_map(|root| dirs.iter().map(move |dir| (dir.join(root), SkillScope::Project))).collect();
+    roots.push((agent_dir.join("skills"), SkillScope::Global));
     for (root, in_home) in COMPAT_ROOTS {
         if in_home {
-            roots.push(home.join(root));
+            roots.push((home.join(root), SkillScope::Global));
         } else {
-            roots.extend(dirs.iter().map(|dir| dir.join(root)));
+            roots.extend(dirs.iter().map(|dir| (dir.join(root), SkillScope::Project)));
         }
     }
     roots
@@ -81,7 +108,7 @@ pub fn discover_skills(cwd: &Path, home: &Path, agent_dir: &Path) -> FoundSkills
     let mut found = FoundSkills::default();
     let mut names = HashSet::new();
     let mut seen_roots = HashSet::new();
-    for root in roots(cwd, home, agent_dir) {
+    for (root, scope) in roots(cwd, home, agent_dir) {
         // The same folder reached twice (the home is the project).
         let key = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         if !seen_roots.insert(key) {
@@ -95,7 +122,7 @@ pub fn discover_skills(cwd: &Path, home: &Path, agent_dir: &Path) -> FoundSkills
                 found.warnings.push(format!("Skill {} couldn't be read, so it was left out.", file.display()));
                 continue;
             };
-            match read_skill(&text, &file) {
+            match read_skill(&text, &file, scope) {
                 Ok(skill) => {
                     if names.insert(skill.name.clone()) {
                         found.skills.push(skill);
@@ -110,7 +137,7 @@ pub fn discover_skills(cwd: &Path, home: &Path, agent_dir: &Path) -> FoundSkills
 
 /// The skill `file` describes: the frontmatter's `name` (its folder's name
 /// when it gives none) and `description`; `Err` says why it can't be listed.
-fn read_skill(text: &str, file: &Path) -> Result<Skill, String> {
+fn read_skill(text: &str, file: &Path, scope: SkillScope) -> Result<Skill, String> {
     let fields = frontmatter(text).ok_or("its SKILL.md has no frontmatter (a `---` block with `name` and `description`).")?;
     let field = |key: &str| fields.iter().find(|(name, _)| name == key).map(|(_, value)| one_line(value)).filter(|value| !value.is_empty());
     let folder = file.parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
@@ -121,12 +148,53 @@ fn read_skill(text: &str, file: &Path) -> Result<Skill, String> {
     } else {
         description
     };
-    Ok(Skill { name, description, path: file.to_path_buf() })
+    let disable_model_invocation =
+        field("disable-model-invocation").or_else(|| field("disable_model_invocation")).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    Ok(Skill { name, description, path: file.to_path_buf(), scope, disable_model_invocation })
 }
 
 /// `text`'s whitespace runs as single spaces.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Split `text` into `(frontmatter_fields, body)`. If `text` does not start
+/// with a `---` frontmatter block (closed by `---`), returns `(None, text)`.
+pub(super) fn frontmatter_and_body(text: &str) -> (Option<Vec<(String, String)>>, &str) {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first_end = stripped.find('\n');
+    let first_line = first_end.map_or(stripped, |i| &stripped[..i]);
+    if first_line.trim_end() != "---" {
+        return (None, stripped);
+    }
+    let Some(mut cursor) = first_end.map(|i| i + 1) else {
+        return (None, stripped);
+    };
+    let start = cursor;
+    let mut close_start = None;
+    let mut body_start = stripped.len();
+    while cursor <= stripped.len() {
+        let rest = &stripped[cursor..];
+        let (line, next) = match rest.find('\n') {
+            Some(i) => (&rest[..i], cursor + i + 1),
+            None => (rest, stripped.len() + 1),
+        };
+        if line.trim_end() == "---" {
+            close_start = Some(cursor);
+            body_start = next.min(stripped.len());
+            break;
+        }
+        if next > stripped.len() {
+            break;
+        }
+        cursor = next;
+    }
+    let Some(close_start) = close_start else {
+        return (None, stripped);
+    };
+    let block = &stripped[start..close_start];
+    let fields = parse_frontmatter_block(block);
+    (Some(fields), &stripped[body_start..])
 }
 
 /// The string fields of `text`'s frontmatter, the block between a first
@@ -135,22 +203,20 @@ fn one_line(text: &str) -> String {
 /// common) is read a line at a time as `key: value`, indented lines
 /// continuing the value above.
 fn frontmatter(text: &str) -> Option<Vec<(String, String)>> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = text.lines();
-    if lines.next()?.trim_end() != "---" {
-        return None;
-    }
-    let block: Vec<&str> = lines.by_ref().take_while(|line| line.trim_end() != "---").collect();
-    let block = block.join("\n");
-    if let Ok(Yaml::Mapping(map)) = serde_yaml_ng::from_str::<Yaml>(&block) {
-        return Some(
-            map.into_iter()
-                .filter_map(|(key, value)| match (key, value) {
-                    (Yaml::String(key), Yaml::String(value)) => Some((key, value)),
-                    _ => None,
-                })
-                .collect(),
-        );
+    frontmatter_and_body(text).0
+}
+
+fn parse_frontmatter_block(block: &str) -> Vec<(String, String)> {
+    if let Ok(Yaml::Mapping(map)) = serde_yaml_ng::from_str::<Yaml>(block) {
+        return map
+            .into_iter()
+            .filter_map(|(key, value)| match (key, value) {
+                (Yaml::String(key), Yaml::String(value)) => Some((key, value)),
+                (Yaml::String(key), Yaml::Bool(value)) => Some((key, value.to_string())),
+                (Yaml::String(key), Yaml::Number(value)) => Some((key, value.to_string())),
+                _ => None,
+            })
+            .collect();
     }
     let mut fields: Vec<(String, String)> = Vec::new();
     for line in block.lines() {
@@ -172,7 +238,7 @@ fn frontmatter(text: &str) -> Option<Vec<(String, String)>> {
             }
         }
     }
-    Some(fields)
+    fields
 }
 
 #[cfg(test)]
@@ -293,7 +359,7 @@ mod tests {
     #[test]
     fn frontmatter_reads_yaml_and_forgives_what_isnt() {
         let file = Path::new("/skills/pdf-tools/SKILL.md");
-        let read = |text: &str| read_skill(text, file).map(|skill| (skill.name, skill.description));
+        let read = |text: &str| read_skill(text, file, SkillScope::Project).map(|skill| (skill.name, skill.description));
         let folded = "---\nname: pdf\ndescription: >\n  Fill PDF forms.\n  Use when a PDF is mentioned.\nlicense: MIT\n---\nBody";
         assert_eq!(read(folded), Ok(("pdf".into(), "Fill PDF forms. Use when a PDF is mentioned.".into())));
         let quoted = "---\r\nname: 'pdf'\r\ndescription: \"Fill: forms\"\r\n---\r\n";
@@ -307,5 +373,38 @@ mod tests {
         let (_, description) = read(&long).unwrap();
         assert!(description.chars().count() <= MAX_DESCRIPTION_CHARS && description.ends_with('…'), "{description}");
         assert!(description.starts_with("word word"));
+
+        let manual = read_skill(
+            "---\nname: release\ndescription: Cut a release\ndisable-model-invocation: true\n---\nSteps",
+            file,
+            SkillScope::Global,
+        )
+        .unwrap();
+        assert!(manual.disable_model_invocation);
+        assert_eq!(manual.scope, SkillScope::Global);
+    }
+
+    #[test]
+    fn discovers_claude_codex_cursor_github_and_opencode_skills() {
+        let w = World::new();
+        write(&w.repo, ".claude/skills/c-proj/SKILL.md", &skill("c-proj", "Claude project skill"));
+        write(&w.repo, ".cursor/skills/cur-proj/SKILL.md", &skill("cur-proj", "Cursor project skill"));
+        write(&w.repo, ".github/skills/gh-proj/SKILL.md", &skill("gh-proj", "GitHub project skill"));
+        write(&w.home, ".claude/skills/c-home/SKILL.md", &skill("c-home", "Claude global skill"));
+        write(&w.home, ".codex/skills/x-home/SKILL.md", &skill("x-home", "Codex global skill"));
+        write(&w.home, ".config/opencode/skills/oc-home/SKILL.md", &skill("oc-home", "OpenCode global skill"));
+        let found = w.found(&w.repo);
+        let names: Vec<(&str, SkillScope)> = found.skills.iter().map(|s| (s.name.as_str(), s.scope)).collect();
+        assert_eq!(
+            names,
+            [
+                ("c-proj", SkillScope::Project),
+                ("cur-proj", SkillScope::Project),
+                ("gh-proj", SkillScope::Project),
+                ("c-home", SkillScope::Global),
+                ("x-home", SkillScope::Global),
+                ("oc-home", SkillScope::Global),
+            ]
+        );
     }
 }
