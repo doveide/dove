@@ -56,6 +56,7 @@ pub(super) struct Connection {
     pub peer: Peer<RoleClient>,
     pub progress: Arc<ProgressRoutes>,
     pub tools: Vec<Json>,
+    pub prompts: Vec<rmcp::model::Prompt>,
     pub instructions: Option<String>,
     /// Resolves when the connection ends, with why.
     pub closed: oneshot::Receiver<String>,
@@ -198,6 +199,12 @@ impl ClientHandler for Client {
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        if let Some(commands) = self.commands.upgrade() {
+            let _ = commands.send(Command::Relist);
+        }
+    }
+
+    async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
         if let Some(commands) = self.commands.upgrade() {
             let _ = commands.send(Command::Relist);
         }
@@ -483,6 +490,17 @@ where
             return Err(classify(&error_chain(&error), true));
         }
     };
+    let prompts = if service.peer_info().is_some_and(|info| info.capabilities.prompts.is_some()) {
+        match peer.list_all_prompts().await {
+            Ok(prompts) => prompts,
+            Err(error) => {
+                log::debug!("MCP server prompts/list failed (skipping prompts): {error}");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let instructions = service.peer_info().and_then(|info| info.instructions.clone()).and_then(|text| cap_instructions(&text));
     let stop = Some(service.cancellation_token());
     let (closed_tx, closed) = oneshot::channel();
@@ -494,7 +512,7 @@ where
         };
         let _ = closed_tx.send(why);
     });
-    Ok(Connection { peer, progress, tools, instructions, closed, stop, stderr: None })
+    Ok(Connection { peer, progress, tools, prompts, instructions, closed, stop, stderr: None })
 }
 
 /// A connect error's text and its class.

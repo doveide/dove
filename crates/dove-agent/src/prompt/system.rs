@@ -456,14 +456,15 @@ fn project_block(p: &PromptInputs) -> String {
         }
         let _ = writeln!(s, "{RULES_CLOSE}");
     }
-    if !p.skills.is_empty() {
+    let model_skills: Vec<&Skill> = p.skills.iter().filter(|skill| !skill.disable_model_invocation).collect();
+    if !model_skills.is_empty() {
         let _ = write!(
             s,
             "\n{SKILLS}\n\
              A skill is a set of instructions for one kind of job. When your task matches one, `read` its file \
              before you start; paths in it are relative to its folder.\n"
         );
-        for skill in &p.skills {
+        for skill in model_skills {
             let _ = writeln!(s, "- {}: {} ({})", skill.name, skill.description.trim(), shown(&skill.path, p.root()));
         }
     }
@@ -522,11 +523,22 @@ mod tests {
                 scope: ContextScope::Project,
                 depth: 0,
             }],
-            skills: vec![Skill {
-                name: "deploy".into(),
-                description: "Ship it".into(),
-                path: PathBuf::from(cwd).join(".flock/skills/deploy/SKILL.md"),
-            }],
+            skills: vec![
+                Skill {
+                    name: "deploy".into(),
+                    description: "Ship it".into(),
+                    path: PathBuf::from(cwd).join(".flock/skills/deploy/SKILL.md"),
+                    scope: crate::prompt::SkillScope::Project,
+                    disable_model_invocation: false,
+                },
+                Skill {
+                    name: "manual-only".into(),
+                    description: "Only run when the user picks /manual-only".into(),
+                    path: PathBuf::from(cwd).join(".flock/skills/manual-only/SKILL.md"),
+                    scope: crate::prompt::SkillScope::Project,
+                    disable_model_invocation: true,
+                },
+            ],
             leads,
             ..PromptInputs::default()
         }
@@ -581,6 +593,8 @@ mod tests {
         assert!(!a[0].contains(SKILLS) && a[2].contains(SKILLS));
         let worker = build_system_prompt(&inputs("/work/a", false));
         assert_eq!(dove_llm::Context::shared_system_len(&worker), 1, "a subagent shares its static block");
+        assert!(a[2].contains("- deploy:"), "normal skill is listed");
+        assert!(!a[2].contains("manual-only"), "disable-model-invocation skill is omitted from system prompt");
     }
 
     #[test]

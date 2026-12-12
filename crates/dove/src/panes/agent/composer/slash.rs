@@ -1,13 +1,19 @@
-//! The chat composer's slash commands: typed first in the prompt, they act
-//! on the chat instead of going to the agent. While `/` and part of a
-//! name is typed (no space yet) the commands it starts show over the
-//! prompt, and a click completes one.
+//! The chat composer's slash commands: built-in chat actions (`/resume`,
+//! `/compact`), Agent Skills (`SKILL.md`), custom command/prompt templates
+//! discovered from Dove and other tools (Claude Code, Codex, Cursor,
+//! Gemini CLI, Copilot, OpenCode, `DOVE_COMMAND_DIRS`), and connected MCP
+//! servers' prompts.
 //!
-//! - `/resume [text]`: the chat history, filtered by `text` as it is typed;
-//!   Enter opens the highlighted chat.
+//! While `/` and a command prefix are typed (no space yet, and not an active
+//! `/resume` history filter) the grouped popup opens above the prompt with
+//! fuzzy matching, keyboard navigation (`Up`/`Down`, `Enter`/`Tab`, `Esc`),
+//! source badges, argument hints, and a side description pane.
 
-/// Every command: its name and what it does.
-pub(super) const COMMANDS: &[(&str, &str)] = &[("resume", "Resume an earlier chat")];
+use dove_agent::prompt::SlashCommand;
+
+/// Group display order in the slash popup.
+const GROUP_ORDER: &[&str] =
+    &["Commands", "Skills", "Dove", "Claude Code", "Codex", "Cursor", "Gemini CLI", "Copilot", "OpenCode", "Custom", "MCP"];
 
 /// What follows `/resume` (trimmed, maybe empty) when the prompt is that
 /// command; `None` for anything else (`/resumes`, text before it).
@@ -19,17 +25,160 @@ pub(super) fn resume_query(text: &str) -> Option<&str> {
     rest.starts_with(char::is_whitespace).then(|| rest.trim())
 }
 
-/// The commands whose name starts with what follows a leading `/`, while
-/// no space is typed and the name isn't whole.
-pub(super) fn matches(text: &str) -> Vec<(&'static str, &'static str)> {
-    let Some(typed) = text.strip_prefix('/') else {
+/// The command token being typed when the prompt starts with `/` and has no
+/// whitespace yet (and isn't already in `/resume` chat-history mode).
+pub(super) fn typing_token(text: &str) -> Option<&str> {
+    if resume_query(text).is_some() {
+        return None;
+    }
+    let typed = text.strip_prefix('/')?;
+    if typed.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(typed)
+}
+
+/// Split a submitted `/command [args…]` prompt into `(name, raw_args)`.
+/// Returns `None` when `text` doesn't start with a slash command token.
+pub(super) fn parse_invocation(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.find(char::is_whitespace) {
+        Some(idx) => {
+            let name = &rest[..idx];
+            let args = rest[idx..].trim();
+            (!name.is_empty()).then_some((name, args))
+        }
+        None => Some((rest, "")),
+    }
+}
+
+/// Fuzzy subsequence score of `query` against `candidate` (higher is better).
+/// Both strings are compared case-insensitively.
+pub(super) fn fuzzy_score(query: &str, candidate: &str) -> Option<u32> {
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    if q.is_empty() {
+        return Some(1);
+    }
+    let c: Vec<char> = candidate.to_lowercase().chars().collect();
+    if q.len() > c.len() {
+        return None;
+    }
+    // Exact match.
+    if q == c {
+        return Some(10_000);
+    }
+    // Exact prefix match.
+    if c.starts_with(&q) {
+        return Some(8_000u32.saturating_sub((c.len() - q.len()) as u32));
+    }
+    // Exact prefix of a segment after `:`, `-`, `_`, `/`, or space.
+    for (idx, &ch) in c.iter().enumerate() {
+        let is_boundary = idx > 0 && matches!(c[idx - 1], ':' | '-' | '_' | '/' | ' ');
+        if is_boundary && c[idx..].starts_with(&q) {
+            return Some(6_500u32.saturating_sub(idx as u32 * 4).saturating_sub((c.len() - q.len()) as u32));
+        }
+        let _ = ch;
+    }
+    // Contiguous substring match.
+    if let Some(pos) = c.windows(q.len()).position(|w| w == q.as_slice()) {
+        return Some(5_000u32.saturating_sub(pos as u32 * 5).saturating_sub((c.len() - q.len()) as u32));
+    }
+    // Fuzzy subsequence with consecutive + boundary bonuses.
+    let mut qi = 0usize;
+    let mut prev_match: Option<usize> = None;
+    let mut score: u32 = 2_000;
+    for (ci, &ch) in c.iter().enumerate() {
+        if ch == q[qi] {
+            if ci == 0 || matches!(c[ci - 1], ':' | '-' | '_' | '/' | ' ') {
+                score += 60;
+            }
+            if prev_match.is_some_and(|prev| prev + 1 == ci) {
+                score += 45;
+            } else if let Some(prev) = prev_match {
+                score = score.saturating_sub((ci - prev) as u32 * 3);
+            }
+            prev_match = Some(ci);
+            qi += 1;
+            if qi == q.len() {
+                return Some(score.saturating_sub((c.len() - q.len()) as u32));
+            }
+        }
+    }
+    None
+}
+
+fn score_command(query: &str, cmd: &SlashCommand) -> Option<u32> {
+    let best_name = fuzzy_score(query, &cmd.invoke_name)
+        .into_iter()
+        .chain(fuzzy_score(query, &cmd.name).map(|s| s.saturating_sub(50)))
+        .chain(fuzzy_score(query, &cmd.qualified_name).map(|s| s.saturating_sub(80)))
+        .max();
+    if let Some(score) = best_name {
+        return Some(score + 200);
+    }
+    let best_meta = fuzzy_score(query, &cmd.group)
+        .map(|s| s / 2)
+        .into_iter()
+        .chain(fuzzy_score(query, &cmd.source).map(|s| s / 2))
+        .chain(fuzzy_score(query, &cmd.description).map(|s| s / 4))
+        .max();
+    best_meta.filter(|&s| s >= 450)
+}
+
+fn group_rank(group: &str) -> usize {
+    GROUP_ORDER.iter().position(|g| *g == group).unwrap_or(GROUP_ORDER.len())
+}
+
+/// The commands offered by `/` for `text`, fuzzy-matched and ordered by group.
+pub(super) fn matches(text: &str, catalog: &[SlashCommand]) -> Vec<SlashCommand> {
+    let Some(typed) = typing_token(text) else {
         return Vec::new();
     };
-    if typed.contains(char::is_whitespace) {
-        return Vec::new();
+    if typed.is_empty() {
+        let mut out: Vec<SlashCommand> = catalog.to_vec();
+        out.sort_by(|a, b| group_rank(&a.group).cmp(&group_rank(&b.group)).then_with(|| a.group.cmp(&b.group)));
+        return out;
     }
-    let typed = typed.to_lowercase();
-    COMMANDS.iter().copied().filter(|(name, _)| name.starts_with(&typed) && *name != typed).collect()
+    let mut scored: Vec<(u32, usize, &SlashCommand)> =
+        catalog.iter().enumerate().filter_map(|(idx, cmd)| score_command(typed, cmd).map(|score| (score, idx, cmd))).collect();
+
+    // Rank groups by their highest-scoring item so the most relevant group
+    // surfaces first while keeping items neatly grouped together.
+    let mut best_group_score: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    for &(score, _, cmd) in &scored {
+        best_group_score.entry(cmd.group.as_str()).and_modify(|best| *best = (*best).max(score)).or_insert(score);
+    }
+
+    scored.sort_by(|(sa, ia, ca), (sb, ib, cb)| {
+        let ga = best_group_score.get(ca.group.as_str()).copied().unwrap_or(0);
+        let gb = best_group_score.get(cb.group.as_str()).copied().unwrap_or(0);
+        gb.cmp(&ga)
+            .then_with(|| group_rank(&ca.group).cmp(&group_rank(&cb.group)))
+            .then_with(|| ca.group.cmp(&cb.group))
+            .then_with(|| sb.cmp(sa))
+            .then_with(|| ia.cmp(ib))
+    });
+    scored.into_iter().map(|(_, _, cmd)| cmd.clone()).collect()
+}
+
+/// Partition flat matched commands into contiguous `(group_name, [(flat_index, &cmd)])`
+/// sections for rendering the grouped popup.
+pub(super) fn grouped(items: &[SlashCommand]) -> Vec<(&str, Vec<(usize, &SlashCommand)>)> {
+    let mut groups: Vec<(&str, Vec<(usize, &SlashCommand)>)> = Vec::new();
+    for (idx, cmd) in items.iter().enumerate() {
+        if let Some((last_group, entries)) = groups.last_mut()
+            && *last_group == cmd.group.as_str()
+        {
+            entries.push((idx, cmd));
+        } else {
+            groups.push((cmd.group.as_str(), vec![(idx, cmd)]));
+        }
+    }
+    groups
 }
 
 /// The prompt once `name` is picked: `/name `, ready for its argument.
@@ -41,6 +190,39 @@ pub(super) fn complete(name: &str) -> String {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+    use dove_agent::prompt::{CommandKind, CommandScope, builtin_commands};
+    use std::path::PathBuf;
+
+    fn sample_catalog() -> Vec<SlashCommand> {
+        let mut cmds = builtin_commands();
+        cmds.push(SlashCommand {
+            name: "review".into(),
+            qualified_name: "claude:review".into(),
+            invoke_name: "review".into(),
+            description: "Review staged changes".into(),
+            argument_hint: Some("[focus]".into()),
+            group: "Claude Code".into(),
+            source: "project".into(),
+            source_prefix: "claude".into(),
+            scope: CommandScope::Project,
+            kind: CommandKind::Template { path: PathBuf::from(".claude/commands/review.md"), body: "Review $ARGUMENTS".into() },
+            has_shell_injection: false,
+        });
+        cmds.push(SlashCommand {
+            name: "git:commit".into(),
+            qualified_name: "gemini:git:commit".into(),
+            invoke_name: "git:commit".into(),
+            description: "Draft a conventional commit".into(),
+            argument_hint: None,
+            group: "Gemini CLI".into(),
+            source: "project".into(),
+            source_prefix: "gemini".into(),
+            scope: CommandScope::Project,
+            kind: CommandKind::Template { path: PathBuf::from(".gemini/commands/git/commit.toml"), body: "Commit {{args}}".into() },
+            has_shell_injection: false,
+        });
+        cmds
+    }
 
     #[test]
     fn resume_takes_what_follows_it_as_the_filter() {
@@ -54,13 +236,31 @@ mod tests {
     }
 
     #[test]
-    fn a_slash_offers_the_commands_it_starts() {
-        assert_eq!(matches("/"), [("resume", "Resume an earlier chat")]);
-        assert_eq!(matches("/RE"), [("resume", "Resume an earlier chat")]);
-        assert!(matches("/resume").is_empty(), "whole");
-        assert!(matches("/re x").is_empty());
-        assert!(matches("/x").is_empty());
-        assert!(matches("re").is_empty());
-        assert_eq!(complete("resume"), "/resume ");
+    fn fuzzy_matching_ranks_prefixes_segments_and_subsequences() {
+        let catalog = sample_catalog();
+        assert_eq!(matches("/", &catalog).len(), 4);
+        assert!(matches("/resume", &catalog).is_empty(), "resume opens history list");
+        assert!(matches("/review foo", &catalog).is_empty(), "space ends completion");
+        assert!(matches("review", &catalog).is_empty());
+
+        let gc = matches("/gc", &catalog);
+        assert_eq!(gc[0].invoke_name, "git:commit");
+
+        let rev = matches("/rev", &catalog);
+        assert_eq!(rev[0].invoke_name, "review");
+
+        let cmp = matches("/comp", &catalog);
+        assert_eq!(cmp[0].invoke_name, "compact");
+
+        assert_eq!(complete("review"), "/review ");
+    }
+
+    #[test]
+    fn parses_invocations_with_and_without_arguments() {
+        assert_eq!(parse_invocation("/compact"), Some(("compact", "")));
+        assert_eq!(parse_invocation("  /review   src/lib.rs --strict "), Some(("review", "src/lib.rs --strict")));
+        assert_eq!(parse_invocation("/git:commit fix bug"), Some(("git:commit", "fix bug")));
+        assert_eq!(parse_invocation("/"), None);
+        assert_eq!(parse_invocation("hello /review"), None);
     }
 }

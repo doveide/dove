@@ -17,7 +17,10 @@ use std::{
 use dove_llm::{Content, Json};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt as _,
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult, ListToolsResult, PaginatedRequestParams, ServerConfig},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        ListPromptsResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, Role as McpRole, ServerConfig,
+    },
     service::RequestContext,
 };
 use serde_json::json;
@@ -121,11 +124,38 @@ impl ServerHandler for TestServer {
     fn get_info(&self) -> ServerConfig {
         serde_json::from_value(json!({
             "protocolVersion": "2025-11-25",
-            "capabilities": { "tools": { "listChanged": true } },
+            "capabilities": { "tools": { "listChanged": true }, "prompts": { "listChanged": true } },
             "serverInfo": { "name": "dove-test", "version": "1" },
             "instructions": "  Count with increment.  "
         }))
         .unwrap()
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        let prompt = Prompt::new(
+            "review_pr",
+            Some("Review a pull request"),
+            Some(vec![PromptArgument::new("number").with_required(true), PromptArgument::new("focus").with_required(false)]),
+        );
+        Ok(ListPromptsResult { prompts: vec![prompt], ..Default::default() })
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        if request.name != "review_pr" {
+            return Err(ErrorData::invalid_params("unknown prompt", None));
+        }
+        let num = request.arguments.as_ref().and_then(|args| args.get("number")).and_then(|v| v.as_str()).unwrap_or("?");
+        let focus = request.arguments.as_ref().and_then(|args| args.get("focus")).and_then(|v| v.as_str()).unwrap_or("general");
+        let result = GetPromptResult::new(vec![PromptMessage::new_text(McpRole::User, format!("Review PR #{num} focusing on {focus}."))]);
+        Ok(GetPromptResponse::Complete(result))
     }
 
     async fn list_tools(
@@ -1072,5 +1102,26 @@ fn grants_limit_what_an_agent_sees_and_calls() {
     assert!(searched.contains("mcp__alpha_get") && !searched.contains("mcp__alpha_increment"), "{searched}");
     assert_eq!(harness.text(&harness.run(gateway(&deferred, "mcp_call").as_ref(), json!({ "name": "mcp__alpha_get" }))), "0");
     assert_eq!(server.state.counter.load(Ordering::SeqCst), 0, "the refused call never ran");
+    hub.shutdown(Duration::from_secs(2));
+}
+
+#[test]
+fn mcp_prompts_are_listed_and_fetched_over_http() {
+    let (_server, hub) = connected_http();
+    let prompts = hub.prompt_list();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].server, "alpha");
+    assert_eq!(prompts[0].name, "review_pr");
+    assert_eq!(prompts[0].description, "Review a pull request");
+    assert_eq!(prompts[0].arguments.len(), 2);
+    assert!(prompts[0].arguments[0].required);
+
+    let mut args = serde_json::Map::new();
+    args.insert("number".into(), json!("57"));
+    args.insert("focus".into(), json!("security"));
+    let rendered = hub.get_prompt("alpha", "review_pr", Some(args), Duration::from_secs(5)).expect("prompt renders");
+    assert_eq!(rendered, "Review PR #57 focusing on security.");
+
+    assert!(hub.get_prompt("alpha", "missing", None, Duration::from_secs(5)).is_err());
     hub.shutdown(Duration::from_secs(2));
 }

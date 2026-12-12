@@ -55,6 +55,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # what an edit introduces (0.44: the tree-sitter 0.26 the editor builds).
 regex-automata = "0.4"
 serde_yaml_ng.workspace = true
+# Gemini CLI custom slash commands (.gemini/commands/*.toml).
+toml = "0.8"
 ast-grep-core = "=0.44.1"
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"

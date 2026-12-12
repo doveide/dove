@@ -770,6 +770,30 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   output →" (when it printed more than the lines shown) opens everything it printed as a
   read-only pane in the centre, and Run in terminal types the command into a new terminal
   without running it. The pane follows the call while it runs.
+- **Slash commands, skills, and MCP prompts** — typing `/` in the agent composer opens a grouped,
+  fuzzy-matched, keyboard-navigable popup (`↑`/`↓` or `Ctrl+P`/`Ctrl+N` to move, `Tab` to complete,
+  `Enter` to pick, `Esc` to close) with source badges (`built-in`, `project`, `global`, or MCP
+  server name), argument hints, and a side description pane. It rescans for the session's folder
+  whenever `/` opens and combines:
+  - **Commands** — `/resume [query]` (chat history) and `/compact` (compact conversation context).
+  - **Skills** — `SKILL.md` folders from `.dove/skills`, `.agents/skills`, `.agent/skills`,
+    `.claude/skills`, `.codex/skills`, `.cursor/skills`, `.github/skills`, `.opencode/skills`
+    (project and global) and dove's own agent directory. Picking one attaches its `SKILL.md` to
+    the message. Skills with `disable-model-invocation: true` appear in `/` while staying out of
+    the model's system prompt.
+  - **Other agents' command files** — Markdown and TOML prompt templates from Dove
+    (`.dove/commands/*.md`, `.agents/commands/*.md`), Claude Code (`.claude/commands/**/*.md`),
+    Codex (`.codex/prompts/**/*.md` / `$CODEX_HOME/prompts`), Cursor (`.cursor/commands/**/*.md`),
+    Gemini CLI (`.gemini/commands/**/*.toml`), Copilot (`.github/prompts/**/*.prompt.md`),
+    OpenCode (`.opencode/commands/**/*.md`, `~/.config/opencode/commands/**/*.md`), plus any
+    extra directories listed in `DOVE_COMMAND_DIRS`.
+    Nested folders use `:` namespacing (e.g. `/git:commit`); name clashes follow precedence
+    (built-ins → project → user) while keeping shadowed sources reachable by prefix
+    (e.g. `/claude:review`, `/codex:review`, `/opencode:review`). Arguments expand `$ARGUMENTS`,
+    `{{args}}`, `$1`–`$9`, and named `KEY=value` placeholders (or append when none is present).
+    Embedded shell/file injection markers (`` !`…` ``, `!{…}`, `@{…}`) are never executed
+    automatically without approval.
+  - **MCP** — prompts advertised by connected MCP servers (`prompts/list` + `prompts/get`).
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
   replay from `dove.db` and the chat goes on where it was (work dove closed during comes back
