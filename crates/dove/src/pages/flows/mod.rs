@@ -549,12 +549,13 @@ impl FlowsPage {
             .child(tasks_flows_switch(true, &t))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(12.5))
                     .text_color(t.text_muted)
-                    .whitespace_nowrap()
                     .child("Who works on a task, with which model, and in what order."),
             )
-            .child(div().flex_1())
             .child(search_field(&self.search, 220., 28., &t))
             .child(
                 div()
@@ -654,7 +655,7 @@ impl FlowsPage {
             .into_any_element()
     }
 
-    fn render_card(&self, ix: usize, entry: &Entry, used: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_card(&self, ix: usize, entry: &Entry, used: bool, thumb_w: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let (icon, hue) = data::look(&entry.at, entry.flow.as_deref());
         let blocker = entry.flow.as_deref().and_then(|flow| data::blocker(flow, &self.models));
@@ -686,6 +687,7 @@ impl FlowsPage {
             .flex_col()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .gap(px(10.))
             .py(px(14.))
             .px(px(16.))
@@ -716,6 +718,7 @@ impl FlowsPage {
                                     .gap(px(7.))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .truncate()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -726,6 +729,7 @@ impl FlowsPage {
                                         this.child(
                                             div()
                                                 .flex()
+                                                .flex_none()
                                                 .items_center()
                                                 .h(px(13.))
                                                 .px(px(6.))
@@ -765,8 +769,8 @@ impl FlowsPage {
                             })),
                     ),
             )
-            .child(div().w_full().h(px(108.)).child(match entry.flow.as_deref() {
-                Some(flow) => thumb::thumbnail(flow, 418., 108., &self.models, &BTreeMap::new(), true, cx),
+            .child(div().w_full().h(px(108.)).overflow_hidden().child(match entry.flow.as_deref() {
+                Some(flow) => thumb::thumbnail(flow, thumb_w, 108., &self.models, &BTreeMap::new(), true, cx),
                 None => div().size_full().rounded(px(8.)).bg(gpui_kit::black().opacity(0.22)).into_any_element(),
             }))
             .child(
@@ -811,7 +815,8 @@ impl FlowsPage {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h(px(150.))
+            .h_full()
+            .min_h(px(150.))
             .items_center()
             .justify_center()
             .gap(px(6.))
@@ -827,8 +832,9 @@ impl FlowsPage {
             .into_any_element()
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
+        let list = list_layout(f32::from(window.viewport_size().width));
         let used = self.used_for_new_tasks();
         let entries: Vec<Entry> = self
             .loaded
@@ -838,14 +844,15 @@ impl FlowsPage {
         let mut cells: Vec<AnyElement> = entries
             .iter()
             .enumerate()
-            .map(|(ix, entry)| self.render_card(ix, entry, used.as_ref() == Some(&entry.at.index_id()), cx))
+            .map(|(ix, entry)| self.render_card(ix, entry, used.as_ref() == Some(&entry.at.index_id()), list.thumb_w, cx))
             .collect();
         if self.query.trim().is_empty() {
             cells.push(self.render_blank(cx));
         }
-        // A grid, so every column is a third whatever its card holds.
-        let grid =
-            (!cells.is_empty()).then(|| div().grid().grid_cols(3).items_start().gap_x(px(14.)).gap_y(px(10.)).w_full().children(cells));
+        // A responsive grid, so every column shares the width evenly and each
+        // thumbnail lays out to fit its card without overflowing.
+        let grid = (!cells.is_empty())
+            .then(|| div().grid().grid_cols(list.flow_cols).items_stretch().gap_x(px(CARD_GAP_X)).gap_y(px(10.)).w_full().children(cells));
         let label = if self.query.trim().is_empty() {
             format!("YOUR FLOWS · {total}")
         } else {
@@ -859,7 +866,7 @@ impl FlowsPage {
             .min_h_0()
             .gap(px(22.))
             .py(px(22.))
-            .px(px(28.))
+            .px(px(BODY_PAD_X))
             .overflow_y_scroll()
             .child(self.render_describe(cx))
             .child(
@@ -879,11 +886,11 @@ impl FlowsPage {
                     })
                     .children(grid),
             )
-            .child(self.render_list_templates(cx))
+            .child(self.render_list_templates(list.template_cols, cx))
             .into_any_element()
     }
 
-    fn render_list_templates(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list_templates(&self, cols: u16, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let count = dove_flow::gallery::GALLERY.len();
         div()
@@ -912,7 +919,7 @@ impl FlowsPage {
                             .on_click(cx.listener(|this, _, _, cx| this.go(Route::Templates, cx))),
                     ),
             )
-            .child(div().flex().items_center().gap(px(12.)).children(LIST_TEMPLATES.iter().filter_map(|id| {
+            .child(div().grid().grid_cols(cols).gap(px(12.)).w_full().children(LIST_TEMPLATES.iter().filter_map(|id| {
                 let entry = dove_flow::gallery::GALLERY.iter().find(|entry| entry.id == *id)?;
                 let (icon, hue) = data::template_look(id);
                 Some(
@@ -921,6 +928,7 @@ impl FlowsPage {
                         .flex()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .gap(px(10.))
                         .py(px(10.))
                         .px(px(12.))
@@ -937,10 +945,18 @@ impl FlowsPage {
                                 .flex_1()
                                 .min_w_0()
                                 .gap(px(2.))
-                                .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(entry.name))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(entry.name),
+                                )
                                 .child(
                                     div()
                                         .h(px(32.))
+                                        .overflow_hidden()
                                         .line_clamp(2)
                                         .text_size(px(11.5))
                                         .line_height(px(16.))
@@ -969,7 +985,9 @@ impl Render for FlowsPage {
         cx.set_global(Current(cx.entity().downgrade()));
         let t = tokens(cx);
         let body = match self.route {
-            Route::List => div().flex().flex_col().size_full().child(self.render_header(cx)).child(self.render_list(cx)).into_any_element(),
+            Route::List => {
+                div().flex().flex_col().size_full().child(self.render_header(cx)).child(self.render_list(window, cx)).into_any_element()
+            }
             Route::Templates => self.render_templates(window, cx),
         };
         div()
@@ -1164,4 +1182,171 @@ pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, l
         }
     }
     .child(label.into())
+}
+
+/// Horizontal padding of the Flows list body and gap between cards.
+const BODY_PAD_X: f32 = 28.;
+const CARD_GAP_X: f32 = 14.;
+/// Horizontal chrome inside a flow card (`px(16.)` padding + `1px` border on each side).
+const CARD_CHROME_X: f32 = 34.;
+/// Minimum inner thumbnail width before dropping a grid column.
+const MIN_THUMB_W: f32 = 290.;
+
+/// Responsive grid geometry for the Flows list at the current window width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ListLayout {
+    pub flow_cols: u16,
+    pub thumb_w: f32,
+    pub template_cols: u16,
+}
+
+pub(crate) fn list_layout(viewport_width: f32) -> ListLayout {
+    let body_inner = (viewport_width - BODY_PAD_X * 2.).max(0.);
+    let thumb_for = |cols: u16| ((body_inner - CARD_GAP_X * f32::from(cols.saturating_sub(1))) / f32::from(cols) - CARD_CHROME_X).floor();
+    let flow_cols = if thumb_for(3) >= MIN_THUMB_W {
+        3
+    } else if thumb_for(2) >= MIN_THUMB_W {
+        2
+    } else {
+        1
+    };
+    let thumb_w = thumb_for(flow_cols).max(160.);
+    let template_cols = if viewport_width >= 1080. {
+        4
+    } else if viewport_width >= 640. {
+        2
+    } else {
+        1
+    };
+    ListLayout { flow_cols, thumb_w, template_cols }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+    // Not gpui's `test` (the glob brings it): the standard one.
+    use std::prelude::rust_2024::test;
+
+    use super::*;
+
+    #[test]
+    fn flows_grid_adapts_columns_and_thumbnail_width_to_viewport() {
+        let wide = list_layout(1512.);
+        assert_eq!(wide.flow_cols, 3);
+        assert_eq!(wide.template_cols, 4);
+        assert!(wide.thumb_w >= 430.);
+
+        let laptop = list_layout(1140.);
+        assert_eq!(laptop.flow_cols, 3);
+        assert!(laptop.thumb_w >= MIN_THUMB_W && laptop.thumb_w < 418.);
+
+        let medium = list_layout(960.);
+        assert_eq!(medium.flow_cols, 2);
+        assert_eq!(medium.template_cols, 2);
+        assert!(medium.thumb_w >= MIN_THUMB_W);
+
+        let narrow = list_layout(600.);
+        assert_eq!(narrow.flow_cols, 1);
+        assert_eq!(narrow.template_cols, 1);
+    }
+
+    #[test]
+    fn rendered_flow_card_thumbnails_never_overflow_or_overlap_adjacent_cards() {
+        struct Probe {
+            flows: Vec<dove_flow::Flow>,
+            cards: Vec<Rc<Cell<Bounds<Pixels>>>>,
+            thumbs: Vec<Rc<Cell<Bounds<Pixels>>>>,
+        }
+
+        impl Render for Probe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let layout = list_layout(f32::from(window.viewport_size().width));
+                let models = data::Models::default();
+                let record =
+                    |cell: Rc<Cell<Bounds<Pixels>>>| canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {}).absolute().inset_0();
+                let cards = self.flows.iter().enumerate().map(|(ix, flow)| {
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .gap(px(10.))
+                        .py(px(14.))
+                        .px(px(16.))
+                        .border_1()
+                        .child(record(self.cards[ix].clone()))
+                        .child(
+                            div().flex().w_full().h(px(108.)).overflow_hidden().child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .child(thumb::thumbnail(flow, layout.thumb_w, 108., &models, &BTreeMap::new(), true, cx))
+                                    .child(record(self.thumbs[ix].clone())),
+                            ),
+                        )
+                });
+                div().size_full().px(px(BODY_PAD_X)).py(px(22.)).child(
+                    div().grid().grid_cols(layout.flow_cols).items_stretch().gap_x(px(CARD_GAP_X)).gap_y(px(10.)).w_full().children(cards),
+                )
+            }
+        }
+
+        let default_team = dove_flow::default_flow(&dove_flow::default::bundled(), false);
+        let mut flock = default_team.clone();
+        for node in &mut flock.graph.nodes {
+            if let dove_flow::model::NodeKind::Agent(agent) = &mut node.kind {
+                agent.limits.copies = 32;
+            }
+        }
+        let flows = vec![default_team, flock];
+
+        for width in [1512., 1200., 1100., 900., 600.] {
+            let cx = gpui_test::TestAppContext::single();
+            let cards: Vec<_> = (0..flows.len()).map(|_| Rc::new(Cell::new(Bounds::default()))).collect();
+            let thumbs: Vec<_> = (0..flows.len()).map(|_| Rc::new(Cell::new(Bounds::default()))).collect();
+            let (probe_flows, probe_cards, probe_thumbs) = (flows.clone(), cards.clone(), thumbs.clone());
+            let window = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::init(crate::theme::ThemeId::default(), cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(width), px(720.))))),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Probe { flows: probe_flows, cards: probe_cards, thumbs: probe_thumbs }),
+                )
+                .expect("test window opens")
+            });
+            cx.update(|cx| {
+                AnyWindowHandle::from(window)
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                    })
+                    .expect("window draws");
+            });
+
+            for ix in 0..flows.len() {
+                let card = cards[ix].get();
+                let thumb = thumbs[ix].get();
+                assert!(
+                    f32::from(card.origin.x + card.size.width) <= width - BODY_PAD_X + 1.,
+                    "width={width} card={ix}: card overflows viewport ({card:?})"
+                );
+                assert!(
+                    f32::from(thumb.origin.x + thumb.size.width) <= f32::from(card.origin.x + card.size.width) - 15.,
+                    "width={width} card={ix}: thumbnail overflows card ({thumb:?} vs {card:?})"
+                );
+            }
+            let c0 = cards[0].get();
+            let c1 = cards[1].get();
+            if (f32::from(c0.origin.y) - f32::from(c1.origin.y)).abs() < 1. {
+                assert!(
+                    f32::from(c0.origin.x + c0.size.width) <= f32::from(c1.origin.x) + 0.5,
+                    "width={width}: adjacent cards overlap ({c0:?} vs {c1:?})"
+                );
+            }
+        }
+    }
 }

@@ -272,7 +272,7 @@ pub fn layout(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<Nod
     let (ncols, nrows) = (main_cols.iter().max().map_or(1, |max| max + 1), main_rows.iter().max().map_or(1, |max| max + 1));
     // Columns never overlap: a box is at most as wide as its column leaves room for.
     let fit = if ncols > 1 { ((w - 2. * PAD - COLUMN_GAP * (ncols - 1) as f32) / ncols as f32).max(30.) } else { w - 2. * PAD };
-    let widths: Vec<f32> = nodes
+    let mut widths: Vec<f32> = nodes
         .iter()
         .map(|node| {
             let copies = super::data::copies(flow, node);
@@ -282,11 +282,12 @@ pub fn layout(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<Nod
         .collect();
     let widest = main.iter().map(|&ix| widths[ix]).fold(MIN_W.min(fit), f32::max);
     let graph_h = if has_helpers { h - NODE_H - HELPER_GAP } else { h };
-    let column_w = if ncols > 1 { (w - 2. * PAD - widest) / (ncols - 1) as f32 } else { 0. };
     // Rows may overlap where columns keep their boxes apart: only two
     // boxes of one column need a box's height (and the lower one's stack)
     // between them.
     let lifts: Vec<f32> = nodes.iter().map(|node| lift(super::data::copies(flow, node))).collect();
+    let right_lift = main.iter().filter(|&&ix| cols[ix] + 1 == ncols).map(|&ix| lifts[ix]).fold(0., f32::max);
+    let column_w = if ncols > 1 { (w - 2. * PAD - widest - right_lift).max(0.) / (ncols - 1) as f32 } else { 0. };
     let mut least_row = 0f32;
     for (k, &a) in main.iter().enumerate() {
         for &b in &main[k + 1..] {
@@ -301,7 +302,7 @@ pub fn layout(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<Nod
     let row_h = if nrows > 1 { ((graph_h - PAD - NODE_H - top) / (nrows - 1) as f32).clamp(least_row, NODE_H * 2.) } else { 0. };
     let used_w = column_w * (ncols - 1) as f32 + widest;
     let used_h = top + row_h * (nrows - 1) as f32 + NODE_H + if has_helpers { HELPER_GAP + NODE_H } else { 0. };
-    let (x0, y0) = (((w - used_w) / 2.).max(PAD), ((h - used_h) / 2.).max(PAD / 2.) + top);
+    let (x0, y0) = (((w - used_w - right_lift) / 2.).max(PAD), ((h - used_h) / 2.).max(PAD / 2.) + top);
     let mut at: Vec<[f32; 2]> = (0..nodes.len()).map(|ix| [x0 + cols[ix] as f32 * column_w, y0 + rows[ix] as f32 * row_h]).collect();
     // Each hub's helpers, side by side under its centre, kept inside the box.
     let helper_y = y0 + row_h * (nrows - 1) as f32 + NODE_H + HELPER_GAP;
@@ -310,8 +311,22 @@ pub fn layout(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<Nod
         if mine.is_empty() {
             continue;
         }
+        // A helper with copies draws its stack up to `LIFT` px past its right edge.
+        let stack_right = mine.last().map_or(0., |&ix| lifts[ix]);
+        let max_total = (w - 2. * PAD - stack_right).max(30.);
+        let raw_total = mine.iter().map(|&ix| widths[ix]).sum::<f32>() + HELPER_SPACE * (mine.len() - 1) as f32;
+        if raw_total > max_total {
+            let avail = (max_total - HELPER_SPACE * (mine.len() - 1) as f32).max(30.);
+            let sum: f32 = mine.iter().map(|&ix| widths[ix]).sum();
+            if sum > 0. {
+                let scale = avail / sum;
+                for &ix in &mine {
+                    widths[ix] *= scale;
+                }
+            }
+        }
         let total = mine.iter().map(|&ix| widths[ix]).sum::<f32>() + HELPER_SPACE * (mine.len() - 1) as f32;
-        let mut x = (at[hub][0] + widths[hub] / 2. - total / 2.).clamp(PAD, (w - PAD - total).max(PAD));
+        let mut x = (at[hub][0] + widths[hub] / 2. - total / 2.).clamp(PAD, (w - PAD - stack_right - total).max(PAD));
         for ix in mine {
             at[ix] = [x, helper_y];
             x += widths[ix] + HELPER_SPACE;
@@ -510,6 +525,7 @@ pub fn thumbnail(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<
         .relative()
         .flex_none()
         .w(px(w))
+        .max_w_full()
         .h(px(h))
         .rounded(px(8.))
         .bg(gpui_kit::black().opacity(0x38 as f32 / 255.))
@@ -620,12 +636,37 @@ mod tests {
     #[test]
     fn a_leads_roles_sit_in_a_row_under_it() {
         let flow = dove_flow::default_flow(&dove_flow::default::bundled(), false);
-        let (placed, _) = layout(&flow, 418., 108., &Models::default(), &BTreeMap::new(), true);
-        let lead = placed.iter().find(|node| node.title == "Lead").unwrap();
-        let roles: Vec<&Placed> = placed.iter().filter(|node| node.at[1] > lead.at[1] + NODE_H).collect();
-        assert!(roles.len() >= 2, "{placed:?}");
-        assert!(roles.windows(2).all(|pair| pair[0].at[1] == pair[1].at[1]));
-        assert!(placed.iter().all(|node| node.at[0] >= 0. && node.at[0] + node.width <= 418. && node.at[1] + NODE_H <= 108.), "{placed:?}");
+        for width in [418., 320., 260.] {
+            let (placed, _) = layout(&flow, width, 108., &Models::default(), &BTreeMap::new(), true);
+            let lead = placed.iter().find(|node| node.title == "Lead").unwrap();
+            let roles: Vec<&Placed> = placed.iter().filter(|node| node.at[1] > lead.at[1] + NODE_H).collect();
+            assert!(roles.len() >= 2, "width={width}: {placed:?}");
+            assert!(roles.windows(2).all(|pair| pair[0].at[1] == pair[1].at[1]));
+            assert!(
+                placed.iter().all(|node| node.at[0] >= 0.
+                    && node.at[0] + node.width + lift(node.copies) <= width + 0.5
+                    && node.at[1] + NODE_H <= 108.),
+                "width={width}: {placed:?}"
+            );
+        }
+    }
+
+    /// Helpers with copy stacks (like Flock's ×32 roles) stay inside narrow boxes.
+    #[test]
+    fn stacked_helpers_fit_inside_narrow_thumbnails() {
+        let mut flow = dove_flow::default_flow(&dove_flow::default::bundled(), false);
+        for node in &mut flow.graph.nodes {
+            if let NodeKind::Agent(agent) = &mut node.kind {
+                agent.limits.copies = 32;
+            }
+        }
+        for width in [418., 310., 250.] {
+            let (placed, _) = layout(&flow, width, 108., &Models::default(), &BTreeMap::new(), true);
+            assert!(
+                placed.iter().all(|node| node.at[0] >= PAD - 0.5 && node.at[0] + node.width + lift(node.copies) <= width - PAD + 0.5),
+                "width={width}: {placed:?}"
+            );
+        }
     }
 
     /// "At once" and "Wait for all" aren't drawn: the answers hang off the
