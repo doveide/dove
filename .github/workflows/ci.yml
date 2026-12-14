@@ -23,9 +23,6 @@ env:
   CARGO_INCREMENTAL: 0
   # whisper.cpp built for the runner's CPU can use instructions others lack (#59).
   GGML_NATIVE: "OFF"
-  # Line tables only: a failing test's backtrace still names file and line, and builds, links and
-  # the cache are much smaller than with Cargo.toml's `limited`, which no one reads on CI (#197).
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # gpui-pre unoptimized: it starts the longest build chain, and Cargo.toml's opt-level 3 made the
   # rebuild ~60 s longer on Windows and ~15 s on Linux, with dove's tests no faster (#226).
   CARGO_PROFILE_DEV_PACKAGE_GPUI_PRE_OPT_LEVEL: "0"
@@ -173,6 +170,31 @@ jobs:
       # the examples get linked, for two doc tests (#202). Those run once, below.
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast --lib --bins --tests
+
+      - name: Empty Git commits keep the app build fresh
+        if: matrix.os == 'ubuntu-24.04'
+        run: bash tools/dev/check-empty-commit.sh
+
+      - name: Dev and profiling backtraces retain source lines
+        shell: bash
+        run: |
+          cargo run --locked -p dove-types --example profile_backtrace
+          cargo run --locked -p dove-types --example profile_backtrace --profile profiling
+
+      - name: The app builds without dictation
+        shell: bash
+        run: |
+          with_voice="$(cargo tree --locked -p dove --edges normal,build --prefix none)"
+          without_voice="$(cargo tree --locked -p dove --no-default-features --edges normal,build --prefix none)"
+          if ! grep -q '^whisper-rs-sys ' <<<"$with_voice"; then
+            echo "::error::default build is missing whisper-rs-sys"
+            exit 1
+          fi
+          if grep -q '^whisper-rs-sys ' <<<"$without_voice"; then
+            echo "::error::no-default-features build still depends on whisper-rs-sys"
+            exit 1
+          fi
+          cargo check --locked -p dove --no-default-features --tests
 
       # Only these crates have doc tests: a crate that gets one is added here (CONTRIBUTING.md).
       - name: Doc tests

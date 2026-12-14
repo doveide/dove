@@ -222,7 +222,10 @@ debug = "line-tables-only"
 strip = "symbols"
 
 [profile.dev]
-debug = "limited"
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+debug = "line-tables-only"
 
 [profile.dev.package]
 gpui-pre = { opt-level = 3 }
@@ -236,3 +239,8 @@ alacritty_terminal = { opt-level = 3 }
 # pdb2 debug-asserts line records are ordered, which rustc's PDBs break
 # (the release code just clamps); the disassembly reads them in dev builds too.
 pdb2 = { opt-level = 2, debug-assertions = false }
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

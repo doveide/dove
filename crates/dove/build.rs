@@ -1,19 +1,51 @@
-use std::process::Command;
+use std::{
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-/// `git rev-parse <args>` in this crate, trimmed; `None` without git.
-fn rev_parse(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").arg("rev-parse").args(args).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+/// The workspace's path dependencies live in `crates/*` and the local
+/// patches in `vendor/*` or `vendor/*/*`. Watch manifests, not directories
+/// full of sources: edits to those sources don't change the license graph.
+fn license_inputs() -> Vec<PathBuf> {
+    let mut inputs: Vec<_> = ["../../Cargo.toml", "../../Cargo.lock", "../../.cargo", "build.rs"].into_iter().map(PathBuf::from).collect();
+    fn manifests(dir: &Path, depth: usize, inputs: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("reading local dependency directories") {
+            let entry = entry.expect("reading local dependency directory entry");
+            if entry.file_type().expect("reading local dependency file type").is_dir() {
+                let path = entry.path();
+                let manifest = path.join("Cargo.toml");
+                if manifest.is_file() {
+                    inputs.push(manifest);
+                } else if depth > 1 {
+                    manifests(&path, depth - 1, inputs);
+                }
+            }
+        }
+    }
+    manifests(Path::new(".."), 1, &mut inputs);
+    manifests(Path::new("../../vendor"), 2, &mut inputs);
+    inputs.sort_unstable();
+    inputs
 }
 
-/// `git log -1 --format=<fmt>` in this crate, single-line trimmed; `None` without git.
-fn git_log(fmt: &str) -> Option<String> {
-    let output = Command::new("git").args(["log", "-1", &format!("--format={fmt}")]).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default().trim().to_string())
-        .filter(|text| !text.is_empty())
+fn license_key(target: &str, features: &[&str]) -> String {
+    let mut hash = DefaultHasher::new();
+    (target, features).hash(&mut hash);
+    for path in license_inputs() {
+        println!("cargo:rerun-if-changed={}", path.display());
+        path.hash(&mut hash);
+        if path.is_file() {
+            fs::read(path).expect("reading license input").hash(&mut hash);
+        }
+    }
+    // Cargo accepts both config filenames; the directory watch detects a
+    // config being added even if it did not exist on the previous build.
+    for config in ["../../.cargo/config", "../../.cargo/config.toml"] {
+        fs::read(config).ok().hash(&mut hash);
+    }
+    format!("{:016x}", hash.finish())
 }
 
 /// Every package dove is built from (its normal and build dependencies,
@@ -27,26 +59,48 @@ fn git_log(fmt: &str) -> Option<String> {
 /// build without them (`cargo run --release` in a fresh clone) asks again
 /// online, which downloads them.
 fn write_licenses() {
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("licenses.rs");
-    println!("cargo:rerun-if-changed=../../Cargo.lock");
-    println!("cargo:rerun-if-changed=Cargo.toml");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let target = std::env::var("TARGET").unwrap_or_default();
-    let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let licenses = out.join("licenses.rs");
+    let stamp = out.join("licenses.key");
+    let target = std::env::var("TARGET").expect("cargo sets TARGET");
+    let features: Vec<_> = [
+        (cfg!(feature = "default"), "dove/default"),
+        (cfg!(feature = "dev-logins"), "dove/dev-logins"),
+        (cfg!(feature = "voice"), "dove/voice"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, name)| enabled.then_some(name))
+    .collect();
+    let key = license_key(&target, &features);
+    if licenses.is_file() && fs::read_to_string(&stamp).is_ok_and(|previous| previous == key) {
+        return;
+    }
+    if stamp.exists() {
+        fs::remove_file(&stamp).expect("invalidating licenses cache");
+    }
+
+    let cargo = std::env::var_os("CARGO").expect("cargo sets CARGO");
     let release = std::env::var("PROFILE").is_ok_and(|profile| profile == "release");
+    let selected = features.join(",");
     let mut packages: Vec<(String, String, String)> = Vec::new();
-    for network in ["--offline", "--locked"].into_iter().take(if release { 2 } else { 1 }) {
-        let output = Command::new(&cargo)
-            .args(["metadata", "--format-version", "1", network, "--filter-platform", &target, "--manifest-path"])
-            .arg(&manifest)
-            .output();
+    for offline in [true, false].into_iter().take(if release { 2 } else { 1 }) {
+        let mut command = Command::new(&cargo);
+        command.args(["metadata", "--format-version", "1", "--locked", "--filter-platform", &target, "--no-default-features"]);
+        if offline {
+            command.arg("--offline");
+        }
+        if !selected.is_empty() {
+            command.arg("--features").arg(&selected);
+        }
+        let output = command.output();
         match output {
             Ok(output) if output.status.success() => match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                 Ok(meta) => packages = dependencies(&meta),
                 Err(err) => println!("cargo:warning=licenses: cargo metadata's output didn't parse: {err}"),
             },
             Ok(output) => {
-                println!("cargo:warning=licenses: cargo metadata {network} failed: {}", String::from_utf8_lossy(&output.stderr).trim())
+                let mode = if offline { "--locked --offline" } else { "--locked" };
+                println!("cargo:warning=licenses: cargo metadata {mode} failed: {}", String::from_utf8_lossy(&output.stderr).trim())
             }
             Err(err) => println!("cargo:warning=licenses: could not run cargo metadata: {err}"),
         }
@@ -64,7 +118,10 @@ fn write_licenses() {
         code.push_str(&format!("    ({name:?}, {version:?}, {license:?}),\n"));
     }
     code.push_str("];\n");
-    std::fs::write(&out, code).expect("writing licenses.rs");
+    fs::write(&licenses, code).expect("writing licenses.rs");
+    if !packages.is_empty() {
+        fs::write(stamp, key).expect("writing licenses cache key");
+    }
 }
 
 /// The packages the `dove` package depends on, other than the workspace's.
@@ -118,18 +175,13 @@ fn month_and_day(date: &str) -> Option<String> {
 fn main() {
     write_licenses();
     println!("cargo:rerun-if-changed=../../assets/brand/dove-dark.ico");
-    // The commit dove was built from, for crash logs (src/crash.rs). HEAD's
-    // reflog changes with every commit and checkout of this worktree.
-    if let Some(git_dir) = rev_parse(&["--absolute-git-dir"]) {
-        println!("cargo:rerun-if-changed={git_dir}/HEAD");
-        println!("cargo:rerun-if-changed={git_dir}/logs/HEAD");
+    // Packaging and release installs supply provenance. Ordinary Cargo builds ignore Git history.
+    for (name, fallback) in [("DOVE_COMMIT", "local build"), ("DOVE_COMMIT_SUBJECT", ""), ("DOVE_COMMIT_DATE", "")] {
+        println!("cargo:rerun-if-env-changed={name}");
+        let value = std::env::var(name).ok();
+        let value = value.as_deref().and_then(|value| value.lines().next()).map(str::trim).filter(|value| !value.is_empty());
+        println!("cargo:rustc-env={name}={}", value.unwrap_or(fallback));
     }
-    let commit = rev_parse(&["--short", "HEAD"]).unwrap_or_else(|| "unknown commit".into());
-    println!("cargo:rustc-env=DOVE_COMMIT={commit}");
-    let commit_subject = git_log("%s").unwrap_or_default();
-    println!("cargo:rustc-env=DOVE_COMMIT_SUBJECT={commit_subject}");
-    let commit_date = git_log("%cs").unwrap_or_default();
-    println!("cargo:rustc-env=DOVE_COMMIT_DATE={commit_date}");
     // When the bundled prices last changed, for Settings › Spending's
     // "Updated with Dove · Feb 28": the date kept beside them. Not git's: a
     // release is built from a clone with one commit, whose date is the build's.

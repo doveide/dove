@@ -17,6 +17,7 @@ use super::{
 };
 
 /// The microphone toast's kind: shown again, it replaces the one up.
+#[cfg(feature = "voice")]
 struct MicrophoneRefused;
 
 /// The launch notice's kind.
@@ -25,6 +26,7 @@ struct Lost;
 /// Push-to-talk failed with `message`: when macOS refuses Dove the
 /// microphone, the toast says so with Open Settings on its pane. Returns
 /// whether it showed (else the caller says `message` its own way).
+#[cfg(feature = "voice")]
 pub fn microphone_refused(message: SharedString, window: &mut Window, cx: &mut App) -> bool {
     if dove_os::privacy::status(Permission::Microphone) != Status::Denied {
         return false;

@@ -4,7 +4,7 @@
 //!   pane and removable, then attachments: pasted images (saved to disk),
 //!   files pasted from the file manager, dropped files and files picked
 //!   with the paperclip, images as thumbnails.
-//! - Dictation: the mic or Ctrl+Space held; see [`voice`].
+//! - With the `voice` feature, dictation: the mic or Ctrl+Space held.
 //! - Ctrl+Shift+K compacts the context.
 //!
 //! The agents panel's tasks use the redesign's chat box
@@ -31,6 +31,7 @@ mod mention;
 mod slash;
 mod task_look;
 mod view;
+#[cfg(feature = "voice")]
 mod voice;
 
 use std::{
@@ -43,15 +44,17 @@ use dove_agent::prompt::{
     parse_mcp_prompt_args,
 };
 use dove_agents::{Attachment, ContextBreakdown};
+#[cfg(feature = "voice")]
 use dove_voice::VoiceEvent;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, TextareaState};
 use gpui_kit::*;
 
+#[cfg(feature = "voice")]
+use self::voice::Dictation;
 use self::{
     attach::Paste as Pasted,
     keys::{Key, KeyAction, KeyState, SendKind},
-    voice::Dictation,
 };
 use super::code_context::{self, Quote};
 use crate::tasks::Permission;
@@ -278,6 +281,7 @@ pub struct Composer {
     input: Entity<TextareaState>,
     /// Holds focus while dictating, when the input isn't drawn, so Esc,
     /// Enter and the Ctrl+Space release still arrive.
+    #[cfg(feature = "voice")]
     focus: FocusHandle,
     empty: bool,
     /// The send key, read from the keymap.
@@ -293,6 +297,7 @@ pub struct Composer {
     /// Offered chips the user removed; they stay hidden while offered.
     dismissed: Vec<PinnedChip>,
     chips: Vec<Chip>,
+    #[cfg(feature = "voice")]
     dictation: Option<Dictation>,
     /// The model's window bounds, written at layout.
     model_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -341,6 +346,7 @@ impl Composer {
         let verb = if steer_box.is_some() { "Steer" } else { "Ask" };
         let placeholder = format!("{verb} {}…", deps.agent_name);
         input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+        #[cfg(feature = "voice")]
         let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
@@ -363,13 +369,15 @@ impl Composer {
                 }
                 InputEvent::Focus => {
                     // Dictation may follow: load the speech model if it was used before.
+                    #[cfg(feature = "voice")]
                     voice::service(cx).warm_up();
                     cx.emit(ComposerEvent::Focused(true));
                 }
                 // Dictating moves the keys to the composer's own handle.
-                InputEvent::Blur if this.dictation.is_none() => cx.emit(ComposerEvent::Focused(false)),
+                InputEvent::Blur if !this.is_dictating() => cx.emit(ComposerEvent::Focused(false)),
                 _ => {}
             }),
+            #[cfg(feature = "voice")]
             cx.on_blur(&focus, window, |this, window, cx| {
                 if !this.input.focus_handle(cx).is_focused(window) {
                     cx.emit(ComposerEvent::Focused(false));
@@ -396,6 +404,7 @@ impl Composer {
             resume_query: None,
             btw_active: false,
             input,
+            #[cfg(feature = "voice")]
             focus,
             empty: true,
             busy: false,
@@ -407,6 +416,7 @@ impl Composer {
             pinned: Vec::new(),
             dismissed: Vec::new(),
             chips: Vec::new(),
+            #[cfg(feature = "voice")]
             dictation: None,
             model_bounds: Default::default(),
             flow_bounds: Default::default(),
@@ -612,10 +622,22 @@ impl Composer {
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dictation.is_some() {
+        #[cfg(feature = "voice")]
+        if self.is_dictating() {
             self.focus.focus(window, cx);
-        } else {
-            self.input.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        self.input.focus_handle(cx).focus(window, cx);
+    }
+
+    fn is_dictating(&self) -> bool {
+        #[cfg(feature = "voice")]
+        {
+            self.dictation.is_some()
+        }
+        #[cfg(not(feature = "voice"))]
+        {
+            false
         }
     }
 
@@ -680,13 +702,16 @@ impl Composer {
         let state = KeyState {
             busy: self.busy,
             has_content: self.has_content(),
-            dictating: self.dictation.is_some(),
+            #[cfg(feature = "voice")]
+            dictating: self.is_dictating(),
             sends_now: self.steer_box.is_some(),
         };
         match keys::key_action(key, state) {
             KeyAction::Ignore => return false,
             KeyAction::Submit { steer } => self.submit(steer, window, cx),
+            #[cfg(feature = "voice")]
             KeyAction::FinishVoice => self.finish_dictation(false, cx),
+            #[cfg(feature = "voice")]
             KeyAction::CancelVoice => self.cancel_dictation(window, cx),
         }
         true
@@ -816,21 +841,27 @@ impl Composer {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        #[cfg(feature = "voice")]
         if keys::is_push_to_talk(keystroke) {
             cx.stop_propagation();
-            if !event.is_held && self.dictation.is_none() {
+            if !event.is_held && !self.is_dictating() {
                 self.start_dictation(true, window, cx);
             }
-        } else if keys::is_compact(keystroke) {
+            return;
+        }
+        if keys::is_compact(keystroke) {
             if self.can_compact() {
                 cx.stop_propagation();
                 self.compact(cx);
             }
-        } else if keystroke.key == "escape" && keystroke.modifiers.number_of_modifiers() == 0 {
-            if self.key(Key::Escape, window, cx) || self.task_escape(cx) {
-                cx.stop_propagation();
-            }
-        } else if keystroke.key == "enter" && self.dictation.is_some() {
+        } else if keystroke.key == "escape"
+            && keystroke.modifiers.number_of_modifiers() == 0
+            && (self.key(Key::Escape, window, cx) || self.task_escape(cx))
+        {
+            cx.stop_propagation();
+        }
+        #[cfg(feature = "voice")]
+        if keystroke.key == "enter" && self.is_dictating() {
             // The input isn't drawn while dictating, so Enter lands here;
             // with or without Ctrl it finishes the dictation.
             if self.key(Key::Enter, window, cx) {
@@ -839,6 +870,7 @@ impl Composer {
         }
     }
 
+    #[cfg(feature = "voice")]
     fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "space" && self.dictation.as_ref().is_some_and(|dictation| dictation.push_to_talk) {
             cx.stop_propagation();
@@ -846,6 +878,7 @@ impl Composer {
         }
     }
 
+    #[cfg(feature = "voice")]
     fn modifiers_changed(&mut self, event: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !event.modifiers.control && self.dictation.as_ref().is_some_and(|dictation| dictation.push_to_talk) {
             self.finish_dictation(false, cx);
@@ -976,7 +1009,7 @@ impl Composer {
     }
 
     pub(super) fn slash_move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.dictation.is_some() || !self.slash_popup_open() {
+        if self.is_dictating() || !self.slash_popup_open() {
             return;
         }
         self.slash_move(-1, cx);
@@ -984,7 +1017,7 @@ impl Composer {
     }
 
     pub(super) fn slash_move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.dictation.is_some() || !self.slash_popup_open() {
+        if self.is_dictating() || !self.slash_popup_open() {
             return;
         }
         self.slash_move(1, cx);
@@ -992,7 +1025,7 @@ impl Composer {
     }
 
     pub(super) fn slash_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dictation.is_some() || !self.slash_popup_open() {
+        if self.is_dictating() || !self.slash_popup_open() {
             return;
         }
         if let Some(cmd) = self.slash_matches.get(self.slash_selected).cloned() {
@@ -1002,7 +1035,7 @@ impl Composer {
     }
 
     pub(super) fn slash_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dictation.is_some() || !self.slash_popup_open() || action.shift || action.secondary {
+        if self.is_dictating() || !self.slash_popup_open() || action.shift || action.secondary {
             return;
         }
         if let Some(cmd) = self.slash_matches.get(self.slash_selected).cloned() {
@@ -1012,7 +1045,7 @@ impl Composer {
     }
 
     pub(super) fn slash_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
-        if self.dictation.is_some() || !self.slash_popup_open() {
+        if self.is_dictating() || !self.slash_popup_open() {
             return;
         }
         self.dismiss_slash(cx);
@@ -1030,7 +1063,7 @@ impl Composer {
     /// slash popup is open; keymap-bound Input actions are captured via
     /// `capture_action` so GPUI action dispatch doesn't bypass us.
     pub(super) fn capture_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dictation.is_some() || !self.slash_popup_open() {
+        if self.is_dictating() || !self.slash_popup_open() {
             return;
         }
         let ks = &event.keystroke;
@@ -1315,9 +1348,10 @@ impl Composer {
         })
         .detach();
     }
+}
 
-    // Dictation.
-
+#[cfg(feature = "voice")]
+impl Composer {
     fn start_dictation(&mut self, push_to_talk: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dictation.is_some() {
             return;

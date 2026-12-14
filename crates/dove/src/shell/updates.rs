@@ -29,11 +29,11 @@ const COMMIT_BASE: &str = "https://github.com/doveide/dove/commit";
 
 /// This build's version ("0.1.4").
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// This build's short git commit ("a5244e13", or "unknown commit").
+/// The packaged source revision, or `local build` without supplied provenance.
 pub const COMMIT: &str = env!("DOVE_COMMIT");
-/// The subject line of HEAD when built, when git was available.
+/// The packaged revision's subject, or empty for a local build.
 pub const COMMIT_SUBJECT: &str = env!("DOVE_COMMIT_SUBJECT");
-/// The commit date (`YYYY-MM-DD`) when built, when git was available.
+/// The packaged revision's commit date (`YYYY-MM-DD`), or empty for a local build.
 pub const COMMIT_DATE: &str = env!("DOVE_COMMIT_DATE");
 
 /// A version as three numbers and whether it is a release, from "v0.1.4"
@@ -69,13 +69,17 @@ pub fn current_build_id() -> String {
     build_id(VERSION, COMMIT)
 }
 
-/// Short build metadata for Settings › About Dove: `"a5244e13 · 2026-12-11"`.
+/// Abbreviated build revision and date for Settings › About Dove.
 pub fn build_meta() -> Option<String> {
     build_meta_of(COMMIT, COMMIT_DATE)
 }
 
+fn display_commit(commit: &str) -> &str {
+    commit.get(..8).unwrap_or(commit)
+}
+
 fn build_meta_of(commit: &str, date: &str) -> Option<String> {
-    let commit = valid_commit(commit);
+    let commit = valid_commit(commit).map(display_commit);
     let date = (!date.trim().is_empty()).then_some(date.trim());
     match (commit, date) {
         (Some(commit), Some(date)) => Some(format!("{commit} \u{b7} {date}")),
@@ -167,12 +171,9 @@ impl JustUpdated {
     /// Short title for the corner banner and tooltip.
     pub fn headline(&self) -> String {
         let (version, commit) = split_build(&self.current);
-        if self.version_changed {
-            format!("Updated to Dove {version}")
-        } else if let Some(commit) = commit {
-            format!("Updated Dove ({commit})")
-        } else {
-            format!("Updated to Dove {version}")
+        match commit.filter(|_| !self.version_changed) {
+            Some(commit) => format!("Updated Dove ({})", display_commit(commit)),
+            None => format!("Updated to Dove {version}"),
         }
     }
 
@@ -184,7 +185,7 @@ impl JustUpdated {
         } else if !self.commit_subject.is_empty() {
             self.commit_subject.clone()
         } else if let Some(prev_commit) = prev_commit {
-            format!("Rebuilt from {prev_commit}")
+            format!("Rebuilt from {}", display_commit(prev_commit))
         } else {
             format!("Updated from {}", self.previous)
         }
@@ -479,7 +480,11 @@ fn local_build_notes(previous: Option<&str>) -> String {
         lines.push(format!("- Build: {VERSION} ({meta})"));
     }
     if let Some(prev) = previous {
-        lines.push(format!("- Previous build: {prev}"));
+        let (version, commit) = split_build(prev);
+        lines.push(match commit {
+            Some(commit) => format!("- Previous build: {version}+{}", display_commit(commit)),
+            None => format!("- Previous build: {version}"),
+        });
     }
     lines.join("\n")
 }
@@ -1126,12 +1131,13 @@ mod tests {
         // Same build on next start: nothing new.
         assert_eq!(detect_update_for(&mut seen, "0.1.3+aaa1111", "Initial", "2026-12-10"), None);
 
-        // Local rebuild (same version, new commit): reports the commit and subject.
-        let rebuilt = detect_update_for(&mut seen, "0.1.3+bbb2222", "Add update badge", "2026-12-11").unwrap();
+        // Same version, new commit: display the short revision but remember the full build ID.
+        let current = "0.1.3+a5244e13edcf2fa7fe1351383c206b0c330e2226";
+        let rebuilt = detect_update_for(&mut seen, current, "Add update badge", "2026-12-11").unwrap();
         assert!(!rebuilt.version_changed);
-        assert_eq!(rebuilt.headline(), "Updated Dove (bbb2222)");
+        assert_eq!(rebuilt.headline(), "Updated Dove (a5244e13)");
         assert_eq!(rebuilt.subtitle(), "Add update badge");
-        assert_eq!(seen.as_deref(), Some("0.1.3+bbb2222"));
+        assert_eq!(seen.as_deref(), Some(current));
 
         // Version upgrade: reports the new version and previous version.
         let upgraded = detect_update_for(&mut seen, "0.1.4+ccc3333", "dove 0.1.4", "2026-12-12").unwrap();
@@ -1263,11 +1269,14 @@ mod tests {
     }
 
     #[test]
-    fn build_id_and_meta_ignore_unknown_commit() {
+    fn build_id_and_meta_distinguish_packaged_revisions_from_local_builds() {
         assert_eq!(build_id("0.1.3", "a5244e13"), "0.1.3+a5244e13");
-        assert_eq!(build_id("0.1.3", "unknown commit"), "0.1.3");
-        assert_eq!(build_meta_of("a5244e13", "2026-12-11").as_deref(), Some("a5244e13 \u{b7} 2026-12-11"));
-        assert_eq!(build_meta_of("unknown commit", "").as_deref(), None);
+        let revision = "a5244e13edcf2fa7fe1351383c206b0c330e2226";
+        assert_eq!(build_id("0.1.3", "local build"), "0.1.3");
+        assert_eq!(build_id("0.1.3", revision), format!("0.1.3+{revision}"));
+        assert_eq!(build_meta_of(revision, "2026-12-11").as_deref(), Some("a5244e13 \u{b7} 2026-12-11"));
+        assert_eq!(build_meta_of("abc1234", "").as_deref(), Some("abc1234"));
+        assert_eq!(build_meta_of("local build", ""), None);
     }
 
     #[test]
@@ -1341,7 +1350,12 @@ mod tests {
             window_a.update(cx, |_, window, cx| assert!(!dialog_open(window, cx))).unwrap();
 
             // 3. Startup local rebuild banner -> open What's new dismisses banner & populates local build notes.
-            let rebuilt = JustUpdated::from_builds("0.1.3+00000000".into(), "0.1.3+a5244e13".into(), "Add update badge", "2026-12-11");
+            let rebuilt = JustUpdated::from_builds(
+                "0.1.3+00000000112233445566778899aabbccddeeff00".into(),
+                "0.1.3+a5244e13edcf2fa7fe1351383c206b0c330e2226".into(),
+                "",
+                "2026-12-11",
+            );
             set_just_updated_with_check(Some(rebuilt), false, cx);
             assert!(just_updated(cx).is_some());
             window_a
@@ -1353,7 +1367,8 @@ mod tests {
             assert!(just_updated(cx).is_none(), "opening What's new clears the corner banner");
             let dialog = cx.global::<Updates>().dialog.as_ref().unwrap();
             assert_eq!(dialog.title, "Updated Dove (a5244e13)");
-            assert!(dialog.notes.as_deref().is_some_and(|notes| notes.contains("0.1.3+00000000")));
+            assert_eq!(dialog.subtitle, "Rebuilt from 00000000");
+            assert_eq!(dialog.notes.as_deref().and_then(|notes| notes.lines().last()), Some("- Previous build: 0.1.3+00000000"));
             close_dialog(cx);
             window_a.update(cx, |_, window, cx| assert!(!dialog_open(window, cx))).unwrap();
 

@@ -30,6 +30,7 @@ pub(super) struct KeyState {
     /// There is text or an attachment to send.
     pub has_content: bool,
     /// Dictation is listening or transcribing.
+    #[cfg(feature = "voice")]
     pub dictating: bool,
     /// A steer box: every send goes now, a steer while a turn runs.
     pub sends_now: bool,
@@ -43,12 +44,15 @@ pub(super) enum KeyAction {
     /// turn; otherwise it starts a turn, or queues behind the running one.
     Submit { steer: bool },
     /// Stop listening and transcribe what was said.
+    #[cfg(feature = "voice")]
     FinishVoice,
     /// Stop listening and drop it.
+    #[cfg(feature = "voice")]
     CancelVoice,
 }
 
 pub(super) fn key_action(key: Key, state: KeyState) -> KeyAction {
+    #[cfg(feature = "voice")]
     if state.dictating {
         return match key {
             Key::Escape => KeyAction::CancelVoice,
@@ -78,9 +82,11 @@ pub(super) enum TaskEscape {
 /// popover closes first; with nothing open and a turn running, Esc asks to
 /// stop the task, draft or not (the draft stays in the box).
 pub(super) fn task_escape(state: KeyState, open: bool) -> TaskEscape {
+    #[cfg(feature = "voice")]
     if state.dictating {
-        TaskEscape::Ignore
-    } else if open {
+        return TaskEscape::Ignore;
+    }
+    if open {
         TaskEscape::ClosePopover
     } else if state.busy {
         TaskEscape::Stop
@@ -105,6 +111,7 @@ pub(super) fn task_buttons(busy: bool, can_send: bool) -> TaskButtons {
 }
 
 /// Ctrl+Space, held to talk.
+#[cfg(feature = "voice")]
 pub(super) fn is_push_to_talk(keystroke: &Keystroke) -> bool {
     let m = &keystroke.modifiers;
     keystroke.key == "space" && m.control && !m.shift && !m.alt && !m.platform
@@ -129,7 +136,12 @@ pub(super) enum SendKind {
 
 /// What Enter does with a message typed in `state`.
 pub(super) fn send_kind(state: KeyState) -> SendKind {
-    let typed = KeyState { has_content: true, dictating: false, ..state };
+    let typed = KeyState {
+        has_content: true,
+        #[cfg(feature = "voice")]
+        dictating: false,
+        ..state
+    };
     match key_action(Key::Enter, typed) {
         KeyAction::Submit { steer: true } => SendKind::Steer,
         _ if state.busy => SendKind::Queue,
@@ -216,6 +228,7 @@ mod tests {
         // A draft never keeps Esc from asking to stop (#346).
         assert_eq!(task_escape(KeyState { has_content: true, ..working }, false), TaskEscape::Stop);
         assert_eq!(task_escape(KeyState { has_content: true, ..working }, true), TaskEscape::ClosePopover);
+        #[cfg(feature = "voice")]
         assert_eq!(task_escape(KeyState { dictating: true, ..working }, true), TaskEscape::Ignore);
     }
 
@@ -227,6 +240,7 @@ mod tests {
         assert_eq!(task_buttons(false, false), TaskButtons { stop: false, send: true });
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn dictation_owns_enter_and_escape() {
         for state in [idle(), busy(), KeyState::default()] {
@@ -237,12 +251,18 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "voice")]
     #[test]
-    fn recognises_the_shortcuts() {
+    fn recognises_push_to_talk() {
         let key = |text: &'static str| Keystroke::parse(text).expect("a valid keystroke");
         assert!(is_push_to_talk(&key("ctrl-space")));
         assert!(!is_push_to_talk(&key("space")));
         assert!(!is_push_to_talk(&key("ctrl-shift-space")));
+    }
+
+    #[test]
+    fn recognises_compact_shortcut() {
+        let key = |text: &'static str| Keystroke::parse(text).expect("a valid keystroke");
         assert!(is_compact(&key(crate::actions::secondary!("shift-k"))));
         assert!(!is_compact(&key(crate::actions::secondary!("k"))));
         assert!(!is_compact(&key("alt-shift-k")));
@@ -254,6 +274,7 @@ mod tests {
         assert_eq!(send_kind(busy()), SendKind::Queue);
         // Before anything is typed, and while dictating, it is the same.
         assert_eq!(send_kind(KeyState { busy: true, ..KeyState::default() }), SendKind::Queue);
+        #[cfg(feature = "voice")]
         assert_eq!(send_kind(KeyState { dictating: true, ..busy() }), SendKind::Queue);
         // A steer box has no queue.
         assert_eq!(send_kind(KeyState { sends_now: true, ..busy() }), SendKind::Steer);

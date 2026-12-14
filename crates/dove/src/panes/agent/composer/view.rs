@@ -2,6 +2,7 @@
 //! px, colours from [`Tokens`]): a steer box here, the agents panel's
 //! chat box in `task_look`.
 
+#[cfg(feature = "voice")]
 use std::{f32::consts::PI, time::Duration};
 
 use gpui_kit::assets::IconName;
@@ -15,15 +16,19 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{COMPOSER_CONTEXT, Chip, Composer, SteerBox, keys, slash, voice};
+#[cfg(feature = "voice")]
+use super::voice;
+use super::{COMPOSER_CONTEXT, Chip, Composer, SteerBox, keys, slash};
+#[cfg(feature = "voice")]
+use crate::motion;
 use crate::{
     kit::Control as _,
-    motion,
     panes::file_icon,
     theme::{Tokens, tokens},
 };
 
 /// One breath of the recording dot.
+#[cfg(feature = "voice")]
 const PULSE: Duration = Duration::from_millis(1400);
 
 /// Minimum composer width (logical px) to show the slash popup's detail pane
@@ -34,14 +39,12 @@ impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         self.sync_keys(window, cx);
-        let focus = self.focus.clone();
         let composer_width = self.composer_width.clone();
-        let slash_open = self.dictation.is_none() && self.slash_popup_open();
+        let slash_open = !self.is_dictating() && self.slash_popup_open();
         let root = v_flex()
             .relative()
             .w_full()
             .key_context(COMPOSER_CONTEXT)
-            .when(self.dictation.is_some(), |this| this.track_focus(&focus))
             .capture_action(cx.listener(Self::paste))
             .when(slash_open, |this| {
                 this.capture_action(cx.listener(Self::slash_move_up))
@@ -51,12 +54,15 @@ impl Render for Composer {
                     .capture_action(cx.listener(Self::slash_escape))
             })
             .capture_key_down(cx.listener(Self::capture_key_down))
-            .on_key_down(cx.listener(Self::key_down))
+            .on_key_down(cx.listener(Self::key_down));
+        #[cfg(feature = "voice")]
+        let root = root
+            .when(self.is_dictating(), |this| this.track_focus(&self.focus))
             .on_key_up(cx.listener(Self::key_up))
-            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
-            .child(
-                canvas(move |bounds, _, _| composer_width.set(bounds.size.width), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
-            );
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed));
+        let root = root.child(
+            canvas(move |bounds, _, _| composer_width.set(bounds.size.width), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
+        );
         let mentions = self.render_mentions(&t, cx).map(|menu| crate::motion::pop_in("composer-mentions-in", menu, 6., cx));
         match self.steer_box {
             Some(look) => {
@@ -76,26 +82,27 @@ impl Composer {
     /// prompt, the paperclip, the mic and send.
     fn render_steer(&mut self, look: SteerBox, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let k = look.scale;
-        let dictating = self.dictation.as_ref();
-        let top = match dictating {
-            Some(_) => Some(self.render_live(t, cx)),
-            None => self.render_chips(t, cx),
+        let listening = self.is_dictating();
+        let top = match () {
+            #[cfg(feature = "voice")]
+            () if listening => Some(self.render_live(t, cx)),
+            () => self.render_chips(t, cx),
         };
-        let prompt = if dictating.is_some() {
-            self.render_dictated(t, cx)
-        } else {
+        let prompt = match () {
+            #[cfg(feature = "voice")]
+            () if listening => self.render_dictated(t, cx),
             // The editor's own 4px inset lines the text up with the padding.
-            div()
+            () => div()
                 .w_full()
                 .mx(px(-4.))
                 .child(Textarea::new(&self.input).appearance(false).xsmall().text_size(px(13. * k)))
-                .into_any_element()
+                .into_any_element(),
         };
         let button =
             |id: &'static str| div().id(id).size(px(26. * k)).flex_none().flex().items_center().justify_center().rounded(px(8. * k));
         let quiet = t.pill_bg.opacity(0.8);
         let hover = t.hover_bg;
-        let paperclip = dictating.is_none().then(|| {
+        let paperclip = (!listening).then(|| {
             button("composer-attach")
                 .control(gpui_kit::accesskit::Role::Button, "Attach files", t)
                 .cursor_pointer()
@@ -104,13 +111,15 @@ impl Composer {
                 .managed_tooltip(|window, cx| Tooltip::new("Attach files").build(window, cx))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pick_files(false, window, cx)))
         });
+        #[cfg(feature = "voice")]
         let danger = t.danger;
-        let listening = dictating.is_some();
+        #[cfg(feature = "voice")]
         let mic = button("composer-mic").cursor_pointer().control(
             gpui_kit::accesskit::Role::Button,
             if listening { "Stop dictating" } else { "Dictate" },
             t,
         );
+        #[cfg(feature = "voice")]
         let mic = if listening {
             mic.bg(danger.opacity(0.15))
                 .border_1()
@@ -137,11 +146,12 @@ impl Composer {
             .when(!self.can_send, |send| send.opacity(0.45))
             .when(can_send, |send| {
                 send.cursor_pointer().hover(|this| this.opacity(0.9)).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    if this.dictation.is_some() {
+                    #[cfg(feature = "voice")]
+                    if this.is_dictating() {
                         this.finish_dictation(true, cx);
-                    } else {
-                        this.submit(this.busy, window, cx);
+                        return;
                     }
+                    this.submit(this.busy, window, cx);
                 }))
             })
             .managed_tooltip(move |window, cx| {
@@ -161,9 +171,10 @@ impl Composer {
                     .child(Icon::new(icon).size(px(14. * k)).text_color(color(t)))
             }))
             .child(div().flex_1().min_w_0().min_h(px(26. * k)).flex().items_center().child(prompt))
-            .children(paperclip)
-            .child(mic)
-            .child(send);
+            .children(paperclip);
+        #[cfg(feature = "voice")]
+        let row = row.child(mic);
+        let row = row.child(send);
         let accent = t.accent;
         // No drop target of its own: the view around it (the chat) takes
         // drops anywhere and shows the one highlight.
@@ -194,7 +205,7 @@ impl Composer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    if this.dictation.is_none() {
+                    if !this.is_dictating() {
                         this.input.focus_handle(cx).focus(window, cx);
                     }
                 }),
@@ -524,6 +535,7 @@ impl Composer {
 
     /// The live row while dictating: the recording dot, "Listening", the
     /// clock, the waveform and where the speech goes (or the download).
+    #[cfg(feature = "voice")]
     fn render_live(&self, t: &Tokens, cx: &App) -> AnyElement {
         let Some(dictation) = &self.dictation else {
             return div().into_any_element();
@@ -577,6 +589,7 @@ impl Composer {
     }
 
     /// What's typed, then the partial transcript in muted ink, then the caret.
+    #[cfg(feature = "voice")]
     pub(super) fn render_dictated(&self, t: &Tokens, cx: &App) -> AnyElement {
         let typed = self.input.read(cx).value();
         let partial = self.dictation.as_ref().map_or("", |dictation| dictation.partial.trim());

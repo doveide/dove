@@ -7,7 +7,10 @@ use dove_os::privacy::{Permission, Status};
 
 /// The rows' sections, in order, and the permissions in each.
 pub const SECTIONS: [(&str, &[Permission]); 3] = [
+    #[cfg(feature = "voice")]
     ("Notifications and voice", &[Permission::Notifications, Permission::Microphone]),
+    #[cfg(not(feature = "voice"))]
+    ("Notifications", &[Permission::Notifications]),
     ("Computer use", &[Permission::Accessibility, Permission::ScreenRecording]),
     ("Files and tools", &[Permission::FullDiskAccess, Permission::DeveloperTools]),
 ];
@@ -49,15 +52,20 @@ pub fn key(permission: Permission) -> &'static str {
     }
 }
 
-/// The permission `key` names.
+/// The enabled permission `key` names.
 pub fn from_key(key: &str) -> Option<Permission> {
-    Permission::ALL.into_iter().find(|permission| self::key(*permission) == key)
+    listed().find(|permission| self::key(*permission) == key)
+}
+
+/// Permissions exposed by this Dove build, in row order.
+pub(super) fn listed() -> impl Iterator<Item = Permission> {
+    SECTIONS.iter().flat_map(|(_, permissions)| permissions.iter().copied())
 }
 
 /// Whether Dove works fine without it (the row says "Optional"): all but
 /// Notifications and the microphone, which features ask for as they run.
 pub fn optional(permission: Permission) -> bool {
-    !matches!(permission, Permission::Notifications | Permission::Microphone)
+    permission != Permission::Notifications && !(cfg!(feature = "voice") && permission == Permission::Microphone)
 }
 
 /// Whether macOS applies it only once Dove restarts.
@@ -195,27 +203,28 @@ mod tests {
 
     #[test]
     fn every_permission_is_in_one_section_and_has_its_own_key() {
-        let mut listed: Vec<Permission> = SECTIONS.iter().flat_map(|(_, permissions)| permissions.iter().copied()).collect();
-        assert_eq!(listed.len(), Permission::ALL.len());
-        listed.dedup();
-        assert_eq!(listed.len(), Permission::ALL.len());
+        let listed: Vec<_> = listed().collect();
+        let unique: HashSet<_> = listed.iter().copied().collect();
+        assert_eq!(listed.len(), unique.len());
         for permission in Permission::ALL {
-            assert_eq!(from_key(key(permission)), Some(permission));
+            let supported = permission != Permission::Microphone || cfg!(feature = "voice");
+            assert_eq!(unique.contains(&permission), supported);
+            assert_eq!(from_key(key(permission)), supported.then_some(permission));
         }
         assert_eq!(from_key("from_a_later_dove"), None);
     }
 
     #[test]
     fn a_permission_seen_on_and_now_off_is_lost_once() {
-        let stored: Vec<String> = ["notifications", "microphone", "from_a_later_dove"].map(String::from).to_vec();
+        let stored: Vec<String> = ["notifications", "accessibility", "from_a_later_dove"].map(String::from).to_vec();
         let statuses = [
             (Permission::Notifications, Status::Granted),
-            (Permission::Microphone, Status::NotAsked),
+            (Permission::Accessibility, Status::NotAsked),
             (Permission::FullDiskAccess, Status::Granted),
             (Permission::DeveloperTools, Status::Unknown),
         ];
         let (granted, lost) = compare_granted(&stored, &statuses);
-        assert_eq!(lost, [(Permission::Microphone, Status::NotAsked)]);
+        assert_eq!(lost, [(Permission::Accessibility, Status::NotAsked)]);
         assert_eq!(granted, ["notifications", "from_a_later_dove", "full_disk_access"]);
         // Once stored, the next check has nothing to say.
         assert_eq!(compare_granted(&granted, &statuses), (granted.clone(), Vec::new()));
@@ -232,25 +241,45 @@ mod tests {
     #[test]
     fn the_lost_notice_names_what_macos_turned_off() {
         assert_eq!(
-            lost_notice(&[Permission::Microphone]),
+            lost_notice(&[Permission::Notifications]),
             (
-                "macOS turned off Dove's permission for Microphone".to_string(),
+                "macOS turned off Dove's permission for Notifications".to_string(),
                 "This happens when Dove is updated or reinstalled. Turn it on again."
             )
         );
-        let (title, message) = lost_notice(&[Permission::Notifications, Permission::Microphone, Permission::Accessibility]);
-        assert_eq!(title, "macOS turned off Dove's permission for Notifications, Microphone and Accessibility");
+        let (title, message) = lost_notice(&[Permission::Notifications, Permission::ScreenRecording, Permission::Accessibility]);
+        assert_eq!(title, "macOS turned off Dove's permission for Notifications, Screen Recording and Accessibility");
         assert!(message.ends_with("Turn them on again."));
     }
 
+    #[test]
+    fn only_enabled_permissions_can_hold_up_first_launch() {
+        let statuses: Vec<_> = listed()
+            .map(|permission| {
+                let status = if permission == Permission::Notifications { Status::Granted } else { Status::NotAsked };
+                (permission, status)
+            })
+            .collect();
+        let none = HashSet::new();
+        assert!(!answered(&[], &none));
+        assert_eq!(answered(&statuses, &none), !cfg!(feature = "voice"));
+
+        // A no-voice build should leave the mic's previous grant alone so
+        // switching builds doesn't create a spurious lost-permission notice.
+        #[cfg(not(feature = "voice"))]
+        {
+            let stored = ["microphone".to_string(), "notifications".to_string()];
+            assert_eq!(compare_granted(&stored, &statuses), (stored.to_vec(), Vec::new()));
+        }
+    }
+
+    #[cfg(feature = "voice")]
     #[test]
     fn the_first_launch_step_is_answered_once_each_row_is_on_or_clicked() {
         let listed = |statuses: [Status; 3]| -> Vec<(Permission, Status)> {
             [Permission::Notifications, Permission::Microphone, Permission::FullDiskAccess].into_iter().zip(statuses).collect()
         };
         let none = HashSet::new();
-        // Nothing listed (off macOS): never answered.
-        assert!(!answered(&[], &none));
         // The two Dove needs are on; the optional one doesn't count.
         assert!(answered(&listed([Status::Granted, Status::Granted, Status::NotAsked]), &none));
         let mic_off = listed([Status::Granted, Status::Denied, Status::NotAsked]);
@@ -260,6 +289,7 @@ mod tests {
         assert!(answered(&mic_off, &HashSet::from([Permission::Microphone, Permission::FullDiskAccess])));
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn a_permission_with_a_prompt_asks_until_macos_has_an_answer() {
         let row = Row::new(Permission::Microphone, Status::NotAsked, false);

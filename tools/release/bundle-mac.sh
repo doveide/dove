@@ -59,8 +59,9 @@ if [[ -z "$binary" ]]; then
     # Every package, dev-dependencies too: build.rs lists them for Settings > About
     # Dove > Licenses with cargo metadata --offline, and a release build fails without.
     cargo fetch --locked
+    source tools/release/with-provenance.sh
     # Packed: rustc runs dsymutil before stripping, leaving target/release/dove.dSYM.
-    CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed cargo build --release --locked -p dove
+    CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed with_provenance cargo build --release --locked -p dove
     binary="$PWD/target/release/dove"
 fi
 dsym="$binary.dSYM"

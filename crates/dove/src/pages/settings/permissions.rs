@@ -43,6 +43,7 @@ const FILES: &str = model::SECTIONS[2].0;
 
 pub const SETTINGS: &[Setting] = &[
     permission("permissions.notifications", MEDIA, "Notifications", "privacy alert banner allow system settings"),
+    #[cfg(feature = "voice")]
     permission("permissions.microphone", MEDIA, "Microphone", "privacy voice push to talk dictation allow"),
     permission("permissions.accessibility", COMPUTER_USE, "Accessibility", "privacy computer use click type control mouse keyboard"),
     permission("permissions.screen_recording", COMPUTER_USE, "Screen Recording", "privacy computer use screenshot capture see windows"),

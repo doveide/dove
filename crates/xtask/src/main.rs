@@ -275,6 +275,35 @@ fn git_pull_ff_only(root: &Path, dry_run: bool) -> Result<(), String> {
     run_checked(Command::new("git").args(["pull", "--ff-only"]).current_dir(root), "git pull --ff-only")
 }
 
+// Release installs need the full, current revision for same-version update notices.
+fn set_build_provenance(cmd: &mut Command, root: &Path) {
+    let Ok(output) = Command::new("git")
+        .args([
+            "--no-replace-objects",
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--no-notes",
+            "--encoding=UTF-8",
+            "--format=%H%n%s%n%cs",
+            "HEAD",
+            "--",
+        ])
+        .current_dir(root)
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return; // A source archive can still be installed without Git.
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    if let (Some(commit), Some(subject), Some(date)) = (lines.next(), lines.next(), lines.next()) {
+        cmd.envs([("DOVE_COMMIT", commit), ("DOVE_COMMIT_SUBJECT", subject), ("DOVE_COMMIT_DATE", date)]);
+    }
+}
+
 struct BuiltArtifacts {
     dove: PathBuf,
     dove_ctl: Option<PathBuf>,
@@ -299,6 +328,7 @@ fn build_artifacts(root: &Path, opts: &Options) -> Result<BuiltArtifacts, String
     cmd.current_dir(root).arg("build").arg("--locked");
     if !opts.debug {
         cmd.arg("--release");
+        set_build_provenance(&mut cmd, root);
     }
     cmd.args(["-p", "dove"]);
     if opts.with_cli {

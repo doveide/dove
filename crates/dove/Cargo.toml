@@ -38,7 +38,7 @@ dove-profile.workspace = true
 dove-disasm.workspace = true
 dove-lsp.workspace = true
 # Push-to-talk in the agent composer: microphone and local whisper.cpp.
-dove-voice.workspace = true
+dove-voice = { workspace = true, optional = true }
 # Remote hosts and the persistence daemon (`dove --daemon`) that owns terminal PTYs.
 dove-remote.workspace = true
 # Live Share (src/live_share): the peer-to-peer session with teammates' doves.
@@ -75,6 +75,9 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 raw-window-handle.workspace = true
 
 [features]
+default = ["voice"]
+voice = ["dep:dove-voice"]
+
 # Test builds only (the automation harness): under DOVE_AUTOMATION=1,
 # DOVE_DEV_LOGINS=1 runs scripted provider sign-ins
 # (src/settings_sheet/providers/flows.rs). Never in a release build.

@@ -29,6 +29,7 @@ use dove_os::privacy::{self, Permission, Status};
 use gpui_kit::*;
 use serde_json::json;
 
+#[cfg(feature = "voice")]
 pub use notice::microphone_refused;
 
 use crate::settings::store::{self, Scope};
@@ -66,9 +67,10 @@ impl Permissions {
     /// Install the entity and start the first check.
     pub fn init(cx: &mut App) {
         let permissions = cx.new(|cx| {
-            let listed: &[Permission] = if privacy::supported() { &Permission::ALL } else { &[] };
+            let statuses =
+                if privacy::supported() { model::listed().map(|permission| (permission, Status::Unknown)).collect() } else { Vec::new() };
             let mut permissions = Self {
-                statuses: listed.iter().map(|permission| (*permission, Status::Unknown)).collect(),
+                statuses,
                 bundle_id: privacy::bundle_id(),
                 refreshing: None,
                 asking: None,

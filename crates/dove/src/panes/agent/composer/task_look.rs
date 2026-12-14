@@ -35,11 +35,11 @@ impl Composer {
         let look = self.task.clone().unwrap_or_default();
         let reply = look.reply.as_ref().map(|(preview, _)| self.render_reply(preview.clone(), t, cx));
         let context = self.render_context_row(t, cx);
-        let prompt = if self.dictation.is_some() {
-            self.render_dictated(t, cx)
-        } else {
+        let prompt = match () {
+            #[cfg(feature = "voice")]
+            () if self.is_dictating() => self.render_dictated(t, cx),
             // The editor's own 4px inset lines the text up with the card's padding.
-            div().mx(px(-4.)).child(Textarea::new(&self.input).appearance(false).xsmall().text_size(px(13.))).into_any_element()
+            () => div().mx(px(-4.)).child(Textarea::new(&self.input).appearance(false).xsmall().text_size(px(13.))).into_any_element(),
         };
         let bar = self.render_task_bar(&look, t, window, cx);
         let tip = (self.permission_tip[0] || self.permission_tip[1]).then(|| render_permission_tip(look.external_cli, t, cx));
@@ -81,7 +81,7 @@ impl Composer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    if this.dictation.is_none() {
+                    if !this.is_dictating() {
                         this.input.focus_handle(cx).focus(window, cx);
                         // Else the chat around it, which tracks focus, takes
                         // it back as the press bubbles up.
@@ -343,8 +343,10 @@ impl Composer {
                     cx.emit(ComposerEvent::FlowPicker);
                 }))
         });
-        let listening = self.dictation.is_some();
+        let listening = self.is_dictating();
+        #[cfg(feature = "voice")]
         let (danger, mic_hover) = (t.red, t.veil(0x0d));
+        #[cfg(feature = "voice")]
         let mic = div()
             .id("task-composer-mic")
             .control(gpui_kit::accesskit::Role::Button, if listening { "Stop dictating" } else { "Dictate" }, t)
@@ -426,25 +428,20 @@ impl Composer {
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    if this.dictation.is_some() {
+                    #[cfg(feature = "voice")]
+                    if this.is_dictating() {
                         this.finish_dictation(true, cx);
-                    } else if this.has_content() {
+                        return;
+                    }
+                    if this.has_content() {
                         this.submit(false, window, cx);
                     }
                 }))
         });
-        h_flex()
-            .w_full()
-            .h(px(26.))
-            .gap(px(8.))
-            .child(switch)
-            .children(flow)
-            .children(model)
-            .child(div().flex_1())
-            .child(mic)
-            .children(stop)
-            .children(send)
-            .into_any_element()
+        let bar = h_flex().w_full().h(px(26.)).gap(px(8.)).child(switch).children(flow).children(model).child(div().flex_1());
+        #[cfg(feature = "voice")]
+        let bar = bar.child(mic);
+        bar.children(stop).children(send).into_any_element()
     }
 
     /// Esc in the task's box: it closes what Ask and Always allow do when
@@ -454,7 +451,12 @@ impl Composer {
         if self.task.is_none() {
             return false;
         }
-        let state = KeyState { busy: self.busy, has_content: self.has_content(), dictating: self.dictation.is_some(), sends_now: false };
+        let state = KeyState {
+            busy: self.busy,
+            #[cfg(feature = "voice")]
+            dictating: self.is_dictating(),
+            ..KeyState::default()
+        };
         match task_escape(state, self.permission_tip.contains(&true)) {
             TaskEscape::ClosePopover => {
                 self.permission_tip = [false; 2];

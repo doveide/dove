@@ -26,9 +26,10 @@ if [[ -z "$binary" ]]; then
     # Every package, dev-dependencies too: build.rs lists them for Settings > About
     # Dove > Licenses with cargo metadata --offline, and a release build fails without.
     cargo fetch --locked
+    source tools/release/with-provenance.sh
     # Keep the line tables in the ELF until objcopy extracts them.
     GGML_NATIVE=OFF CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off \
-        cargo build --release --locked -p dove --target-dir "$target" --target "$triple"
+        with_provenance cargo build --release --locked -p dove --target-dir "$target" --target "$triple"
     binary="$target/$triple/release/dove"
 fi
 if ! readelf -SW "$binary" | grep -F ' .debug_line ' >/dev/null; then

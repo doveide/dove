@@ -46,6 +46,16 @@ cd dove
 cargo run -p dove -- path/to/a/project
 ```
 
+For a development build without dictation or whisper.cpp, use
+`cargo run -p dove --no-default-features -- path/to/a/project`. Keep `-p dove`:
+a workspace-wide build can still select `dove-voice` directly.
+
+For profiling, `cargo build -p dove --profile profiling` keeps symbols and line
+tables under `target/profiling/` (PDB beside the executable on MSVC). On Linux,
+set `CARGO_PROFILE_PROFILING_SPLIT_DEBUGINFO=unpacked` to split debug info, or
+`CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked` for dev builds. Do not use these
+overrides on MSVC.
+
 To build a release copy and install (or update) it locally on macOS, Linux, or Windows:
 
 ```sh
@@ -53,6 +63,10 @@ make install          # macOS / Linux; on any OS (including Windows): cargo xtas
 make update           # git pull --ff-only && install (or: cargo xtask update)
 make uninstall        # remove the local install, keeping user data (or: cargo xtask uninstall)
 ```
+
+Release installs from a Git checkout record the revision so Dove can show what's new when
+`make update` installs a different commit of the same version. Debug installs and ordinary Cargo
+builds don't read Git history.
 
 whisper.cpp is built for any CPU of your architecture, not tuned to yours, so a build you hand to
 someone else runs on their machine too (`GGML_NATIVE = "OFF"` in `.cargo/config.toml`;
