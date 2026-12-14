@@ -551,6 +551,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     text). In the dock attachments show as chips over the field, which grows to three lines.
     Enter sends the whole text, wherever the caret is; Shift+Enter breaks the line at the
     caret; Enter does nothing in an empty box or while an IME is composing.
+  - **Turn navigator** — chats with two or more turns show a minimal column of dots floating along
+    the left edge of the chat (one per prompt, windowed when a chat grows long so it never
+    overflows). The dot for the turn currently in view lights up; clicking a dot jumps straight to
+    that prompt, and hovering the rail opens a scrollable outline of all prompts (with timestamps
+    and one-click jump, dismissed on click, pointer leave or Esc). It works in both the Code
+    view's agents panel and the Agents tab, and in an agent's own chat.
   - **Effort per agent** — each `task` item can set `effort` (`low` … `max`): how hard that
     agent thinks. Thinking is most of what an agent costs and most of the time it takes, and the
     lead is told to choose it per task instead of handing its own level down (an item without

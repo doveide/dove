@@ -37,6 +37,7 @@ mod steps;
 mod symbol_picker;
 mod task_panel;
 mod task_view;
+mod turn_nav;
 
 use std::{path::PathBuf, sync::Arc};
 

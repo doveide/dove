@@ -161,6 +161,8 @@ pub struct TaskView {
     /// What you wrote to each agent, by task and agent: its chat shows it
     /// where the agent read it (the runtime hands it over as the lead's).
     said: HashMap<(EntityId, Arc<str>), Vec<String>>,
+    /// The chat's left-edge turn navigator rail and hover outline popover.
+    pub(super) turn_nav: super::turn_nav::TurnNavState,
     /// When the next redraw for a clock is due.
     redraw_due: Cell<Option<Instant>>,
     focus_handle: FocusHandle,
@@ -202,13 +204,23 @@ impl TaskView {
         if let Some(workspace) = cx.try_global::<PaneDeps>().and_then(|deps| deps.workspace.upgrade()) {
             subscriptions.push(cx.observe(&workspace, |this, _, cx| this.sync_selection(cx)));
         }
+        let turn_nav = super::turn_nav::TurnNavState::default();
+        let list = ListState::new(0, ListAlignment::Bottom, px(400.));
+        {
+            let pinned = turn_nav.pinned.clone();
+            let pinned_y = turn_nav.pinned_y.clone();
+            list.set_scroll_handler(move |_, _, _| {
+                pinned.set(None);
+                pinned_y.set(None);
+            });
+        }
         let mut this = Self {
             host,
             session: session.clone(),
             agent: None,
             agent_session: None,
             composer,
-            list: ListState::new(0, ListAlignment::Bottom, px(400.)),
+            list,
             rows: Vec::new(),
             replies: HashMap::new(),
             logs_toggled: HashMap::new(),
@@ -239,6 +251,7 @@ impl TaskView {
             saved: HashMap::new(),
             queued: None,
             said: HashMap::new(),
+            turn_nav,
             redraw_due: Cell::new(None),
             focus_handle: cx.focus_handle(),
             session_subscriptions: Vec::new(),
@@ -322,6 +335,7 @@ impl TaskView {
         self.forget_logs();
         self.diagram_source.clear();
         self.feedback.clear();
+        self.turn_nav.reset();
         self.rebuild(cx);
         self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
         // The box holds what this task's held when it last showed.
@@ -358,6 +372,7 @@ impl TaskView {
         self.diagram_source.clear();
         self.feedback.clear();
         self.hovered = None;
+        self.turn_nav.reset();
         self.rebuild(cx);
         self.sync_composer(cx);
         let placeholder = self.placeholder(cx);
@@ -535,9 +550,15 @@ impl TaskView {
         });
         let first_change = self.rows.iter().zip(&rows).position(|(old, new)| old != new).unwrap_or(self.rows.len().min(rows.len()));
         let old_len = self.rows.len();
+        let had_turn_nav = self.turn_nav.turn_count >= super::turn_nav::MIN_TURNS;
         self.rows = rows;
+        self.turn_nav.turn_count = self.rows.iter().filter(|row| super::turn_nav::is_turn_row(row)).count();
+        let has_turn_nav = self.turn_nav.turn_count >= super::turn_nav::MIN_TURNS;
         if first_change < old_len || first_change < self.rows.len() {
             self.list.splice(first_change..old_len, self.rows.len() - first_change);
+        }
+        if had_turn_nav != has_turn_nav {
+            self.list.remeasure();
         }
         // The same row grows or loses its "Not sent" line.
         if was_unsent != self.unsent {
@@ -698,6 +719,8 @@ impl TaskView {
             self.rebuild(cx);
         }
         crate::ai::queue::send_or_wait(&self.session, text, attachments, cx);
+        self.turn_nav.pinned.set(None);
+        self.turn_nav.pinned_y.set(None);
         self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
     }
 
@@ -819,6 +842,7 @@ impl TaskView {
             }
         });
         self.editing = Some(Editing { row, item, user, input, _subscription: subscription });
+        self.turn_nav.reset();
         self.list.remeasure();
         cx.notify();
     }
@@ -867,6 +891,7 @@ impl TaskView {
         count_from_now(&mut files, |path| std::fs::read_to_string(path).ok());
         self.rewind = Some(RewindDraft { row, item, user, undo_files: !files.is_empty(), files });
         self.hovered = None;
+        self.turn_nav.reset();
         // The message stays where it rests and its card opens under it
         // (15832 state 4): the chat is held at the offset it shows (at its
         // end, a bottom-aligned list would push the message up by the
@@ -1930,9 +1955,15 @@ impl Render for TaskView {
         let pinned = (has_plan && self.plan_away.get())
             .then(|| crate::motion::pop_in("chat-pinned-plan-in", self.render_pinned_plan(&t, cx), -8., cx));
         self.plan_bounds.set(None);
+        let turn_nav = self.render_turn_nav(&t, cx);
+        let turn_rows = self.turn_rows();
+        let row_count = self.rows.len();
+        let nav_suppressed = self.rewind.is_some() || self.editing.is_some();
         let watch = {
             let (slot, away, reveal, list, view) =
                 (self.plan_bounds.clone(), self.plan_away.clone(), self.reveal_row.clone(), self.list.clone(), cx.weak_entity());
+            let (nav_rendered, nav_pinned, nav_pinned_y) =
+                (self.turn_nav.rendered.clone(), self.turn_nav.pinned.clone(), self.turn_nav.pinned_y.clone());
             canvas(
                 move |_, window, _| {
                     let now = has_plan && plan_scrolled_away(slot.get(), list.viewport_bounds());
@@ -1945,6 +1976,21 @@ impl Render for TaskView {
                             list.scroll_by(below);
                             redraw = true;
                         }
+                    }
+                    if nav_pinned.get().is_some() {
+                        let y = list.scroll_px_offset_for_scrollbar().y;
+                        match nav_pinned_y.get() {
+                            None => nav_pinned_y.set(Some(y)),
+                            Some(landed) if (y - landed).abs() > px(2.) => {
+                                nav_pinned.set(None);
+                                nav_pinned_y.set(None);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    let nav_now = super::turn_nav::compute_snapshot(&list, &turn_rows, row_count, nav_pinned.get(), nav_suppressed);
+                    if nav_now != nav_rendered.replace(nav_now) {
+                        redraw = true;
                     }
                     if redraw {
                         window.on_next_frame(move |_, cx| {
@@ -1994,7 +2040,9 @@ impl Render for TaskView {
                 .cursor_pointer()
                 .child(Icon::new(IconName::ArrowDown).size(px(13.)).text_color(t.text))
                 .child(div().text_size(px(12.)).text_color(t.text).child("Latest"))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.turn_nav.pinned.set(None);
+                    this.turn_nav.pinned_y.set(None);
                     list.scroll_to(ListOffset { item_ix: usize::MAX / 2, offset_in_item: px(0.) });
                     cx.notify();
                 }));
@@ -2038,10 +2086,14 @@ impl Render for TaskView {
             // Esc closes the context card over the box before the box
             // takes it as Stop.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && this.context_card {
-                    this.context_card = false;
-                    cx.stop_propagation();
-                    cx.notify();
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    if this.dismiss_turn_nav(cx) {
+                        cx.stop_propagation();
+                    } else if this.context_card {
+                        this.context_card = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }))
             .size_full()
@@ -2069,7 +2121,8 @@ impl Render for TaskView {
                     .child(chat)
                     .child(watch)
                     .child(chat_scrollbar(&self.list, &t))
-                    .children(latest),
+                    .children(latest)
+                    .children(turn_nav),
             )
             .children(held_follow_up)
             .children(loose)

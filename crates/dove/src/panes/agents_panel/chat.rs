@@ -482,7 +482,7 @@ pub(super) fn day_line(before: SystemTime, at: SystemTime, now: SystemTime) -> O
     Some(format!("{day} {}", at_local.format("%H:%M")).into())
 }
 
-fn local(time: SystemTime) -> chrono::DateTime<chrono::Local> {
+pub(super) fn local(time: SystemTime) -> chrono::DateTime<chrono::Local> {
     chrono::DateTime::<chrono::Local>::from(time)
 }
 
@@ -929,10 +929,13 @@ impl TaskView {
             Row::Result { item } => self.render_result(item, &t, cx),
             Row::Card { from, item } => self.render_card(from, item, &t, cx),
         };
-        // Rows are 12px apart, inside the chat's 14px sides.
+        // Rows are 12px apart, inside the chat's 14px sides (20px on the left
+        // while the turn navigator dot rail is shown so text has a clean gutter).
+        let left = if self.has_turn_nav() { px(20.) } else { px(14.) };
         div()
             .w_full()
-            .px(px(14.))
+            .pl(left)
+            .pr(px(14.))
             .pt(px(12.))
             .when(ix + 1 == self.rows.len(), |this| this.pb(px(12.)))
             .when(dimmed, |this| this.opacity(0.3))
