@@ -157,7 +157,7 @@ fn selector_lines(title: &str) -> Option<String> {
 }
 
 /// The first line number of "lines 30–88".
-fn first_line(lines: &str) -> Option<u32> {
+pub(super) fn first_line(lines: &str) -> Option<u32> {
     let digits: String = lines.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
 }

@@ -774,6 +774,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   line/column anchors) directly in the editor, reveal and expand workspace folders in the
   Files sidebar (or reveal external folders in the OS file manager), and open external URLs in
   the browser, with destination tooltips on hover.
+- **Clickable file chips in chat** — clicking a file chip on a work-log step (`Wrote`, `Edited`,
+  `Read`, `Moved`, whether live or expanded) opens that file in the editor (jumping to the first
+  line read when a single-file `Read` step shows a line range) without toggling the step's inline
+  diff or details; clicking elsewhere on the row still toggles it. Attached file and code-quote
+  chips in sent messages open their file on click, and attached folder chips reveal the folder in
+  the Files sidebar.
 - **Slash commands, skills, and MCP prompts** — typing `/` in the agent composer opens a grouped,
   fuzzy-matched, keyboard-navigable popup (`↑`/`↓` or `Ctrl+P`/`Ctrl+N` to move, `Tab` to complete,
   `Enter` to pick, `Esc` to close) with source badges (`built-in`, `project`, `global`, or MCP

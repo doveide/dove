@@ -261,7 +261,7 @@ impl TaskView {
         let open = step.opens && self.open_steps.contains(&(from, step.item));
         let chevron = (chevrons && step.opens).then(|| crate::motion::chevron(at.id("chev"), open, 12., t.text_faint));
         let object = if open { step.opened.as_ref().unwrap_or(&step.object) } else { &step.object };
-        let line = step_line(step, object, chevrons, chevron, t);
+        let line = step_line(step, object, chevrons, chevron, Some(at), t, cx);
         let line = if step.opens {
             let hover = t.veil(0x0d);
             let item = step.item;
@@ -318,7 +318,7 @@ impl TaskView {
         let id = SharedString::from(format!("chat-group-{}-{}-{group}", super::from_id(key.0), key.1));
         let chev_id = SharedString::from(format!("chat-group-chev-{}-{}-{group}", super::from_id(key.0), key.1));
         let toggled = (key.0, key.1, group);
-        let row = step_line(&step, &step.object, true, Some(crate::motion::chevron(chev_id, open, 12., t.text_faint)), t)
+        let row = step_line(&step, &step.object, true, Some(crate::motion::chevron(chev_id, open, 12., t.text_faint)), None, t, cx)
             .id(id)
             .control(accesskit::Role::Button, step_label(&step), t)
             .aria_expanded(open)
@@ -339,16 +339,8 @@ impl TaskView {
             row_used |= !matches!(chip, Chip::Pause(..));
             match chip {
                 Chip::File(path, counts) => {
-                    let name = SharedString::from(super::file_name(&path));
-                    let hover = t.veil(0x1a);
-                    row = row.child(
-                        file_chip(&path, name.clone(), t)
-                            .id(SharedString::from(format!("chat-log-chip-{}-{}-{ix}", super::from_id(key.0), key.1)))
-                            .control(accesskit::Role::Link, format!("Open {name}"), t)
-                            .cursor_pointer()
-                            .hover(move |this| this.bg(hover))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(path.clone(), 0, window, cx))),
-                    );
+                    let id = SharedString::from(format!("chat-log-chip-{}-{}-{ix}", super::from_id(key.0), key.1));
+                    row = row.child(file_chip_link(id, key.0, &path, 0, t, cx));
                     if let Some(counts) = counts {
                         row = row.children(counts_view(counts, t));
                     }
@@ -439,11 +431,41 @@ impl TaskView {
         }
     }
 
-    /// Open `path` at 1-based `line` (0: where it was).
+    /// Open `path` at 1-based `line` (0: where it was), resolving relative paths
+    /// against the shown session's working directory.
     pub(in crate::panes::agents_panel) fn open_file_at(&self, path: PathBuf, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_from(From::Shown, path, line, window, cx);
+    }
+
+    /// Open `path` from `from`'s transcript at 1-based `line` (0: where it was),
+    /// resolving relative paths against that transcript's working directory.
+    pub(in crate::panes::agents_panel) fn open_file_from(
+        &self,
+        from: From,
+        path: PathBuf,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self
+            .source(from, cx)
+            .map(|source| source.read(cx).cwd().to_path_buf())
+            .unwrap_or_else(|| self.shown().read(cx).cwd().to_path_buf());
+        open_path_at(path, &cwd, line, window, cx);
+    }
+
+    /// Reveal folder `path` in the Files sidebar, resolving relative paths
+    /// against the shown session's working directory.
+    pub(in crate::panes::agents_panel) fn reveal_folder(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self.shown().read(cx).cwd().to_path_buf();
+        let path = resolve_path(path, &cwd);
         let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
         window.defer(cx, move |window, cx| {
-            workspace.update(cx, |workspace, cx| workspace.open_file_at(path, line, 0, window, cx)).ok();
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.pin_files(&path, window, cx);
+                })
+                .ok();
         });
     }
 }
@@ -515,9 +537,17 @@ fn step_label(step: &Step) -> String {
 
 /// A step's line: its chevron (a box for one when the log shows them), icon,
 /// verb, `object`, detail and counts, its badge and its end.
-fn step_line(step: &Step, object: &Object, chevrons: bool, chevron: Option<AnyElement>, t: &Tokens) -> Div {
+fn step_line(
+    step: &Step,
+    object: &Object,
+    chevrons: bool,
+    chevron: Option<AnyElement>,
+    at: Option<At>,
+    t: &Tokens,
+    cx: &mut Context<TaskView>,
+) -> Div {
     let running = step.end == End::Running;
-    let object = object_view(object, t);
+    let object = object_view(step, object, at, t, cx);
     h_flex()
         .w_full()
         .min_h(px(16.))
@@ -567,14 +597,20 @@ fn time_view(label: String, t: &Tokens) -> Div {
 }
 
 /// What a step touched: file chips, a query or command in mono, a note.
-fn object_view(object: &Object, t: &Tokens) -> Option<AnyElement> {
+fn object_view(step: &Step, object: &Object, at: Option<At>, t: &Tokens, cx: &mut Context<TaskView>) -> Option<AnyElement> {
     Some(match object {
         Object::Nothing => return None,
-        Object::Files(paths) => h_flex()
-            .flex_none()
-            .gap(px(7.))
-            .children(paths.iter().map(|path| file_chip(path, SharedString::from(super::file_name(path)), t)))
-            .into_any_element(),
+        Object::Files(paths) => {
+            let line = step_file_line(step, paths.len());
+            h_flex()
+                .flex_none()
+                .gap(px(7.))
+                .children(paths.iter().enumerate().map(|(ix, path)| match at {
+                    Some(at) => file_chip_link(at.id(&format!("step-file-{ix}")), at.from, path, line, t, cx).into_any_element(),
+                    None => file_chip(path, SharedString::from(super::file_name(path)), t).into_any_element(),
+                }))
+                .into_any_element()
+        }
         Object::Code(text) => div()
             .min_w_0()
             .truncate()
@@ -628,6 +664,54 @@ fn file_chip(path: &std::path::Path, name: SharedString, t: &Tokens) -> Div {
         .bg(t.veil(0x0f))
         .child(crate::panes::file_icon(path, t.text_muted, t).size(px(14.)))
         .child(div().text_size(px(11.5)).text_color(t.text).child(name))
+}
+
+/// A clickable file chip: opens `path` at 1-based `line` (0: where it was),
+/// stopping propagation so clicking a chip on an expandable step row opens the
+/// file instead of toggling the step.
+fn file_chip_link(
+    id: SharedString,
+    from: From,
+    path: &std::path::Path,
+    line: u32,
+    t: &Tokens,
+    cx: &mut Context<TaskView>,
+) -> Stateful<Div> {
+    let name = SharedString::from(super::file_name(path));
+    let hover = t.veil(0x1a);
+    let open = path.to_path_buf();
+    file_chip(path, name.clone(), t)
+        .id(id)
+        .control(accesskit::Role::Link, format!("Open {name}"), t)
+        .cursor_pointer()
+        .hover(move |this| this.bg(hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.open_file_from(from, open.clone(), line, window, cx);
+        }))
+}
+
+/// Open `path` in the workspace at 1-based `line` (0: where it was),
+/// resolving relative paths against `cwd`.
+pub(in crate::panes::agents_panel) fn open_path_at(path: PathBuf, cwd: &std::path::Path, line: u32, window: &mut Window, cx: &mut App) {
+    let path = resolve_path(path, cwd);
+    let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
+    window.defer(cx, move |window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_file_at(path, line, 0, window, cx)).ok();
+    });
+}
+
+/// Resolve `path` against `cwd` when it is relative.
+pub(in crate::panes::agents_panel) fn resolve_path(path: PathBuf, cwd: &std::path::Path) -> PathBuf {
+    if path.is_absolute() || path.as_os_str().is_empty() || cwd.as_os_str().is_empty() { path } else { cwd.join(path) }
+}
+
+/// The 1-based line clicking a step's inline file chip opens at: the first
+/// line of `step.detail` ("lines 38–52") when the step names a single file,
+/// else 0 (open where the cursor was).
+fn step_file_line(step: &Step, file_count: usize) -> u32 {
+    if file_count == 1 { step.detail.as_deref().and_then(super::read::first_line).unwrap_or(0) } else { 0 }
 }
 
 /// "+4  −1".
@@ -691,4 +775,53 @@ fn end_view(end: &End, t: &Tokens) -> Option<AnyElement> {
         End::NeverRan => pill("never ran".into(), Tone::Quiet, t),
         End::Stopped => pill("stopped".into(), Tone::Quiet, t),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::assets::IconName;
+
+    use super::{End, Object, Step, resolve_path, step_file_line};
+
+    fn dummy_step(detail: Option<&str>) -> Step {
+        Step {
+            item: 0,
+            kind: "read",
+            icon: IconName::FileText,
+            verb: "Read".into(),
+            object: Object::Files(vec![PathBuf::from("layout.py")]),
+            detail: detail.map(|text| text.to_string().into()),
+            counts: None,
+            badge: None,
+            end: End::Took(None),
+            opens: true,
+            shows_body: false,
+            opened: None,
+            time: None,
+        }
+    }
+
+    #[test]
+    fn resolve_path_joins_relative_paths_against_session_cwd() {
+        let cwd = Path::new("/repo/project");
+        assert_eq!(resolve_path(PathBuf::from("layout.py"), cwd), PathBuf::from("/repo/project/layout.py"));
+        assert_eq!(resolve_path(PathBuf::from("src/layout.py"), cwd), PathBuf::from("/repo/project/src/layout.py"));
+        assert_eq!(resolve_path(PathBuf::from(""), cwd), PathBuf::from(""));
+        assert_eq!(resolve_path(PathBuf::from("layout.py"), Path::new("")), PathBuf::from("layout.py"));
+
+        let abs = std::env::temp_dir().join("layout.py");
+        assert_eq!(resolve_path(abs.clone(), cwd), abs);
+    }
+
+    #[test]
+    fn step_file_line_uses_first_line_for_single_file_read_range() {
+        assert_eq!(step_file_line(&dummy_step(Some("lines 38\u{2013}52")), 1), 38);
+        assert_eq!(step_file_line(&dummy_step(Some("line 12")), 1), 12);
+        assert_eq!(step_file_line(&dummy_step(Some("whole file")), 1), 0);
+        assert_eq!(step_file_line(&dummy_step(None), 1), 0);
+        // Multi-file steps open each chip without applying another file's line range.
+        assert_eq!(step_file_line(&dummy_step(Some("lines 38\u{2013}52")), 2), 0);
+    }
 }

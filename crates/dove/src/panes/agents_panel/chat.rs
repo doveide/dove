@@ -21,7 +21,7 @@
 
 use std::{
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, SystemTime},
 };
@@ -48,7 +48,7 @@ use crate::{
     diagram::Diagram,
     kit::{Btn, Control as _, Role, ring},
     panes::agent::{
-        code_context::{self, Quote},
+        code_context::{self, Quote, Source},
         composer::quote_chip,
         turns::{self, Part, Shape},
     },
@@ -491,7 +491,7 @@ fn said_in(text: &str, said: &[String]) -> Vec<SharedString> {
 
 /// What you wrote to an agent, in its chat: your message's blue bubble at
 /// the right (it was sent through the task, so it has no Edit or Rewind).
-pub(super) fn said_bubble(text: SharedString, t: &Tokens) -> AnyElement {
+pub(super) fn said_bubble(text: SharedString, session: &Entity<AgentSession>, t: &Tokens) -> AnyElement {
     // As your bubble in the task chat: the lines it carried show as chips,
     // the selection it named (the box's "gutter.rs 46–48") not at all.
     let (said, quotes) = code_context::sent(&text);
@@ -509,7 +509,11 @@ pub(super) fn said_bubble(text: SharedString, t: &Tokens) -> AnyElement {
                 .bg(with_alpha(t.blue, 0x29))
                 .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(said))
                 .when(!quotes.is_empty(), |this| {
-                    this.child(h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().map(|quote| sent_chip(quote, t))))
+                    this.child(
+                        h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().enumerate().map(|(qix, quote)| {
+                            sent_chip(SharedString::from(format!("chat-said-quote-{qix}")), quote, session.clone(), t)
+                        })),
+                    )
                 }),
         )
         .into_any_element()
@@ -952,7 +956,7 @@ impl TaskView {
         let element = match row {
             Row::Day(label) => day_divider(label, &t),
             Row::User { item, user } => self.render_user(ix, item, user, &t, window, cx),
-            Row::Said(text) => said_bubble(text, &t),
+            Row::Said(text) => said_bubble(text, self.shown(), &t),
             Row::Reply { item } => self.render_reply(ix, item, &t, cx),
             Row::Log { from, range, live } => self.render_log(from, range, live, &t, cx),
             Row::Plan => {
@@ -1028,39 +1032,42 @@ impl TaskView {
         let width = if self.agent.is_some() { 240. } else { 250. };
         let bubble_rest = with_alpha(t.blue, 0x29);
         let bubble_hover = with_alpha(t.blue, 0x38);
-        let bubble = v_flex()
-            .w(px(width))
-            .gap(px(4.))
-            .py(px(8.))
-            .px(px(11.))
-            .rounded(px(if failed { 11. } else { 10. }))
-            .when(confirming, |this| this.border_1().border_color(with_alpha(t.yellow, 0x99)))
-            .when(failed, |this| this.border(px(1.5)).border_color(with_alpha(t.red, 0x99)))
-            .when_some(quoted, |this, quoted| {
-                this.child(
-                    h_flex()
-                        .gap(px(6.))
-                        .child(div().flex_none().w(px(2.)).h(px(14.)).rounded(px(1.)).bg(t.text_muted))
-                        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(quoted))),
-                )
-            })
-            // Selectable, to copy a part of it; markdown, as the agent's prose is.
-            .when(!said.is_empty(), |this| {
-                let text = TextView::markdown(ElementId::NamedInteger("chat-user-text".into(), item as u64), typed_lines(&said));
-                let base = Some(self.shown().read(cx).cwd().to_path_buf());
-                let text = crate::markdown_links::wire(text.selectable(true), base, None);
-                this.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text))
-            })
-            .when(!quotes.is_empty(), |this| {
-                this.child(h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().map(|quote| sent_chip(quote, t))))
-            })
-            .children(files)
-            .children(images)
-            .with_spring(
-                ElementId::NamedInteger("chat-user-bg".into(), item as u64),
-                SpringAnimation::new(crate::motion::spring_snappy()).to(hovered),
-                move |el, phase| el.bg(phase.interpolate_clamped(bubble_rest, bubble_hover)),
-            );
+        let bubble =
+            v_flex()
+                .w(px(width))
+                .gap(px(4.))
+                .py(px(8.))
+                .px(px(11.))
+                .rounded(px(if failed { 11. } else { 10. }))
+                .when(confirming, |this| this.border_1().border_color(with_alpha(t.yellow, 0x99)))
+                .when(failed, |this| this.border(px(1.5)).border_color(with_alpha(t.red, 0x99)))
+                .when_some(quoted, |this, quoted| {
+                    this.child(
+                        h_flex().gap(px(6.)).child(div().flex_none().w(px(2.)).h(px(14.)).rounded(px(1.)).bg(t.text_muted)).child(
+                            div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(quoted)),
+                        ),
+                    )
+                })
+                // Selectable, to copy a part of it; markdown, as the agent's prose is.
+                .when(!said.is_empty(), |this| {
+                    let text = TextView::markdown(ElementId::NamedInteger("chat-user-text".into(), item as u64), typed_lines(&said));
+                    let base = Some(self.shown().read(cx).cwd().to_path_buf());
+                    let text = crate::markdown_links::wire(text.selectable(true), base, None);
+                    this.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text))
+                })
+                .when(!quotes.is_empty(), |this| {
+                    let session = self.shown().clone();
+                    this.child(h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().enumerate().map(|(qix, quote)| {
+                        sent_chip(SharedString::from(format!("chat-user-quote-{item}-{qix}")), quote, session.clone(), t)
+                    })))
+                })
+                .children(files)
+                .children(images)
+                .with_spring(
+                    ElementId::NamedInteger("chat-user-bg".into(), item as u64),
+                    SpringAnimation::new(crate::motion::spring_snappy()).to(hovered),
+                    move |el, phase| el.bg(phase.interpolate_clamped(bubble_rest, bubble_hover)),
+                );
         let show_actions = hovered && self.rewind.is_none() && self.editing.is_none();
         let mut column = v_flex().w_full().items_end().gap(px(6.)).child(bubble);
         if failed {
@@ -1074,22 +1081,26 @@ impl TaskView {
     }
 
     /// The non-image files and folders attached to message `item`, as chips
-    /// matching the code-quote chips in the sent bubble.
-    fn user_files(&self, item: usize, t: &Tokens, cx: &App) -> Option<AnyElement> {
-        let Some(Item::User { attachments, .. }) = self.shown_items(cx).get(item) else {
-            return None;
+    /// matching the code-quote chips in the sent bubble. Clicking a file chip
+    /// opens the file; clicking a folder chip reveals it in the Files sidebar.
+    fn user_files(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let files: Vec<(PathBuf, bool)> = {
+            let Some(Item::User { attachments, .. }) = self.shown_items(cx).get(item) else {
+                return None;
+            };
+            attached_files(attachments).into_iter().map(|attachment| (attachment.path.clone(), attachment.path.is_dir())).collect()
         };
-        let files = attached_files(attachments);
         if files.is_empty() {
             return None;
         }
-        let chips = files.into_iter().map(|attachment| {
-            let name = attachment
-                .path
-                .file_name()
-                .map_or_else(|| attachment.path.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned());
-            let icon = if attachment.path.is_dir() { IconName::Folder } else { IconName::FileText };
+        let hover = with_alpha(t.blue, 0x38);
+        let chips = files.into_iter().enumerate().map(|(ix, (path, is_dir))| {
+            let name = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned());
+            let icon = if is_dir { IconName::Folder } else { IconName::FileText };
+            let label = if is_dir { format!("Reveal {name}") } else { format!("Open {name}") };
             h_flex()
+                .id(SharedString::from(format!("chat-user-file-{item}-{ix}")))
+                .control(accesskit::Role::Link, label, t)
                 .flex_none()
                 .max_w_full()
                 .gap(px(5.))
@@ -1098,10 +1109,19 @@ impl TaskView {
                 .pl(px(5.))
                 .rounded(px(5.))
                 .bg(with_alpha(t.blue, 0x24))
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover))
                 .text_size(px(11.5))
                 .text_color(t.blue)
                 .child(Icon::new(icon).size(px(13.)).text_color(t.blue))
                 .child(div().min_w_0().truncate().child(SharedString::from(name)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if is_dir {
+                        this.reveal_folder(path.clone(), window, cx);
+                    } else {
+                        this.open_file_at(path.clone(), 0, window, cx);
+                    }
+                }))
         });
         Some(h_flex().w_full().flex_wrap().gap(px(4.)).pt(px(2.)).children(chips).into_any_element())
     }
@@ -1963,12 +1983,25 @@ fn attached_files(attachments: &[dove_agents::Attachment]) -> Vec<&dove_agents::
     attachments.iter().filter(|attachment| !attachment.is_image()).collect()
 }
 
+/// The file path and 1-based line a sent code-quote chip opens, when it came
+/// from a file (`Source::File` or `Source::Symbol`).
+fn quote_target(quote: &Quote) -> Option<(PathBuf, u32)> {
+    match quote.source {
+        Source::File | Source::Symbol(_) => {
+            let path = quote.excerpt.path.trim();
+            (!path.is_empty()).then(|| (PathBuf::from(path), quote.excerpt.first as u32))
+        }
+        Source::Output | Source::Problems | Source::Declaration => None,
+    }
+}
+
 /// A quote a sent message carried, as the chat box's chip showed it: icon,
-/// name and lines in blue on a blue tint.
-fn sent_chip(quote: &Quote, t: &Tokens) -> AnyElement {
+/// name and lines in blue on a blue tint. Quotes from files open there on
+/// click.
+fn sent_chip(id: SharedString, quote: &Quote, session: Entity<AgentSession>, t: &Tokens) -> AnyElement {
     let (name, label, icon, _) = quote_chip(quote);
     let label = label.trim_start_matches('L').replace('-', "–");
-    h_flex()
+    let chip = h_flex()
         .flex_none()
         .gap(px(5.))
         .py(px(2.))
@@ -1979,8 +2012,21 @@ fn sent_chip(quote: &Quote, t: &Tokens) -> AnyElement {
         .text_size(px(11.5))
         .text_color(t.blue)
         .child(Icon::new(icon.unwrap_or(IconName::FileText)).size(px(13.)).text_color(t.blue))
-        .child(name)
-        .when(!label.is_empty(), |this| this.child(label))
+        .child(name.clone())
+        .when(!label.is_empty(), |this| this.child(label.clone()));
+    let Some((path, line)) = quote_target(quote) else {
+        return chip.into_any_element();
+    };
+    let hover = with_alpha(t.blue, 0x38);
+    let aria = if label.is_empty() { format!("Open {name}") } else { format!("Open {name}, lines {label}") };
+    chip.id(id)
+        .control(accesskit::Role::Link, aria, t)
+        .cursor_pointer()
+        .hover(move |this| this.bg(hover))
+        .on_click(move |_, window, cx| {
+            let cwd = session.read(cx).cwd().to_path_buf();
+            super::steps::open_path_at(path.clone(), &cwd, line, window, cx);
+        })
         .into_any_element()
 }
 
@@ -3005,5 +3051,28 @@ mod tests {
                 Row::Reply { item: 3 },
             ]
         );
+    }
+
+    #[test]
+    fn quote_target_opens_file_and_symbol_quotes_only() {
+        use std::path::PathBuf;
+
+        use crate::panes::agent::code_context::{Quote, Source};
+
+        let file = Quote::of("src/layout.py", "a\nb\nc\nd\n", 1..3, false, "python").unwrap();
+        assert_eq!(super::quote_target(&file), Some((PathBuf::from("src/layout.py"), 2)));
+
+        let mut symbol = file.clone();
+        symbol.source = Source::Symbol("build_tree".into());
+        assert_eq!(super::quote_target(&symbol), Some((PathBuf::from("src/layout.py"), 2)));
+
+        let output = Quote::text("cargo check", "ok", Source::Output);
+        assert_eq!(super::quote_target(&output), None);
+
+        let problems = Quote::text("2 problems", "err", Source::Problems);
+        assert_eq!(super::quote_target(&problems), None);
+
+        let declaration = Quote::text("declaration", "fn foo()", Source::Declaration);
+        assert_eq!(super::quote_target(&declaration), None);
     }
 }

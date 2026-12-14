@@ -2222,7 +2222,7 @@ pub(crate) fn held_card(held: crate::ai::queue::Held, session: &Entity<AgentSess
         .px(px(14.))
         .pt(px(12.))
         .gap(px(10.))
-        .child(super::chat::said_bubble(held.prompt.into(), t))
+        .child(super::chat::said_bubble(held.prompt.into(), session, t))
         .child(
             h_flex()
                 .w_full()
