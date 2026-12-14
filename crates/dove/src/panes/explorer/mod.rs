@@ -843,6 +843,16 @@ impl FileTree {
         self.show(path, cx);
     }
 
+    /// Expand the folders leading to `path`, expand `path` itself so its
+    /// contents are ready to browse, select it and scroll to it.
+    pub fn reveal_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        if path != root && path.starts_with(&root) {
+            self.expanded.insert(path.to_path_buf());
+        }
+        self.show(path, cx);
+    }
+
     /// Expand the folders leading to `path`, select it and scroll to it.
     fn show(&mut self, path: &Path, cx: &mut Context<Self>) {
         let root = self.root(cx);

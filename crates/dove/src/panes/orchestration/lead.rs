@@ -210,14 +210,13 @@ impl LeadPanel {
         if let Some(answer) = answer {
             // The lead writes markdown (bold, code, lists): drawn as such,
             // not as raw asterisks and backticks.
-            body = body.child(
-                div()
-                    .w_full()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(t.text)
-                    .child(gpui_kit::component::text::TextView::markdown("orchestration-lead-answer", answer).selectable(true)),
+            let base = Some(session.cwd().to_path_buf());
+            let text_view = crate::markdown_links::wire(
+                gpui_kit::component::text::TextView::markdown("orchestration-lead-answer", answer).selectable(true),
+                base,
+                Some(self.deps.workspace.clone()),
             );
+            body = body.child(div().w_full().text_size(px(13.)).line_height(px(20.)).text_color(t.text).child(text_view));
         }
         for (ix, row) in rows.iter().enumerate() {
             body = body.child(self.render_plan_row(ix, row, subagents, t));

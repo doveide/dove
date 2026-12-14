@@ -164,6 +164,11 @@ impl SidebarPanel {
         self.tree.update(cx, |tree, cx| tree.reveal(path, cx));
     }
 
+    /// Expand the folders leading to `path`, expand `path` itself, and select it.
+    pub fn reveal_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.tree.update(cx, |tree, cx| tree.reveal_folder(path, cx));
+    }
+
     /// Show `tab` with the keys in it (the query field on Search).
     pub fn show_tab(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;

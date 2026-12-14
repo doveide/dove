@@ -768,6 +768,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   output →" (when it printed more than the lines shown) opens everything it printed as a
   read-only pane in the centre, and Run in terminal types the command into a new terminal
   without running it. The pane follows the call while it runs.
+- **Clickable Markdown links** — Markdown links in agent replies, user messages, thinking
+  blocks, orchestration lead answers, rendered Markdown previews, and hover cards open local
+  files (relative paths, absolute paths, and `file://` URLs, with optional `#L42` / `:42:10`
+  line/column anchors) directly in the editor, reveal and expand workspace folders in the
+  Files sidebar (or reveal external folders in the OS file manager), and open external URLs in
+  the browser, with destination tooltips on hover.
 - **Slash commands, skills, and MCP prompts** — typing `/` in the agent composer opens a grouped,
   fuzzy-matched, keyboard-navigable popup (`↑`/`↓` or `Ctrl+P`/`Ctrl+N` to move, `Tab` to complete,
   `Enter` to pick, `Esc` to close) with source badges (`built-in`, `project`, `global`, or MCP
@@ -1570,7 +1576,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   session for everyone (host) or leaves it (guest). One session at a time, on a repository
   on this PC.
 - **Markdown block** — Rendered/Source toggle in the pane header (headings, lists, task
-  checkboxes, code spans and highlighted blocks).
+  checkboxes, code spans, highlighted blocks, relative/local images, and clickable local file,
+  folder, and web links).
 - **Image block** — PNG, JPEG, GIF (animated), WebP, BMP, ICO, TIFF and SVG files (and a
   binary file whose first bytes are a picture's) open as the picture, fitted to the pane
   (never past 100%) on a checkerboard for transparency. The bar under it shows the pixel

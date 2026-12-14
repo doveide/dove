@@ -1005,8 +1005,28 @@ impl TextViewState {
         self.selection_adapter.painted_selection_points(cx)
     }
 
+    // dove patch (selectable link clicks): `suppresses_link_click` replaces the
+    // link-click callers of `has_selection`.
+    #[cfg(test)]
     pub(crate) fn has_selection(&self, cx: &App) -> bool {
         self.has_view_selection() || self.selection_points(cx).is_some()
+    }
+
+    // dove patch (selectable link clicks)
+    /// Whether an active selection should suppress activating a clicked link.
+    ///
+    /// Select-all and multi-click (word/paragraph/line) selections always
+    /// suppress link activation; a pointer drag suppresses it once the pointer
+    /// moves past 4 px of click jitter.
+    pub(crate) fn suppresses_link_click(&self, cx: &App) -> bool {
+        if self.has_view_selection() {
+            return true;
+        }
+        self.selection_points(cx).is_some_and(|(anchor, cursor)| {
+            let dx = f32::from(anchor.x - cursor.x).abs();
+            let dy = f32::from(anchor.y - cursor.y).abs();
+            dx > 4.0 || dy > 4.0
+        })
     }
 
     pub(super) fn on_action_select_all(

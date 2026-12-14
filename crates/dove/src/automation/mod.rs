@@ -95,6 +95,17 @@ pub fn open_url(url: &str, cx: &App) {
     }
 }
 
+/// Reveal `path` in the OS file manager; under automation only note it for
+/// `state` (`reveal_path <path>`), so a test instance never opens Finder or
+/// File Explorer on screen.
+pub fn reveal_path(path: &std::path::Path, cx: &App) {
+    if RECORDING.load(Ordering::Relaxed) {
+        log_line(&format!("reveal_path {}", path.display()));
+    } else {
+        cx.reveal_path(path);
+    }
+}
+
 /// At launch, after `gpui_kit::init` read the system's preference: motion
 /// off when a test asks for it ([`REDUCE_MOTION_VAR`]).
 pub fn force_reduced_motion(cx: &mut App) {

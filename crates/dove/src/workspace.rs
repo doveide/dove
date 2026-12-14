@@ -743,7 +743,7 @@ impl Workspace {
         self.settings.code_layout.status_bar
     }
 
-    fn root(&self, cx: &App) -> PathBuf {
+    pub(crate) fn root(&self, cx: &App) -> PathBuf {
         self.project.read(cx).root().to_path_buf()
     }
 
@@ -2256,6 +2256,18 @@ impl Workspace {
         sidebar.update(cx, |sidebar, cx| {
             sidebar.show_tab(SidebarTab::Files, window, cx);
             sidebar.reveal(path, cx);
+        });
+        Some(sidebar)
+    }
+
+    /// Show the sidebar's Files tab with folder `path` expanded and selected
+    /// so its contents can be browsed immediately.
+    pub(crate) fn reveal_folder(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<SidebarPanel>> {
+        crate::projects::leave_start(self.weak.entity_id(), cx);
+        let sidebar = self.reveal_sidebar(SidebarTab::Files, window, cx)?;
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.show_tab(SidebarTab::Files, window, cx);
+            sidebar.reveal_folder(path, cx);
         });
         Some(sidebar)
     }

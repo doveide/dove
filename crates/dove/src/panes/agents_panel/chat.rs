@@ -994,7 +994,9 @@ impl TaskView {
             // Selectable, to copy a part of it; markdown, as the agent's prose is.
             .when(!said.is_empty(), |this| {
                 let text = TextView::markdown(ElementId::NamedInteger("chat-user-text".into(), item as u64), typed_lines(&said));
-                this.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text.selectable(true)))
+                let base = Some(self.shown().read(cx).cwd().to_path_buf());
+                let text = crate::markdown_links::wire(text.selectable(true), base, None);
+                this.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text))
             })
             .when(!quotes.is_empty(), |this| {
                 this.child(h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().map(|quote| sent_chip(quote, t))))
@@ -1231,6 +1233,7 @@ impl TaskView {
             return div().into_any_element();
         };
         let streaming = self.shows_streaming(item, cx);
+        let base = Some(self.shown().read(cx).cwd().to_path_buf());
         let mut column = v_flex().w_full().gap(px(10.));
         for (segment_ix, segment) in reply.segments.iter().enumerate() {
             column = column.child(match segment {
@@ -1239,7 +1242,7 @@ impl TaskView {
                     .text_size(px(12.5))
                     .line_height(px(19.))
                     .text_color(t.text)
-                    .child(TextView::new(state).selectable(true))
+                    .child(crate::markdown_links::wire(TextView::new(state).selectable(true), base.clone(), None))
                     .into_any_element(),
                 Segment::Code(block) => match &block.diagram {
                     Some(diagram) => self.diagram_card(ix, (item, segment_ix), block, diagram, t, cx),

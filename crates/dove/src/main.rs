@@ -43,6 +43,7 @@ mod kit;
 mod lean;
 mod live_share;
 mod lsp;
+mod markdown_links;
 pub mod motion;
 mod narrow;
 mod notify;

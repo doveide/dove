@@ -84,7 +84,10 @@ pub(super) fn body(text: &str, step: &Step, body: &Body, state: Option<&Entity<T
     }
     let column = column.text_color(t.text_secondary);
     match state {
-        Some(state) => column.child(TextView::new(state).selectable(true)).into_any_element(),
+        Some(state) => {
+            let base = Some(body.view.shown().read(cx).cwd().to_path_buf());
+            column.child(crate::markdown_links::wire(TextView::new(state).selectable(true), base, None)).into_any_element()
+        }
         None => {
             column.children(paragraphs(text).into_iter().map(|paragraph| div().child(SharedString::from(paragraph)))).into_any_element()
         }

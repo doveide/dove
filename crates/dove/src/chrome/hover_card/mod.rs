@@ -1192,7 +1192,11 @@ impl HoverCard {
                     .overflow_y_scroll()
                     .text_size(px(12.5))
                     .text_color(t.text)
-                    .child(TextView::markdown("hover-card-fallback", markdown.clone()))
+                    .child(crate::markdown_links::wire(
+                        TextView::markdown("hover-card-fallback", markdown.clone()),
+                        None,
+                        Some(self.workspace.clone()),
+                    ))
                     .children(added)
                     .into_any_element(),
             );

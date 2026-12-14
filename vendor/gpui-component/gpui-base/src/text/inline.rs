@@ -1504,7 +1504,11 @@ impl Element for Inline {
             });
         }
 
-        if !is_selection {
+        // dove patch (selectable link clicks): register whenever links are
+        // present (not gated on `!is_selection`) so clicking a link right after
+        // a prior selection isn't dropped before the next paint, and ignore
+        // sub-4 px pointer jitter that isn't a real drag selection.
+        if !self.links.is_empty() {
             // click to open link
             window.on_mouse_event({
                 let links = self.links.clone();
@@ -1519,7 +1523,7 @@ impl Element for Inline {
                     }
                     if text_view_state
                         .as_ref()
-                        .is_some_and(|state| state.read(cx).has_selection(cx))
+                        .is_some_and(|state| state.read(cx).suppresses_link_click(cx))
                     {
                         return;
                     }
@@ -1527,7 +1531,7 @@ impl Element for Inline {
                     if let Some(link) =
                         Self::link_for_position(&text_layout, &links, event.position)
                     {
-                        TextSelection::end(window, cx);
+                        TextSelection::clear(window, cx);
                         cx.stop_propagation();
                         let click = ClickEvent::Mouse(MouseClickEvent {
                             down: MouseDownEvent {

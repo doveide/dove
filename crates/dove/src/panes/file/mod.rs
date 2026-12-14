@@ -1676,9 +1676,14 @@ impl Render for FilePanel {
         } else if self.rendered
             && let Some(view) = &self.rendered_view
         {
-            let mut text_view = TextView::new(view).px(px(20.)).py(px(16.)).scrollable(true).selectable(true);
+            let base_dir = self.path.parent().map(Path::to_path_buf);
+            let mut text_view = crate::markdown_links::wire(
+                TextView::new(view).px(px(20.)).py(px(16.)).scrollable(true).selectable(true),
+                base_dir.clone(),
+                Some(self.deps.workspace.clone()),
+            );
             if !crate::remote::fs::is_ssh_path(&self.path)
-                && let Some(base_dir) = self.path.parent().map(Path::to_path_buf)
+                && let Some(base_dir) = base_dir
             {
                 text_view = text_view.image_source(move |uri| markdown_images::resolve_image_source(&base_dir, uri));
             }

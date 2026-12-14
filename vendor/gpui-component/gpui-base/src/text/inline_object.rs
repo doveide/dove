@@ -368,16 +368,17 @@ impl Element for InlineObject {
             let link_hitbox = hitbox.clone();
             let link_view = view.clone();
             let handler = self.link_click_handler.clone();
+            // dove patch (selectable link clicks)
             window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
                 if !phase.bubble()
                     || !link_hitbox.is_hovered(window)
                     || link_view
                         .as_ref()
-                        .is_some_and(|view| view.read(cx).has_selection(cx))
+                        .is_some_and(|view| view.read(cx).suppresses_link_click(cx))
                 {
                     return;
                 }
-                crate::TextSelection::end(window, cx);
+                crate::TextSelection::clear(window, cx);
                 cx.stop_propagation();
                 let click = gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
                     down: MouseDownEvent {

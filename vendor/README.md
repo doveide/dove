@@ -561,3 +561,8 @@ Marked `// dove patch (a11y press)`.
 - `gpui-base/src/input/base/state.rs`: `InputBaseState::apply_edits_in_place(edits, window, cx)` applies disjoint byte-range edits as one undo step and keeps every selection where it was in the text around them (`offset_through_edits`: after an edit it moves with the text, inside a replaced range it keeps its distance from the start); it neither focuses nor scrolls the input. `set_cursor_position` and `set_selected_range` focus or scroll it.
 
 dove uses it for a file shown twice (a split): what you type in one view goes into the other without taking the focus there, so the keys keep going where you type (`crates/dove/src/panes/file/disk.rs`, `take_text`). Tests: `edits_in_place_keep_the_caret_and_the_focus`, `offsets_follow_the_edits_around_them`. Marked `// dove patch (synced views)`.
+
+## gpui-base: clickable links in selectable TextViews
+
+- `gpui-base/src/text/inline.rs`: register the `MouseUpEvent` link listener whenever `self.links` is non-empty rather than gating registration on `!is_selection`, so clicking a link right after a prior selection isn't dropped if `MouseUp` arrives before a repaint.
+- `gpui-base/src/text/state.rs` (`TextViewState::suppresses_link_click`), `inline.rs`, `inline_object.rs`: suppress link activation on select-all, multi-click selections, and drags beyond 4 px, while allowing normal clicks with 1–4 px of pointer jitter (clearing the micro-selection with `TextSelection::clear`). Test: `crates/dove/src/markdown_links.rs` `selectable_text_view_link_clicks_survive_jitter_and_prior_selection`. Marked `// dove patch (selectable link clicks)`.
