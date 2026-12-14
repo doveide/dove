@@ -1,0 +1,25 @@
+[package]
+name = "dove-binary"
+description = "Binary analysis for dove: the vendored Zword engine run inside dove (its store, import roots and analysis workers), MCP clients for the Binary view and the agents, and recognising executables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dove-home.workspace = true
+log.workspace = true
+rmcp.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
+zword.workspace = true
+
+# Starts this test executable again as an analysis worker, so it has its
+# own `main` (no libtest harness).
+[[test]]
+name = "engine"
+harness = false
+
+[lints]
+workspace = true

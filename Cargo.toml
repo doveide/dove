@@ -17,6 +17,7 @@ members = [
     "crates/dove-remote",
     "crates/dove-profile",
     "crates/dove-disasm",
+    "crates/dove-binary",
     "crates/dove-diff",
     "crates/dove-review",
     "crates/dove-home",
@@ -79,6 +80,12 @@ dove-dap = { path = "crates/dove-dap" }
 dove-profile = { path = "crates/dove-profile" }
 # Disassembly: binaries, debug lines, loops and their analysis (llvm-objdump, llvm-mca).
 dove-disasm = { path = "crates/dove-disasm" }
+# Binary analysis: the Zword engine run inside dove, its analysis workers and MCP clients.
+dove-binary = { path = "crates/dove-binary" }
+# Zword 0.2.2, the reverse-engineering engine (decompiler, cross-references,
+# PE/ELF/Mach-O/Wasm/DEX/JVM/CLR), with its MCP server compiled into the
+# library (see vendor/README.md). Only dove-binary depends on it.
+zword = { path = "vendor/zword", features = ["server"] }
 # Remote hosts: ssh_config/WSL discovery, SFTP, and the PTY persistence daemon.
 dove-remote = { path = "crates/dove-remote" }
 # Diffs that keep every line: alignment, pairing, word emphasis, folds, line mapping.
@@ -163,7 +170,7 @@ serde_yaml_ng = "0.10"
 # MCP client; Tokio runs only on dove-agent's MCP thread. TLS uses rustls
 # with ring, the provider ureq already brings, instead of reqwest's default
 # aws-lc-rs (a second crypto stack that needs cmake to build).
-rmcp = { version = "3.9", default-features = false, features = [
+rmcp = { version = "3.12", default-features = false, features = [
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
