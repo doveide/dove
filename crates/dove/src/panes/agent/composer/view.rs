@@ -26,20 +26,37 @@ use crate::{
 /// One breath of the recording dot.
 const PULSE: Duration = Duration::from_millis(1400);
 
+/// Minimum composer width (logical px) to show the slash popup's detail pane
+/// beside the list instead of stacked below it.
+const SLASH_SIDE_BY_SIDE_WIDTH: f32 = 440.;
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         self.sync_keys(window, cx);
         let focus = self.focus.clone();
+        let composer_width = self.composer_width.clone();
+        let slash_open = self.dictation.is_none() && self.slash_popup_open();
         let root = v_flex()
+            .relative()
             .w_full()
             .key_context(COMPOSER_CONTEXT)
             .when(self.dictation.is_some(), |this| this.track_focus(&focus))
             .capture_action(cx.listener(Self::paste))
+            .when(slash_open, |this| {
+                this.capture_action(cx.listener(Self::slash_move_up))
+                    .capture_action(cx.listener(Self::slash_move_down))
+                    .capture_action(cx.listener(Self::slash_tab))
+                    .capture_action(cx.listener(Self::slash_enter))
+                    .capture_action(cx.listener(Self::slash_escape))
+            })
             .capture_key_down(cx.listener(Self::capture_key_down))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
-            .on_modifiers_changed(cx.listener(Self::modifiers_changed));
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
+            .child(
+                canvas(move |bounds, _, _| composer_width.set(bounds.size.width), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
+            );
         let mentions = self.render_mentions(&t, cx).map(|menu| crate::motion::pop_in("composer-mentions-in", menu, 6., cx));
         match self.steer_box {
             Some(look) => {
@@ -269,7 +286,8 @@ impl Composer {
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .flex_none()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_family(t.mono_font.clone())
                                         .text_size(px(12.))
                                         .text_color(if is_selected { t.text } else { t.text_secondary })
@@ -277,6 +295,7 @@ impl Composer {
                                 )
                                 .children(hint.map(|hint| {
                                     div()
+                                        .flex_shrink(2.)
                                         .min_w_0()
                                         .truncate()
                                         .font_family(t.mono_font.clone())
@@ -299,6 +318,7 @@ impl Composer {
                         .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
                             if this.slash_selected != flat_ix {
                                 this.slash_selected = flat_ix;
+                                this.slash_user_selected = true;
                                 cx.notify();
                             }
                         }))
@@ -311,11 +331,13 @@ impl Composer {
             }
         }
 
+        let side_by_side = f32::from(self.composer_width.get()) >= SLASH_SIDE_BY_SIDE_WIDTH;
+
         let list = v_flex()
             .id("composer-slash-list")
-            .flex_1()
+            .when(side_by_side, |this| this.flex_1().max_h(px(228.)))
+            .when(!side_by_side, |this| this.w_full().max_h(px(184.)))
             .min_w_0()
-            .max_h(px(228.))
             .overflow_y_scroll()
             .track_scroll(&self.slash_scroll)
             .p(px(4.))
@@ -324,25 +346,45 @@ impl Composer {
 
         let detail = self.slash_matches.get(self.slash_selected).map(|cmd| {
             v_flex()
-                .w(px(160.))
-                .flex_none()
+                .when(side_by_side, |this| this.w(px(176.)).flex_none().border_l_1().p(px(10.)).gap(px(6.)))
+                .when(!side_by_side, |this| this.w_full().border_t_1().px(px(10.)).py(px(7.)).gap(px(3.)))
                 .min_w_0()
                 .overflow_hidden()
-                .border_l_1()
                 .border_color(t.veil(0x16))
-                .p(px(10.))
-                .gap(px(6.))
                 .child(
-                    div()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(SharedString::from(format!("/{}", cmd.invoke_name))),
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_baseline()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(SharedString::from(format!("/{}", cmd.invoke_name))),
+                        )
+                        .when(!side_by_side, |this| {
+                            this.children(cmd.argument_hint.clone().map(|hint| {
+                                div()
+                                    .flex_shrink(2.)
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(t.mono_font.clone())
+                                    .text_size(px(11.))
+                                    .text_color(t.text_muted)
+                                    .child(SharedString::from(hint))
+                            }))
+                        }),
                 )
-                .children(cmd.argument_hint.clone().map(|hint| {
-                    div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(hint))
-                }))
+                .when(side_by_side, |this| {
+                    this.children(cmd.argument_hint.clone().map(|hint| {
+                        div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(hint))
+                    }))
+                })
                 .child(
                     div().text_size(px(10.5)).text_color(t.text_muted).child(SharedString::from(format!("{} · {}", cmd.group, cmd.source))),
                 )
@@ -350,13 +392,19 @@ impl Composer {
                 .when(cmd.has_shell_injection, |this| {
                     this.child(
                         div()
-                            .pt(px(4.))
+                            .pt(px(2.))
                             .text_size(px(10.5))
                             .text_color(t.yellow)
                             .child("Embedded shell commands are not run automatically."),
                     )
                 })
         });
+
+        let body: AnyElement = if side_by_side {
+            h_flex().w_full().min_w_0().items_stretch().child(list).children(detail).into_any_element()
+        } else {
+            v_flex().w_full().min_w_0().child(list).children(detail).into_any_element()
+        };
 
         let footer = h_flex()
             .w_full()
@@ -386,7 +434,7 @@ impl Composer {
                 inset: false,
             }])
             .overflow_hidden()
-            .child(h_flex().w_full().min_w_0().items_stretch().child(list).children(detail))
+            .child(body)
             .child(footer)
             .into_any_element()
     }

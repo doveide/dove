@@ -45,7 +45,7 @@ use dove_agent::prompt::{
 use dove_agents::{Attachment, ContextBreakdown};
 use dove_voice::VoiceEvent;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputEvent, Paste, TextareaState};
+use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, TextareaState};
 use gpui_kit::*;
 
 use self::{
@@ -252,12 +252,21 @@ pub struct Composer {
     slash_matches: Vec<SlashCommand>,
     /// Highlighted row index inside `slash_matches`.
     slash_selected: usize,
+    /// Last slash query token seen by `update_slash` (used to distinguish
+    /// typing changes from async catalog refreshes).
+    slash_query: Option<String>,
+    /// Whether the user explicitly moved selection in the current slash query
+    /// (via Up/Down/Ctrl+P/Ctrl+N or pointer hover).
+    slash_user_selected: bool,
     /// User pressed Esc to close the slash popup for the current `/` token.
     slash_dismissed: bool,
     /// Whether `/` was open on the previous edit (to rescan each time `/` opens).
     slash_was_open: bool,
     /// Scroll handle for the slash popup list.
     slash_scroll: ScrollHandle,
+    /// Measured width of the composer container, written at layout so the
+    /// slash popup switches cleanly between side-by-side and stacked detail.
+    composer_width: std::rc::Rc<std::cell::Cell<Pixels>>,
     /// Background slash command scan.
     _slash_scan: Option<Task<()>>,
     /// In-flight MCP prompt fetch after submitting an MCP slash command.
@@ -376,9 +385,12 @@ impl Composer {
             slash_catalog: builtin_commands(),
             slash_matches: Vec::new(),
             slash_selected: 0,
+            slash_query: None,
+            slash_user_selected: false,
             slash_dismissed: false,
             slash_was_open: false,
             slash_scroll: ScrollHandle::new(),
+            composer_width: Default::default(),
             _slash_scan: None,
             _mcp_prompt: None,
             resume_query: None,
@@ -856,6 +868,8 @@ impl Composer {
         self.btw_active = false;
         self.slash_matches.clear();
         self.slash_selected = 0;
+        self.slash_query = None;
+        self.slash_user_selected = false;
         self.slash_dismissed = false;
         self.slash_was_open = false;
     }
@@ -906,25 +920,34 @@ impl Composer {
         if self.steer_box.is_some() {
             return false;
         }
-        if slash::typing_token(text).is_none() {
+        let Some(token) = slash::typing_token(text) else {
             let changed = !self.slash_matches.is_empty() || self.slash_dismissed || self.slash_was_open;
             self.slash_dismissed = false;
             self.slash_was_open = false;
+            self.slash_query = None;
+            self.slash_user_selected = false;
             self.slash_matches.clear();
             self.slash_selected = 0;
             return changed;
-        }
+        };
         if !self.slash_was_open {
             self.slash_was_open = true;
             self.slash_dismissed = false;
+            self.slash_user_selected = false;
             self.rescan_slash(cx);
+        }
+        let query_changed = self.slash_query.as_deref() != Some(token);
+        if query_changed {
+            self.slash_query = Some(token.to_owned());
+            self.slash_user_selected = false;
         }
         if self.slash_dismissed {
             let changed = !self.slash_matches.is_empty();
             self.slash_matches.clear();
             return changed;
         }
-        let prev_name = self.slash_matches.get(self.slash_selected).map(|cmd| cmd.invoke_name.clone());
+        let prev_name =
+            self.slash_user_selected.then(|| self.slash_matches.get(self.slash_selected).map(|cmd| cmd.invoke_name.clone())).flatten();
         let allow_btw = self.allows_btw();
         let next: Vec<SlashCommand> = slash::matches(text, &self.slash_catalog)
             .into_iter()
@@ -941,8 +964,71 @@ impl Composer {
         changed
     }
 
-    /// Intercept Up/Down/Tab/Enter/Esc while the slash popup is open so the
-    /// popup works entirely from the keyboard without the textarea eating them.
+    pub(super) fn slash_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.slash_matches.len();
+        if len == 0 {
+            return;
+        }
+        self.slash_selected = ((self.slash_selected as isize + delta).rem_euclid(len as isize)) as usize;
+        self.slash_user_selected = true;
+        self.scroll_slash_selected();
+        cx.notify();
+    }
+
+    pub(super) fn slash_move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dictation.is_some() || !self.slash_popup_open() {
+            return;
+        }
+        self.slash_move(-1, cx);
+        cx.stop_propagation();
+    }
+
+    pub(super) fn slash_move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dictation.is_some() || !self.slash_popup_open() {
+            return;
+        }
+        self.slash_move(1, cx);
+        cx.stop_propagation();
+    }
+
+    pub(super) fn slash_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dictation.is_some() || !self.slash_popup_open() {
+            return;
+        }
+        if let Some(cmd) = self.slash_matches.get(self.slash_selected).cloned() {
+            self.pick_slash(cmd, false, window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn slash_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dictation.is_some() || !self.slash_popup_open() || action.shift || action.secondary {
+            return;
+        }
+        if let Some(cmd) = self.slash_matches.get(self.slash_selected).cloned() {
+            self.pick_slash(cmd, true, window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn slash_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dictation.is_some() || !self.slash_popup_open() {
+            return;
+        }
+        self.dismiss_slash(cx);
+        cx.stop_propagation();
+    }
+
+    fn dismiss_slash(&mut self, cx: &mut Context<Self>) {
+        self.slash_dismissed = true;
+        self.slash_user_selected = false;
+        self.slash_matches.clear();
+        cx.notify();
+    }
+
+    /// Intercept Ctrl+P/Ctrl+N (and unbound Up/Down/Tab/Enter/Esc) while the
+    /// slash popup is open; keymap-bound Input actions are captured via
+    /// `capture_action` so GPUI action dispatch doesn't bypass us.
     pub(super) fn capture_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.dictation.is_some() || !self.slash_popup_open() {
             return;
@@ -951,17 +1037,11 @@ impl Composer {
         let no_mods = ks.modifiers.number_of_modifiers() == 0;
         let ctrl_only = ks.modifiers.control && !ks.modifiers.shift && !ks.modifiers.alt && !ks.modifiers.platform;
         if (no_mods && ks.key == "up") || (ctrl_only && ks.key.eq_ignore_ascii_case("p")) {
-            let len = self.slash_matches.len();
-            self.slash_selected = if self.slash_selected == 0 { len - 1 } else { self.slash_selected - 1 };
-            self.scroll_slash_selected();
-            cx.notify();
+            self.slash_move(-1, cx);
             cx.stop_propagation();
             window.prevent_default();
         } else if (no_mods && ks.key == "down") || (ctrl_only && ks.key.eq_ignore_ascii_case("n")) {
-            let len = self.slash_matches.len();
-            self.slash_selected = (self.slash_selected + 1) % len;
-            self.scroll_slash_selected();
-            cx.notify();
+            self.slash_move(1, cx);
             cx.stop_propagation();
             window.prevent_default();
         } else if no_mods && ks.key == "tab" {
@@ -977,9 +1057,7 @@ impl Composer {
             cx.stop_propagation();
             window.prevent_default();
         } else if no_mods && ks.key == "escape" {
-            self.slash_dismissed = true;
-            self.slash_matches.clear();
-            cx.notify();
+            self.dismiss_slash(cx);
             cx.stop_propagation();
             window.prevent_default();
         }
@@ -1618,5 +1696,167 @@ mod tests {
         assert!(submits[1].0.contains("`release` skill"), "{}", submits[1].0);
         assert!(submits[1].0.contains("v0.2.0"), "{}", submits[1].0);
         assert!(submits[1].1.iter().any(|a| a.path == skill_path), "skill SKILL.md should be attached");
+    }
+
+    #[test]
+    fn slash_popup_intercepts_window_keystrokes_before_input_actions() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cx = gpui_test::TestAppContext::single();
+        let events: Rc<RefCell<Vec<ComposerEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_sub = events.clone();
+
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::agents::tests::install_store(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };
+                let composer = cx.new(|cx| Composer::for_task(deps, "Ask AI, or describe a task", window, cx));
+                cx.subscribe(&composer, move |_, event: &ComposerEvent, _| {
+                    events_sub.borrow_mut().push(event.clone());
+                })
+                .detach();
+                composer.update(cx, |c, cx| c.focus(window, cx));
+                cx.new(|_| Focused { composer })
+            })
+            .expect("the test platform opens windows")
+        });
+
+        let mut catalog = builtin_commands();
+        catalog.push(SlashCommand {
+            name: "review".into(),
+            qualified_name: "claude:review".into(),
+            invoke_name: "review".into(),
+            description: "Review staged diff".into(),
+            argument_hint: Some("[focus]".into()),
+            group: "Claude Code".into(),
+            source: "project".into(),
+            source_prefix: "claude".into(),
+            scope: dove_agent::prompt::CommandScope::Project,
+            kind: CommandKind::Template { path: PathBuf::from(".claude/commands/review.md"), body: "Review $ARGUMENTS".into() },
+            has_shell_injection: false,
+        });
+
+        cx.update(|cx| {
+            let composer = window.read(cx).expect("the window is open").composer.clone();
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    let press = |spec: &'static str, window: &mut Window, cx: &mut App| {
+                        window.draw(cx).clear(cx);
+                        window.dispatch_keystroke(Keystroke::parse(spec).unwrap(), cx);
+                    };
+
+                    composer.update(cx, |c, cx| {
+                        c._slash_scan = None;
+                        c.slash_catalog = catalog.clone();
+                        c.context =
+                            Some(ContextView { used: 0.4, tokens: Some(400), window: Some(1000), breakdown: None, compact_at: None });
+                        c.set_text("/".into(), window, cx);
+                    });
+
+                    // Real GPUI dispatch: Down and Up move selection despite Input's MoveDown/MoveUp bindings.
+                    press("down", window, cx);
+                    assert_eq!(composer.read(cx).slash_matches[composer.read(cx).slash_selected].invoke_name, "compact");
+                    press("up", window, cx);
+                    assert_eq!(composer.read(cx).slash_matches[composer.read(cx).slash_selected].invoke_name, "resume");
+
+                    // Real GPUI dispatch: Tab completes `/rev` to `/review ` and keeps focus in the prompt.
+                    composer.update(cx, |c, cx| c.set_text("/rev".into(), window, cx));
+                    press("tab", window, cx);
+                    assert_eq!(composer.read(cx).text(cx), "/review ");
+                    assert!(composer.read(cx).input.focus_handle(cx).is_focused(window), "Tab must not steal focus");
+
+                    // Real GPUI dispatch: Enter on partial `/comp` picks `/compact` rather than submitting `/comp`.
+                    composer.update(cx, |c, cx| c.set_text("/comp".into(), window, cx));
+                    press("enter", window, cx);
+                    assert!(!composer.read(cx).slash_popup_open());
+                    assert!(composer.read(cx).text(cx).is_empty());
+
+                    // Real GPUI dispatch: Escape closes popup without clearing typed text.
+                    composer.update(cx, |c, cx| c.set_text("/rev".into(), window, cx));
+                    press("escape", window, cx);
+                    assert!(!composer.read(cx).slash_popup_open());
+                    assert_eq!(composer.read(cx).text(cx), "/rev");
+                })
+                .expect("the window is open");
+        });
+
+        let captured = events.borrow();
+        assert!(captured.iter().any(|e| matches!(e, ComposerEvent::Compact)), "expected Compact event: {captured:?}");
+        assert!(
+            !captured.iter().any(|e| matches!(e, ComposerEvent::Submit { .. })),
+            "partial `/comp` + Enter must not submit literal text: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn slash_popup_selects_top_match_on_async_rescan_unless_user_moved_selection() {
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::agents::tests::install_store(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };
+                let composer = cx.new(|cx| Composer::for_task(deps, "Ask AI, or describe a task", window, cx));
+                cx.new(|_| Focused { composer })
+            })
+            .expect("the test platform opens windows")
+        });
+
+        let standup = SlashCommand {
+            name: "standup".into(),
+            qualified_name: "dove:standup".into(),
+            invoke_name: "standup".into(),
+            description: "Summarize yesterday and today".into(),
+            argument_hint: None,
+            group: "Dove".into(),
+            source: "global".into(),
+            source_prefix: "dove".into(),
+            scope: dove_agent::prompt::CommandScope::Global,
+            kind: CommandKind::Template { path: PathBuf::from("standup.md"), body: "Standup".into() },
+            has_shell_injection: false,
+        };
+        let summarize_pr = SlashCommand {
+            name: "summarize_pr".into(),
+            qualified_name: "localmcp:summarize_pr".into(),
+            invoke_name: "summarize_pr".into(),
+            description: "Summarize a pull request".into(),
+            argument_hint: Some("<number>".into()),
+            group: "MCP".into(),
+            source: "localmcp".into(),
+            source_prefix: "mcp:localmcp".into(),
+            scope: dove_agent::prompt::CommandScope::Global,
+            kind: CommandKind::McpPrompt { server: "localmcp".into(), prompt_name: "summarize_pr".into(), arguments: Vec::new() },
+            has_shell_injection: false,
+        };
+
+        cx.update(|cx| {
+            let composer = window.read(cx).expect("the window is open").composer.clone();
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    composer.update(cx, |c, cx| {
+                        c._slash_scan = None;
+                        c.slash_catalog = vec![standup.clone()];
+                        c.set_text("/summ".into(), window, cx);
+                        assert_eq!(c.slash_matches[c.slash_selected].invoke_name, "standup");
+
+                        // Async rescan delivers higher-scoring `/summarize_pr`; selection stays at index 0.
+                        c.slash_catalog = vec![standup.clone(), summarize_pr.clone()];
+                        c.update_slash("/summ", cx);
+                        assert_eq!(c.slash_selected, 0);
+                        assert_eq!(c.slash_matches[0].invoke_name, "summarize_pr");
+
+                        // Once the user moves selection manually, an async rescan preserves their choice.
+                        c.slash_move(1, cx);
+                        assert_eq!(c.slash_matches[c.slash_selected].invoke_name, "standup");
+                        c.update_slash("/summ", cx);
+                        assert_eq!(c.slash_matches[c.slash_selected].invoke_name, "standup");
+                    });
+                })
+                .expect("the window is open");
+        });
     }
 }
