@@ -96,6 +96,84 @@ const CURSOR_RADIUS: Pixels = px(2.);
 /// Scrollback kept per terminal.
 const SCROLLBACK_LINES: usize = 10_000;
 
+/// How long to wait after `BRACKETED_PASTE` turns on for prompt output to
+/// settle before typing a queued unrun command.
+const UNRUN_BRACKETED_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
+/// Hard cap after `BRACKETED_PASTE` appears so continuous output never stalls
+/// a queued unrun command.
+const UNRUN_BRACKETED_MAX: std::time::Duration = std::time::Duration::from_millis(400);
+/// Quiet-output settle time for shells that never enable `BRACKETED_PASTE`
+/// (e.g. `/bin/sh`, `dash`, macOS `/bin/bash` 3.2, `cmd.exe`).
+const UNRUN_PLAIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(450);
+/// Hard cap after first output for shells without `BRACKETED_PASTE`.
+const UNRUN_PLAIN_MAX: std::time::Duration = std::time::Duration::from_millis(2_500);
+/// Safety fallback if a shell never prints any visible output after spawning.
+const UNRUN_SILENT_MAX: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Format `text` for pasting into a terminal: normalize line endings to `\r`
+/// (the carriage return interactive line editors expect) and wrap in bracketed
+/// paste (`CSI 200 ~` … `CSI 201 ~`, stripping embedded ESC bytes) when
+/// `bracketed` is true.
+pub fn format_paste(text: &str, bracketed: bool) -> String {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed { format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")) } else { text }
+}
+
+/// Format `command` to be typed into a terminal prompt without running it.
+///
+/// Trailing line breaks are removed so the final line is never submitted.
+/// Single-line commands are sent plain (with ESC bytes stripped). Multiline
+/// commands use bracketed paste with `\r` line breaks when the shell has
+/// enabled `BRACKETED_PASTE`, or a shell-appropriate single-line `eval`
+/// fallback when bracketed paste is unavailable so embedded newlines cannot
+/// prematurely execute earlier lines.
+pub fn format_unrun_command(command: &str, bracketed: bool, shell_name: &str) -> String {
+    let command = command.trim_end_matches(['\n', '\r']);
+    if command.trim().is_empty() {
+        return String::new();
+    }
+    let normalized = command.replace("\r\n", "\n").replace('\r', "\n").replace('\x1b', "");
+    if !normalized.contains('\n') {
+        return normalized;
+    }
+    if bracketed {
+        return format_paste(&normalized, true);
+    }
+    single_line_unrun(&normalized, shell_name)
+}
+
+/// Encode a multiline `command` (already normalized to `\n` with ESC stripped)
+/// as a single unrun line for `shell_name` when bracketed paste is not active.
+fn single_line_unrun(command: &str, shell_name: &str) -> String {
+    let shell = shell_name.to_ascii_lowercase();
+    if shell.contains("pwsh") || shell.contains("powershell") {
+        let lines: Vec<String> = command.split('\n').map(|line| format!("'{}'", line.replace('\'', "''"))).collect();
+        return format!("Invoke-Expression (@({}) -join \"`n\")", lines.join(", "));
+    }
+    if matches!(shell.as_str(), "bash" | "zsh" | "ksh" | "mksh" | "pdksh") {
+        let mut escaped = String::with_capacity(command.len() + 16);
+        for ch in command.chars() {
+            match ch {
+                '\\' => escaped.push_str(r"\\"),
+                '\'' => escaped.push_str(r"\'"),
+                '\n' => escaped.push_str(r"\n"),
+                '\t' => escaped.push_str(r"\t"),
+                c => escaped.push(c),
+            }
+        }
+        return format!("eval $'{escaped}'");
+    }
+    let lines: Vec<String> = command.split('\n').map(|line| format!("'{}'", line.replace('\'', r"'\''"))).collect();
+    format!("eval \"$(printf '%s\\n' {})\"", lines.join(" "))
+}
+
+/// Queued unrun command waiting for the shell to finish starting up.
+struct PendingUnrun {
+    command: String,
+    first_output_at: Option<std::time::Instant>,
+    bracketed_at: Option<std::time::Instant>,
+}
+
 /// Events a [`TerminalView`] emits for its host.
 #[derive(Clone, Debug)]
 pub enum TerminalEvent {
@@ -380,6 +458,9 @@ pub struct TerminalView {
     /// The size the grid takes once it has held for [`RESIZE_SETTLE`].
     pending_size: Option<GridSize>,
     resize_task: Option<Task<()>>,
+    /// An unrun command queued for typing once the shell is ready for input.
+    pending_unrun: Option<PendingUnrun>,
+    pending_unrun_task: Option<Task<()>>,
     _events: Task<()>,
 }
 
@@ -552,6 +633,8 @@ impl TerminalView {
                 laid_out: false,
                 pending_size: None,
                 resize_task: None,
+                pending_unrun: None,
+                pending_unrun_task: None,
                 _events: events,
             }
         })
@@ -763,11 +846,85 @@ impl TerminalView {
             cx.emit(TerminalEvent::InputRefused);
             return;
         }
+        self.cancel_pending_unrun();
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        let payload = if bracketed { format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")) } else { text };
+        let payload = format_paste(text, bracketed);
         self.scroll_to_bottom(cx);
         self.write(payload.into_bytes());
+    }
+
+    /// Queue `command` to be typed into the shell without running it once the
+    /// shell is ready for input (prompt drawn and bracketed paste enabled, or
+    /// output settled for shells that do not enable bracketed paste).
+    pub fn type_unrun_when_ready(&mut self, command: String, cx: &mut Context<Self>) {
+        let trimmed = command.trim_end_matches(['\n', '\r']);
+        if trimmed.trim().is_empty() || self.read_only || self.exit_status.is_some() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        self.pending_unrun = Some(PendingUnrun {
+            command: trimmed.to_owned(),
+            first_output_at: self.output_seen.then_some(now),
+            bracketed_at: (self.output_seen && bracketed).then_some(now),
+        });
+        self.schedule_pending_unrun(cx);
+    }
+
+    fn cancel_pending_unrun(&mut self) {
+        self.pending_unrun = None;
+        self.pending_unrun_task = None;
+    }
+
+    fn schedule_pending_unrun(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_unrun.as_mut() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if self.output_seen && pending.first_output_at.is_none() {
+            pending.first_output_at = Some(now);
+        }
+        if self.output_seen && bracketed && pending.bracketed_at.is_none() {
+            pending.bracketed_at = Some(now);
+        }
+        let delay = if let Some(since) = pending.bracketed_at {
+            let remaining = UNRUN_BRACKETED_MAX.saturating_sub(since.elapsed());
+            if remaining.is_zero() {
+                self.flush_pending_unrun(cx);
+                return;
+            }
+            UNRUN_BRACKETED_SETTLE.min(remaining)
+        } else if let Some(since) = pending.first_output_at {
+            let remaining = UNRUN_PLAIN_MAX.saturating_sub(since.elapsed());
+            if remaining.is_zero() {
+                self.flush_pending_unrun(cx);
+                return;
+            }
+            UNRUN_PLAIN_SETTLE.min(remaining)
+        } else {
+            UNRUN_SILENT_MAX
+        };
+        self.pending_unrun_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| this.flush_pending_unrun(cx));
+        }));
+    }
+
+    fn flush_pending_unrun(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_unrun.take() else {
+            return;
+        };
+        self.pending_unrun_task = None;
+        if self.read_only || self.exit_status.is_some() {
+            return;
+        }
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        let payload = format_unrun_command(&pending.command, bracketed, self.shell_name.as_ref());
+        if !payload.is_empty() {
+            self.scroll_to_bottom(cx);
+            self.write(payload.into_bytes());
+        }
     }
 
     /// Copy the selection to the clipboard. Returns whether there was one.
@@ -819,6 +976,9 @@ impl TerminalView {
                     self.output_seen = true;
                     cx.emit(TerminalEvent::FirstOutput);
                 }
+                if self.pending_unrun.is_some() {
+                    self.schedule_pending_unrun(cx);
+                }
                 cx.notify()
             }
             AlacEvent::MouseCursorDirty | AlacEvent::CursorBlinkingChange => cx.notify(),
@@ -850,11 +1010,13 @@ impl TerminalView {
             }
             AlacEvent::Bell => cx.emit(TerminalEvent::Bell),
             AlacEvent::ChildExit(status) => {
+                self.cancel_pending_unrun();
                 self.exit_status = Some(status.code().unwrap_or(-1));
                 cx.emit(TerminalEvent::Exited);
                 cx.notify();
             }
             AlacEvent::Exit => {
+                self.cancel_pending_unrun();
                 if self.exit_status.is_none() {
                     self.exit_status = Some(0);
                     cx.emit(TerminalEvent::Exited);
@@ -969,6 +1131,7 @@ impl TerminalView {
                 let mut term = self.term.lock();
                 term.selection = None;
             }
+            self.cancel_pending_unrun();
             self.scroll_to_bottom(cx);
             self.write(bytes);
             window.prevent_default();
@@ -1449,7 +1612,9 @@ fn is_plain_ctrl(keystroke: &gpui::Keystroke, key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_failure_line, url_at};
+    use alacritty_terminal::grid::Dimensions as _;
+
+    use super::{format_paste, format_unrun_command, is_failure_line, url_at};
 
     fn cells(line: &str) -> Vec<char> {
         line.chars().collect()
@@ -1530,5 +1695,271 @@ mod tests {
         assert_eq!(link(3, 11).as_deref(), wiki);
         assert_eq!(link(3, 13).as_deref(), wiki);
         assert_eq!(link(3, 16), None);
+    }
+
+    #[test]
+    fn format_paste_normalizes_line_endings_and_strips_esc_when_bracketed() {
+        assert_eq!(format_paste("a\r\nb\nc", false), "a\rb\rc");
+        assert_eq!(format_paste("a\r\nb\nc", true), "\x1b[200~a\rb\rc\x1b[201~");
+        assert_eq!(format_paste("a\x1b[201~evil\nb", true), "\x1b[200~a[201~evil\rb\x1b[201~");
+    }
+
+    #[test]
+    fn format_unrun_command_handles_single_line_bracketed_and_non_bracketed() {
+        assert_eq!(format_unrun_command("cargo test\r\n", true, "bash"), "cargo test");
+        assert_eq!(format_unrun_command("cargo test\n", false, "pwsh"), "cargo test");
+        assert_eq!(format_unrun_command("  \n\r", true, "bash"), "");
+
+        let heredoc = "python - <<'PY'\nimport os\nprint(1)\nPY\n";
+        assert_eq!(format_unrun_command(heredoc, true, "bash"), "\x1b[200~python - <<'PY'\rimport os\rprint(1)\rPY\x1b[201~");
+        // Without bracketed paste: encoded on a single line so earlier lines cannot auto-run.
+        let bash_fallback = format_unrun_command(heredoc, false, "bash");
+        assert!(!bash_fallback.contains('\n') && !bash_fallback.contains('\r'), "{bash_fallback:?}");
+        assert_eq!(bash_fallback, "eval $'python - <<\\'PY\\'\\nimport os\\nprint(1)\\nPY'");
+
+        let sh_fallback = format_unrun_command("echo a\necho 'b'\n", false, "sh");
+        assert!(!sh_fallback.contains('\n') && !sh_fallback.contains('\r'), "{sh_fallback:?}");
+        assert_eq!(sh_fallback, "eval \"$(printf '%s\\n' 'echo a' 'echo '\\''b'\\''')\"");
+
+        let pwsh_fallback = format_unrun_command("$x = 1\nWrite-Host $x\n", false, "pwsh");
+        assert!(!pwsh_fallback.contains('\n') && !pwsh_fallback.contains('\r'), "{pwsh_fallback:?}");
+        assert_eq!(pwsh_fallback, "Invoke-Expression (@('$x = 1', 'Write-Host $x') -join \"`n\")");
+    }
+
+    #[cfg(test)]
+    fn run_pty_e2e(
+        program: String,
+        args: Vec<String>,
+        shell_name: &str,
+        command: &str,
+        force_unbracketed: bool,
+        expected_output: &[&str],
+        forbidden_before_enter: &[(&str, usize)],
+    ) {
+        use std::time::{Duration, Instant};
+
+        use super::{
+            AlacEvent, AlacPoint, Column, Config, EventLoop, FairMutex, GridSize, Listener, Msg, Notifier, Term, TermMode, WindowSize, tty,
+        };
+
+        tty::setup_env();
+        let grid_size = GridSize { columns: 240, lines: 30 };
+        let options = tty::Options {
+            shell: Some(tty::Shell::new(program, args)),
+            working_directory: None,
+            drain_on_exit: true,
+            env: std::collections::HashMap::new(),
+            #[cfg(windows)]
+            escape_args: true,
+        };
+        let window_size =
+            WindowSize { num_lines: grid_size.lines as u16, num_cols: grid_size.columns as u16, cell_width: 8, cell_height: 16 };
+        let pty = tty::new(&options, window_size, 0).expect("spawn shell pty");
+
+        let (events_tx, events_rx) = smol::channel::unbounded();
+        let listener = Listener::new(events_tx);
+        let term = std::sync::Arc::new(FairMutex::new(Term::new(Config::default(), &grid_size, listener.clone())));
+        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false).expect("pty event loop");
+        let notifier = Notifier(event_loop.channel());
+        let handle = event_loop.spawn();
+
+        let screen_text = |term: &FairMutex<Term<Listener>>| -> String {
+            let term = term.lock();
+            let grid = term.grid();
+            let (top, bottom, last) = (grid.topmost_line(), grid.bottommost_line(), grid.last_column());
+            let mut out = String::new();
+            let mut line = top;
+            while line <= bottom {
+                let row = term.bounds_to_string(AlacPoint::new(line, Column(0)), AlacPoint::new(line, last));
+                let trimmed = row.trim_end();
+                if !trimmed.is_empty() {
+                    out.push_str(trimmed);
+                    out.push('\n');
+                }
+                line += 1;
+            }
+            out
+        };
+
+        let drain_replies = || {
+            while let Ok(event) = events_rx.try_recv() {
+                if let AlacEvent::PtyWrite(reply) = event {
+                    let _ = notifier.0.send(Msg::Input(reply.into_bytes().into()));
+                }
+            }
+        };
+
+        // Wait for shell startup (output + bracketed paste or quiet settle).
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut first_output: Option<Instant> = None;
+        let mut bracketed_at: Option<Instant> = None;
+        let mut last_wakeup = Instant::now();
+        while Instant::now() < deadline {
+            while let Ok(event) = events_rx.try_recv() {
+                match event {
+                    AlacEvent::Wakeup => {
+                        last_wakeup = Instant::now();
+                        let t = term.lock();
+                        let has_text = t.grid().display_iter().any(|cell| !matches!(cell.c, ' ' | '\0'));
+                        let bp = t.mode().contains(TermMode::BRACKETED_PASTE);
+                        drop(t);
+                        if has_text && first_output.is_none() {
+                            first_output = Some(Instant::now());
+                        }
+                        if has_text && bp && bracketed_at.is_none() {
+                            bracketed_at = Some(Instant::now());
+                        }
+                    }
+                    AlacEvent::PtyWrite(reply) => {
+                        let _ = notifier.0.send(Msg::Input(reply.into_bytes().into()));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(at) = bracketed_at
+                && (last_wakeup.elapsed() >= Duration::from_millis(120) || at.elapsed() >= Duration::from_millis(500))
+            {
+                break;
+            }
+            if let Some(at) = first_output
+                && bracketed_at.is_none()
+                && (last_wakeup.elapsed() >= Duration::from_millis(700) || at.elapsed() >= Duration::from_secs(3))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let bracketed = !force_unbracketed && term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        let payload = format_unrun_command(command, bracketed, shell_name);
+        let _ = notifier.0.send(Msg::Input(payload.into_bytes().into()));
+
+        // Wait briefly and verify the command was typed/pasted but NOT executed yet.
+        std::thread::sleep(Duration::from_millis(450));
+        drain_replies();
+        let before_enter = screen_text(&term);
+        assert!(!before_enter.contains("200~"), "bracketed paste escape must not leak as text:\n{before_enter}");
+        for &(needle, max_count) in forbidden_before_enter {
+            assert!(
+                before_enter.matches(needle).count() <= max_count,
+                "multiline command must not auto-execute before Enter ({needle} appeared > {max_count} times):\n{before_enter}"
+            );
+        }
+
+        // Now press Enter and wait for the multiline script to execute intact.
+        let _ = notifier.0.send(Msg::Input(b"\r".as_slice().into()));
+        let run_deadline = Instant::now() + Duration::from_secs(6);
+        let mut after_enter = String::new();
+        while Instant::now() < run_deadline {
+            drain_replies();
+            after_enter = screen_text(&term);
+            if expected_output.iter().all(|needle| {
+                after_enter.matches(needle).count() >= 2
+                    || (forbidden_before_enter.iter().all(|&(f, max)| f != *needle || max == 0) && after_enter.contains(needle))
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let _ = notifier.0.send(Msg::Input(b"exit\r".as_slice().into()));
+        let _ = notifier.0.send(Msg::Shutdown);
+        let _ = handle.join();
+
+        for needle in expected_output {
+            let min_count = forbidden_before_enter.iter().find(|&&(f, _)| f == *needle).map_or(1, |&(_, max)| max + 1);
+            assert!(
+                after_enter.matches(needle).count() >= min_count,
+                "expected `{needle}` at least {min_count} time(s) after Enter:\n{after_enter}"
+            );
+        }
+    }
+
+    /// End-to-end PTY test: spawn a real interactive bash/sh shell (Git Bash on
+    /// Windows, bash/sh elsewhere), inject a multiline heredoc unrun via
+    /// `format_unrun_command`, assert it does not auto-run, then send Enter and
+    /// assert both lines execute intact (both with bracketed paste and with the
+    /// non-bracketed single-line fallback).
+    #[test]
+    fn e2e_pty_multiline_heredoc_stays_unrun_then_runs_cleanly_in_bash() {
+        let Some(bash_program) = dove_os::shells::bash() else {
+            return;
+        };
+        let program = bash_program.to_string_lossy().into_owned();
+        let shell_name = bash_program.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "bash".into());
+        let args = if dove_os::shells::MSYS { vec!["--login".into(), "-i".into()] } else { vec!["-i".into()] };
+        // Compute output tokens via variable expansion so they never appear
+        // verbatim in the echoed input (immune to prompt line-wrapping) while
+        // still exercising multiline heredocs and embedded single quotes.
+        let command = "v=DOVE\ncat <<EOF\n${v}_LINE_ONE 'quoted'\n${v}_LINE_TWO\nEOF\n";
+
+        // 1. Live mode (bracketed paste when the shell enables it).
+        run_pty_e2e(
+            program.clone(),
+            args.clone(),
+            &shell_name,
+            command,
+            false,
+            &["DOVE_LINE_ONE 'quoted'", "DOVE_LINE_TWO"],
+            &[("DOVE_LINE_ONE 'quoted'", 0), ("DOVE_LINE_TWO", 0)],
+        );
+
+        // 2. Non-bracketed fallback (`eval $'...'` / `eval "$(printf ...)"`),
+        // exercising legacy shells such as macOS `/bin/bash` 3.2 or `/bin/sh`.
+        run_pty_e2e(
+            program.clone(),
+            args.clone(),
+            &shell_name,
+            command,
+            true,
+            &["DOVE_LINE_ONE 'quoted'", "DOVE_LINE_TWO"],
+            &[("DOVE_LINE_ONE 'quoted'", 0), ("DOVE_LINE_TWO", 0)],
+        );
+
+        // 3. POSIX `sh` fallback (`eval "$(printf '%s\n' ...)"`) with single quotes.
+        run_pty_e2e(
+            program.clone(),
+            args.clone(),
+            "sh",
+            command,
+            true,
+            &["DOVE_LINE_ONE 'quoted'", "DOVE_LINE_TWO"],
+            &[("DOVE_LINE_ONE 'quoted'", 0), ("DOVE_LINE_TWO", 0)],
+        );
+
+        // 4. Real Python heredoc (matching agent-generated `python - <<'PY'` commands)
+        // whenever a working python/python3 interpreter is installed (skipping
+        // Windows Store `WindowsApps` app-execution stubs).
+        let python = ["python3", "python"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .args(["-c", "print('ok')"])
+                .output()
+                .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok")
+        });
+        if let Some(py) = python {
+            let py_cmd = format!(
+                "{py} - <<'PY'\nimport os, pathlib\nprint('DOVE_PY_' + 'HEREDOC_OK', bool(pathlib.Path(os.environ.get('TMPDIR') or '.')))\nPY\n"
+            );
+            run_pty_e2e(program, args, &shell_name, &py_cmd, false, &["DOVE_PY_HEREDOC_OK True"], &[("DOVE_PY_HEREDOC_OK True", 0)]);
+        }
+    }
+
+    #[test]
+    fn e2e_pty_multiline_command_stays_unrun_then_runs_cleanly_in_powershell() {
+        let Some(pwsh_program) = dove_os::shells::powershell() else {
+            return;
+        };
+        let program = pwsh_program.to_string_lossy().into_owned();
+        let shell_name = pwsh_program.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "pwsh".into());
+        let command = "$a = 'DOVE_PWSH'\nWrite-Output ($a + '_OK')\n";
+        run_pty_e2e(
+            program,
+            vec!["-NoLogo".into(), "-NoProfile".into()],
+            &shell_name,
+            command,
+            false,
+            &["DOVE_PWSH_OK"],
+            &[("DOVE_PWSH_OK", 0)],
+        );
     }
 }

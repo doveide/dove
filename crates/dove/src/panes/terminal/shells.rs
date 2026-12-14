@@ -95,6 +95,58 @@ pub(crate) fn default_command() -> (String, Vec<String>) {
         })
 }
 
+/// Whether an interactive shell whose executable is `program` can parse
+/// commands written for the agent's `kind` (`bash` or `PowerShell`).
+pub(crate) fn compatible_with_agent(program: &str, kind: dove_agent::tools::bash::ShellKind) -> bool {
+    let name = stem(program).to_ascii_lowercase();
+    match kind {
+        dove_agent::tools::bash::ShellKind::Bash => {
+            matches!(name.as_str(), "bash" | "zsh" | "sh" | "dash" | "ash" | "ksh" | "mksh" | "pdksh")
+        }
+        dove_agent::tools::bash::ShellKind::PowerShell => matches!(name.as_str(), "pwsh" | "powershell"),
+    }
+}
+
+/// An interactive shell compatible with the agent's `bash` tool when the
+/// user's default terminal shell is not (for example PowerShell/cmd on Windows
+/// when the agent uses Git Bash, or fish/nu/pwsh/csh on macOS/Linux when the
+/// agent uses bash/sh). `None` keeps the user's default terminal shell.
+pub(crate) fn shell_for_agent() -> Option<Shell> {
+    let (default_program, _) = default_command();
+    resolve_shell_for_agent(&default_program, dove_agent::tools::bash::shell(), &shells_found(), dove_os::shells::MSYS)
+}
+
+fn resolve_shell_for_agent(
+    default_program: &str,
+    agent: &dove_agent::tools::bash::Shell,
+    available: &[Shell],
+    msys: bool,
+) -> Option<Shell> {
+    if compatible_with_agent(default_program, agent.kind) {
+        return None;
+    }
+    let program = agent.program.to_string_lossy().into_owned();
+    if let Some(found) = available.iter().find(|shell| dove_os::paths::same_path(Path::new(&shell.program), &agent.program)) {
+        return Some(found.clone());
+    }
+    let agent_stem = stem(&program);
+    if let Some(found) = available
+        .iter()
+        .find(|shell| stem(&shell.program).eq_ignore_ascii_case(&agent_stem) && compatible_with_agent(&shell.program, agent.kind))
+    {
+        return Some(found.clone());
+    }
+    let (name, args) = match agent.kind {
+        dove_agent::tools::bash::ShellKind::Bash if msys => ("Git Bash".to_owned(), vec!["--login".into(), "-i".into()]),
+        dove_agent::tools::bash::ShellKind::Bash => (if agent_stem.is_empty() { "sh".to_owned() } else { agent_stem }, vec!["-l".into()]),
+        dove_agent::tools::bash::ShellKind::PowerShell => {
+            let label = if agent_stem.eq_ignore_ascii_case("pwsh") { "PowerShell" } else { "Windows PowerShell" };
+            (label.to_owned(), vec!["-NoLogo".into()])
+        }
+    };
+    Some(Shell { name: name.into(), program, args })
+}
+
 /// Moves the chosen shell to the front of `shells`, the others keeping
 /// their order; a chosen shell no longer found changes nothing.
 fn default_first(shells: &mut [Shell], chosen: &TerminalShell) {
@@ -242,5 +294,60 @@ mod tests {
     fn fish_history_offers_only_its_commands() {
         let history = "- cmd: cargo test\n  when: 1700000000\n  paths:\n    - src/main.rs\n- cmd: cargo test\n  when: 1700000001\n";
         assert_eq!(most_frequent(history, 8), vec![SharedString::from("cargo test")]);
+    }
+
+    #[test]
+    fn agent_shell_matching_keeps_compatible_defaults_and_switches_incompatible_ones() {
+        use dove_agent::tools::bash::{Shell as AgentShell, ShellKind};
+
+        // POSIX/Bourne defaults stay as-is for bash commands across macOS/Linux.
+        for ok in ["/bin/bash", "/bin/zsh", "/bin/sh", "/usr/bin/dash", "/usr/bin/ksh"] {
+            assert!(compatible_with_agent(ok, ShellKind::Bash), "{ok}");
+        }
+        // Non-POSIX defaults (Windows PowerShell/cmd, Unix fish/nu/pwsh/csh) do not.
+        for bad in ["pwsh.exe", "powershell.exe", "cmd.exe", "/usr/bin/fish", "/usr/local/bin/nu", "/usr/bin/pwsh", "/bin/tcsh"] {
+            assert!(!compatible_with_agent(bad, ShellKind::Bash), "{bad}");
+        }
+        assert!(compatible_with_agent("pwsh", ShellKind::PowerShell));
+        assert!(compatible_with_agent("powershell.exe", ShellKind::PowerShell));
+        assert!(!compatible_with_agent("cmd.exe", ShellKind::PowerShell));
+        assert!(!compatible_with_agent("/bin/bash", ShellKind::PowerShell));
+
+        let git_bash = AgentShell { program: "/Program Files/Git/bin/bash.exe".into(), kind: ShellKind::Bash };
+        let available = vec![
+            shell("PowerShell", "/Program Files/PowerShell/7/pwsh.exe", &["-NoLogo"]),
+            shell("Git Bash", "/Program Files/Git/bin/bash.exe", &["--login", "-i"]),
+        ];
+        // Windows default PowerShell switches to Git Bash when the agent uses bash.
+        let picked = resolve_shell_for_agent("/Program Files/PowerShell/7/pwsh.exe", &git_bash, &available, true).unwrap();
+        assert_eq!(picked.name.as_ref(), "Git Bash");
+        assert_eq!(picked.args, ["--login", "-i"]);
+        // Works even before `warm_up_shells` populates `available`.
+        let fallback = resolve_shell_for_agent("pwsh.exe", &git_bash, &[], true).unwrap();
+        assert_eq!(fallback.name.as_ref(), "Git Bash");
+        assert_eq!(fallback.args, ["--login", "-i"]);
+
+        // Unix default fish switches to bash; default zsh stays untouched.
+        let unix_bash = AgentShell { program: "/bin/bash".into(), kind: ShellKind::Bash };
+        assert_eq!(resolve_shell_for_agent("/bin/zsh", &unix_bash, &[], false), None);
+        let for_fish = resolve_shell_for_agent("/usr/bin/fish", &unix_bash, &[], false).unwrap();
+        assert_eq!(for_fish.program, "/bin/bash");
+        assert_eq!(for_fish.args, ["-l"]);
+
+        // PowerShell agent with cmd.exe default switches to PowerShell.
+        let ps_agent = AgentShell { program: "/Program Files/PowerShell/7/pwsh.exe".into(), kind: ShellKind::PowerShell };
+        assert_eq!(resolve_shell_for_agent("pwsh.exe", &ps_agent, &available, true), None);
+        let for_cmd = resolve_shell_for_agent("cmd.exe", &ps_agent, &available, true).unwrap();
+        assert_eq!(for_cmd.name.as_ref(), "PowerShell");
+        assert_eq!(for_cmd.args, ["-NoLogo"]);
+        let for_cmd_fallback = resolve_shell_for_agent("cmd.exe", &ps_agent, &[], true).unwrap();
+        assert_eq!(for_cmd_fallback.name.as_ref(), "PowerShell");
+        assert_eq!(for_cmd_fallback.args, ["-NoLogo"]);
+
+        if cfg!(windows) {
+            let win_git_bash = AgentShell { program: r"C:\Program Files\Git\bin\bash.exe".into(), kind: ShellKind::Bash };
+            let win_picked = resolve_shell_for_agent(r"C:\Program Files\PowerShell\7\pwsh.exe", &win_git_bash, &[], true).unwrap();
+            assert_eq!(win_picked.name.as_ref(), "Git Bash");
+        }
     }
 }

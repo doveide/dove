@@ -39,7 +39,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-pub(crate) use shells::{Shell, default_command, frequent_commands, shells, shells_found, warm_up_shells};
+pub(crate) use shells::{Shell, default_command, frequent_commands, shell_for_agent, shells, shells_found, warm_up_shells};
 
 use crate::{
     agents::{AgentSession, AgentStore},
@@ -232,9 +232,15 @@ impl TerminalPanel {
     /// of its own.
     pub(crate) fn with_shell(deps: PaneDeps, cwd: PathBuf, shell: Shell, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let group = deps.project.read(cx).root().to_path_buf();
-        let view =
-            TerminalView::spawn_program_with_env(shell.program.clone(), shell.args.clone(), Some(cwd.clone()), prefs::env(), style(cx), cx)
-                .map_err(|err| SharedString::from(format!("{err:#}")));
+        let view = TerminalView::spawn_program_with_env(
+            shell.program.clone(),
+            shell.args.clone(),
+            cwd.is_dir().then(|| cwd.clone()),
+            prefs::env(),
+            style(cx),
+            cx,
+        )
+        .map_err(|err| SharedString::from(format!("{err:#}")));
         let mut panel = Self::with_view(deps, cwd, group, view, None, None, cx);
         panel.shell = Some(shell);
         panel
@@ -1553,5 +1559,128 @@ mod tests {
     fn otherwise_the_last_line_is_the_failure() {
         let failure = failed_line(&lines("starting\nsegmentation fault\n\n")).unwrap();
         assert_eq!(failure, Failure { file: None, missing: None, line: "segmentation fault".into() });
+    }
+
+    /// Mock PTY link recording bytes written by `TerminalView`.
+    #[derive(Default)]
+    struct RecordingLink(Mutex<Vec<u8>>);
+
+    impl StreamLink for RecordingLink {
+        fn write(&self, bytes: &[u8]) {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(bytes);
+        }
+
+        fn resize(&self, _columns: u16, _lines: u16) {}
+    }
+
+    impl RecordingLink {
+        fn written(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+        }
+    }
+
+    /// Wait until `dove-terminal-stream` has parsed sent output and the GPUI
+    /// event loop has processed `AlacEvent::Wakeup` (`TerminalEvent::FirstOutput`).
+    fn wait_for_first_output(cx: &gpui_test::TestAppContext, seen: &std::sync::atomic::AtomicBool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !seen.load(std::sync::atomic::Ordering::Acquire) {
+            cx.background_executor.run_until_parked();
+            if seen.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for TerminalEvent::FirstOutput");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.background_executor.run_until_parked();
+    }
+
+    fn watch_first_output(
+        cx: &gpui_test::TestAppContext,
+        view: &Entity<TerminalView>,
+    ) -> (Arc<std::sync::atomic::AtomicBool>, Subscription) {
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = seen.clone();
+        let sub = cx.update(|cx| {
+            cx.subscribe(view, move |_, event: &TerminalEvent, _| {
+                if matches!(event, TerminalEvent::FirstOutput) {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+        });
+        (seen, sub)
+    }
+
+    /// End-to-end `TerminalView::type_unrun_when_ready`: waits for shell output
+    /// and `BRACKETED_PASTE` before flushing, normalizes `\n` to `\r` inside
+    /// bracketed paste, falls back to a safe single-line form when bracketed
+    /// paste never turns on, and cancels if the user pastes first or the shell
+    /// exits.
+    #[test]
+    fn terminal_view_queues_unrun_command_until_shell_is_ready() {
+        let palette = crate::theme::Tokens::dark().terminal_style();
+
+        // 1. Shell enables bracketed paste after startup -> multiline paste uses \r inside CSI 200~..201~.
+        let cx = gpui_test::TestAppContext::single();
+        // `attach_stream` wakes `events_rx` from the `dove-terminal-stream` OS thread.
+        cx.background_executor.allow_parking();
+        let link = Arc::new(RecordingLink::default());
+        let (tx, rx) = mpsc::channel();
+        let view = cx.update(|cx| {
+            TerminalView::attach_stream(link.clone(), rx.into_iter(), (80, 24), "bash".into(), None, palette.clone(), cx)
+                .expect("attach stream")
+        });
+        let (first_output, _sub) = watch_first_output(&cx, &view);
+        let heredoc = "python - <<'PY'\r\nimport os\nprint(1)\nPY\n".to_owned();
+        cx.update(|cx| view.update(cx, |view, cx| view.type_unrun_when_ready(heredoc, cx)));
+        cx.background_executor.run_until_parked();
+        assert_eq!(link.written(), "", "must not write before shell startup output");
+
+        // Shell prints its prompt and turns on bracketed paste mode.
+        tx.send(StreamEvent::Output(b"$ \x1b[?2004h".to_vec())).unwrap();
+        wait_for_first_output(&cx, &first_output);
+        cx.background_executor.advance_clock(Duration::from_millis(120));
+        cx.background_executor.run_until_parked();
+        assert_eq!(link.written(), "\x1b[200~python - <<'PY'\rimport os\rprint(1)\rPY\x1b[201~");
+        drop(tx);
+
+        // 2. Shell never enables bracketed paste (e.g. pwsh on ConPTY or /bin/sh) -> single-line unrun fallback.
+        let cx = gpui_test::TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let link = Arc::new(RecordingLink::default());
+        let (tx, rx) = mpsc::channel();
+        let view = cx.update(|cx| {
+            TerminalView::attach_stream(link.clone(), rx.into_iter(), (80, 24), "pwsh".into(), None, palette.clone(), cx)
+                .expect("attach stream")
+        });
+        let (first_output, _sub) = watch_first_output(&cx, &view);
+        cx.update(|cx| view.update(cx, |view, cx| view.type_unrun_when_ready("$x = 1\nWrite-Host $x\n".into(), cx)));
+        tx.send(StreamEvent::Output(b"PS C:\\work> ".to_vec())).unwrap();
+        wait_for_first_output(&cx, &first_output);
+        cx.background_executor.advance_clock(Duration::from_millis(500));
+        cx.background_executor.run_until_parked();
+        assert_eq!(link.written(), "Invoke-Expression (@('$x = 1', 'Write-Host $x') -join \"`n\")");
+        drop(tx);
+
+        // 3. Manual user paste before readiness cancels the queued command.
+        let cx = gpui_test::TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let link = Arc::new(RecordingLink::default());
+        let (tx, rx) = mpsc::channel();
+        let view = cx.update(|cx| {
+            TerminalView::attach_stream(link.clone(), rx.into_iter(), (80, 24), "bash".into(), None, palette, cx).expect("attach stream")
+        });
+        let (first_output, _sub) = watch_first_output(&cx, &view);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.type_unrun_when_ready("echo queued\n".into(), cx);
+                view.paste("manual", cx);
+            })
+        });
+        tx.send(StreamEvent::Output(b"$ \x1b[?2004h".to_vec())).unwrap();
+        wait_for_first_output(&cx, &first_output);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.background_executor.run_until_parked();
+        assert_eq!(link.written(), "manual");
+        drop(tx);
     }
 }

@@ -57,7 +57,7 @@ use crate::{
         skin,
         terminal::TerminalPanel,
         tests::{self as test_panes, detail::TestDetailPanel, explorer::TestsPanel, store::Request as TestRequest},
-        tool_output::{self, ToolOutputPanel},
+        tool_output::ToolOutputPanel,
         welcome::WelcomePanel,
     },
     project::{NoticeLevel, Project, ProjectEvent},
@@ -2281,8 +2281,23 @@ impl Workspace {
     /// Open a terminal tab in `cwd`, in the code view's bottom dock: a file
     /// pane's Open in terminal here, Run's terminal, a Flow card's command.
     pub fn new_terminal_in(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalPanel> {
+        self.new_terminal_in_with_shell(cwd, None, window, cx)
+    }
+
+    /// Open a terminal tab in `cwd` running `shell` when given (else the
+    /// default shell or remote host shell), in the code view's bottom dock.
+    pub(crate) fn new_terminal_in_with_shell(
+        &mut self,
+        cwd: PathBuf,
+        shell: Option<crate::panes::terminal::Shell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPanel> {
         self.enter_code(window, cx);
-        let terminal = cx.new(|cx| TerminalPanel::new(self.deps(), cwd, window, cx));
+        let terminal = match shell {
+            Some(shell) => cx.new(|cx| TerminalPanel::with_shell(self.deps(), cwd, shell, window, cx)),
+            None => cx.new(|cx| TerminalPanel::new(self.deps(), cwd, window, cx)),
+        };
         let target = self.new_terminal_target(cx);
         self.active_terminal = Some(terminal.downgrade());
         self.add_panel(panel_handle(terminal.clone()), DockPlacement::Bottom, target, window, cx);
@@ -2726,11 +2741,16 @@ impl Workspace {
     }
 
     /// Type `command` into a new terminal tab in `cwd` without running it: a
-    /// chat step's Run in terminal.
+    /// chat step's Run in terminal. Picks an interactive shell compatible with
+    /// the agent's shell when the local default shell is not, and waits until
+    /// the shell is ready before pasting so multiline commands stay intact and
+    /// unrun.
     pub(crate) fn type_unrun_in_new_terminal(&mut self, cwd: PathBuf, command: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let terminal = self.new_terminal_in(cwd, window, cx);
+        let shell = (!crate::remote::is_remote(&cwd)).then(crate::panes::terminal::shell_for_agent).flatten();
+        let terminal = self.new_terminal_in_with_shell(cwd, shell, window, cx);
         if let Some(view) = terminal.read(cx).terminal().cloned() {
-            view.read(cx).write(tool_output::typed_command(command).into_bytes());
+            let command = command.to_owned();
+            view.update(cx, |view, cx| view.type_unrun_when_ready(command, cx));
         }
     }
 

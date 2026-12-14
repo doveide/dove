@@ -237,7 +237,10 @@ impl TaskView {
         let Some(source) = self.source(from, cx) else { return };
         let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
         let folder = source.read(cx).cwd();
-        let cwd = dir.map_or_else(|| folder.to_path_buf(), |dir| folder.join(dir));
+        let cwd = dir
+            .map(|dir| folder.join(dir))
+            .filter(|path| path.is_dir() || crate::remote::is_remote(path))
+            .unwrap_or_else(|| folder.to_path_buf());
         let line = line.to_owned();
         window.defer(cx, move |window, cx| {
             let _ = workspace.update(cx, |workspace, cx| workspace.type_unrun_in_new_terminal(cwd, &line, window, cx));
