@@ -108,6 +108,12 @@ crates/
                    from build targets and launch.json; the attach picker's process list
   dove-disasm/     binaries (PE/ELF/Mach-O), DWARF/PDB lines, llvm-objdump parsing, basic blocks
                    and loops, jump lanes, llvm-mca, LLVM IR and opt remarks, LLVM tool installs
+  dove-binary/     binary analysis: the vendored Zword engine run inside dove, one server per
+                   project (its import roots) sharing one store, on its own Tokio runtime; MCP
+                   clients over in-memory streams (the Binary view's, every tool; the agents',
+                   Zword's compact set); the inbox for files opened from outside a project;
+                   recognising executables; analysis workers are dove itself started with
+                   `--binary-worker` (worker.rs, the first thing `main` checks)
   dove-agents/     Flock as the app runs it (sessions, credentials, MCP sign-in), MCP servers
                    found in other tools' configs; the `flock` CLI (src/bin/flock.rs)
   dove-agent-model/ Flock's session model (re-exported by dove-agents)
@@ -122,6 +128,8 @@ crates/
                    notifications, tray, badge, trash, open, shells, IPC, privacy permissions): one API, with a
                    Windows, a macOS and a Linux implementation of each
 assets/            brand images and .ico, bundled Inter + JetBrains Mono, file-type SVGs, provider marks
+vendor/            patched copies of dependencies (see vendor/README.md): gpui-pre, gpui-component,
+                   and zword, whose MCP server is compiled into its library for dove-binary
 ```
 
 Views read only `theme::tokens(cx)` and animate through `motion`; chrome is separate from

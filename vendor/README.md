@@ -566,3 +566,89 @@ dove uses it for a file shown twice (a split): what you type in one view goes in
 
 - `gpui-base/src/text/inline.rs`: register the `MouseUpEvent` link listener whenever `self.links` is non-empty rather than gating registration on `!is_selection`, so clicking a link right after a prior selection isn't dropped if `MouseUp` arrives before a repaint.
 - `gpui-base/src/text/state.rs` (`TextViewState::suppresses_link_click`), `inline.rs`, `inline_object.rs`: suppress link activation on select-all, multi-click selections, and drags beyond 4 px, while allowing normal clicks with 1–4 px of pointer jitter (clearing the micro-selection with `TextSelection::clear`). Test: `crates/dove/src/markdown_links.rs` `selectable_text_view_link_clicks_survive_jitter_and_prior_selection`. Marked `// dove patch (selectable link clicks)`.
+
+## zword: the MCP server inside dove
+
+`zword/` is Zword 0.2.2 (https://github.com/sai2fast/zword, commit
+`026c080ccff0c80c4023cdc96660af9fa3804e20`, recorded in
+`zword/build-commit.txt`), the reverse-engineering engine behind the Binary
+view and the agents' binary tools. Only `src/`, `build.rs`, `Cargo.toml`,
+`LICENSE`, `README.md`, `licenses/` and `assets/zword.ico` are copied, and
+the five test sources `src/` names with `#[path]` (`tests/common/*.rs`,
+`tests/dyld_builder/mod.rs`, `tests/fixtures/macho_fixups/builder.rs`),
+since rustfmt follows them: no other tests, no fixtures, benchmarks,
+fuzzers, GUI or documentation, so Zword's own tests do not build here (they
+run in Zword's repository). It is a path dependency of
+`crates/dove-binary` (workspace `zword`), not a `[patch]`: Zword is not on
+crates.io. Every change is marked `dove patch`.
+
+Zword ships its MCP server as the `zword-mcp` executable, which talks to one
+client over stdio and starts analysis workers as copies of itself. dove runs
+the server in its own process instead (`crates/dove-binary`), one per
+project, each serving the Binary view and the agents over in-memory
+streams, and its workers are dove started again (`dove --binary-worker`):
+
+- `Cargo.toml`, `src/lib.rs`: feature `server`, which compiles
+  `src/bin/zword-mcp.rs` into the library as `zword::server` (with `extern
+  crate self as zword`, since the server's sources name the crate
+  `zword::`). The file stays where it is, so its `#[path]` modules resolve
+  as before, and the `zword-mcp` bin still builds from it.
+- `src/bin/zword-mcp.rs`: `main` is `pub` and split in two; `run` is shared
+  with `embed::run_worker`. `serve` takes an `Embed`: given one, it starts
+  the pool for the embedder's worker command and hands back the server
+  instead of serving stdio or HTTP. New module `embed`: `Host::start(args,
+  worker)` builds a server from `zword-mcp` arguments (no `--listen`, local
+  session or `setup`), `Host::serve(io, full)` serves one MCP client on any
+  `AsyncRead + AsyncWrite` (`full`: every tool directly, as Zword's GUI
+  gets them on a compact server), and `run_worker(args)` is a worker's
+  `main`. The server's state holds its pool (`State::pool`).
+- `src/bin/zword_mcp/isolation.rs`: the pool was a process global (`static
+  POOL`), so a second server would have sent its calls to the first one's
+  workers, with the first one's store and import roots. It is a field of the
+  server's state now (`PoolSlot`). `start_pool` takes the embedder's
+  `WorkerCommand` (program and leading arguments); an embedded server's pool
+  starts with the first call that needs a worker, so a server nobody uses
+  starts no process. The pool's path resolver holds the state weakly, so the
+  workers end with their server. `is_worker` lets `embed` read the private
+  worker flag.
+- `src/bin/zword_mcp/local_session.rs`: the sweep watcher finds the pool
+  through the state (`SweepJobSource::Isolated { state }`).
+- `src/bin/zword_mcp/setup.rs`: `super::` for `crate::`, which names the
+  server module in the library too.
+- `Cargo.toml`: an empty `[workspace]`, so that cargo (`cargo fmt --all`
+  walks path dependencies) never takes Zword for a member of a workspace
+  around it, such as a checkout holding dove's worktrees. `rustfmt.toml`
+  (new, empty): Zword is formatted with rustfmt's defaults, not dove's
+  settings.
+
+What stays process-wide, and how dove lives with it: the installation key's
+folder (`use_state_directory`, set before the first server starts, and
+passed to each worker as `--state-dir`), the store roots held open on
+Windows (`hold_store_roots`), the Windows trust overrides (read from the
+environment, as `zword-mcp` does without its flags). On Linux the first
+worker may move dove into a `supervisor` child of its own cgroup, so that
+workers get cgroup memory limits (see `src/isolation/cgroup.rs`).
+
+### Updating Zword
+
+1. From a checkout of the new release: `git archive --format=tar <commit> --
+   src build.rs build-commit.txt Cargo.toml LICENSE README.md licenses
+   assets/zword.ico tests/common/native_fixtures.rs
+   tests/common/onecall_fixtures.rs tests/common/pe32_rtti.rs
+   tests/dyld_builder/mod.rs tests/fixtures/macho_fixups/builder.rs | tar -x
+   -C vendor/zword` over the old files (delete files the release removed;
+   `cargo fmt --all --check` names any test source `src/` newly includes).
+2. Put back every `dove patch` change: `git diff -- vendor/zword` shows what
+   the copy dropped, and the list above describes each one.
+3. Pin the dependencies Zword brings to the versions of its own
+   `Cargo.lock` (`cargo update -p <crate> --precise <version>`), so dove
+   builds it with the versions it was tested with, and build and test
+   `dove-binary` (`cargo test -p dove-binary`).
+
+### Attribution
+
+Zword is licensed Apache-2.0 (`zword/LICENSE`). Its function prototype
+tables are generated from MinGW-w64, FreeBSD, musl and Microsoft's API
+documentation, among others; their notices are in
+`zword/licenses/prototypes` (see its `README.md`), and the licence texts of
+crates whose archives lack them in `zword/licenses/cargo`.
