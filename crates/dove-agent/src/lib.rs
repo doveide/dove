@@ -38,7 +38,9 @@ pub use roles::{
     save_compaction, save_computer_heads_up, save_config_value, save_flock_thinking, save_role, save_routing, save_thinking,
 };
 pub use runtime::{McpPreview, Overrides, RequestPreview, RuntimeDeps, Thinking, preview_request, start};
-pub use session::{ChatSummary, Entry, EntryBody, EntryId, SearchHit, SessionContext, SessionId, SessionInfo, SessionStore};
+pub use session::{
+    ChatSummary, Entry, EntryBody, EntryId, SearchHit, SessionContext, SessionId, SessionInfo, SessionStore, SideThreadRecord,
+};
 pub use subagent::policy::{CACHES as CACHE_DIRS, UNTRACKED_MAX};
 pub use subagent::{AgentDef, SubagentSpawner, TaskResult, TaskSpec, bundled_definition, discover_agents, worker_transcript};
 /// Isolated agents' changes kept for the user (`merge: "review"`, or a

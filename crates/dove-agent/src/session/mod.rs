@@ -18,7 +18,7 @@ pub use compaction::{
 };
 pub use context::{SessionContext, build_context, interrupted_turn};
 pub use entries::{Entry, EntryBody};
-pub use store::{ChatSummary, SCHEMA, SearchHit, SessionInfo, SessionStore, WorkerTranscript};
+pub use store::{ChatSummary, SCHEMA, SearchHit, SessionInfo, SessionStore, SideThreadRecord, WorkerTranscript};
 pub use title::{TITLE_PROMPT, parse_title, title_messages};
 
 use std::sync::Arc;

@@ -546,6 +546,7 @@ fn session_args(cli: &Cli) -> anyhow::Result<(PathBuf, Overrides, StartOptions)>
         // Without dove the `debug` tool runs a session of its own.
         host_tools: vec![dove_agent::tools::debug::standalone_tool()],
         watch: Default::default(),
+        ..Overrides::default()
     };
     let options = StartOptions {
         cwd: cwd.clone(),

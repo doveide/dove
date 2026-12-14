@@ -121,6 +121,19 @@ const HOME_COMMAND_ROOTS: &[CommandRoot] = &[
 pub fn builtin_commands() -> Vec<SlashCommand> {
     vec![
         SlashCommand {
+            name: "btw".into(),
+            qualified_name: "btw".into(),
+            invoke_name: "btw".into(),
+            description: "Ask a side question in a read-only forked thread".into(),
+            argument_hint: Some("[question]".into()),
+            group: "Commands".into(),
+            source: "built-in".into(),
+            source_prefix: "builtin".into(),
+            scope: CommandScope::BuiltIn,
+            kind: CommandKind::BuiltIn,
+            has_shell_injection: false,
+        },
+        SlashCommand {
             name: "resume".into(),
             qualified_name: "resume".into(),
             invoke_name: "resume".into(),

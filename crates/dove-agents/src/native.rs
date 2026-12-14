@@ -97,6 +97,28 @@ pub fn sessions() -> anyhow::Result<Arc<SessionStore>> {
     Ok(runtime()?.sessions.clone())
 }
 
+/// Fork `parent_session_id` at its current leaf into a read-only `/btw` side
+/// thread anchored to the root main task. Blocking (SQLite).
+pub fn fork_side_thread(parent_session_id: &str) -> anyhow::Result<(dove_agent::SessionInfo, dove_agent::SideThreadRecord)> {
+    runtime()?.sessions.fork_side_thread(parent_session_id)
+}
+
+/// Graduate a `/btw` side thread into a normal writable task. Blocking (SQLite).
+pub fn promote_side_thread(session_id: &str) -> anyhow::Result<bool> {
+    runtime()?.sessions.promote_side_thread(session_id)
+}
+
+/// Side-thread metadata for `session_id`, if any. Blocking (SQLite).
+pub fn side_thread(session_id: &str) -> anyhow::Result<Option<dove_agent::SideThreadRecord>> {
+    runtime()?.sessions.side_thread(session_id)
+}
+
+/// Active (unpromoted) `/btw` side threads anchored to `root_session_id`.
+/// Blocking (SQLite).
+pub fn side_threads_of(root_session_id: &str) -> anyhow::Result<Vec<dove_agent::SideThreadRecord>> {
+    runtime()?.sessions.side_threads_of(root_session_id)
+}
+
 /// The saved transcript of the Flock worker `agent` of the session
 /// `session_id` (from `Event::SessionId`), as items, each with when it was
 /// saved (ms since the epoch): for watching a worker that finished, was
@@ -180,7 +202,11 @@ pub fn preview(options: StartOptions, overrides: Overrides) -> anyhow::Result<do
 /// What a session runs on, with its MCP hub (started when servers are
 /// configured, and registered for sign-in reconnects).
 fn session_deps(runtime: &Arc<Runtime>, options: &StartOptions, overrides: Overrides) -> (RuntimeDeps, Option<Arc<McpHub>>) {
-    let configs = load_mcp_configs(&options.cwd, &runtime.agent_dir);
+    // Unpromoted read-only `/btw` side threads never spawn extra MCP child
+    // processes (preventing MCP sprawl when multiple side threads are open).
+    let read_only_side = overrides.read_only
+        || options.resume.as_deref().and_then(|id| runtime.sessions.side_thread(id).ok().flatten()).is_some_and(|side| side.read_only);
+    let configs = if read_only_side { Vec::new() } else { load_mcp_configs(&options.cwd, &runtime.agent_dir) };
     let mcp = (!configs.is_empty()).then(|| {
         let hub = McpHub::start(configs, vec![options.cwd.clone()], Some(runtime.mcp_auth.clone() as Arc<dyn McpAuth>));
         let mut hubs = runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner);

@@ -43,7 +43,28 @@ impl Composer {
         };
         let bar = self.render_task_bar(&look, t, window, cx);
         let tip = (self.permission_tip[0] || self.permission_tip[1]).then(|| render_permission_tip(look.external_cli, t, cx));
-        let border = t.veil(0x1a);
+        let btw_hint = self.btw_active.then(|| {
+            let note =
+                if self.busy { "Forking side thread · main task keeps running" } else { "Forking side thread · keeps this chat clean" };
+            h_flex().id("task-composer-btw-hint").mb(px(6.)).w_full().min_w_0().child(
+                h_flex()
+                    .id("task-composer-btw-hint-pill")
+                    .min_w_0()
+                    .max_w_full()
+                    .gap(px(6.))
+                    .py(px(3.))
+                    .px(px(9.))
+                    .rounded(px(20.))
+                    .bg(with_alpha(t.purple, 0x24))
+                    .border_1()
+                    .border_color(with_alpha(t.purple, 0x66))
+                    .items_center()
+                    .managed_tooltip(move |window, cx| Tooltip::new(note).build(window, cx))
+                    .child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(t.purple))
+                    .child(div().min_w_0().truncate().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.purple).child(note)),
+            )
+        });
+        let border = if self.btw_active { with_alpha(t.purple, 0x66) } else { t.veil(0x1a) };
         // No drop target of its own: the chat around it takes drops anywhere.
         let card = v_flex()
             .id("task-composer")
@@ -72,7 +93,7 @@ impl Composer {
             .child(context)
             .child(prompt)
             .child(bar);
-        div().relative().w_full().child(card).children(tip).into_any_element()
+        v_flex().relative().w_full().children(btw_hint).child(card).children(tip).into_any_element()
     }
 
     /// "▍↩ Replying to “I split it into 4 steps and…”  ×".
@@ -205,20 +226,64 @@ impl Composer {
                 })
                 .child(option.label())
         });
-        let switch = h_flex()
-            .id("task-composer-permission")
-            .role(gpui_kit::accesskit::Role::RadioGroup)
-            .aria_label("Permission")
-            .flex_none()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(6.))
-            .bg(t.veil(0x0d))
-            .children(segments)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.permission_tip[0] = *hovered;
-                cx.notify();
-            }));
+        let switch: AnyElement = if look.read_only_side {
+            let hover = t.text;
+            h_flex()
+                .flex_none()
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .py(px(2.))
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .bg(with_alpha(t.purple, 0x24))
+                        .border_1()
+                        .border_color(with_alpha(t.purple, 0x66))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.purple)
+                        .child("Read-only"),
+                )
+                .child(
+                    div()
+                        .id("task-composer-promote")
+                        .control(gpui_kit::accesskit::Role::Button, "Promote to task", t)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |this| this.text_color(hover))
+                        .managed_tooltip(|window, cx| Tooltip::new("Promote to a full writable task").build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(ComposerEvent::PromoteSideThread);
+                        }))
+                        .child("Promote"),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .id("task-composer-permission")
+                .role(gpui_kit::accesskit::Role::RadioGroup)
+                .aria_label("Permission")
+                .flex_none()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(6.))
+                .bg(t.veil(0x0d))
+                .children(segments)
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.permission_tip[0] = *hovered;
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
         let fixed = look.model_fixed;
         let model = look.model.clone().map(|(name, logo)| {
             let bounds = self.model_bounds.clone();
@@ -336,10 +401,11 @@ impl Composer {
                     cx.emit(ComposerEvent::Stop { ask: false });
                 }))
         });
+        let btw_active = self.btw_active;
         let send = buttons.send.then(|| {
             div()
                 .id("task-composer-send")
-                .control(gpui_kit::accesskit::Role::Button, "Send", t)
+                .control(gpui_kit::accesskit::Role::Button, if btw_active { "Fork side thread" } else { "Send" }, t)
                 .aria_disabled(!can_send)
                 .flex_none()
                 .size(px(26.))
@@ -347,13 +413,16 @@ impl Composer {
                 .items_center()
                 .justify_center()
                 .rounded(px(7.))
-                .bg(t.primary)
-                .child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(t.on_primary))
+                .bg(if btw_active { t.purple } else { t.primary })
+                .when(btw_active, |this| this.child(Icon::new(IconName::GitFork).size(px(14.)).text_color(rgb(0xffffff))))
+                .when(!btw_active, |this| this.child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(t.on_primary)))
                 .when(can_send, |send| send.cursor_pointer().hover(|this| this.opacity(0.9)))
                 // Above the button, its right edge on the button's (the panel's
                 // edge is right there).
-                .managed_tooltip_aligned(gpui_kit::component::Placement::Top, gpui_kit::base::Align::End, |window, cx| {
-                    Tooltip::new("Send").key_binding(Keystroke::parse("enter").ok().map(Kbd::new)).build(window, cx)
+                .managed_tooltip_aligned(gpui_kit::component::Placement::Top, gpui_kit::base::Align::End, move |window, cx| {
+                    Tooltip::new(if btw_active { "Fork & Ask" } else { "Send" })
+                        .key_binding(Keystroke::parse("enter").ok().map(Kbd::new))
+                        .build(window, cx)
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();

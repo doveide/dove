@@ -773,7 +773,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   `Enter` to pick, `Esc` to close) with source badges (`built-in`, `project`, `global`, or MCP
   server name), argument hints, and a side description pane. It rescans for the session's folder
   whenever `/` opens and combines:
-  - **Commands** — `/resume [query]` (chat history) and `/compact` (compact conversation context).
+  - **Commands** — `/btw [question]` (fork a read-only side thread from the current task without
+    interrupting it), `/resume [query]` (chat history) and `/compact` (compact conversation context).
   - **Skills** — `SKILL.md` folders from `.dove/skills`, `.agents/skills`, `.agent/skills`,
     `.claude/skills`, `.codex/skills`, `.cursor/skills`, `.github/skills`, `.opencode/skills`
     (project and global) and dove's own agent directory. Picking one attaches its `SKILL.md` to
@@ -792,6 +793,17 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     Embedded shell/file injection markers (`` !`…` ``, `!{…}`, `@{…}`) are never executed
     automatically without approval.
   - **MCP** — prompts advertised by connected MCP servers (`prompts/list` + `prompts/get`).
+- **`/btw` side threads** — typing `/btw [question]` in an open Flock task's composer forks the
+  session's SQLite history into a lightweight, read-only side thread anchored to the root main
+  task, even while the main task is actively working (bypassing queueing and steering). Inherited
+  messages collapse behind a `Forked from <task> · N msgs · Show` divider while preserving full
+  context and prompt caching. The header carries a live back-pill (`‹ ● <main task>`, `Alt+Left`)
+  that reflects whether the main task is working, ready, or needs approval (with a `Jump back`
+  alert strip when an approval arrives). Multiple `/btw` threads off the same task stay in a flat
+  sibling switcher (`N btw ▾`) without cluttering the Tasks list or Agents board, skip extra MCP
+  server spawns, idle keep-warm pings and memory consolidation, and cannot edit files or collide
+  with a running main task. Click `Split` to pop a side thread out beside the main chat (`Dock`
+  returns it), or `Promote to task` to graduate it into a full writable task.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
   replay from `dove.db` and the chat goes on where it was (work dove closed during comes back

@@ -7,17 +7,23 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::dock::{
-    BasePanel, BasePanelView, Panel, PanelControl, PanelEvent, PanelInfo, PanelState, panel_handle, register_panel,
+use gpui_kit::component::{
+    Icon,
+    dock::{BasePanel, BasePanelView, Panel, PanelControl, PanelEvent, PanelId, PanelInfo, PanelState, panel_handle, register_panel},
+    h_flex,
+    tooltip::ManagedTooltipExt as _,
+    v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use super::{Host, TaskView, TaskViewEvent};
 use crate::{
     agents::{AgentSession, AgentStore, AgentStoreEvent},
+    kit::{Btn, Control as _},
     panes::{PaneDeps, panel_state},
-    theme::tokens,
+    theme::{tokens, with_alpha},
 };
 
 pub const PANEL_NAME: &str = "dove.task-chat";
@@ -84,12 +90,20 @@ impl TaskPanel {
     }
 
     fn show(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| TaskView::new(session, Host::CodePanel, window, cx));
-        self.view_subscription = Some(cx.subscribe_in(&view, window, |_, _, event: &TaskViewEvent, window, cx| match event {
+        let view = cx.new(|cx| TaskView::new(session.clone(), Host::CodePanel, window, cx));
+        let source = session.clone();
+        self.view_subscription = Some(cx.subscribe_in(&view, window, move |this, _, event: &TaskViewEvent, window, cx| match event {
             TaskViewEvent::Changed => cx.notify(),
             // The history shows over the agents panel.
             TaskViewEvent::Resume(query) => super::resume(query.clone(), false, window, cx),
             TaskViewEvent::ResumePick => super::resume(None, true, window, cx),
+            TaskViewEvent::Btw { text, attachments } => {
+                super::fork_btw(source.clone(), text.clone(), attachments.clone(), window, cx);
+            }
+            TaskViewEvent::PromoteSideThread => {
+                let Some(promoted) = super::promote_session(&source, window, cx) else { return };
+                this.show(promoted, window, cx);
+            }
         }));
         self.view = Some(view);
         cx.emit(PanelEvent::LayoutChanged);
@@ -112,7 +126,10 @@ impl TaskPanel {
 
     fn saved(&self, cx: &App) -> Saved {
         let chat = match &self.view {
-            Some(view) => view.read(cx).session().read(cx).session_id().map(|id| id.to_string()),
+            Some(view) => {
+                let s = view.read(cx).session().read(cx);
+                (!s.is_unpromoted_side_thread()).then(|| s.session_id().map(|id| id.to_string())).flatten()
+            }
             None => self.pending.as_deref().map(str::to_string),
         };
         Saved { chat }
@@ -161,7 +178,104 @@ impl Panel for TaskPanel {
 impl Render for TaskPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        div().id("task-chat").track_focus(&self.focus_handle).size_full().bg(t.chrome_bg).children(self.view.clone())
+        let btw_header = self.view.as_ref().and_then(|view| {
+            let session = view.read(cx).session().clone();
+            let side = session.read(cx).side_thread()?.clone();
+            let root_id = side.root_session_id.clone();
+            let (parent_title, dot_color, pill_bg, pill_border, pill_text) = super::parent_tether_style(&root_id, &t, cx);
+            let title = crate::tasks::title_of(&session, cx);
+            let panel_id = PanelId::from(cx.entity_id());
+            let dock_session = session.clone();
+            let workspace = self.deps.workspace.clone();
+            let back_id = root_id.clone();
+            let back_tooltip = format!("Back to {parent_title}");
+            Some(
+                h_flex()
+                    .flex_none()
+                    .w_full()
+                    .h(px(44.))
+                    .gap(px(6.))
+                    .pl(px(8.))
+                    .pr(px(10.))
+                    .border_b_1()
+                    .border_color(t.veil(0x0f))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .id("task-panel-btw-back")
+                            .control(gpui_kit::accesskit::Role::Button, format!("Back to {parent_title}"), &t)
+                            .flex_shrink(1.)
+                            .min_w(px(48.))
+                            .max_w(px(118.))
+                            .gap(px(4.))
+                            .py(px(4.))
+                            .pl(px(5.))
+                            .pr(px(7.))
+                            .rounded(px(6.))
+                            .bg(pill_bg)
+                            .when_some(pill_border, |this, color| this.border_1().border_color(color))
+                            .cursor_pointer()
+                            .items_center()
+                            .managed_tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(back_tooltip.clone()).build(window, cx)
+                            })
+                            .child(Icon::new(gpui_kit::assets::IconName::ChevronLeft).size(px(12.)).text_color(pill_text))
+                            .child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(dot_color))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pill_text)
+                                    .child(parent_title),
+                            )
+                            .on_click(move |_, window, cx| super::jump_to_parent(back_id.clone(), window, cx)),
+                    )
+                    .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(5.))
+                            .items_center()
+                            .when(side.read_only, |this| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .py(px(1.))
+                                        .px(px(5.))
+                                        .rounded(px(4.))
+                                        .bg(with_alpha(t.purple, 0x24))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.purple)
+                                        .child("btw"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(title),
+                            ),
+                    )
+                    .child(Btn::new("task-panel-btw-dock", "Dock").soft().on_click(move |_, window, cx| {
+                        let _ = workspace.update(cx, |ws, cx| ws.dock_btw_panel(panel_id, dock_session.clone(), window, cx));
+                    })),
+            )
+        });
+        v_flex()
+            .id("task-chat")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(t.chrome_bg)
+            .children(btw_header)
+            .children(self.view.as_ref().map(|view| div().flex_1().min_h_0().w_full().child(view.clone())))
     }
 }
 

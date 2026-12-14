@@ -743,6 +743,8 @@ pub(crate) struct Agent {
     learner: learning::Learner,
     /// Auto effort, while the session is set to it (the main agent's).
     auto: Option<auto_effort::AutoEffort>,
+    /// Side-thread record when this session was forked via `/btw`.
+    side_thread: Option<crate::session::SideThreadRecord>,
 }
 
 impl Agent {
@@ -884,6 +886,7 @@ impl Agent {
             guard_problems: Vec::new(),
             learner: learning::Learner::default(),
             auto: None,
+            side_thread: None,
             shared,
         };
         agent.apply_flow();
@@ -899,6 +902,19 @@ impl Agent {
         let node = compiled.entry.clone().filter(|_| compiled.mode == RunMode::Entry);
         let agent = node.as_ref().and_then(|node| compiled.agent(node));
         let mut tools = self.shared.agent_tools(&compiled, node.as_ref(), self.depth);
+        if self.shared.settings.read_only {
+            self.local_tools = tools;
+            self.mcp = McpAllow::None;
+            self.role = Some(
+                "You are answering in a read-only `/btw` side thread forked from the main task. \
+                 The main task may still be running and modifying files in this folder. \
+                 Answer concisely using read-only inspection only; do not attempt to edit files, run commands, or spawn subagents."
+                    .into(),
+            );
+            self.node = None;
+            self.tools_dirty = true;
+            return;
+        }
         if let Some(flock) = &self.flock {
             tools.extend(flock_tools(flock));
             // A user's flow names its entry agent as its node's copies would be.
@@ -1060,6 +1076,7 @@ impl Agent {
             guard_problems: Vec::new(),
             learner: learning::Learner::default(),
             auto: setup.auto,
+            side_thread: None,
         };
         agent.guard_problems = agent.init_guards();
         agent
@@ -1130,19 +1147,32 @@ impl Agent {
     fn restore(&mut self) {
         let mut context = SessionContext::default();
         if let Some(info) = self.resume.take() {
+            let side = match &self.log {
+                Log::Store { store, .. } => store.side_thread(&info.id).ok().flatten(),
+                Log::Memory { .. } => None,
+            };
+            self.side_thread = side.clone();
             // The session's own turn was cut off: the calls it left running.
             let mut cut_turn = None;
+            let mut forked_items = 0usize;
             match self.log.branch() {
                 Ok(branch) => {
-                    self.replay(&branch);
-                    self.restore_plan(&branch);
+                    forked_items = self.replay(&branch, side.as_ref().and_then(|s| s.forked_entry_id.as_deref()));
+                    if !self.shared.settings.read_only {
+                        self.restore_plan(&branch);
+                    }
                     self.restore_guards(&branch);
                     self.restore_suggestions(&branch);
                     self.auto = auto_effort::restore(&branch);
                     // (Elsewhere: that turn may be running in the other dove.)
                     if interrupted_turn(&branch) && !self.elsewhere {
                         let unfinished = unfinished_calls(&branch);
-                        cut_turn = Some(unfinished.iter().map(|call| call.shown.clone()).collect::<Vec<String>>());
+                        // A side thread forked while its parent was mid-turn
+                        // closes the inherited calls so the next request is
+                        // valid, without showing an "interrupted" warning.
+                        if side.is_none() {
+                            cut_turn = Some(unfinished.iter().map(|call| call.shown.clone()).collect::<Vec<String>>());
+                        }
                         // Each call gets its result, so the next request is
                         // whole without dropping the calls.
                         for UnfinishedCall { id, name, .. } in unfinished {
@@ -1160,6 +1190,16 @@ impl Agent {
                     }
                 }
                 Err(error) => self.notice(NoticeLevel::Error, format!("Can't read the session: {error:#}")),
+            }
+            if let Some(side) = &side
+                && let Some(root) = &side.root_session_id
+            {
+                (self.emit)(Event::SideThread(dove_agent_model::SideThread {
+                    root_session_id: root.clone(),
+                    forked_items,
+                    forked_messages: side.forked_messages,
+                    read_only: side.read_only,
+                }));
             }
             // The run's agents as the bus kept them (a running one is
             // `interrupted` by now), so the Flock card comes back.
@@ -1295,8 +1335,9 @@ impl Agent {
     }
 
     /// Show a resumed branch: user, thinking and assistant items, tool calls
-    /// with their results.
-    fn replay(&mut self, branch: &[Entry]) {
+    /// with their results. Returns the number of items emitted up through
+    /// `forked_entry_id` (0 when `None`).
+    fn replay(&mut self, branch: &[Entry], forked_entry_id: Option<&str>) -> usize {
         let results: HashMap<&str, &ToolResultMessage> = branch
             .iter()
             .filter_map(|entry| match &entry.body {
@@ -1307,6 +1348,8 @@ impl Agent {
         let cards = saved_cards(branch);
         // When each replayed item happened, sent after them.
         let mut times: Vec<(ItemId, i64)> = Vec::new();
+        let mut emitted = 0usize;
+        let mut forked_items = 0usize;
         for (at, entry) in branch.iter().enumerate() {
             match &entry.body {
                 EntryBody::Message { message: Message::User(user) } => {
@@ -1315,6 +1358,7 @@ impl Agent {
                     let (text, attachments) = split_user_content(&user.content);
                     self.note_user_policy(&text);
                     (self.emit)(Event::ItemAdded(Item::User { id, text, attachments }));
+                    emitted += 1;
                 }
                 EntryBody::Message { message: Message::Assistant(message) } => {
                     self.usage_add(&message.usage);
@@ -1324,11 +1368,13 @@ impl Agent {
                                 let id = self.item_id("a");
                                 times.push((id.clone(), entry.created_at));
                                 (self.emit)(Event::ItemAdded(Item::Assistant { id, text: text.clone() }));
+                                emitted += 1;
                             }
                             Content::Thinking { thinking, .. } if !thinking.is_empty() => {
                                 let id = self.item_id("t");
                                 times.push((id.clone(), entry.created_at));
                                 (self.emit)(Event::ItemAdded(Item::Thinking { id, text: thinking.clone() }));
+                                emitted += 1;
                             }
                             Content::ToolCall { id, name, arguments, .. } => {
                                 self.call_ids.insert(id.clone());
@@ -1343,6 +1389,7 @@ impl Agent {
                                 item.card = card_of(&cards, id, name, arguments).or(item.card.take());
                                 times.push((item.id.clone(), entry.created_at));
                                 (self.emit)(Event::ItemAdded(Item::Tool(item)));
+                                emitted += 1;
                             }
                             _ => {}
                         }
@@ -1373,19 +1420,25 @@ impl Agent {
                         let id = self.item_id("notice");
                         times.push((id.clone(), entry.created_at));
                         (self.emit)(Event::ItemAdded(Item::Notice { id, level, text }));
+                        emitted += 1;
                     }
                 }
                 EntryBody::Custom { custom_type, data } if custom_type == SHOWN_IMAGE_ENTRY => {
                     if let Some(image) = shown_image_from_json(data) {
                         self.show_image(image);
+                        emitted += 1;
                     }
                 }
                 _ => {}
+            }
+            if forked_entry_id.is_some_and(|target| &*entry.id == target) {
+                forked_items = emitted;
             }
         }
         if !times.is_empty() {
             (self.emit)(Event::ItemTimes(times));
         }
+        forked_items
     }
 
     /// Run a turn on `input`, then each message that came in meanwhile as
@@ -2539,11 +2592,23 @@ impl Agent {
         if !self.title_wanted || self.log.session().is_none() {
             return;
         }
-        let Ok(context) = self.log.context() else { return };
-        let Some(first) = context.messages.iter().find_map(|message| match message {
-            Message::User(user) => Some(split_user_content(&user.content).0).filter(|text| !text.trim().is_empty()),
-            _ => None,
-        }) else {
+        let first = if let Some(fork_id) = self.side_thread.as_ref().and_then(|side| side.forked_entry_id.as_deref()) {
+            let Ok(branch) = self.log.branch() else { return };
+            let start = branch.iter().position(|entry| &*entry.id == fork_id).map_or(0, |ix| ix + 1);
+            branch[start..].iter().find_map(|entry| match &entry.body {
+                EntryBody::Message { message: Message::User(user) } => {
+                    Some(split_user_content(&user.content).0).filter(|text| !text.trim().is_empty())
+                }
+                _ => None,
+            })
+        } else {
+            let Ok(context) = self.log.context() else { return };
+            context.messages.iter().find_map(|message| match message {
+                Message::User(user) => Some(split_user_content(&user.content).0).filter(|text| !text.trim().is_empty()),
+                _ => None,
+            })
+        };
+        let Some(first) = first else {
             return;
         };
         self.title_wanted = false;
@@ -2951,6 +3016,7 @@ impl Agent {
 
     fn schedule_memory_consolidation(&self) {
         if self.child.is_none()
+            && !self.shared.settings.skip_memory_consolidation
             && let (Some(store), Some(id)) = (self.log.store(), self.log.session())
         {
             crate::memory::sleep::schedule_consolidation(
@@ -5281,6 +5347,9 @@ impl Agent {
     /// period after the last of those it is due once more, to be let go
     /// ([`Inbox::Lapsing`]).
     fn refresh_due(&self) -> Option<Instant> {
+        if self.shared.settings.disable_keep_warm {
+            return None;
+        }
         let kept = self.kept_warm.as_ref()?;
         let awaited = |flock: &Arc<Member>| flock.wakes() && flock.running_descendants() > 0;
         if self.held.is_some() && !self.flock.as_ref().is_some_and(awaited) {

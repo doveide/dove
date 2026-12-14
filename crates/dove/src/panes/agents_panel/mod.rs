@@ -71,7 +71,7 @@ use crate::{
     },
     project::NoticeLevel,
     tasks::{self, TaskSummary},
-    theme::tokens,
+    theme::{Tokens, tokens, with_alpha},
     workspace::notify,
 };
 
@@ -231,6 +231,51 @@ pub fn resume(query: Option<String>, pick: bool, window: &mut Window, cx: &mut A
     });
 }
 
+/// Fork `source` into a read-only `/btw` side thread, optionally sending `text`
+/// and `attachments`, and switch the Agents panel to it.
+pub fn fork_btw(source: Entity<AgentSession>, text: String, attachments: Vec<dove_agents::Attachment>, window: &mut Window, cx: &mut App) {
+    with_panel(window, cx, move |panel, window, cx| {
+        panel.fork_btw(source, text, attachments, window, cx);
+    });
+}
+
+/// Jump the Agents panel back to the root parent session `root_id` (opening it
+/// if open, else resuming it from `dove.db`).
+pub fn jump_to_parent(root_id: Arc<str>, window: &mut Window, cx: &mut App) {
+    with_panel(window, cx, move |panel, window, cx| {
+        panel.jump_to_parent(root_id, window, cx);
+    });
+}
+
+/// Graduate an unpromoted `/btw` side thread into a full writable task.
+pub fn promote_session(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) -> Option<Entity<AgentSession>> {
+    let store = AgentStore::global(cx);
+    match store.update(cx, |store, cx| store.promote_side_thread(session, cx)) {
+        Ok(promoted) => Some(promoted),
+        Err(err) => {
+            notify(window, cx, NoticeLevel::Error, format!("Couldn't promote side thread: {err:#}"));
+            None
+        }
+    }
+}
+
+/// Visual state for a `/btw` thread's live parent back-pill:
+/// `(parent_title, dot_color, pill_bg, pill_border, pill_text)`.
+pub(super) fn parent_tether_style(root_id: &str, t: &Tokens, cx: &App) -> (SharedString, Hsla, Hsla, Option<Hsla>, Hsla) {
+    let store = AgentStore::read_global(cx);
+    let Some(parent) = store.session_of_chat(root_id, cx) else {
+        return (SharedString::new_static("Main task"), t.text_muted, t.veil(0x0d), None, t.text_secondary);
+    };
+    let title = tasks::title_of(&parent, cx);
+    let summary = tasks::summarize(&parent, cx);
+    match summary.column {
+        tasks::Column::NeedsYou => (title, t.yellow, with_alpha(t.yellow, 0x24), Some(with_alpha(t.yellow, 0x55)), t.yellow),
+        tasks::Column::Working => (title, t.blue, t.veil(0x0d), None, t.text_secondary),
+        tasks::Column::ReadyToReview => (title, t.green, with_alpha(t.green, 0x24), Some(with_alpha(t.green, 0x55)), t.green),
+        tasks::Column::Done => (title, t.green, t.veil(0x0d), None, t.text_secondary),
+    }
+}
+
 /// `prompt` with `code`'s lines under it, as the agent gets them ("Lines
 /// 46-48 of `crates/dove-git/src/gutter.rs`:" and the lines); a file or a
 /// folder without lines is named by its path.
@@ -306,6 +351,8 @@ pub struct AgentsPanel {
     task_subscription: Option<Subscription>,
     /// The chat history over the panel ([`show_history`]).
     history: Option<(Entity<ChatHistory>, Subscription)>,
+    /// Whether the multi-`/btw` sibling switcher popover is open.
+    btw_menu: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -343,7 +390,12 @@ impl AgentsPanel {
                         if let Some(view) = &this.task
                             && !AgentStore::read_global(cx).sessions().contains(view.read(cx).session())
                         {
-                            this.show_list(window, cx);
+                            let parent = view.read(cx).session().read(cx).side_thread().map(|s| s.root_session_id.clone());
+                            if let Some(root_id) = parent {
+                                this.jump_to_parent(root_id, window, cx);
+                            } else {
+                                this.show_list(window, cx);
+                            }
                         }
                         tasks::load_models(cx);
                         cx.notify();
@@ -363,6 +415,7 @@ impl AgentsPanel {
             pending,
             task_subscription: None,
             history: None,
+            btw_menu: false,
             _subscriptions: subscriptions,
         };
         panel.reopen(window, cx);
@@ -401,6 +454,7 @@ impl AgentsPanel {
     /// Show `session`'s task; its view, new or the one showing it already.
     pub fn open(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) -> Entity<TaskView> {
         cx.set_global(Current(cx.weak_entity()));
+        self.btw_menu = false;
         if let Some(view) = &self.task
             && view.read(cx).session() == &session
         {
@@ -409,10 +463,13 @@ impl AgentsPanel {
             return view;
         }
         let view = cx.new(|cx| TaskView::new(session.clone(), Host::CodePanel, window, cx));
-        self.task_subscription = Some(cx.subscribe_in(&view, window, |this, _, event: &TaskViewEvent, window, cx| match event {
+        let opened = session.clone();
+        self.task_subscription = Some(cx.subscribe_in(&view, window, move |this, _, event: &TaskViewEvent, window, cx| match event {
             TaskViewEvent::Changed => cx.notify(),
             TaskViewEvent::Resume(query) => this.resume(query.clone(), window, cx),
             TaskViewEvent::ResumePick => this.resume_pick(window, cx),
+            TaskViewEvent::Btw { text, attachments } => this.fork_btw(opened.clone(), text.clone(), attachments.clone(), window, cx),
+            TaskViewEvent::PromoteSideThread => this.promote_side_thread(opened.clone(), window, cx),
         }));
         self.last = Some(session.downgrade());
         self.task = Some(view.clone());
@@ -435,12 +492,125 @@ impl AgentsPanel {
 
     /// Back to the tasks list.
     pub fn show_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.btw_menu = false;
         self.task = None;
         self.task_subscription = None;
         self.list.update(cx, |list, cx| list.refresh(cx));
         self.new_task.update(cx, |new_task, cx| new_task.focus(window, cx));
         self.save(cx);
         cx.notify();
+    }
+
+    /// Fork `source` into a read-only `/btw` side thread (off the UI thread)
+    /// and switch the panel to it without touching the running main task.
+    fn fork_btw(
+        &mut self,
+        source: Entity<AgentSession>,
+        text: String,
+        attachments: Vec<dove_agents::Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.btw_menu = false;
+        let (parent_id, cwd) = {
+            let s = source.read(cx);
+            let Some(id) = s.session_id().cloned() else {
+                notify(window, cx, NoticeLevel::Info, "Send a message in this task first before starting a /btw side thread.");
+                return;
+            };
+            (id, s.cwd().to_path_buf())
+        };
+        let store = AgentStore::global(cx);
+        let Some(info) = store.read(cx).startable().cloned() else {
+            notify(window, cx, NoticeLevel::Error, "Agents can't start here yet, so /btw can't fork this chat.");
+            return;
+        };
+        let initial_prompt = (!text.trim().is_empty() || !attachments.is_empty()).then_some((text, attachments));
+        let this = cx.weak_entity();
+        let fork_job = cx.background_executor().spawn(async move { dove_agents::native::fork_side_thread(&parent_id) });
+        window
+            .spawn(cx, async move |cx| {
+                let result = fork_job.await;
+                let _ = cx.update(|window, cx| match result {
+                    Ok((forked_info, record)) => {
+                        let root_id = record.root_session_id.unwrap_or_else(|| forked_info.id.clone());
+                        let initial_side = dove_agents::SideThread {
+                            root_session_id: root_id,
+                            forked_items: 0,
+                            forked_messages: record.forked_messages,
+                            read_only: record.read_only,
+                        };
+                        let session = AgentStore::global(cx)
+                            .update(cx, |store, cx| store.start_side_thread(&info, cwd, forked_info.id, initial_side, initial_prompt, cx));
+                        let _ = this.update(cx, |panel, cx| {
+                            panel.open(session, window, cx);
+                        });
+                    }
+                    Err(err) => {
+                        notify(window, cx, NoticeLevel::Error, format!("Couldn't fork /btw side thread: {err:#}"));
+                    }
+                });
+            })
+            .detach();
+    }
+
+    /// Jump back to the parent main session `root_id` (focusing it if open,
+    /// else resuming it from `dove.db`).
+    fn jump_to_parent(&mut self, root_id: Arc<str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.btw_menu = false;
+        let store = AgentStore::global(cx);
+        if let Some(open) = store.read(cx).session_of_chat(&root_id, cx) {
+            self.open(open, window, cx);
+            return;
+        }
+        let Some(info) = store.read(cx).startable().cloned() else {
+            self.show_list(window, cx);
+            return;
+        };
+        let cwd = self.deps.project.read(cx).root().to_path_buf();
+        let resumed = store.update(cx, |store, cx| store.start_resumed(&info, cwd, Some(root_id), cx));
+        self.open(resumed, window, cx);
+    }
+
+    /// Graduate the current `/btw` side thread into a normal writable task.
+    fn promote_side_thread(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.btw_menu = false;
+        if let Some(promoted) = promote_session(&session, window, cx) {
+            self.open(promoted, window, cx);
+        }
+    }
+
+    /// Pop a `/btw` side thread out into a `TaskPanel` split and return the
+    /// Agents panel to its parent task.
+    fn pop_out_btw(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.btw_menu = false;
+        let root_id = session.read(cx).side_thread().map(|side| side.root_session_id.clone());
+        let workspace = self.deps.workspace.clone();
+        let _ = workspace.update(cx, |ws, cx| ws.open_btw_in_split(session, window, cx));
+        if let Some(root_id) = root_id {
+            self.jump_to_parent(root_id, window, cx);
+        }
+    }
+
+    /// Close/dismiss an active `/btw` side thread (shutting down its backend
+    /// immediately while keeping SQLite history in `/resume`).
+    fn dismiss_btw(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        let viewing_it = self.task.as_ref().is_some_and(|view| view.read(cx).session() == &session);
+        let root_id = session.read(cx).side_thread().map(|side| side.root_session_id.clone());
+        AgentStore::global(cx).update(cx, |store, cx| store.close(&session, cx));
+        if viewing_it {
+            if let Some(root_id) = root_id {
+                self.jump_to_parent(root_id, window, cx);
+            } else {
+                self.show_list(window, cx);
+            }
+        } else {
+            let remaining = root_id.as_deref().map_or(0, |root| AgentStore::read_global(cx).side_threads_of(root, cx).len());
+            if remaining == 0 {
+                self.btw_menu = false;
+            }
+            cx.notify();
+        }
     }
 
     /// "New task": the list with its box focused.
@@ -492,6 +662,9 @@ impl AgentsPanel {
         let mut saved = Saved::default();
         for session in AgentStore::read_global(cx).sessions() {
             let s = session.read(cx);
+            if s.is_unpromoted_side_thread() {
+                continue;
+            }
             let Some(id) = s.session_id() else { continue };
             if !tasks::belongs(Some(&root), Some(&trees), s.cwd()) {
                 continue;
@@ -499,7 +672,14 @@ impl AgentsPanel {
             saved.tasks.push(id.to_string());
             saved.chats.insert(id.to_string(), SavedChat { folder: Some(s.cwd().to_path_buf()) });
         }
-        saved.shown = self.task.as_ref().and_then(|view| view.read(cx).session().read(cx).session_id().map(|id| id.to_string()));
+        saved.shown = self.task.as_ref().and_then(|view| {
+            let s = view.read(cx).session().read(cx);
+            if s.is_unpromoted_side_thread() {
+                s.side_thread().map(|side| side.root_session_id.to_string())
+            } else {
+                s.session_id().map(|id| id.to_string())
+            }
+        });
         saved
     }
 
@@ -677,6 +857,118 @@ impl AgentsPanel {
                 .children(pin)
                 .into_any_element();
         };
+        // Showing an unpromoted `/btw` side thread: live parent tether + sibling
+        // switcher + Split pop-out button.
+        let open_session = view.read(cx).session().clone();
+        if view.read(cx).agent().is_none()
+            && let Some(side) = open_session.read(cx).side_thread().cloned()
+            && side.read_only
+        {
+            let root_id = side.root_session_id.clone();
+            let (parent_title, dot_color, pill_bg, pill_border, pill_text) = parent_tether_style(&root_id, &t, cx);
+            let title = tasks::title_of(&open_session, cx);
+            let siblings = AgentStore::read_global(cx).side_threads_of(&root_id, cx).len();
+            let menu_open = self.btw_menu;
+            let back_id = root_id.clone();
+            let split_session = open_session.clone();
+            let narrow = pin.is_some();
+            let back_tooltip = format!("Back to {parent_title} (Alt+Left)");
+            let back_pill = h_flex()
+                .id("agents-panel-btw-back")
+                .control(accesskit::Role::Button, format!("Back to {parent_title}"), &t)
+                .flex_shrink(1.)
+                .min_w(px(48.))
+                .max_w(px(if narrow { 96. } else { 118. }))
+                .gap(px(4.))
+                .py(px(4.))
+                .pl(px(5.))
+                .pr(px(7.))
+                .rounded(px(6.))
+                .bg(pill_bg)
+                .when_some(pill_border, |this, color| this.border_1().border_color(color))
+                .cursor_pointer()
+                .hover(|this| this.opacity(0.9))
+                .items_center()
+                .child(Icon::new(IconName::ChevronLeft).size(px(12.)).text_color(pill_text))
+                .child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(dot_color))
+                .child(
+                    div().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(pill_text).child(parent_title),
+                )
+                .managed_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(back_tooltip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.jump_to_parent(back_id.clone(), window, cx);
+                }));
+            let title_switcher = h_flex()
+                .id("agents-panel-btw-switcher")
+                .control(accesskit::Role::Button, "Switch side thread", &t)
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .py(px(3.))
+                .px(px(5.))
+                .rounded(px(6.))
+                .when(menu_open, |this| this.bg(t.veil(0x12)).border_1().border_color(with_alpha(t.purple, 0x66)))
+                .cursor_pointer()
+                .hover(|this| this.bg(t.veil(0x0d)))
+                .items_center()
+                .child(
+                    div()
+                        .flex_none()
+                        .py(px(1.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .bg(with_alpha(t.purple, 0x24))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.purple)
+                        .whitespace_nowrap()
+                        .child("btw"),
+                )
+                .child(div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+                .when(siblings > 0, |this| this.child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.btw_menu = !this.btw_menu;
+                    cx.notify();
+                }));
+            let split_btn: AnyElement = if narrow {
+                div()
+                    .id("agents-panel-btw-split")
+                    .control(accesskit::Role::Button, "Open in split", &t)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(px(27.))
+                    .h(px(23.))
+                    .rounded(px(7.))
+                    .bg(t.veil(0x12))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(t.veil(0x1a)))
+                    .managed_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open in split").build(window, cx))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pop_out_btw(split_session.clone(), window, cx);
+                    }))
+                    .child(Icon::new(IconName::Columns2).size(px(13.)).text_color(t.text_secondary))
+                    .into_any_element()
+            } else {
+                Btn::new("agents-panel-btw-split", "Split")
+                    .soft()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pop_out_btw(split_session.clone(), window, cx);
+                    }))
+                    .into_any_element()
+            };
+            return header
+                .gap(px(6.))
+                .pl(px(8.))
+                .pr(px(10.))
+                .child(back_pill)
+                .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
+                .child(title_switcher)
+                .child(split_btn)
+                .children(pin)
+                .into_any_element();
+        }
         let (back, title, role) = {
             let view = view.read(cx);
             let task = tasks::title_of(view.session(), cx);
@@ -691,12 +983,46 @@ impl AgentsPanel {
                 None => (SharedString::new_static("All tasks"), task, None),
             }
         };
+        let side_count = if role.is_none() {
+            open_session.read(cx).session_id().map_or(0, |id| AgentStore::read_global(cx).side_threads_of(id, cx).len())
+        } else {
+            0
+        };
+        let narrow = pin.is_some();
+        let btw_chip = (side_count > 0).then(|| {
+            let label = if narrow { SharedString::from(side_count.to_string()) } else { SharedString::from(format!("{side_count} btw")) };
+            let tip = if side_count == 1 { "1 side thread".to_owned() } else { format!("{side_count} side threads") };
+            h_flex()
+                .id("agents-panel-btw-chip")
+                .control(accesskit::Role::Button, tip.clone(), &t)
+                .flex_none()
+                .gap(px(4.))
+                .py(px(3.))
+                .px(px(6.))
+                .rounded(px(6.))
+                .bg(with_alpha(t.purple, 0x24))
+                .border_1()
+                .border_color(with_alpha(t.purple, 0x66))
+                .cursor_pointer()
+                .hover(|this| this.opacity(0.9))
+                .items_center()
+                .managed_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(t.purple))
+                .child(div().whitespace_nowrap().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.purple).child(label))
+                .when(!narrow, |this| this.child(Icon::new(IconName::ChevronDown).size(px(11.)).text_color(t.purple)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.btw_menu = !this.btw_menu;
+                    cx.notify();
+                }))
+        });
         let hover = t.veil(0x0d);
+        let back_max = if btw_chip.is_some() { 108. } else { 150. };
         let back_button = h_flex()
             .id("agents-panel-back")
             .control(accesskit::Role::Button, format!("Back to {back}"), &t)
+            .flex_shrink(1.)
             .min_w_0()
-            .max_w(px(150.))
+            .max_w(px(back_max))
             .gap(px(4.))
             .py(px(4.))
             .pr(px(8.))
@@ -740,9 +1066,214 @@ impl AgentsPanel {
                     .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title)),
             )
             .when(role.is_some(), |this| this.child(div().flex_1()))
+            .children(btw_chip)
             .child(new_task)
             .children(pin)
             .into_any_element()
+    }
+
+    /// Bounded floating switcher popover listing every active `/btw` side
+    /// thread anchored to the current main task (or its parent if viewing one).
+    fn render_btw_menu(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.btw_menu {
+            return None;
+        }
+        let current = self.task.as_ref()?.read(cx).session().clone();
+        let root_id: Arc<str> = match current.read(cx).side_thread() {
+            Some(side) => side.root_session_id.clone(),
+            None => current.read(cx).session_id()?.clone(),
+        };
+        let store = AgentStore::read_global(cx);
+        let parent_session = store.session_of_chat(&root_id, cx);
+        let parent_title =
+            parent_session.as_ref().map(|parent| tasks::title_of(parent, cx)).unwrap_or_else(|| SharedString::new_static("main task"));
+        let threads = store.side_threads_of(&root_id, cx);
+        let count_label = SharedString::from(format!("{} active", threads.len()));
+        let hover = t.veil(0x0d);
+        let rows: Vec<AnyElement> = threads
+            .into_iter()
+            .enumerate()
+            .map(|(ix, thread)| {
+                let is_current = thread == current;
+                let title = tasks::title_of(&thread, cx);
+                let s = thread.read(cx);
+                let working = s.is_working() || s.is_busy();
+                let dot_color = if is_current {
+                    t.purple
+                } else if working {
+                    t.blue
+                } else {
+                    t.green
+                };
+                let state = if is_current {
+                    "Current"
+                } else if working {
+                    "Working…"
+                } else {
+                    "Answered"
+                };
+                let age = tasks::age(s.last_activity().elapsed(), false);
+                let meta = SharedString::from(format!("{state} · Read-only · {age}"));
+                let open_t = thread.clone();
+                let split_t = thread.clone();
+                let close_t = thread.clone();
+                h_flex()
+                    .id(("btw-menu-row", ix))
+                    .w_full()
+                    .gap(px(8.))
+                    .py(px(6.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .when(is_current, |this| this.bg(t.veil(0x12)))
+                    .hover(move |this| this.bg(hover))
+                    .cursor_pointer()
+                    .items_center()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open(open_t.clone(), window, cx);
+                    }))
+                    .child(div().flex_none().size(px(7.)).rounded(px(4.)).bg(dot_color))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(if is_current { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                    .text_color(t.text)
+                                    .child(title),
+                            )
+                            .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).child(meta)),
+                    )
+                    .child(
+                        div()
+                            .id(("btw-menu-split", ix))
+                            .control(accesskit::Role::Button, "Open in split", t)
+                            .flex_none()
+                            .py(px(2.))
+                            .px(px(6.))
+                            .rounded(px(5.))
+                            .bg(t.veil(0x0d))
+                            .hover(|this| this.bg(t.veil(0x1a)))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.pop_out_btw(split_t.clone(), window, cx);
+                            }))
+                            .child("Split"),
+                    )
+                    .child(
+                        div()
+                            .id(("btw-menu-close", ix))
+                            .control(accesskit::Role::Button, "Dismiss side thread", t)
+                            .flex_none()
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .hover(|this| this.bg(t.veil(0x1a)))
+                            .child(Icon::new(IconName::X).size(px(12.)).text_color(t.text_muted))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.dismiss_btw(close_t.clone(), window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let new_source = parent_session.unwrap_or(current);
+        let new_label = SharedString::from(format!("+ New /btw off {parent_title}"));
+        let head_label = SharedString::from(format!("Side threads off {parent_title}"));
+        Some(
+            div()
+                .id("btw-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.btw_menu = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div().absolute().top(px(48.)).left(px(8.)).right(px(8.)).flex().justify_end().child(
+                        v_flex()
+                            .id("btw-menu-card")
+                            .w_full()
+                            .max_w(px(330.))
+                            .min_w_0()
+                            .gap(px(4.))
+                            .p(px(8.))
+                            .rounded(px(10.))
+                            .bg(t.popover_bg)
+                            .border_1()
+                            .border_color(t.veil(0x1f))
+                            .shadow(t.popover_shadows())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_muted)
+                                            .child(head_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.purple)
+                                            .child(count_label),
+                                    ),
+                            )
+                            .child(v_flex().id("btw-menu-list").max_h(px(260.)).overflow_y_scroll().gap(px(2.)).children(rows))
+                            .child(div().w_full().h(px(1.)).my(px(2.)).bg(t.veil(0x14)))
+                            .child(
+                                h_flex()
+                                    .id("btw-menu-new")
+                                    .w_full()
+                                    .py(px(6.))
+                                    .px(px(8.))
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .hover(move |this| this.bg(hover))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.blue)
+                                            .child(new_label),
+                                    )
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        this.fork_btw(new_source.clone(), String::new(), Vec::new(), window, cx);
+                                    })),
+                            ),
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -795,6 +1326,26 @@ impl Render for AgentsPanel {
             .relative()
             .size_full()
             .bg(t.chrome_bg)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "escape" && !key.modifiers.modified() && this.btw_menu {
+                    this.btw_menu = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if key.key == "left"
+                    && key.modifiers.alt
+                    && !key.modifiers.control
+                    && !key.modifiers.platform
+                    && !key.modifiers.shift
+                    && let Some(root_id) = this
+                        .task
+                        .as_ref()
+                        .and_then(|view| view.read(cx).session().read(cx).side_thread().map(|side| side.root_session_id.clone()))
+                {
+                    cx.stop_propagation();
+                    this.jump_to_parent(root_id, window, cx);
+                }
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.set_global(Current(cx.weak_entity()))));
         // First run: nothing to run a task on yet.
         if self.task.is_none()
@@ -860,7 +1411,13 @@ impl Render for AgentsPanel {
         // (sheet 150820 "Answering from the Code tab").
         let open = self.task.as_ref().map(|view| view.read(cx).session().clone());
         let asks = open.as_ref().and_then(|open| crate::flow_runs::ask::panel_strip(Some(open), cx));
-        panel.child(header).children(asks).child(body).children(self.history.as_ref().map(|(history, _)| history.clone()))
+        let btw_menu = self.render_btw_menu(&t, cx);
+        panel
+            .child(header)
+            .children(asks)
+            .child(body)
+            .children(btw_menu)
+            .children(self.history.as_ref().map(|(history, _)| history.clone()))
     }
 }
 

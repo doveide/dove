@@ -124,6 +124,16 @@ CREATE TABLE IF NOT EXISTS session_grants (
     PRIMARY KEY (session_id, tool)
 );
 
+CREATE TABLE IF NOT EXISTS session_side_threads (
+    session_id      TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    root_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    forked_messages INTEGER NOT NULL DEFAULT 0,
+    forked_entry_id TEXT,
+    read_only       INTEGER NOT NULL DEFAULT 1,
+    promoted_at     INTEGER
+);
+CREATE INDEX IF NOT EXISTS session_side_threads_root ON session_side_threads(root_session_id);
+
 CREATE TABLE IF NOT EXISTS memories (
     id                TEXT PRIMARY KEY,
     project_key       TEXT NOT NULL,
@@ -189,6 +199,22 @@ pub struct SessionInfo {
     pub leaf: Option<EntryId>,
     /// The session this one was forked from.
     pub parent_session: Option<SessionId>,
+}
+
+/// A `/btw` side-thread record in `session_side_threads`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideThreadRecord {
+    pub session_id: SessionId,
+    /// Root main task session id (1-hop anchor even for nested `/btw`).
+    pub root_session_id: Option<SessionId>,
+    /// Visible user/assistant message count inherited at fork time.
+    pub forked_messages: usize,
+    /// Last copied entry id in this forked session (`None` if source was empty).
+    pub forked_entry_id: Option<EntryId>,
+    /// True until promoted to a full writable task.
+    pub read_only: bool,
+    /// Unix ms when promoted; `None` while still a side thread.
+    pub promoted_at: Option<i64>,
 }
 
 /// A full-text match.
@@ -440,6 +466,117 @@ impl SessionStore {
         let info = session_info(&tx, &id)?;
         tx.commit()?;
         Ok(info)
+    }
+
+    /// Fork `session` at its current leaf into a read-only `/btw` side thread.
+    ///
+    /// Anchors `root_session_id` (and `parent_session_id`) to the root main
+    /// task in 1 hop—so running `/btw` inside an existing `/btw` thread copies
+    /// the inner thread's context while staying a sibling under the main task.
+    pub fn fork_side_thread(&self, session: &str) -> anyhow::Result<(SessionInfo, SideThreadRecord)> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let source = session_info(&tx, session)?;
+        let root_id: String = tx
+            .query_row("SELECT root_session_id FROM session_side_threads WHERE session_id = ?1", [session], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .unwrap_or_else(|| source.id.to_string());
+        let id = Uuid::now_v7().to_string();
+        let now = now_ms();
+        // Start untitled so the side thread titles itself from the `/btw` prompt.
+        tx.execute(
+            "INSERT INTO sessions (id, cwd, title, title_auto, created_at, updated_at, parent_session_id)
+             VALUES (?1, ?2, NULL, 1, ?3, ?3, ?4)",
+            params![id, cwd_key(&source.cwd), now, root_id],
+        )?;
+        let mut forked_messages = 0usize;
+        let mut forked_entry_id: Option<EntryId> = None;
+        if let Some(leaf) = &source.leaf {
+            let path = path_to(&tx, session, leaf)?;
+            if let Some(last) = path.last() {
+                let mut renamed: HashMap<EntryId, EntryId> = HashMap::with_capacity(path.len());
+                for (seq, entry) in path.iter().enumerate() {
+                    if is_visible_chat_entry(&entry.body) {
+                        forked_messages += 1;
+                    }
+                    let copy: EntryId = Uuid::now_v7().to_string().into();
+                    let parent = entry.parent_id.as_ref().and_then(|parent| renamed.get(parent)).map(|parent| &**parent);
+                    let body = renamed_body(&entry.body, &renamed);
+                    insert_entry(&tx, &id, &copy, parent, seq as i64, &body, entry.created_at)?;
+                    renamed.insert(entry.id.clone(), copy);
+                }
+                let copied_leaf = renamed[&last.id].clone();
+                tx.execute("UPDATE sessions SET leaf_entry_id = ?2 WHERE id = ?1", params![id, &*copied_leaf])?;
+                forked_entry_id = Some(copied_leaf);
+            }
+        }
+        tx.execute(
+            "INSERT INTO session_flows (session_id, flow_id, rev, chosen_by, flow)
+             SELECT ?2, flow_id, rev, chosen_by, flow FROM session_flows WHERE session_id = ?1",
+            params![session, id],
+        )?;
+        tx.execute(
+            "INSERT INTO session_modes (session_id, mode) SELECT ?2, mode FROM session_modes WHERE session_id = ?1",
+            params![session, id],
+        )?;
+        tx.execute(
+            "INSERT INTO session_side_threads (session_id, root_session_id, forked_messages, forked_entry_id, read_only, promoted_at)
+             VALUES (?1, ?2, ?3, ?4, 1, NULL)",
+            params![id, root_id, forked_messages as i64, forked_entry_id.as_deref()],
+        )?;
+        let info = session_info(&tx, &id)?;
+        let record = SideThreadRecord {
+            session_id: info.id.clone(),
+            root_session_id: Some(Arc::from(root_id)),
+            forked_messages,
+            forked_entry_id,
+            read_only: true,
+            promoted_at: None,
+        };
+        tx.commit()?;
+        Ok((info, record))
+    }
+
+    /// The `/btw` side-thread metadata for `session`, if it was created as one.
+    pub fn side_thread(&self, session: &str) -> anyhow::Result<Option<SideThreadRecord>> {
+        let db = self.db();
+        Ok(db
+            .query_row(
+                "SELECT session_id, root_session_id, forked_messages, forked_entry_id, read_only, promoted_at
+                 FROM session_side_threads WHERE session_id = ?1",
+                [session],
+                side_thread_row,
+            )
+            .optional()?)
+    }
+
+    /// Active (unpromoted) `/btw` side threads anchored to `root_session`,
+    /// newest first.
+    pub fn side_threads_of(&self, root_session: &str) -> anyhow::Result<Vec<SideThreadRecord>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT st.session_id, st.root_session_id, st.forked_messages, st.forked_entry_id, st.read_only, st.promoted_at
+             FROM session_side_threads st
+             JOIN sessions s ON s.id = st.session_id
+             WHERE st.root_session_id = ?1 AND st.promoted_at IS NULL
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = statement.query_map([root_session], side_thread_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Graduate a `/btw` side thread into a normal writable task. Returns true
+    /// when a side-thread row was updated.
+    pub fn promote_side_thread(&self, session: &str) -> anyhow::Result<bool> {
+        let db = self.db();
+        let updated = db.execute(
+            "UPDATE session_side_threads SET read_only = 0, promoted_at = ?2 WHERE session_id = ?1 AND promoted_at IS NULL",
+            params![session, now_ms()],
+        )?;
+        Ok(updated > 0)
     }
 
     /// `auto`: a generated title, which never replaces one the user set.
@@ -940,6 +1077,29 @@ fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionInfo> {
     })
 }
 
+fn side_thread_row(row: &Row<'_>) -> rusqlite::Result<SideThreadRecord> {
+    let forked_messages: i64 = row.get(2)?;
+    let read_only: i64 = row.get(4)?;
+    Ok(SideThreadRecord {
+        session_id: row.get::<_, String>(0)?.into(),
+        root_session_id: row.get::<_, Option<String>>(1)?.map(Arc::from),
+        forked_messages: usize::try_from(forked_messages).unwrap_or_default(),
+        forked_entry_id: row.get::<_, Option<String>>(3)?.map(Arc::from),
+        read_only: read_only != 0,
+        promoted_at: row.get(5)?,
+    })
+}
+
+fn is_visible_chat_entry(body: &EntryBody) -> bool {
+    match body {
+        EntryBody::Message { message: Message::User(_) } => true,
+        EntryBody::Message { message: Message::Assistant(assistant) } => {
+            assistant.content.iter().any(|part| matches!(part, Content::Text { text, .. } if !text.trim().is_empty()))
+        }
+        _ => false,
+    }
+}
+
 fn find_session(db: &Connection, id: &str) -> anyhow::Result<Option<SessionInfo>> {
     let query = format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id = ?1");
     Ok(db.query_row(&query, [id], session_row).optional()?)
@@ -1433,6 +1593,57 @@ mod tests {
         store.append(&fork.id, message(user("fork only"))).unwrap();
         assert_eq!(store.branch(&s).unwrap().len(), 6);
         assert_eq!(store.search("fork", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fork_side_thread_anchors_siblings_to_root_and_promotes_cleanly() {
+        let store = memory();
+        let root = store.create(Path::new("/work")).unwrap().id;
+        store.set_title(&root, "gutter debounce", false).unwrap();
+        store.append(&root, message(user("debounce gutter"))).unwrap();
+        store.append(&root, message(assistant("adding 120ms debounce"))).unwrap();
+        store.append(&root, message(user("add test"))).unwrap();
+        store.append(&root, message(assistant("working on it"))).unwrap();
+
+        // First /btw off root: untitled, read-only, 4 inherited messages, anchored to root.
+        let (btw1, rec1) = store.fork_side_thread(&root).unwrap();
+        assert_eq!(btw1.parent_session.as_deref(), Some(&*root));
+        assert_eq!(btw1.title, None, "side thread titles itself from its own /btw prompt");
+        assert_eq!(rec1.root_session_id.as_deref(), Some(&*root));
+        assert_eq!(rec1.forked_messages, 4);
+        assert_eq!(rec1.forked_entry_id, btw1.leaf);
+        assert!(rec1.read_only);
+        assert_eq!(rec1.promoted_at, None);
+
+        // Add a /btw exchange to btw1, then run /btw again *inside* btw1:
+        // copies btw1's 6 messages, but anchors parent_session & root_session_id
+        // 1-hop to the root main task so siblings stay flat.
+        store.append(&btw1.id, message(user("why IMMEDIATE?"))).unwrap();
+        store.append(&btw1.id, message(assistant("avoids BUSY_SNAPSHOT"))).unwrap();
+        let (btw2, rec2) = store.fork_side_thread(&btw1.id).unwrap();
+        assert_eq!(btw2.parent_session.as_deref(), Some(&*root), "nested /btw anchors 1-hop to root");
+        assert_eq!(rec2.root_session_id.as_deref(), Some(&*root));
+        assert_eq!(rec2.forked_messages, 6);
+        assert!(rec2.read_only);
+        assert_eq!(store.branch(&root).unwrap().len(), 4, "root transcript untouched");
+
+        let active = store.side_threads_of(&root).unwrap();
+        assert_eq!(active.len(), 2);
+
+        // Promote btw1: read_only becomes false and it leaves unpromoted side_threads_of.
+        assert!(store.promote_side_thread(&btw1.id).unwrap());
+        assert!(!store.promote_side_thread(&btw1.id).unwrap(), "second promote is a no-op");
+        let after_promote = store.side_thread(&btw1.id).unwrap().unwrap();
+        assert!(!after_promote.read_only);
+        assert!(after_promote.promoted_at.is_some());
+        let remaining = store.side_threads_of(&root).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id, btw2.id);
+
+        // Deleting root keeps forked copies intact (ON DELETE SET NULL).
+        store.delete(&root).unwrap();
+        assert_eq!(store.branch(&btw2.id).unwrap().len(), 6);
+        assert_eq!(store.side_thread(&btw2.id).unwrap().unwrap().root_session_id, None);
     }
 
     #[test]

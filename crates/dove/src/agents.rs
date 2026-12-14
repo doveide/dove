@@ -43,8 +43,8 @@ use std::{
 
 use dove_agents::{
     AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, GuardAnswer, GuardFiring,
-    InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel, RunId, StartOptions, Status, Subagent, ToolCall,
-    ToolKind, ToolStatus, TriggerPayload, Usage,
+    InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel, RunId, SideThread, StartOptions, Status, Subagent,
+    ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
     auto_resume::AutoResumed,
     mcp::{self, McpServer},
 };
@@ -358,6 +358,61 @@ impl AgentStore {
     /// project resolves to (a trigger's flow, the editor's Test run).
     pub fn start_with_flow(&mut self, agent: &AgentInfo, cwd: PathBuf, flow: FlowChoice, cx: &mut Context<Self>) -> Entity<AgentSession> {
         self.start_session(agent, cwd, None, Some(flow), false, cx)
+    }
+
+    /// Start a freshly forked `/btw` side thread. `initial_side` marks the
+    /// session as a read-only side thread immediately (before backend replay
+    /// finishes) so task lists, queues, and folder checks isolate it from
+    /// frame 0; `initial_prompt` (if any) is sent as soon as `Event::SideThread`
+    /// lands after the inherited transcript has replayed.
+    pub fn start_side_thread(
+        &mut self,
+        agent: &AgentInfo,
+        cwd: PathBuf,
+        session_id: Arc<str>,
+        initial_side: SideThread,
+        initial_prompt: Option<(String, Vec<Attachment>)>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let session = self.start_session(agent, cwd, Some(session_id), None, false, cx);
+        session.update(cx, |session, _| {
+            session.side_thread = Some(initial_side);
+            session.pending_initial_prompt = initial_prompt;
+        });
+        cx.emit(AgentStoreEvent::Changed);
+        cx.notify();
+        session
+    }
+
+    /// Active (unpromoted) `/btw` side threads currently open in the store
+    /// anchored to `root_session_id`, newest activity first.
+    pub fn side_threads_of(&self, root_session_id: &str, cx: &App) -> Vec<Entity<AgentSession>> {
+        let mut threads: Vec<Entity<AgentSession>> = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.read(cx).side_thread().is_some_and(|side| side.read_only && &*side.root_session_id == root_session_id)
+            })
+            .cloned()
+            .collect();
+        threads.sort_by_key(|session| Reverse(session.read(cx).last_activity()));
+        threads
+    }
+
+    /// Graduate an open `/btw` side thread into a normal writable task: marks
+    /// it promoted in SQLite, closes the read-only backend, and restarts it
+    /// with full tools, MCP, and task-list visibility on the same session id.
+    pub fn promote_side_thread(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) -> anyhow::Result<Entity<AgentSession>> {
+        let (id, cwd, info) = {
+            let s = session.read(cx);
+            let Some(id) = s.session_id().cloned() else {
+                anyhow::bail!("side thread has no saved session id yet");
+            };
+            (id, s.cwd().to_path_buf(), s.info().clone())
+        };
+        dove_agents::native::promote_side_thread(&id)?;
+        self.close(session, cx);
+        Ok(self.start_resumed(&info, cwd, Some(id), cx))
     }
 
     fn start_session(
@@ -788,6 +843,11 @@ pub struct AgentSession {
     merged_held: bool,
     /// The id of the backend's saved session, once it has one (Native).
     session_id: Option<Arc<str>>,
+    /// Side-thread metadata when this session was forked via `/btw`.
+    side_thread: Option<SideThread>,
+    /// Initial `/btw` prompt held until `Event::SideThread` lands after the
+    /// inherited parent transcript finishes replaying.
+    pending_initial_prompt: Option<(String, Vec<Attachment>)>,
     /// The approval mode a reopened chat kept (`yolo`, `write`, `ask`) and
     /// runs on, once its runtime said: `Some(None)` when it kept none.
     kept_approval_mode: Option<Option<Arc<str>>>,
@@ -1064,6 +1124,8 @@ impl AgentSession {
             worker_edits: Vec::new(),
             merged_held: false,
             session_id: None,
+            side_thread: None,
+            pending_initial_prompt: None,
             kept_approval_mode: None,
             workers: Vec::new(),
             worker_inbox: Vec::new(),
@@ -1250,6 +1312,21 @@ impl AgentSession {
     /// The id of the backend's saved session, once it has one (Native).
     pub fn session_id(&self) -> Option<&Arc<str>> {
         self.session_id.as_ref()
+    }
+
+    /// Side-thread metadata when this session was forked via `/btw`.
+    pub fn side_thread(&self) -> Option<&SideThread> {
+        self.side_thread.as_ref()
+    }
+
+    /// True while this session is an unpromoted read-only `/btw` side thread.
+    pub fn is_unpromoted_side_thread(&self) -> bool {
+        self.side_thread.as_ref().is_some_and(|side| side.read_only)
+    }
+
+    /// Initial `/btw` prompt waiting for backend replay, if any.
+    pub fn initial_prompt_preview(&self) -> Option<&str> {
+        self.pending_initial_prompt.as_ref().map(|(text, _)| text.as_str())
     }
 
     /// The approval mode a reopened chat kept and runs on (`yolo`, `write`,
@@ -2293,6 +2370,13 @@ impl AgentSession {
                 applied.flock = true;
             }
             Event::SessionId(id) => self.session_id = Some(id),
+            Event::SideThread(side) => {
+                self.side_thread = Some(side);
+                if let Some((text, attachments)) = self.pending_initial_prompt.take() {
+                    self.submit_core(text, attachments);
+                }
+                self.outbox.push(AgentSessionEvent::StatusChanged);
+            }
             Event::ApprovalMode(mode) => {
                 self.kept_approval_mode = Some(mode);
                 self.outbox.push(AgentSessionEvent::ApprovalModeKept);

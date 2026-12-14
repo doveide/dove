@@ -199,7 +199,16 @@ impl NewTask {
             (name, logo)
         });
         let flow = self.flow_chip.then(|| super::flow_pick::flow_name(self.flow.as_ref(), &self.project_dir(cx), cx));
-        let look = TaskLook { permission: self.permission, model, model_fixed: false, reply: None, flow, external_cli };
+        let look = TaskLook {
+            permission: self.permission,
+            model,
+            model_fixed: false,
+            reply: None,
+            flow,
+            external_cli,
+            allow_btw: false,
+            read_only_side: false,
+        };
         self.composer.update(cx, |composer, cx| composer.set_task_look(look, cx));
     }
 

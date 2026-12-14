@@ -771,6 +771,8 @@ pub enum Event {
     /// exists: at start for a resumed session, else when the first message
     /// is saved. What `StartOptions::resume` and `worker_transcript` take.
     SessionId(Arc<str>),
+    /// Metadata for a `/btw` forked side thread, emitted on start/resume.
+    SideThread(SideThread),
     /// A resumed session's own approval mode (`yolo`, `write`, `ask`), as
     /// it was kept with it, sent at start: the session already runs on it.
     /// `None`: it kept none and follows the config.
@@ -841,6 +843,22 @@ pub enum CompactionEvent {
     Failed {
         error: String,
     },
+}
+
+/// Metadata for a `/btw` forked side thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SideThread {
+    /// Root main task session id (1-hop anchor even when `/btw` is run
+    /// inside another `/btw` thread).
+    pub root_session_id: Arc<str>,
+    /// Number of replayed transcript items copied from the parent before the
+    /// fork boundary (collapsed behind the fork divider by default).
+    pub forked_items: usize,
+    /// Number of user and assistant messages in the inherited snapshot.
+    pub forked_messages: usize,
+    /// Enforces read-only tools and lightweight isolation until promoted to
+    /// a full task.
+    pub read_only: bool,
 }
 
 /// Options for starting a session.

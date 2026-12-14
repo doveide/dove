@@ -96,6 +96,7 @@ struct Denied {
 struct OpenTask {
     session: Entity<AgentSession>,
     view: Entity<TaskView>,
+    _subscription: Subscription,
 }
 
 pub struct AgentsPage {
@@ -486,7 +487,28 @@ impl AgentsPage {
             }
             None => {
                 let view = cx.new(|cx| TaskView::new(session.clone(), Host::AgentsTab, window, cx));
-                self.open = Some(OpenTask { session, view });
+                let subscription =
+                    cx.subscribe_in(&view, window, |this, view, event: &crate::panes::agents_panel::TaskViewEvent, window, cx| {
+                        let current = view.read(cx).session().clone();
+                        match event {
+                            crate::panes::agents_panel::TaskViewEvent::Changed => cx.notify(),
+                            crate::panes::agents_panel::TaskViewEvent::Resume(query) => {
+                                crate::panes::agents_panel::resume(query.clone(), false, window, cx);
+                            }
+                            crate::panes::agents_panel::TaskViewEvent::ResumePick => {
+                                crate::panes::agents_panel::resume(None, true, window, cx);
+                            }
+                            crate::panes::agents_panel::TaskViewEvent::Btw { text, attachments } => {
+                                crate::panes::agents_panel::fork_btw(current, text.clone(), attachments.clone(), window, cx);
+                            }
+                            crate::panes::agents_panel::TaskViewEvent::PromoteSideThread => {
+                                if let Some(promoted) = crate::panes::agents_panel::promote_session(&current, window, cx) {
+                                    this.open_task(promoted, window, cx);
+                                }
+                            }
+                        }
+                    });
+                self.open = Some(OpenTask { session, view, _subscription: subscription });
             }
         }
         cx.notify();

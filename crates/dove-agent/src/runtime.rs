@@ -76,7 +76,19 @@ pub struct Overrides {
     pub host_tools: Vec<Arc<dyn HostTool>>,
     /// What the embedding app watches of services and builds.
     pub watch: crate::tools::Watch,
+    /// Enforce pure read-only tools (no file edits, shell execution, subagents,
+    /// or MCP tools), e.g. for `/btw` side threads.
+    pub read_only: bool,
+    /// Disable background idle prompt-cache keep-warm refreshes.
+    pub disable_keep_warm: bool,
+    /// Skip background sleep-time memory consolidation.
+    pub skip_memory_consolidation: bool,
 }
+
+/// Built-in tools allowed when a session runs in read-only `/btw` mode.
+/// `lsp` is additionally wrapped in [`ReadOnlyLsp`] so renames and code-action
+/// edits are refused at the tool boundary.
+pub const READ_ONLY_TOOLS: &[&str] = &["read", "search", "files", "show_image", "lsp", "web", "memory_recall", "memory_read"];
 
 /// Spawn the `dove-agent` thread for a new session, or for
 /// `options.resume`, and return at once.
@@ -283,6 +295,22 @@ impl Shared {
     /// work to (none, or as deep as the flow goes: no `task`), `lsp` that
     /// only reads without Edit files. `None`: the conductor (no `task`).
     pub fn agent_tools(&self, compiled: &Compiled, node: Option<&NodePath>, depth: usize) -> Vec<Arc<dyn Tool>> {
+        if self.settings.read_only {
+            return self
+                .local_tools()
+                .into_iter()
+                .filter_map(|tool| {
+                    let name = tool.spec().name;
+                    if !READ_ONLY_TOOLS.contains(&name.as_str()) {
+                        return None;
+                    }
+                    if name == "lsp" {
+                        return Some(Arc::new(ReadOnlyLsp(tool)) as Arc<dyn Tool>);
+                    }
+                    Some(tool)
+                })
+                .collect();
+        }
         let agent = node.and_then(|node| compiled.agent(node));
         let children = compiled.children_of(node);
         let task: Option<Arc<dyn Tool>> = (depth < compiled.max_depth() && !children.is_empty()).then(|| {
@@ -639,6 +667,12 @@ pub(crate) struct Settings {
     /// `tools.browser`: agents get the built-in `browser` tool; on unless
     /// `false`.
     pub browser: bool,
+    /// Pure read-only tool sandbox (for unpromoted `/btw` side threads).
+    pub read_only: bool,
+    /// Disable background idle prompt-cache keep-warm pings.
+    pub disable_keep_warm: bool,
+    /// Skip offline sleep-time memory consolidation.
+    pub skip_memory_consolidation: bool,
 }
 
 impl Default for Settings {
@@ -659,6 +693,9 @@ impl Default for Settings {
             never_send: crate::privacy::DEFAULT_NEVER_SEND.iter().map(|pattern| (*pattern).to_owned()).collect(),
             file_list: true,
             browser: true,
+            read_only: false,
+            disable_keep_warm: false,
+            skip_memory_consolidation: false,
         }
     }
 }
@@ -771,6 +808,9 @@ impl Settings {
         self.compaction.keep_recent_tokens = overrides.keep_recent.unwrap_or(self.compaction.keep_recent_tokens);
         self.flock_thinking = overrides.flock_thinking.unwrap_or(self.flock_thinking);
         self.default_thinking = overrides.thinking.unwrap_or(self.default_thinking);
+        self.read_only |= overrides.read_only;
+        self.disable_keep_warm |= overrides.disable_keep_warm;
+        self.skip_memory_consolidation |= overrides.skip_memory_consolidation;
     }
 }
 
@@ -793,6 +833,16 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
     let (mut settings, settings_warning) = Settings::load(&deps.agent_dir);
     crate::privacy::set_patterns(&settings.never_send);
     settings.apply(&deps.overrides);
+    // An unpromoted `/btw` side thread always runs read-only without idle
+    // keep-warm pings or background memory consolidation, even when resumed
+    // after a restart.
+    if let Some(info) = &resume
+        && deps.sessions.side_thread(&info.id).ok().flatten().is_some_and(|side| side.read_only)
+    {
+        settings.read_only = true;
+        settings.disable_keep_warm = true;
+        settings.skip_memory_consolidation = true;
+    }
     let agents = discover_agents(&options.cwd, &deps.agent_dir);
     let flows = FlowInputs {
         agents: &agents,

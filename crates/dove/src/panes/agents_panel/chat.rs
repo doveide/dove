@@ -117,6 +117,11 @@ pub(super) enum Row {
         from: From,
         item: usize,
     },
+    /// Collapsible boundary where a `/btw` side thread forked off its parent.
+    ForkDivider {
+        messages: usize,
+        expanded: bool,
+    },
 }
 
 /// What the rows are built from, read off the sessions.
@@ -364,6 +369,50 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
         rows.push(Row::Context);
     }
     rows
+}
+
+/// [`build`], partitioning inherited parent items behind a collapsible
+/// [`Row::ForkDivider`] when showing a `/btw` side thread.
+pub(super) fn build_with_fork(inputs: &Inputs, forked: Option<(usize, usize)>, show_inherited: bool) -> Vec<Row> {
+    let rows = build(inputs);
+    let Some((forked_items, forked_messages)) = forked.filter(|(items, _)| *items > 0) else {
+        return rows;
+    };
+    let row_item = |row: &Row| match row {
+        Row::User { item, .. }
+        | Row::Reply { item }
+        | Row::Notice(item)
+        | Row::Retrying(item)
+        | Row::Image(item)
+        | Row::Result { item } => Some(*item),
+        Row::Log { from: From::Shown, range, .. } => Some(range.start),
+        Row::Outcome { from: From::Shown, item } | Row::Card { from: From::Shown, item } => Some(*item),
+        _ => None,
+    };
+    let mut inherited = Vec::new();
+    let mut after = Vec::new();
+    let mut passed_fork = false;
+    for row in rows {
+        if matches!(row, Row::Context | Row::Rewound) {
+            after.push(row);
+            continue;
+        }
+        if !passed_fork && row_item(&row).is_some_and(|ix| ix >= forked_items) {
+            passed_fork = true;
+        }
+        if passed_fork {
+            after.push(row);
+        } else {
+            inherited.push(row);
+        }
+    }
+    let mut out = Vec::with_capacity(after.len() + 1 + if show_inherited { inherited.len() } else { 0 });
+    if show_inherited {
+        out.extend(inherited);
+    }
+    out.push(Row::ForkDivider { messages: forked_messages, expanded: show_inherited });
+    out.extend(after);
+    out
 }
 
 /// A turn's parts with each tool card joined to the work around it: a
@@ -928,7 +977,10 @@ impl TaskView {
             Row::Outcome { from, item } => self.render_outcome(from, item, cx),
             Row::Result { item } => self.render_result(item, &t, cx),
             Row::Card { from, item } => self.render_card(from, item, &t, cx),
+            Row::ForkDivider { messages, expanded } => self.render_fork_divider(messages, expanded, &t, cx),
         };
+        let inherited = self.show_inherited
+            && self.rows.iter().position(|row| matches!(row, Row::ForkDivider { .. })).is_some_and(|divider| ix < divider);
         // Rows are 12px apart, inside the chat's 14px sides.
         div()
             .w_full()
@@ -936,6 +988,7 @@ impl TaskView {
             .pt(px(12.))
             .when(ix + 1 == self.rows.len(), |this| this.pb(px(12.)))
             .when(dimmed, |this| this.opacity(0.3))
+            .when(!dimmed && inherited, |this| this.opacity(0.75))
             .child(element)
             .into_any_element()
     }
@@ -1743,6 +1796,69 @@ fn day_divider(label: SharedString, t: &Tokens) -> AnyElement {
         .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(label))
         .child(div().flex_1().h(px(1.)).bg(t.veil(0x14)))
         .into_any_element()
+}
+
+impl TaskView {
+    /// Collapsible boundary where a `/btw` side thread forked off its parent.
+    fn render_fork_divider(&self, messages: usize, expanded: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let parent = self
+            .session
+            .read(cx)
+            .side_thread()
+            .and_then(|side| {
+                crate::agents::AgentStore::read_global(cx)
+                    .session_of_chat(&side.root_session_id, cx)
+                    .map(|parent| crate::tasks::title_of(&parent, cx))
+            })
+            .unwrap_or_else(|| SharedString::new_static("main task"));
+        let count = if messages == 1 { "· 1 msg".to_owned() } else { format!("· {messages} msgs") };
+        let prefix = SharedString::from(format!("Forked from {parent}"));
+        let action = if expanded { "Hide" } else { "Show" };
+        let hover = t.veil(0x12);
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .items_center()
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)))
+            .child(
+                h_flex()
+                    .id("chat-fork-divider")
+                    .control(gpui_kit::accesskit::Role::Button, format!("{action} inherited context"), t)
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .max_w_full()
+                    .gap(px(5.))
+                    .py(px(3.))
+                    .px(px(8.))
+                    .rounded(px(20.))
+                    .bg(t.veil(0x0d))
+                    .border_1()
+                    .border_color(t.veil(0x14))
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover))
+                    .items_center()
+                    .child(Icon::new(IconName::GitFork).size(px(11.)).text_color(t.purple))
+                    .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_secondary).child(prefix))
+                    .child(div().flex_none().whitespace_nowrap().text_size(px(11.)).text_color(t.text_muted).child(count))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.blue)
+                            .child(action),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.show_inherited = !this.show_inherited;
+                        this.rebuild(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)))
+            .into_any_element()
+    }
 }
 
 /// A code block: "gutter.rs  36–41" and Copy over the highlighted lines.
@@ -2849,5 +2965,42 @@ mod tests {
             assert!(reply.stable_bytes > 0);
             assert_eq!(reply.segments.len(), 2);
         });
+    }
+
+    #[test]
+    fn fork_divider_collapses_and_expands_inherited_rows_while_keeping_user_indices() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let items = [
+            Item::User { id: "u0".into(), text: "main prompt".into(), attachments: Vec::new() },
+            Item::Assistant { id: "a0".into(), text: "main reply".into() },
+            Item::User { id: "u1".into(), text: "why IMMEDIATE?".into(), attachments: Vec::new() },
+            Item::Assistant { id: "a1".into(), text: "avoids BUSY_SNAPSHOT".into() },
+        ];
+        let times = [at(0), at(1), at(10), at(12)];
+        let inputs = Inputs {
+            items: &items,
+            times: &times,
+            working: false,
+            task: true,
+            agents: Vec::new(),
+            context: 0.2,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        };
+        let collapsed = super::build_with_fork(&inputs, Some((2, 2)), false);
+        assert_eq!(collapsed, [Row::ForkDivider { messages: 2, expanded: false }, Row::User { item: 2, user: 1 }, Row::Reply { item: 3 },]);
+        let expanded = super::build_with_fork(&inputs, Some((2, 2)), true);
+        assert_eq!(
+            expanded,
+            [
+                Row::User { item: 0, user: 0 },
+                Row::Reply { item: 1 },
+                Row::ForkDivider { messages: 2, expanded: true },
+                Row::User { item: 2, user: 1 },
+                Row::Reply { item: 3 },
+            ]
+        );
     }
 }

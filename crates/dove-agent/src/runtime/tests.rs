@@ -6047,3 +6047,127 @@ fn a_grant_the_request_did_not_offer_allows_the_call_once() {
     h.until_status(Status::Done);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn side_thread_enforces_read_only_tools_and_mid_turn_fork_starts_idle() {
+    let n = DIRS.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("dove-side-thread-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agent_dir = dir.join("agent");
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let root = store.create(&cwd).unwrap().id;
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::User(dove_llm::UserMessage {
+                    content: vec![Content::Text { text: "main task".into(), text_signature: None }],
+                    timestamp: 1,
+                }),
+            },
+        )
+        .unwrap();
+    // Simulate a parent mid-turn with an unfinished tool call (no ToolResult yet).
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![
+                        Content::Text { text: "working...".into(), text_signature: None },
+                        Content::ToolCall {
+                            id: "call-1".into(),
+                            name: "bash".into(),
+                            arguments: json!({ "command": "cargo test" }),
+                            thought_signature: None,
+                        },
+                    ],
+                    api: Api::AnthropicMessages,
+                    provider: "fake".into(),
+                    model: "m1".into(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 2,
+                }),
+            },
+        )
+        .unwrap();
+
+    let (fork, record) = store.fork_side_thread(&root).unwrap();
+    assert!(record.read_only);
+
+    // Prepare the resumed side thread and verify all safety invariants directly.
+    let mut providers = Providers::default();
+    providers.register(Arc::new(FakeProvider::new(Box::new(|_ctx, _opts, sink| reply(sink, vec![text("ok")], StopReason::Stop)))));
+    let deps = RuntimeDeps {
+        providers: Arc::new(providers),
+        catalog: Arc::new(Catalog::from_models(vec![model()])),
+        creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+        sessions: store.clone(),
+        mcp: None,
+        agent_dir: agent_dir.clone(),
+        overrides: Overrides::default(),
+    };
+    let (shared, resume, _) =
+        prepare(deps, &StartOptions { cwd: cwd.clone(), model: None, resume: Some(fork.id.clone()), flow: None }, Hooks::default())
+            .unwrap();
+    assert!(resume.is_some());
+    assert!(shared.settings.read_only, "unpromoted side thread forces read_only");
+    assert!(shared.settings.disable_keep_warm, "unpromoted side thread disables idle keep-warm");
+    assert!(shared.settings.skip_memory_consolidation, "unpromoted side thread skips consolidation");
+    let flow = shared.flow();
+    let tools = shared.agent_tools(&flow, flow.entry.as_ref(), 0);
+    let names: Vec<String> = tools.iter().map(|tool| tool.spec().name).collect();
+    for forbidden in ["write", "edit", "bash", "task", "service", "build", "browser", "computer", "plan", "ask"] {
+        assert!(!names.iter().any(|name| name == forbidden), "read-only side thread must not expose `{forbidden}`, got {names:?}");
+    }
+    assert!(names.iter().any(|name| name == "read"));
+    assert!(names.iter().any(|name| name == "search"));
+    assert!(names.iter().any(|name| name == "files"));
+
+    // Start the side thread runtime on the mid-turn fork: it must emit
+    // Event::SideThread with exact forked_items and go straight to Idle
+    // (never Interrupted with a "cut off" warning).
+    let mut providers2 = Providers::default();
+    providers2.register(Arc::new(FakeProvider::new(Box::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        reply(sink, vec![text("because IMMEDIATE avoids BUSY_SNAPSHOT")], StopReason::Stop);
+    }))));
+    let deps2 = RuntimeDeps {
+        providers: Arc::new(providers2),
+        catalog: Arc::new(Catalog::from_models(vec![model()])),
+        creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+        sessions: store.clone(),
+        mcp: None,
+        agent_dir: agent_dir.clone(),
+        overrides: Overrides::default(),
+    };
+    let session =
+        start_with(deps2, StartOptions { cwd, model: None, resume: Some(fork.id.clone()), flow: None }, Hooks::default()).unwrap();
+    let events = session.events();
+    let mut saw_side = None;
+    let mut saw_interrupted = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match events.recv_blocking() {
+            Ok(Event::SideThread(side)) => saw_side = Some(side),
+            Ok(Event::Status(Status::Interrupted)) => saw_interrupted = true,
+            Ok(Event::Status(Status::Idle)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let side = saw_side.expect("resumed side thread must emit Event::SideThread");
+    assert_eq!(&*side.root_session_id, &*root);
+    assert_eq!(side.forked_items, 3, "1 user + 1 assistant text + 1 tool call");
+    assert_eq!(side.forked_messages, 2);
+    assert!(side.read_only);
+    assert!(!saw_interrupted, "mid-turn /btw fork must not enter Status::Interrupted");
+    let _ = std::fs::remove_dir_all(dir);
+}

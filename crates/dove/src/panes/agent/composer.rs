@@ -97,6 +97,11 @@ pub struct TaskLook {
     /// The selected/active model is an external ACP CLI agent, which enforces
     /// its own tool policy and does not run Dove's Guards or Hold.
     pub external_cli: bool,
+    /// `/btw` is available (an open task chat, not the New task composer).
+    pub allow_btw: bool,
+    /// Showing an unpromoted read-only `/btw` side thread: replace Ask / Always
+    /// allow with a Read-only badge and Promote to task action.
+    pub read_only_side: bool,
 }
 
 /// What the composer needs from its pane.
@@ -186,6 +191,11 @@ pub enum ComposerEvent {
     ContextDetails,
     /// "Change the default" under the Ask / Always allow card.
     ChangeDefaultPermission,
+    /// `/btw [text]` submitted: fork the current session into a read-only side
+    /// thread and ask `text` there without disturbing the running main task.
+    Btw { text: String, attachments: Vec<Attachment> },
+    /// "Promote to task" pressed in a read-only `/btw` side thread's footer.
+    PromoteSideThread,
 }
 
 /// A chip over the input.
@@ -254,6 +264,8 @@ pub struct Composer {
     _mcp_prompt: Option<Task<()>>,
     /// The `/resume` filter last reported.
     resume_query: Option<String>,
+    /// Prompt currently starts with `/btw` in a task chat: show fork-intent cue.
+    btw_active: bool,
     input: Entity<TextareaState>,
     /// Holds focus while dictating, when the input isn't drawn, so Esc,
     /// Enter and the Ctrl+Space release still arrive.
@@ -328,9 +340,11 @@ impl Composer {
                     let empty = value.trim().is_empty();
                     let matches = this.matches_for(&value);
                     let slash_changed = this.update_slash(&value, cx);
-                    if empty != this.empty || matches != this.mention_matches || slash_changed {
+                    let btw = this.allows_btw() && slash::btw_query(&value).is_some();
+                    if empty != this.empty || matches != this.mention_matches || slash_changed || btw != this.btw_active {
                         this.empty = empty;
                         this.mention_matches = matches;
+                        this.btw_active = btw;
                         cx.notify();
                     }
                     this.report_resume(&value, cx);
@@ -368,6 +382,7 @@ impl Composer {
             _slash_scan: None,
             _mcp_prompt: None,
             resume_query: None,
+            btw_active: false,
             input,
             focus,
             empty: true,
@@ -680,6 +695,7 @@ impl Composer {
             return;
         }
         let mut text = raw_text.clone();
+        let mut is_btw = false;
         let mut extra_skill_attachment: Option<Attachment> = None;
         let mut mcp_invocation: Option<(String, String, String, serde_json::Map<String, serde_json::Value>)> = None;
         if self.steer_box.is_none()
@@ -687,6 +703,10 @@ impl Composer {
             && let Some(cmd) = find_command(&self.slash_catalog, cmd_name).cloned()
         {
             match &cmd.kind {
+                CommandKind::BuiltIn if cmd.name == "btw" && self.allows_btw() => {
+                    is_btw = true;
+                    text = raw_args.to_string();
+                }
                 CommandKind::BuiltIn if cmd.name == "compact" => {
                     self.run_compact_slash(window, cx);
                     return;
@@ -767,7 +787,11 @@ impl Composer {
         }
 
         let text = assemble_prompt_text(text, &mentions, &quotes, reply.as_ref());
-        cx.emit(ComposerEvent::Submit { text, attachments, steer });
+        if is_btw {
+            cx.emit(ComposerEvent::Btw { text, attachments });
+        } else {
+            cx.emit(ComposerEvent::Submit { text, attachments, steer });
+        }
         cx.notify();
     }
 
@@ -822,9 +846,14 @@ impl Composer {
         self.steer_box.is_none() && !self.slash_dismissed && !self.slash_matches.is_empty()
     }
 
+    fn allows_btw(&self) -> bool {
+        self.steer_box.is_none() && self.task.as_ref().is_some_and(|look| look.allow_btw)
+    }
+
     fn clear_slash_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.clean(window, cx));
         self.empty = true;
+        self.btw_active = false;
         self.slash_matches.clear();
         self.slash_selected = 0;
         self.slash_dismissed = false;
@@ -896,7 +925,11 @@ impl Composer {
             return changed;
         }
         let prev_name = self.slash_matches.get(self.slash_selected).map(|cmd| cmd.invoke_name.clone());
-        let next = slash::matches(text, &self.slash_catalog);
+        let allow_btw = self.allows_btw();
+        let next: Vec<SlashCommand> = slash::matches(text, &self.slash_catalog)
+            .into_iter()
+            .filter(|cmd| allow_btw || !(cmd.kind == CommandKind::BuiltIn && cmd.name == "btw"))
+            .collect();
         let next_selected = prev_name
             .as_deref()
             .and_then(|name| next.iter().position(|cmd| cmd.invoke_name == name))

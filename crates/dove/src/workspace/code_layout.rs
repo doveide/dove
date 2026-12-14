@@ -1194,6 +1194,27 @@ impl Workspace {
         );
     }
 
+    /// Pop a `/btw` side thread out into a `TaskPanel` split beside the center
+    /// workspace (or in the center dock when no group is open yet).
+    pub(crate) fn open_btw_in_split(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_code(window, cx);
+        let target = self
+            .active_file
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|file| self.locate(PanelId::from(file.entity_id()), cx))
+            .filter(|(placement, _)| *placement == DockPlacement::Center)
+            .map(|(_, node)| InsertTarget::Split { node, placement: Placement::Right, size: None });
+        let panel = crate::panes::agents_panel::task_panel(session, window, cx);
+        self.add_panel(panel, DockPlacement::Center, target, window, cx);
+    }
+
+    /// Dock a popped-out `/btw` `TaskPanel` back into the Agents panel.
+    pub(crate) fn dock_btw_panel(&mut self, panel_id: PanelId, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_area.update(cx, |dock, cx| dock.remove_panel_id(panel_id, window, cx));
+        crate::panes::agents_panel::open_task(session, window, cx);
+    }
+
     /// A terminal right of the group holding `beside`.
     pub(crate) fn terminal_in_split(&mut self, beside: PanelId, window: &mut Window, cx: &mut Context<Self>) {
         self.split_beside(Some(beside), Placement::Right, window, cx);

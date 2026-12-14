@@ -80,6 +80,10 @@ pub enum TaskViewEvent {
     Resume(Option<String>),
     /// Enter on `/resume`: the host opens the chat its history highlights.
     ResumePick,
+    /// `/btw [text]` submitted: fork this task into a read-only side thread.
+    Btw { text: String, attachments: Vec<Attachment> },
+    /// "Promote to task" pressed in a read-only `/btw` side thread.
+    PromoteSideThread,
 }
 
 /// The message being edited in place.
@@ -122,6 +126,8 @@ pub struct TaskView {
     pub(super) all_steps: HashSet<(From, usize)>,
     /// The text of the thoughts opened, selectable.
     pub(super) thought_texts: HashMap<(From, usize), Entity<TextViewState>>,
+    /// Whether inherited parent rows above the `/btw` fork divider are expanded.
+    pub(super) show_inherited: bool,
     /// What the box says while empty, as last set ([`Self::placeholder`]).
     placeholder: SharedString,
     /// Mermaid blocks showing their source instead of the diagram, by reply
@@ -202,6 +208,13 @@ impl TaskView {
         if let Some(workspace) = cx.try_global::<PaneDeps>().and_then(|deps| deps.workspace.upgrade()) {
             subscriptions.push(cx.observe(&workspace, |this, _, cx| this.sync_selection(cx)));
         }
+        // Keep a `/btw` side thread's live parent-needs-you alert strip in sync.
+        let store = crate::agents::AgentStore::global(cx);
+        subscriptions.push(cx.observe(&store, |this, _, cx| {
+            if this.session.read(cx).side_thread().is_some() {
+                cx.notify();
+            }
+        }));
         let mut this = Self {
             host,
             session: session.clone(),
@@ -216,6 +229,7 @@ impl TaskView {
             open_groups: HashSet::new(),
             all_steps: HashSet::new(),
             thought_texts: HashMap::new(),
+            show_inherited: false,
             placeholder: "Ask AI, or describe a task".into(),
             diagram_source: HashSet::new(),
             hovered: None,
@@ -322,6 +336,7 @@ impl TaskView {
         self.forget_logs();
         self.diagram_source.clear();
         self.feedback.clear();
+        self.show_inherited = false;
         self.rebuild(cx);
         self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
         // The box holds what this task's held when it last showed.
@@ -378,6 +393,7 @@ impl TaskView {
                 format!("Steer {}…", self.agent_label(cx)).into()
             }
             Some(_) => format!("Message {}", self.agent_label(cx)).into(),
+            None if self.session.read(cx).is_unpromoted_side_thread() => "Ask a follow-up in this side thread…".into(),
             None => "Ask AI, or describe a task".into(),
         }
     }
@@ -507,20 +523,25 @@ impl TaskView {
             let said = agent
                 .and_then(|agent| self.said.get(&(self.session.entity_id(), Arc::from(agent.name.as_str()))))
                 .map_or(&[][..], Vec::as_slice);
-            chat::build(&Inputs {
-                items: shown_session.items(),
-                times: shown_session.times(),
-                // Waiting on you (a request, a guard's pause), it isn't
-                // writing anything: its card shows, not the skeleton.
-                working: turn_runs(shown_session) && !shown_session.needs_you(),
-                task,
-                agents,
-                context: session.usage().context_used.unwrap_or(0.),
-                rewound_from: session.pending_rewind().filter(|_| task).map(|rewind| rewind.item),
-                brief,
-                said,
-                now: SystemTime::now(),
-            })
+            let forked = task.then(|| session.side_thread().map(|side| (side.forked_items, side.forked_messages))).flatten();
+            chat::build_with_fork(
+                &Inputs {
+                    items: shown_session.items(),
+                    times: shown_session.times(),
+                    // Waiting on you (a request, a guard's pause), it isn't
+                    // writing anything: its card shows, not the skeleton.
+                    working: turn_runs(shown_session) && !shown_session.needs_you(),
+                    task,
+                    agents,
+                    context: session.usage().context_used.unwrap_or(0.),
+                    rewound_from: session.pending_rewind().filter(|_| task).map(|rewind| rewind.item),
+                    brief,
+                    said,
+                    now: SystemTime::now(),
+                },
+                forked,
+                self.show_inherited,
+            )
         };
         let was_unsent = self.unsent;
         self.unsent = unsent(shown.read(cx));
@@ -604,9 +625,12 @@ impl TaskView {
         let model = model_label(active_model, cx);
         let permission = tasks::permission(&self.session, cx);
         let compacting = session.compacting().is_some();
+        let allow_btw = self.agent.is_none() && !external_cli;
+        let read_only_side = self.agent.is_none() && session.is_unpromoted_side_thread();
         self.composer.update(cx, |composer, cx| {
             let reply = composer.task_look().and_then(|look| look.reply.clone());
-            composer.set_task_look(TaskLook { permission, model, model_fixed, reply, flow: None, external_cli }, cx);
+            composer
+                .set_task_look(TaskLook { permission, model, model_fixed, reply, flow: None, external_cli, allow_btw, read_only_side }, cx);
             composer.set_busy(busy, cx);
             composer.set_compacting(compacting, cx);
             composer.set_context(context, cx);
@@ -671,6 +695,10 @@ impl TaskView {
             ComposerEvent::Compact => self.compact(cx),
             ComposerEvent::Resume(query) => cx.emit(TaskViewEvent::Resume(query.clone())),
             ComposerEvent::ResumePick => cx.emit(TaskViewEvent::ResumePick),
+            ComposerEvent::Btw { text, attachments } => {
+                cx.emit(TaskViewEvent::Btw { text: text.clone(), attachments: attachments.clone() });
+            }
+            ComposerEvent::PromoteSideThread => cx.emit(TaskViewEvent::PromoteSideThread),
             _ => {}
         }
     }
@@ -2017,6 +2045,7 @@ impl Render for TaskView {
                 }),
             )
         });
+        let parent_alert = self.render_parent_alert(&t, cx);
         // A flow task: its flow, its steps and what the flow asks you (flow_runs).
         let flow = if self.agent.is_none() { crate::flow_runs::task::section(&self.session, window, cx) } else { None };
         // A task on no flow of its own that paused (sheet 151912's cards).
@@ -2054,6 +2083,7 @@ impl Render for TaskView {
                     composer.focus(window, cx);
                 });
             }))
+            .children(parent_alert)
             .children(flow)
             .children(paused)
             .children(pinned)
@@ -2081,6 +2111,56 @@ impl Render for TaskView {
             .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))
             .children(card)
             .child(drop_target(&t))
+    }
+}
+
+impl TaskView {
+    /// Slim amber alert strip shown at the top of a `/btw` side thread whenever
+    /// its parent main task hits `Needs you` (an approval or question).
+    fn render_parent_alert(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let root_id = self.session.read(cx).side_thread()?.root_session_id.clone();
+        let parent = crate::agents::AgentStore::read_global(cx).session_of_chat(&root_id, cx)?;
+        let summary = tasks::summarize(&parent, cx);
+        if summary.column != tasks::Column::NeedsYou {
+            return None;
+        }
+        let reason = summary
+            .request
+            .as_ref()
+            .map(|req| req.detail.as_deref().unwrap_or(req.title.as_ref()).to_string())
+            .unwrap_or_else(|| "waiting for you".to_owned());
+        let label = SharedString::from(format!("Main task needs approval: {reason}"));
+        let jump_id = root_id.clone();
+        Some(
+            h_flex()
+                .id("btw-parent-alert")
+                .flex_none()
+                .w_full()
+                .gap(px(8.))
+                .py(px(6.))
+                .pl(px(12.))
+                .pr(px(10.))
+                .bg(with_alpha(t.yellow, 0x24))
+                .border_b_1()
+                .border_color(with_alpha(t.yellow, 0x55))
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.yellow)
+                        .child(label),
+                )
+                .child(
+                    Btn::new("btw-parent-jump", "Jump back")
+                        .small()
+                        .on_click(move |_, window, cx| super::jump_to_parent(jump_id.clone(), window, cx)),
+                )
+                .into_any_element(),
+        )
     }
 }
 

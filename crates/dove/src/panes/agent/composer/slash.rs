@@ -25,6 +25,16 @@ pub(super) fn resume_query(text: &str) -> Option<&str> {
     rest.starts_with(char::is_whitespace).then(|| rest.trim())
 }
 
+/// What follows `/btw` (trimmed, maybe empty) when the prompt is that
+/// command; `None` for anything else (`/btws`, text before it).
+pub(super) fn btw_query(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix("/btw")?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.starts_with(char::is_whitespace).then(|| rest.trim())
+}
+
 /// The command token being typed when the prompt starts with `/` and has no
 /// whitespace yet (and isn't already in `/resume` chat-history mode).
 pub(super) fn typing_token(text: &str) -> Option<&str> {
@@ -236,10 +246,22 @@ mod tests {
     }
 
     #[test]
+    fn btw_takes_what_follows_it_as_the_question() {
+        assert_eq!(btw_query("/btw"), Some(""));
+        assert_eq!(btw_query("/btw "), Some(""));
+        assert_eq!(btw_query("/btw why does store.rs use IMMEDIATE? "), Some("why does store.rs use IMMEDIATE?"));
+        assert_eq!(btw_query("  /btw quick check"), Some("quick check"));
+        assert_eq!(btw_query("/btws"), None);
+        assert_eq!(btw_query("please /btw"), None);
+        assert_eq!(btw_query("btw"), None);
+    }
+
+    #[test]
     fn fuzzy_matching_ranks_prefixes_segments_and_subsequences() {
         let catalog = sample_catalog();
-        assert_eq!(matches("/", &catalog).len(), 4);
+        assert_eq!(matches("/", &catalog).len(), 5);
         assert!(matches("/resume", &catalog).is_empty(), "resume opens history list");
+        assert_eq!(matches("/bt", &catalog)[0].invoke_name, "btw");
         assert!(matches("/review foo", &catalog).is_empty(), "space ends completion");
         assert!(matches("review", &catalog).is_empty());
 

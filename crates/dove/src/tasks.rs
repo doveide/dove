@@ -245,7 +245,10 @@ fn sorted(cx: &App, keep: impl Fn(&AgentSession) -> bool) -> Vec<TaskSummary> {
     let mut tasks: Vec<TaskSummary> = AgentStore::read_global(cx)
         .sessions()
         .iter()
-        .filter(|session| keep(session.read(cx)))
+        .filter(|session| {
+            let s = session.read(cx);
+            !s.is_unpromoted_side_thread() && keep(s)
+        })
         .map(|session| summarize(session, cx))
         .collect();
     tasks.sort_by(|a, b| a.column.cmp(&b.column).then(b.last_activity.cmp(&a.last_activity)));
@@ -309,14 +312,21 @@ pub fn counts_of(root: Option<&std::path::Path>, cx: &App) -> Counts {
 
 /// [`Counts`] over the tasks `keep` picks.
 fn counts_where(keep: impl Fn(&AgentSession) -> bool, cx: &App) -> Counts {
-    AgentStore::read_global(cx).sessions().iter().filter(|session| keep(session.read(cx))).fold(Counts::default(), |counts, session| {
-        let task = summarize(session, cx);
-        let needs = counts.needs + crate::approvals::cards_or_one(session.read(cx), task.column);
-        // A task the budget paused has none at work, like one waiting for
-        // a free slot.
-        let (working, paused) = if budget::holds(session, cx) { (0, 0) } else { task.at_work(|agent| held(session, agent, cx)) };
-        Counts { working: counts.working + working, paused: counts.paused + paused, needs }
-    })
+    AgentStore::read_global(cx)
+        .sessions()
+        .iter()
+        .filter(|session| {
+            let s = session.read(cx);
+            !s.is_unpromoted_side_thread() && keep(s)
+        })
+        .fold(Counts::default(), |counts, session| {
+            let task = summarize(session, cx);
+            let needs = counts.needs + crate::approvals::cards_or_one(session.read(cx), task.column);
+            // A task the budget paused has none at work, like one waiting for
+            // a free slot.
+            let (working, paused) = if budget::holds(session, cx) { (0, 0) } else { task.at_work(|agent| held(session, agent, cx)) };
+            Counts { working: counts.working + working, paused: counts.paused + paused, needs }
+        })
 }
 
 /// Agents at work on the tasks of every project but the one at `root`, as
@@ -452,10 +462,18 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
 }
 
 /// The title of another task at work in `session`'s folder: two tasks there
-/// change one working tree.
+/// change one working tree. Read-only `/btw` side threads cannot edit files
+/// and never collide with the working tree.
 pub fn other_at_work_in(session: &Entity<AgentSession>, cx: &App) -> Option<SharedString> {
-    let cwd = session.read(cx).cwd();
-    let others = AgentStore::read_global(cx).sessions().iter().filter(|other| other.entity_id() != session.entity_id());
+    let s = session.read(cx);
+    if s.is_unpromoted_side_thread() {
+        return None;
+    }
+    let cwd = s.cwd();
+    let others = AgentStore::read_global(cx)
+        .sessions()
+        .iter()
+        .filter(|other| other.entity_id() != session.entity_id() && !other.read(cx).is_unpromoted_side_thread());
     let other = first_in(cwd, others.map(|other| (other.read(cx).cwd(), other.read(cx).is_working(), other)))?;
     Some(title_of(other, cx))
 }
@@ -664,6 +682,19 @@ pub fn short_activity(title: &str) -> String {
 pub fn title(session: &AgentSession) -> SharedString {
     if session.has_title() {
         return session.title();
+    }
+    if let Some(side) = session.side_thread() {
+        let own = session.items().get(side.forked_items..).unwrap_or(&[]);
+        if let Some(found) = own.iter().find_map(|item| match item {
+            Item::User { text, .. } => Some(first_line(text)).filter(|line| !line.is_empty()).map(SharedString::from),
+            _ => None,
+        }) {
+            return found;
+        }
+        if let Some(pending) = session.initial_prompt_preview().map(first_line).filter(|line| !line.is_empty()) {
+            return SharedString::from(pending);
+        }
+        return SharedString::new_static("Side thread");
     }
     session
         .items()
