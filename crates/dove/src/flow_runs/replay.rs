@@ -457,7 +457,10 @@ impl Replay {
                 .child(Icon::new(icon).size(px(12.)).text_color(t.text_secondary))
         };
         let loop_note = self.loop_note();
+        // The player floats over the graph: it keeps presses, drags and the
+        // wheel from reaching the canvas underneath, which would pan it (#562).
         v_flex()
+            .occlude()
             .w_full()
             .gap(px(8.))
             .pt(px(10.))
@@ -1333,6 +1336,64 @@ mod tests {
         assert_eq!(segments(&run), [("a".to_owned(), 0, 10), ("b".to_owned(), 12, 12), ("a".to_owned(), 20, 30), ("c".to_owned(), 30, 30)]);
         assert!(busy(&run, 25));
         assert!(!busy(&run, 11));
+    }
+
+    /// Dragging on the player's track scrubs the replay and leaves the graph
+    /// behind the player where it was (#562).
+    #[test]
+    fn scrubbing_the_track_does_not_pan_the_graph() {
+        use gpui_kit::component::Root;
+
+        let flow = dove_flow::default_flow(&dove_flow::default::bundled(), false);
+        let mut run = record(vec![node(0, "a", Mark::Running), node(60_000, "a", Mark::Done)]);
+        run.head.flow_file = dove_flow::to_json(&flow);
+        let run = Arc::new(run);
+
+        let cx = gpui_test::TestAppContext::single();
+        let (handle, replay) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            let mut replay = None;
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1400.), px(900.))))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |window, cx| {
+                    let view = cx.new(|cx| Replay::new(run, cx));
+                    replay = Some(view.clone());
+                    cx.new(|cx| Root::new(view, window, cx))
+                })
+                .expect("the test platform opens windows");
+            (handle, replay.expect("the window built the replay"))
+        });
+
+        let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (track, pan_before, at_before) = vcx.update(|_, cx| {
+            let replay = replay.read(cx);
+            let canvas = replay.canvas.clone().expect("the run's flow parses, so the graph is drawn");
+            (replay.track.get(), canvas.read(cx).viewport().pan, replay.at)
+        });
+        assert!(track.size.width > px(100.), "the track was laid out: {track:?}");
+
+        let from = point(track.origin.x + track.size.width * 0.25, track.origin.y + track.size.height / 2.);
+        let to = point(track.origin.x + track.size.width * 0.75, from.y + px(30.));
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+
+        let (pan_after, at_after) = vcx.update(|_, cx| {
+            let replay = replay.read(cx);
+            (replay.canvas.as_ref().expect("still drawn").read(cx).viewport().pan, replay.at)
+        });
+        assert_ne!(at_after, at_before, "the drag scrubbed the replay");
+        assert_eq!(pan_after, pan_before, "the graph behind the player did not pan");
     }
 
     #[test]
