@@ -14,8 +14,10 @@ on:
   push:
     branches: [main]
 
+# Pull requests key by their number, not github.ref: on a merged pull request's closed event,
+# github.ref is refs/heads/main, which otherwise collides with main's push run and cancels it (#564).
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
