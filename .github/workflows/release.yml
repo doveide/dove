@@ -31,13 +31,15 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request supersedes its run. Pushes to main share one group without
+# A newer push to a pull request supersedes its run. Pull requests key by their number, not
+# github.ref: on a merged pull request's closed event, github.ref is refs/heads/main, so it
+# wouldn't match the pull request's own group (#564). Pushes to main share one group without
 # cancelling: the running build finishes and only the newest push waits, so a push replaced while
 # waiting is cancelled instead of built in full (#422). A tag publishes what main's run of its
 # commit built, so tag main's newest commit, or re-run a replaced commit's run first. Tags each
 # get their own group.
 concurrency:
-  group: release-${{ github.event_name == 'pull_request' && github.ref || github.ref_type == 'tag' && github.run_id || 'main' }}
+  group: release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref_type == 'tag' && github.run_id || 'main' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
