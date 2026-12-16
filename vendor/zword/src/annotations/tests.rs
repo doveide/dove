@@ -457,26 +457,19 @@ fn name_rules() {
         "x$y",
         "ns.f@4",
         "名前",
+        // dove patch: library names such as __security_check_cookie.
+        "__x",
     ] {
         assert_eq!(validate_name(good), Ok(()), "{good}");
     }
-    for bad in [
-        "",
-        "1abc",
-        "a b",
-        "sub_401000",
-        "v12",
-        "stack_28",
-        "__x",
-        "a;b",
-    ] {
+    for bad in ["", "1abc", "a b", "sub_401000", "v12", "stack_28", "a;b"] {
         assert!(validate_name(bad).is_err(), "{bad}");
     }
     assert!(validate_name(&"a".repeat(MAX_NAME_BYTES + 1)).is_err());
     for good in ["length", "buffer_end", "_p", "count2"] {
         assert_eq!(validate_variable_name(good), Ok(()), "{good}");
     }
-    for bad in ["int", "uint64_t", "v3", "a.b", "a:b", "9x"] {
+    for bad in ["int", "uint64_t", "v3", "a.b", "a:b", "9x", "__x"] {
         assert!(validate_variable_name(bad).is_err(), "{bad}");
     }
 }

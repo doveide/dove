@@ -9,6 +9,7 @@
 //! - [`analysis`] and [`mca`]: a loop's facts and its llvm-mca simulation;
 //! - [`compile`]: LLVM IR, optimisation remarks and comparison builds;
 //! - [`hot`]: the profiler's per-instruction samples;
+//! - [`inline`]: the calls inlined into a function (PDB);
 //! - [`tools`]: finding (and installing) the LLVM tools.
 //!
 //! [`Listing::load`] puts the pieces of one function together.
@@ -18,6 +19,7 @@ pub mod binary;
 pub mod cfg;
 pub mod compile;
 pub mod hot;
+pub mod inline;
 pub mod isa;
 pub mod lanes;
 pub mod mca;

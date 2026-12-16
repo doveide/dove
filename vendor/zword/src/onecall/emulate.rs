@@ -123,6 +123,7 @@ impl EmulateArgs {
             },
             until: None,
             views: Vec::new(),
+            coverage: false,
         };
         request.check()?;
         Ok((
@@ -313,6 +314,7 @@ pub fn request_from_json(options: &Value) -> Result<(Request, Render)> {
         limits,
         until,
         views,
+        coverage: boolean("coverage", false)?,
     };
     request.check()?;
     let limit =

@@ -602,6 +602,24 @@ streams, and its workers are dove started again (`dove --binary-worker`):
   `AsyncRead + AsyncWrite` (`full`: every tool directly, as Zword's GUI
   gets them on a compact server), and `run_worker(args)` is a worker's
   `main`. The server's state holds its pool (`State::pool`).
+  `Host::write_patched_copy(binary_id, set, out)` writes a patch set's copy
+  to the file the user named, with Zword's `patch::write::write` (its CLI's
+  writer): `patch_write` confines MCP clients to the operator's output
+  folder and is off on Windows until Zword qualifies its handle-relative
+  writer, while dove, the operator, names the file from a save dialog.
+- `src/emulate.rs`, `src/onecall/emulate.rs`, `src/bin/zword-mcp.rs`: the
+  emulator tools take `coverage` (default false) and then report the entry
+  function's own executed instructions with counts and its taken jumps (at
+  most 4096 of each, `truncated` past that). The `trace` keeps only the
+  last 256 instructions, so it can't show which lines a longer run went
+  through; the Binary view marks them and each branch's outcome from this.
+- `src/annotations.rs` (and its test): function and global names may start
+  with `__`, as IDA and Ghidra allow, so library functions keep their names
+  (`__security_check_cookie`, `__chkstk`, `__scrt_*`) from signatures or an
+  import; variable names keep the prefix reserved for the printer's own.
+- `src/bin/zword-mcp.rs`: `kernelcache` and `kernelcache_select_kext` take
+  `binary_id` as well as `path`, so a kernelcache inside an IPSW (a
+  materialized member, which has no file of its own) can be queried.
 - `src/bin/zword_mcp/isolation.rs`: the pool was a process global (`static
   POOL`), so a second server would have sent its calls to the first one's
   workers, with the first one's store and import roots. It is a field of the

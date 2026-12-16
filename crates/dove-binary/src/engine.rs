@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
+use serde_json::Value;
 use tokio::{io::DuplexStream, runtime::Runtime, sync::OnceCell};
 use zword::server::embed::{Host, WorkerCommand};
 
@@ -50,6 +51,24 @@ pub struct Config {
     pub in_process: bool,
     /// The program started as a worker; `None`: this process's executable.
     pub worker_program: Option<PathBuf>,
+    /// The debug servers the debugger tools may start, by name. Empty: the
+    /// debugger tools are off and answer so.
+    pub debug_targets: Vec<DebugTarget>,
+    /// Patched copies are written here (and moved where the user asks);
+    /// `None`: `patch_write` is off.
+    pub patch_output: Option<PathBuf>,
+}
+
+/// A debug server a client may start by name: Zword runs exactly `command`
+/// (no shell, the program an absolute path) and speaks the GDB remote
+/// protocol over its standard input and output, so the command is a
+/// gdbserver started with `-` (e.g. `wsl.exe gdbserver - /bin/tar -tf
+/// sample.tar`). A client can't change a word of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugTarget {
+    /// 1 to 32 letters, digits, `.`, `_` and `-`.
+    pub name: String,
+    pub command: Vec<String>,
 }
 
 /// The tools a client is offered.
@@ -62,12 +81,16 @@ pub enum Tools {
     Full,
 }
 
+struct EngineState {
+    config: Config,
+    servers: HashMap<Vec<PathBuf>, Weak<Server>>,
+}
+
 /// Zword servers inside this process, sharing one store.
 pub struct Engine {
     runtime: Runtime,
     folder: PathBuf,
-    config: Mutex<Config>,
-    servers: Mutex<HashMap<Vec<PathBuf>, Weak<Server>>>,
+    state: Mutex<EngineState>,
     /// The inbox was cleared of stale copies.
     swept: AtomicBool,
 }
@@ -92,7 +115,13 @@ impl Engine {
     /// The engine of this process, in dove's binary analysis folder
     /// ([`paths::root`]).
     pub fn global() -> &'static Engine {
-        static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine::new(paths::root(), Config::default()));
+        static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+            let root = paths::root();
+            // Patched copies are written by Zword into dove's own folder,
+            // then moved where the user saves them.
+            let config = Config { patch_output: Some(paths::patches(&root)), ..Config::default() };
+            Engine::new(root, config)
+        });
         &ENGINE
     }
 
@@ -107,7 +136,7 @@ impl Engine {
             .enable_all()
             .build()
             .expect("starting the binary analysis runtime");
-        Engine { runtime, folder, config: Mutex::new(config), servers: Mutex::default(), swept: AtomicBool::new(false) }
+        Engine { runtime, folder, state: Mutex::new(EngineState { config, servers: HashMap::new() }), swept: AtomicBool::new(false) }
     }
 
     /// The folder of the store, the inbox and the state.
@@ -121,13 +150,25 @@ impl Engine {
         paths::inbox(&self.folder)
     }
 
-    /// The configuration servers started from now on use.
-    pub fn configure(&self, config: Config) {
-        *self.config.lock().unwrap_or_else(PoisonError::into_inner) = config;
+    /// The configuration servers started from now on use. A server keeps
+    /// the flags it started with (Zword reads its operator policy once), so
+    /// after a change the running servers are let go: the next connection
+    /// starts a new one, while the old ones serve the connections they have
+    /// until those end. The store takes both (its writers lock it, as the
+    /// worker processes do). True when the configuration changed: clients
+    /// that want the new one (debug targets, memory limit) reconnect.
+    pub fn configure(&self, config: Config) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.config == config {
+            return false;
+        }
+        state.config = config;
+        state.servers.clear();
+        true
     }
 
     pub fn config(&self) -> Config {
-        self.config.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).config.clone()
     }
 
     /// The runtime the servers and the clients' calls run on.
@@ -140,13 +181,12 @@ impl Engine {
     /// an in-memory stream speaking MCP, offering `tools`. The future may be
     /// awaited on any executor.
     pub fn connect(&self, project: Option<&Path>, tools: Tools) -> impl Future<Output = Result<DuplexStream>> + Send + 'static {
-        let server = self.server(project);
-        let start = self.start(&server.roots);
+        let server_and_start = self.server_and_start(project);
         let runtime = self.handle();
         let inbox = self.inbox();
         let sweep = !self.swept.swap(true, Ordering::Relaxed);
         async move {
-            let start = start?;
+            let (server, start) = server_and_start?;
             let starting = server.clone();
             let host = runtime
                 .spawn(async move {
@@ -169,9 +209,37 @@ impl Engine {
         }
     }
 
-    /// The server for these roots: the running one, or a new one that
-    /// starts with its first connection.
-    fn server(&self, project: Option<&Path>) -> Arc<Server> {
+    /// Write patch set `set` of the stored binary `binary_id` as a new file
+    /// `out` the user chose (refused when one exists), through the server
+    /// for `project`; the answer is `patch_write`'s (`written`, the notes on
+    /// checksums and signatures). The file is the stored original with the
+    /// set's bytes; the file on disk is never read or touched.
+    pub fn write_patched_copy(
+        &self,
+        project: Option<&Path>,
+        binary_id: &str,
+        set: &str,
+        out: &Path,
+    ) -> impl Future<Output = Result<Value>> + Send + 'static {
+        let server_and_start = self.server_and_start(project);
+        let runtime = self.handle();
+        let (binary_id, set, out) = (binary_id.to_owned(), set.to_owned(), out.to_path_buf());
+        async move {
+            let (server, start) = server_and_start?;
+            runtime
+                .spawn(async move {
+                    let host = server.host(start).await?;
+                    host.write_patched_copy(&binary_id, &set, &out).await
+                })
+                .await
+                .map_err(|error| anyhow!("the binary analysis engine stopped: {error}"))?
+        }
+    }
+
+    /// Atomically resolve or create the server for `project` and pair it with
+    /// the matching `Start` configuration under a single lock so `configure()`
+    /// cannot race between server lookup and config snapshot.
+    fn server_and_start(&self, project: Option<&Path>) -> Result<(Arc<Server>, Start)> {
         let mut roots = Vec::with_capacity(2);
         // The project first: Zword tries the roots in order, so a relative
         // path names a file of the project.
@@ -180,19 +248,24 @@ impl Engine {
         }
         let inbox = self.inbox();
         roots.push(std::fs::canonicalize(&inbox).unwrap_or(inbox));
-        let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
-        servers.retain(|_, server| server.strong_count() > 0);
-        if let Some(server) = servers.get(&roots).and_then(Weak::upgrade) {
-            return server;
-        }
-        let server = Arc::new(Server { roots: roots.clone(), host: OnceCell::new() });
-        servers.insert(roots, Arc::downgrade(&server));
-        server
+        let (server, config) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.servers.retain(|_, server| server.strong_count() > 0);
+            let server = if let Some(server) = state.servers.get(&roots).and_then(Weak::upgrade) {
+                server
+            } else {
+                let server = Arc::new(Server { roots: roots.clone(), host: OnceCell::new() });
+                state.servers.insert(roots, Arc::downgrade(&server));
+                server
+            };
+            (server, state.config.clone())
+        };
+        let start = self.start(&server.roots, config)?;
+        Ok((server, start))
     }
 
     /// The server's `zword-mcp` arguments and its workers' command.
-    fn start(&self, roots: &[PathBuf]) -> Result<Start> {
-        let config = self.config();
+    fn start(&self, roots: &[PathBuf], config: Config) -> Result<Start> {
         let mut args: Vec<OsString> =
             vec!["--store".into(), paths::store(&self.folder).into(), "--no-local-session".into(), "--tools".into(), "compact".into()];
         for root in roots {
@@ -209,6 +282,19 @@ impl Engine {
         }
         if config.in_process {
             args.push("--in-process".into());
+        }
+        if !config.debug_targets.is_empty() {
+            args.push("--enable-debugger".into());
+            for target in &config.debug_targets {
+                let command = serde_json::to_string(&target.command).context("writing a debug target's command")?;
+                args.extend(["--debug-profile".into(), format!("{}={command}", target.name).into()]);
+            }
+        }
+        if let Some(dir) = &config.patch_output {
+            // Zword wants it to exist; it checks the rest (outside the
+            // store, no dot-folder below a root).
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            args.extend(["--patch-output-dir".into(), dir.into()]);
         }
         let program = match config.worker_program {
             Some(program) => program,
@@ -239,5 +325,59 @@ impl Server {
             })
             .await
             .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A changed configuration lets the running servers go, so the next
+    /// connection starts one with the new flags; the same one keeps them.
+    #[test]
+    fn a_changed_configuration_starts_new_servers() {
+        let folder = std::env::temp_dir().join(format!("dove-binary-configure-{}", std::process::id()));
+        let engine = Engine::new(folder.clone(), Config::default());
+        let first = engine.server_and_start(None).unwrap().0;
+        assert!(Arc::ptr_eq(&first, &engine.server_and_start(None).unwrap().0), "one server per set of roots");
+        assert!(!engine.configure(Config::default()), "nothing changed");
+        assert!(Arc::ptr_eq(&first, &engine.server_and_start(None).unwrap().0), "an unchanged configuration keeps the server");
+        let debugging = Config {
+            debug_targets: vec![DebugTarget { name: "gdb".into(), command: vec!["/usr/bin/gdbserver".into(), "-".into()] }],
+            ..Config::default()
+        };
+        assert!(engine.configure(debugging.clone()), "the debug targets changed");
+        assert!(!Arc::ptr_eq(&first, &engine.server_and_start(None).unwrap().0), "the next connection gets a new server");
+        assert_eq!(engine.config(), debugging);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The flags a configuration gives Zword: the debugger with each target
+    /// as a profile, and the patch folder (created).
+    #[test]
+    fn debug_targets_and_the_patch_folder_become_flags() {
+        let folder = std::env::temp_dir().join(format!("dove-binary-flags-{}", std::process::id()));
+        let patches = folder.join("patches");
+        let config = Config {
+            debug_targets: vec![DebugTarget {
+                name: "wsl-tar".into(),
+                command: vec!["C:\\Windows\\System32\\wsl.exe".into(), "gdbserver".into(), "-".into()],
+            }],
+            patch_output: Some(patches.clone()),
+            worker_program: Some(PathBuf::from("dove")),
+            ..Config::default()
+        };
+        let engine = Engine::new(folder.clone(), config);
+        let start = engine.start(&[folder.join("inbox")], engine.config()).unwrap();
+        let args: Vec<String> = start.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let at = |flag: &str| args.iter().position(|arg| arg == flag).unwrap_or_else(|| panic!("no {flag} in {args:?}"));
+        assert_eq!(args[at("--debug-profile") + 1], r#"wsl-tar=["C:\\Windows\\System32\\wsl.exe","gdbserver","-"]"#);
+        assert!(args.contains(&"--enable-debugger".to_owned()));
+        assert_eq!(args[at("--patch-output-dir") + 1], patches.to_string_lossy());
+        assert!(patches.is_dir(), "Zword wants the folder to exist");
+        let plain = Engine::new(folder.clone(), Config { worker_program: Some(PathBuf::from("dove")), ..Config::default() });
+        let args = plain.start(&[folder.join("inbox")], plain.config()).unwrap().args;
+        assert!(!args.iter().any(|arg| arg == "--enable-debugger" || arg == "--patch-output-dir"), "{args:?}");
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

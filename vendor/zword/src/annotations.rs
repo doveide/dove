@@ -549,7 +549,16 @@ fn is_generated_name(name: &str) -> bool {
             .is_some_and(|rest| digits(rest, true))
         || name.starts_with("unknown_")
         || name.starts_with("undefined_")
-        || name.starts_with("__")
+}
+
+/// dove patch: `__` names were refused everywhere, so a function could not
+/// carry its library name (`__security_check_cookie`, `__chkstk`,
+/// `__GSHandlerCheck`, the `__scrt_` startup) from library signatures or
+/// from IDA and Ghidra, which allow them. The printer's own `__` names are
+/// intrinsics and temporaries in function bodies, so only variable names
+/// keep the prefix reserved.
+fn is_reserved_variable_name(name: &str) -> bool {
+    is_generated_name(name) || name.starts_with("__")
 }
 
 const RESERVED_WORDS: &[&str] = &[
@@ -625,7 +634,7 @@ pub fn validate_name(name: &str) -> std::result::Result<(), String> {
     }
     if is_generated_name(name) {
         return Err(format!(
-            "{name} has the form of a name zword generates (sub_<hex>, v<n>, stack_<hex>, unknown_, undefined_, __)"
+            "{name} has the form of a name zword generates (sub_<hex>, v<n>, stack_<hex>, unknown_, undefined_)"
         ));
     }
     Ok(())
@@ -642,7 +651,7 @@ pub fn validate_variable_name(name: &str) -> std::result::Result<(), String> {
     if RESERVED_WORDS.contains(&name) {
         return Err(format!("{name} is a keyword or a type of the pseudocode"));
     }
-    if is_generated_name(name) {
+    if is_reserved_variable_name(name) {
         return Err(format!(
             "{name} has the form of a name zword generates (sub_<hex>, v<n>, stack_<hex>, unknown_, undefined_, __)"
         ));

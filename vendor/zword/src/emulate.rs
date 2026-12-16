@@ -565,6 +565,10 @@ pub struct Request {
     /// Stop at the `hit`th arrival at this address.
     pub until: Option<(u64, u32)>,
     pub views: Vec<View>,
+    /// dove patch: report the entry function's own executed instructions
+    /// (with counts) and taken jumps (`coverage` in the report), so a viewer
+    /// can mark the lines a run went through and which way each branch went.
+    pub coverage: bool,
 }
 
 impl Request {
@@ -864,7 +868,16 @@ struct Run<'e, 'a> {
     arguments: Vec<Value>,
     stub_names: Vec<Option<String>>,
     stub_imports: HashMap<u64, bool>,
+    /// dove patch: with `Request::coverage`, arrivals at each instruction of
+    /// the entry's own frame, and its taken jumps (from, to).
+    visits: BTreeMap<u64, u32>,
+    jumps: BTreeMap<(u64, u64), u32>,
+    coverage_truncated: bool,
 }
+
+/// dove patch: distinct instructions and distinct jumps `coverage` keeps
+/// (each); a function bigger than that reports `truncated`.
+const MAX_COVERAGE_ROWS: usize = 4096;
 
 /// Run the request. `Err(Unsupported)` when the image cannot be emulated.
 pub fn run(
@@ -1235,7 +1248,21 @@ impl<'e, 'a> Run<'e, 'a> {
             arguments,
             stub_names,
             stub_imports: HashMap::new(),
+            visits: BTreeMap::new(),
+            jumps: BTreeMap::new(),
+            coverage_truncated: false,
         }))
+    }
+
+    /// dove patch: count one arrival at `pc` or one jump for `coverage`.
+    fn cover<K: Ord>(map: &mut BTreeMap<K, u32>, key: K, truncated: &mut bool) {
+        if let Some(count) = map.get_mut(&key) {
+            *count = count.saturating_add(1);
+        } else if map.len() < MAX_COVERAGE_ROWS {
+            map.insert(key, 1);
+        } else {
+            *truncated = true;
+        }
     }
 
     fn sp(&self) -> u64 {
@@ -1835,6 +1862,12 @@ impl<'e, 'a> Run<'e, 'a> {
                 Err(stop) => return self.evaluation_stop(stop, &instruction),
             };
             self.executed += 1 + extra;
+            // dove patch: the entry's own frame only; callees have their own
+            // functions and lines.
+            let covered = self.request.coverage && self.frames.len() <= 1;
+            if covered {
+                Self::cover(&mut self.visits, pc, &mut self.coverage_truncated);
+            }
             if self.request.limits.trace > 0 {
                 if self.trace.len() == self.request.limits.trace {
                     self.trace.pop_front();
@@ -1850,6 +1883,9 @@ impl<'e, 'a> Run<'e, 'a> {
             match control {
                 Control::Next => pc = next,
                 Control::Jump(target) => {
+                    if covered {
+                        Self::cover(&mut self.jumps, (pc, target), &mut self.coverage_truncated);
+                    }
                     // Even a jump to the next instruction may enter another
                     // function (a tail call laid out just before its callee).
                     arrival = Some(Arrival::Jump { from: pc });
@@ -2179,6 +2215,23 @@ impl<'e, 'a> Run<'e, 'a> {
                 })
                 .collect();
             body.insert("trace".to_owned(), json!(rows));
+        }
+        // dove patch: see `Request::coverage`.
+        if self.request.coverage {
+            let instructions: Vec<Value> = self
+                .visits
+                .iter()
+                .map(|(at, count)| json!({"at": hex(*at), "count": count}))
+                .collect();
+            let jumps: Vec<Value> = self
+                .jumps
+                .iter()
+                .map(|((from, to), count)| json!({"from": hex(*from), "to": hex(*to), "count": count}))
+                .collect();
+            body.insert(
+                "coverage".to_owned(),
+                json!({"instructions": instructions, "jumps": jumps, "truncated": self.coverage_truncated}),
+            );
         }
         let mut stubs = Vec::new();
         for (index, uses) in self.stub_uses.iter().enumerate() {
