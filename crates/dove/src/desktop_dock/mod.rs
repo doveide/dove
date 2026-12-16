@@ -78,6 +78,8 @@ pub struct DesktopDock {
     last_running: Option<Instant>,
     /// Hides the dock once the linger after the last agent is over.
     linger: Option<Task<()>>,
+    /// Tracks activation changes of the currently attached main window.
+    main_activation: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -96,6 +98,7 @@ impl DesktopDock {
                 dock: None,
                 last_running: None,
                 linger: None,
+                main_activation: None,
                 _subscriptions: vec![cx.observe(&store, |this: &mut Self, store, cx: &mut Context<Self>| {
                     this.sync_now(cx);
                     if let Some(notices) = &mut this.notices {
@@ -123,8 +126,10 @@ impl DesktopDock {
             dock.main = Some(handle);
             dock.main_hidden = !window.is_visible();
             dock.main_active = window.is_window_active();
-            dock._subscriptions.push(cx.observe_window_activation(window, |dock, window, _| {
-                dock.main_active = window.is_window_active();
+            dock.main_activation = Some(cx.observe_window_activation(window, move |dock, window, _| {
+                if dock.main == Some(handle) {
+                    dock.main_active = window.is_window_active();
+                }
             }));
         });
         // After the window is built: the dock may open a window of its own.
@@ -133,8 +138,10 @@ impl DesktopDock {
             .observe_window_visibility(move |visibility, _, cx| {
                 if let Some(dock) = Self::global(cx) {
                     dock.update(cx, |dock, cx| {
-                        dock.main_hidden = !visibility.is_visible();
-                        dock.sync_now(cx);
+                        if dock.main == Some(handle) {
+                            dock.main_hidden = !visibility.is_visible();
+                            dock.sync_now(cx);
+                        }
                     });
                 }
             })
@@ -204,6 +211,7 @@ impl DesktopDock {
         let toasts = self.dock.as_ref().is_some_and(|(_, view)| view.read(cx).has_toasts());
         let lingering = self.last_running.is_some_and(|at| at.elapsed() < LINGER);
         let want = platform::supported()
+            && self.main.is_some()
             && match self.settings.show {
                 ShowDock::Off => false,
                 ShowDock::Always => true,
@@ -260,6 +268,11 @@ impl DesktopDock {
     }
 
     fn window_closed(closed: WindowId, cx: &mut App) {
+        let remaining_project = crate::projects::project_windows(cx).into_iter().find(|window| window.window_id() != closed);
+        Self::handle_window_closed(closed, remaining_project, cx);
+    }
+
+    fn handle_window_closed(closed: WindowId, remaining_project: Option<AnyWindowHandle>, cx: &mut App) {
         let Some(dock) = Self::global(cx) else {
             return;
         };
@@ -273,16 +286,31 @@ impl DesktopDock {
             dock.update(cx, |dock, _| dock.dock = None);
             return;
         }
-        if main.is_some_and(|main| main.window_id() == closed) {
-            // Dove is closing: so does the dock.
+        let Some(remaining_project) = remaining_project else {
+            // The last project window closed: close the hidden/visible dock window
+            // too so it never keeps `cx.windows()` non-empty and blocks app exit.
             dock.update(cx, |dock, _| {
                 dock.main = None;
+                dock.main_hidden = false;
+                dock.main_active = false;
+                dock.main_activation = None;
                 dock.dock = None;
             });
             if let Some((handle, view)) = own {
                 view.update(cx, |view, cx| view.close_overlay(cx));
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
+            return;
+        };
+        if main.is_some_and(|main| main.window_id() == closed)
+            && remaining_project.update(cx, |_, window, cx| Self::attach_main(window, cx)).is_err()
+        {
+            dock.update(cx, |dock, _| {
+                dock.main = None;
+                dock.main_hidden = false;
+                dock.main_active = false;
+                dock.main_activation = None;
+            });
         }
     }
 
@@ -357,5 +385,65 @@ fn persist(settings: &DockSettings) {
     stored.desktop_dock = settings.clone();
     if let Err(err) = stored.save() {
         log::warn!("could not save settings: {err:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::rust_2024::test;
+
+    use super::*;
+
+    #[test]
+    fn closing_main_window_attaches_remaining_project_window() {
+        let cx = gpui_test::TestAppContext::single();
+        let (first, second) = cx.update(|cx| {
+            AgentStore::init(cx);
+            DesktopDock::init(cx);
+            let first: AnyWindowHandle = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    DesktopDock::attach_main(window, cx);
+                    cx.new(|_| EmptyView)
+                })
+                .expect("the test platform opens windows")
+                .into();
+            let second: AnyWindowHandle =
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)).expect("the test platform opens windows").into();
+            (first, second)
+        });
+        cx.run_until_parked();
+
+        // Simulate stale state on the closing main window before promoting the secondary window.
+        let (expected_hidden, expected_active) = cx.update(|cx| {
+            let dock = DesktopDock::global(cx).expect("dock initialized");
+            dock.update(cx, |dock, _| {
+                dock.main_hidden = true;
+                dock.main_active = false;
+            });
+            let (visible, active) = second.update(cx, |_, window, _| (window.is_visible(), window.is_window_active())).unwrap();
+            DesktopDock::handle_window_closed(first.window_id(), Some(second), cx);
+            (!visible, active)
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let dock = DesktopDock::global(cx).expect("dock initialized");
+            let dock = dock.read(cx);
+            assert_eq!(dock.main, Some(second));
+            assert_eq!(dock.main_hidden, expected_hidden);
+            assert_eq!(dock.main_active, expected_active);
+            assert!(dock.main_activation.is_some());
+        });
+
+        // Closing the final project window clears main tracking state.
+        cx.update(|cx| DesktopDock::handle_window_closed(second.window_id(), None, cx));
+        cx.update(|cx| {
+            let dock = DesktopDock::global(cx).expect("dock initialized");
+            let dock = dock.read(cx);
+            assert_eq!(dock.main, None);
+            assert!(!dock.main_hidden);
+            assert!(!dock.main_active);
+            assert!(dock.main_activation.is_none());
+        });
     }
 }

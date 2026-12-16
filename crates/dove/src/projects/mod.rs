@@ -2091,10 +2091,17 @@ fn waiting_by_project(roots: &[PathBuf], cx: &App) -> Vec<(String, usize)> {
     by_project(roots, of, Entity::entity_id).into_iter().map(|(root, sessions)| (start::name_of(&root), sessions.len())).collect()
 }
 
+/// Whether closing a window should mark the tray to keep Dove running: only
+/// when this is the last open project window, so closing a secondary window
+/// does not leave stale tray flags behind for a later close.
+fn should_keep_tray_on_close(answer: OnClose, closing: Closing, open_project_windows: usize) -> bool {
+    closing == Closing::Window && matches!(answer, OnClose::Keep | OnClose::Pause) && open_project_windows <= 1
+}
+
 /// Do with the agents `at_work` what the close was told.
 fn agents_on_close(answer: OnClose, closing: Closing, at_work: &[AtWork], cx: &mut App) {
-    if closing == Closing::Window && matches!(answer, OnClose::Keep | OnClose::Pause) {
-        crate::notify::tray::keep_on_close(cx);
+    if should_keep_tray_on_close(answer, closing, project_windows(cx).len()) {
+        crate::notify::tray::keep_on_close(answer == OnClose::Pause, cx);
     }
     for work in at_work {
         for session in &work.sessions {
@@ -2424,7 +2431,10 @@ impl Render for ProjectShell {
 
 #[cfg(test)]
 mod close_tests {
-    use super::{CloseAsk, ask_windows, begin_quit, close_ask, finish_quit, unsaved_title};
+    use super::{
+        CloseAsk, Closing, OnClose, agents_on_close, ask_windows, begin_quit, close_ask, finish_quit, should_keep_tray_on_close,
+        unsaved_title,
+    };
 
     /// The quit's agents question opens inside the shell's update (as
     /// `ask_quit_agents` opens it): nothing it does may read the shells,
@@ -2483,6 +2493,80 @@ mod close_tests {
         assert_eq!(close_ask(1, 0), CloseAsk::Unsaved);
         assert_eq!(close_ask(0, 1), CloseAsk::Agents);
         assert_eq!(close_ask(0, 0), CloseAsk::Nothing, "nothing to lose: it closes at once");
+    }
+
+    #[test]
+    fn tray_keep_on_close_only_applies_to_last_project_window() {
+        assert!(should_keep_tray_on_close(OnClose::Keep, Closing::Window, 1));
+        assert!(should_keep_tray_on_close(OnClose::Pause, Closing::Window, 1));
+        assert!(!should_keep_tray_on_close(OnClose::Stop, Closing::Window, 1));
+        assert!(!should_keep_tray_on_close(OnClose::Keep, Closing::Window, 2));
+        assert!(!should_keep_tray_on_close(OnClose::Pause, Closing::Window, 2));
+        assert!(!should_keep_tray_on_close(OnClose::Keep, Closing::Project, 1));
+        assert!(!should_keep_tray_on_close(OnClose::Pause, Closing::Quit, 1));
+    }
+
+    #[test]
+    fn agents_on_close_skips_tray_keep_flags_when_another_project_window_is_open() {
+        use gpui_kit::{px, size};
+        const CHILD: &str = "DOVE_TRAY_KEEP_MULTI_WINDOW_TEST_CHILD";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-tray-keep-multi-window-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "projects::close_tests::agents_on_close_skips_tray_keep_flags_when_another_project_window_is_open",
+                    "--nocapture",
+                ])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+        let root_a = std::path::PathBuf::from(&home).join("project-a");
+        let root_b = std::path::PathBuf::from(home).join("project-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let cx = gpui_test::TestAppContext::single();
+        let (first, _second) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::chrome::confirm::init(cx);
+            crate::agents::AgentStore::init(cx);
+            crate::panes::register(cx);
+            let first = super::open_window(super::OpenSet::new(root_a), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows");
+            let second = super::open_window(super::OpenSet::new(root_b), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows");
+            (first, second)
+        });
+        cx.run_until_parked();
+
+        // With two project windows open, closing one with Keep or Pause must not set tray keep flags.
+        cx.update(|cx| {
+            assert_eq!(super::project_windows(cx).len(), 2);
+            agents_on_close(OnClose::Keep, Closing::Window, &[], cx);
+            assert_eq!(crate::notify::tray::keep_flags(cx), (false, false));
+            agents_on_close(OnClose::Pause, Closing::Window, &[], cx);
+            assert_eq!(crate::notify::tray::keep_flags(cx), (false, false));
+            let _ = first.update(cx, |_, window, _| window.remove_window());
+        });
+        cx.run_until_parked();
+
+        // Once only the last project window remains, Keep/Pause sets the tray flags.
+        cx.update(|cx| {
+            assert_eq!(super::project_windows(cx).len(), 1);
+            agents_on_close(OnClose::Keep, Closing::Window, &[], cx);
+            assert_eq!(crate::notify::tray::keep_flags(cx), (true, false));
+            agents_on_close(OnClose::Pause, Closing::Window, &[], cx);
+            assert_eq!(crate::notify::tray::keep_flags(cx), (true, true));
+        });
     }
 
     /// Window 1 holds minecraft-clone (1 task) and chip8-emu (a team's

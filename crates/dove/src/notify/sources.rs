@@ -130,6 +130,7 @@ fn look(cx: &mut App) {
     for notice in told {
         super::post(notice, cx);
     }
+    super::tray::check_idle(cx);
 }
 
 fn request_key(session: &Entity<AgentSession>, request: &str) -> String {

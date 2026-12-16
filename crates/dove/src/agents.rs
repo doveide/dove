@@ -145,6 +145,11 @@ impl AgentStore {
         cx.global::<GlobalAgentStore>().0.read(cx)
     }
 
+    /// The global store, borrowed when initialized.
+    pub fn try_read_global(cx: &App) -> Option<&AgentStore> {
+        cx.try_global::<GlobalAgentStore>().map(|store| store.0.read(cx))
+    }
+
     fn new(cx: &mut Context<Self>) -> Self {
         let load = cx.spawn(async move |this, cx| {
             let (flock, acp_agents) =

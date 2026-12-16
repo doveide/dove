@@ -239,6 +239,16 @@ pub fn store(cx: &mut App) -> Entity<LspStore> {
     store
 }
 
+/// Shut down all language servers while no windows are open and no agents are
+/// actively working (e.g. macOS idle in the Dock, or paused in the tray).
+/// Reopening a file restarts its server lazily via [`LspStore::entry_for`].
+pub fn shutdown_idle(cx: &mut App) {
+    let Some(store) = cx.try_global::<LspGlobal>().map(|global| global.0.clone()) else {
+        return;
+    };
+    store.update(cx, |store, cx| store.stop_all(cx));
+}
+
 /// The state of `language`'s server, for the Toolchains page: running if
 /// any instance runs. `None` until a file needed it.
 pub fn language_status(language: &str, cx: &App) -> Option<ServerStatus> {
@@ -816,6 +826,10 @@ impl LspStore {
     /// first time.
     fn entry_for(&mut self, language: &'static Language, root: &Path, path: Option<&Path>, cx: &mut Context<Self>) -> usize {
         if let Some(key) = self.find_entry(language, root, path) {
+            if self.entries[key].status == ServerStatus::Stopped {
+                self.entries[key].status = ServerStatus::Detecting;
+                self.detect(key, cx);
+            }
             return key;
         }
         self.entries.push(Entry {
@@ -1438,6 +1452,25 @@ impl LspStore {
             let text = std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
             let edited = apply_to_text(&text, edits, encoding);
             std::fs::write(&path, edited).map_err(|err| format!("{}: {err}", path.display()))
+        }
+    }
+
+    /// Shut down every active language server and mark its entry `Stopped` so
+    /// reopening a file later detects and starts it again without invalidating
+    /// existing entry indices.
+    fn stop_all(&mut self, cx: &mut Context<Self>) {
+        let mut stopped_any = false;
+        for key in 0..self.entries.len() {
+            if self.entries[key].server.is_some()
+                || self.entries[key]._detect.is_some()
+                || matches!(self.entries[key].status, ServerStatus::Detecting | ServerStatus::Starting | ServerStatus::Running)
+            {
+                self.stop(key, ServerStatus::Stopped, cx);
+                stopped_any = true;
+            }
+        }
+        if stopped_any {
+            cx.notify();
         }
     }
 
@@ -2853,5 +2886,49 @@ mod tests {
         assert_eq!(pylsp["pylsp"]["plugins"]["pylsp_mypy"]["overrides"][1], python.to_string_lossy().as_ref());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_all_notifies_only_when_stopping_an_active_entry() {
+        use std::cell::Cell;
+        let rust = registry().language("rust").unwrap();
+        let cx = gpui_test::TestAppContext::single();
+        let notifications = Rc::new(Cell::new(0usize));
+        let notifications_seen = notifications.clone();
+        let store = cx.update(|cx| {
+            let store = cx.new(|_| LspStore {
+                entries: vec![Entry {
+                    language: rust,
+                    root: PathBuf::from("/tmp/idle-lsp-test"),
+                    spec: None,
+                    found: None,
+                    offer: None,
+                    status: ServerStatus::Running,
+                    server: None,
+                    info: None,
+                    label: None,
+                    docs: HashMap::new(),
+                    diagnostics: HashMap::new(),
+                    published: HashMap::new(),
+                    _detect: None,
+                    _events: None,
+                }],
+                agent_edits: HashMap::new(),
+                plain: HashMap::new(),
+            });
+            cx.observe(&store, move |_, _| {
+                notifications_seen.set(notifications_seen.get() + 1);
+            })
+            .detach();
+            store
+        });
+        cx.update(|cx| store.update(cx, |store, cx| store.stop_all(cx)));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| store.read(cx).entries[0].status.clone()), ServerStatus::Stopped);
+        assert_eq!(notifications.get(), 1, "stopping an active entry notifies observers once");
+
+        cx.update(|cx| store.update(cx, |store, cx| store.stop_all(cx)));
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 1, "repeated idle stop_all calls do not notify when nothing was stopped");
     }
 }
