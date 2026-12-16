@@ -3056,10 +3056,10 @@ fn config_changes_apply_to_the_running_session_at_the_next_turn() {
     h.until_status(Status::Done);
     assert_eq!(runs.load(Ordering::SeqCst), 1, "yolo: no approval");
 
-    // The user edits config.json while the session runs.
+    // The user edits settings.jsonc while the session runs (with JSONC comment).
     std::thread::sleep(Duration::from_millis(20));
-    let config = json!({ "approvals": { "mode": "yolo", "tools": { "bash": "ask" } }, "thinking": "low" });
-    std::fs::write(h.dir.join("agent").join("config.json"), config.to_string()).unwrap();
+    let config = "// edited mid-session\n{\"agents.approval_mode\": \"yolo\", \"agents.tool_approvals\": {\"bash\": \"ask\"}, \"ai.effort\": \"low\",}\n";
+    std::fs::write(h.dir.join("settings.jsonc"), config).unwrap();
     h.send(Command::Prompt { text: "two".into(), attachments: Vec::new() });
     let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     assert_eq!(asked.detail.as_deref(), Some("ls"));
@@ -3070,13 +3070,13 @@ fn config_changes_apply_to_the_running_session_at_the_next_turn() {
 
     let so_far = efforts.lock().unwrap().clone();
     assert_eq!(so_far.first(), Some(&Some(dove_llm::Effort::High)));
-    assert_eq!(so_far.last(), Some(&Some(dove_llm::Effort::Low)), "thinking from config.json applies from the next request");
+    assert_eq!(so_far.last(), Some(&Some(dove_llm::Effort::Low)), "effort from settings.jsonc applies from the next request");
 
-    // A level the session picked itself wins over config.json.
+    // A level the session picked itself wins over settings.jsonc.
     h.send(Command::SetThinking { level: Some("medium".into()) });
     std::thread::sleep(Duration::from_millis(20));
-    let config = json!({ "approvals": { "mode": "yolo" }, "thinking": "max" });
-    std::fs::write(h.dir.join("agent").join("config.json"), config.to_string()).unwrap();
+    let config = json!({ "agents.approval_mode": "yolo", "ai.effort": "max" });
+    std::fs::write(h.dir.join("settings.jsonc"), config.to_string()).unwrap();
     h.send(Command::Prompt { text: "three".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
     assert_eq!(runs.load(Ordering::SeqCst), 2, "the ask rule is gone again");
@@ -5954,10 +5954,10 @@ fn a_permission_change_reaches_the_running_session() {
     h.until_status(Status::Done);
     assert_eq!(runs.load(Ordering::SeqCst), 1, "deleting is allowed");
 
-    // "Deleting files" set to Never while the session is open.
+    // "Deleting files" set to Never in settings.jsonc while the session is open.
     std::thread::sleep(Duration::from_millis(20));
-    let config = json!({ "approvals": { "mode": "ask", "delete": "deny" } });
-    std::fs::write(h.dir.join("agent").join("config.json"), config.to_string()).unwrap();
+    let config = json!({ "agents.approval_mode": "ask", "agents.allow.delete": "deny" });
+    std::fs::write(h.dir.join("settings.jsonc"), config.to_string()).unwrap();
     h.send(Command::Prompt { text: "two".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the new Never refused it");

@@ -164,8 +164,9 @@ fn settings_turn_guards_and_packs_on_and_off() {
     assert!(!on("deepseek/repeat-call"));
     set_enabled(&tmp.0, "deepseek/repeat-call", true).unwrap();
     assert!(catalog(&cwd, &tmp.0).guards.iter().any(|guard| &*guard.id == "deepseek/repeat-call" && guard.enabled));
-    let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(tmp.0.join("config.json")).unwrap()).unwrap();
-    assert_eq!(config["thinking"], "high", "other settings are kept");
+    let (resolved, _) = dove_config::agent::load_resolved_agent_values(&tmp.0);
+    assert_eq!(resolved[dove_config::agent::keys::EFFORT], "high", "other settings are kept");
+    assert!(tmp.0.join("config.json.bak").exists(), "legacy config.json backed up");
     assert!(set_pack_enabled(&tmp.0, "nope", true).is_err());
 }
 

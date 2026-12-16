@@ -9,7 +9,7 @@
 use gpui_kit::assets::IconName;
 
 use crate::{
-    ai::{embedded, ids, sync_agent_config, ui},
+    ai::{embedded, ids, refresh_agent_state, ui},
     settings::registry::{Choice, Confirm, Control, Def, Hue, Page, PageDef, Setting},
 };
 
@@ -112,30 +112,30 @@ pub const SETTINGS: &[Setting] = &[
         .words("permissions approve ask allow write")
         .icon(IconName::Pencil)
         .project()
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(ids::ALLOW_RUN, Page::Agents, SECTION, "Run commands", Def::Str("ask"), Control::Select(RUN))
         .desc("Commands below never ask.")
         .words("permissions approve terminal shell bash")
         .icon(IconName::SquareTerminal)
         .project()
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(ids::ALLOW_DELETE, Page::Agents, SECTION, "Delete files", Def::Str("ask"), Control::Select(DELETE))
         .words("permissions approve remove rm")
         .icon(IconName::Trash)
         .project()
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(ids::ALLOW_INTERNET, Page::Agents, SECTION, "Use the internet", Def::Str("ask"), Control::Select(INTERNET))
         .desc("Look things up, download packages.")
         .words("permissions web network download install")
         .icon(IconName::Globe)
         .project()
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(ids::ALLOW_PUSH, Page::Agents, SECTION, "Push or publish", Def::Str("ask"), Control::Select(PUSH))
         .desc("Git pushes, pull requests and publishing packages.")
         .words("permissions git push publish release pr")
         .icon(IconName::ArrowUp)
         .project()
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(
         "agents.allow.note",
         Page::Agents,
@@ -165,7 +165,7 @@ pub const SETTINGS: &[Setting] = &[
     .words("allow list whitelist commands patterns")
     .project()
     .adds()
-    .on_change(sync_agent_config),
+    .on_change(refresh_agent_state),
     Setting::new("agents.team.header", Page::Agents, TEAM, "The team", Def::Null, Control::Header(ui::team_header)),
     Setting::new("agents.team.lead", Page::Agents, TEAM, "Lead", Def::Null, Control::Block(ui::team_role))
         .words("team roles model plans lead"),
@@ -210,7 +210,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new(ids::COMPACT, Page::Agents, CONTEXT, "Compact automatically", Def::Str("90"), Control::Select(COMPACT))
         .desc("Summarises older messages; the plan and decisions are kept.")
         .words("context compaction summarise")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(
         ids::TASKS_AT_ONCE,
         Page::Agents,
@@ -232,6 +232,14 @@ pub const SETTINGS: &[Setting] = &[
         .when(dock_supported),
     Setting::new(DOCK_SETTINGS_ID, Page::Agents, "", "Desktop dock preferences", Def::Null, Control::Note(""))
         .legacy("/desktop_dock")
+        .when(never_shown),
+    Setting::new(ids::APPROVAL_MODE, Page::Agents, SECTION, "Default approval mode", Def::Str("yolo"), Control::Note(""))
+        .on_change(refresh_agent_state)
+        .when(never_shown),
+    Setting::new(ids::ISOLATION_MERGE, Page::Agents, TEAM, "Isolated agent merge mode", Def::Str("patch"), Control::Note(""))
+        .when(never_shown),
+    Setting::new(ids::ROLES, Page::Agents, TEAM, "Role model selectors", Def::Null, Control::Note(""))
+        .on_change(refresh_agent_state)
         .when(never_shown),
 ];
 

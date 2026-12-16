@@ -74,37 +74,49 @@ static WATCHER: LazyLock<Mutex<Option<Arc<ConfigWatcher>>>> = LazyLock::new(Mute
 /// Build a [`SchemaEntry`] from a UI [`Setting`] declaration so validation,
 /// layered merge, and Draft 2019-09 JSON Schema generation all share one truth.
 pub fn schema_entry(setting: &Setting) -> SchemaEntry {
-    let kind = match setting.control {
-        Control::Toggle => SchemaKind::Bool,
-        Control::Select(choices) | Control::Segmented(choices) => SchemaKind::Enum {
-            values: choices.iter().map(|c| c.value.value()).collect(),
-            descriptions: choices
-                .iter()
-                .map(|c| if c.description.is_empty() { c.label.to_owned() } else { format!("{}: {}", c.label, c.description) })
-                .collect(),
+    let kind = match setting.id {
+        // Keep GUI schema validation in sync with every effort level `dove-agent` / `flock` accepts.
+        "ai.effort" => SchemaKind::Enum {
+            values: ["off", "auto", "low", "medium", "high", "xhigh", "max"].into_iter().map(Value::from).collect(),
+            descriptions: Vec::new(),
         },
-        Control::Number { min, max, .. } => match setting.default {
-            Def::Int(_) => SchemaKind::Int { min: Some(min as i64), max: Some(max as i64) },
-            _ => SchemaKind::Float { min: Some(min), max: Some(max) },
+        "ai.lead_effort" => SchemaKind::Enum {
+            values: ["off", "low", "medium", "high", "xhigh", "max"].into_iter().map(Value::from).collect(),
+            descriptions: Vec::new(),
         },
-        Control::Chips { .. } => SchemaKind::StringList,
-        Control::Text { .. } => SchemaKind::String,
-        _ => match setting.id {
-            "ai.starred_models" | "ai.disconnected" | "ai.env_connected" => SchemaKind::StringList,
-            "terminal.shell"
-            | "editor.language_servers"
-            | "appearance.code_layout"
-            | "desktop_dock.settings"
-            | "ai.provider_budgets"
-            | "ai.shown_models"
-            | "keyboard.bindings" => SchemaKind::Object,
-            _ => match setting.default {
-                Def::Bool(_) => SchemaKind::Bool,
-                Def::Int(_) => SchemaKind::Int { min: None, max: None },
-                Def::Float(_) => SchemaKind::Float { min: None, max: None },
-                Def::Str(_) => SchemaKind::String,
-                Def::Strs(_) => SchemaKind::StringList,
-                Def::Null => SchemaKind::Any,
+        _ => match setting.control {
+            Control::Toggle => SchemaKind::Bool,
+            Control::Select(choices) | Control::Segmented(choices) => SchemaKind::Enum {
+                values: choices.iter().map(|c| c.value.value()).collect(),
+                descriptions: choices
+                    .iter()
+                    .map(|c| if c.description.is_empty() { c.label.to_owned() } else { format!("{}: {}", c.label, c.description) })
+                    .collect(),
+            },
+            Control::Number { min, max, .. } => match setting.default {
+                Def::Int(_) => SchemaKind::Int { min: Some(min as i64), max: Some(max as i64) },
+                _ => SchemaKind::Float { min: Some(min), max: Some(max) },
+            },
+            Control::Chips { .. } => SchemaKind::StringList,
+            Control::Text { .. } => SchemaKind::String,
+            _ => match setting.id {
+                "ai.starred_models" | "ai.disconnected" | "ai.env_connected" => SchemaKind::StringList,
+                "terminal.shell"
+                | "editor.language_servers"
+                | "appearance.code_layout"
+                | "desktop_dock.settings"
+                | "ai.provider_budgets"
+                | "ai.shown_models"
+                | "ai.roles"
+                | "keyboard.bindings" => SchemaKind::Object,
+                _ => match setting.default {
+                    Def::Bool(_) => SchemaKind::Bool,
+                    Def::Int(_) => SchemaKind::Int { min: None, max: None },
+                    Def::Float(_) => SchemaKind::Float { min: None, max: None },
+                    Def::Str(_) => SchemaKind::String,
+                    Def::Strs(_) => SchemaKind::StringList,
+                    Def::Null => SchemaKind::Any,
+                },
             },
         },
     };
@@ -159,6 +171,9 @@ pub fn all_schema_entries() -> Vec<SchemaEntry> {
                         | "ai.starred_models"
                         | "ai.disconnected"
                         | "ai.env_connected"
+                        | "ai.roles"
+                        | "agents.approval_mode"
+                        | "agents.isolation_merge"
                         | "keyboard.bindings"
                 )
         })
@@ -382,6 +397,7 @@ pub fn user_file() -> PathBuf {
 /// yet. Never dumps default fields into the file.
 pub fn ensure_user_file() -> Result<()> {
     flush();
+    let _write_guard = paths::lock_settings_write();
     let path = user_file();
     if !path.exists() {
         super::write_text_atomic(&path, paths::STARTER_SETTINGS_JSONC)?;
@@ -547,18 +563,19 @@ pub fn resolve(setting: &Setting, user: &Values, project: Option<&Values>) -> Va
     }
 }
 
-/// Resolve `id` with full layered semantics (Default -> User -> OS -> Project
-/// -> Language `[lang]`) and per-key provenance tracking.
+/// Resolve `id` with full layered semantics (`Default -> User/Profile -> OS ->
+/// Project -> Language [lang] -> CliOverlay`) and per-key provenance tracking.
 pub fn resolve_with_provenance(id: &str, root: Option<&Path>, language: Option<&str>) -> ResolvedValue {
     let Some(entry) = SCHEMA_MAP.get(id) else {
         return ResolvedValue { value: Value::Null, source: LayerScope::Default, overridden: Vec::new() };
     };
     let user_vals = with_user(|user, _| user.clone());
-    let mut config_layers = vec![ConfigLayer { scope: LayerScope::User(user_file()), values: user_vals, is_project: false }];
+    let mut config_layers = vec![ConfigLayer { scope: paths::user_layer_scope(), values: user_vals, is_project: false }];
     if let Some(root) = root.filter(|r| entry.project_allowed && has_project_settings(r)) {
         let proj_vals = with_project(root, |values, _| values.clone());
         config_layers.push(ConfigLayer { scope: LayerScope::Project(project_file(root)), values: proj_vals, is_project: true });
     }
+    config_layers.extend(dove_config::cli_overlay_layers());
     let project_trusted = root.is_some_and(|r| dove_agent::permissions::trust::trusted(dove_agents::native::agent_dir().as_deref(), r));
     let ctx = ResolveContext { project_trusted, language, os: layers::current_os() };
     layers::resolve_key(entry, &config_layers, &ctx)
@@ -571,13 +588,33 @@ fn setting(id: &str) -> Option<&'static Setting> {
 }
 
 /// The value of `id` that applies in the project at `root` (or for every
-/// project with None).
+/// project with None), honoring repeatable `--config <file>` CLI overlays
+/// (including `os.<current_os>` blocks inside overlays) without ever writing
+/// them to disk.
 pub fn value(id: &str, root: Option<&Path>) -> Value {
     let Some(setting) = setting(id) else {
         return Value::Null;
     };
     let project = root.filter(|_| setting.project).map(|root| with_project(root, |values, _| values.clone()));
-    with_user(|user, _| resolve(setting, user, project.as_ref()))
+    let (mut resolved, mut had_explicit) = with_user(|user, _| {
+        let has_user = user_of(setting, user).is_some();
+        let has_proj = project.as_ref().is_some_and(|p| project_of(setting, p).is_some());
+        (resolve(setting, user, project.as_ref()), has_user || has_proj)
+    });
+    // Apply CLI `--config <file>` overlays on top (matching `layers::resolve_key` Pass 5).
+    let strategy = if setting.adds { MergeStrategy::ExtendingVec } else { MergeStrategy::Replace };
+    let os_key = current_os_key();
+    for (_, overlay) in dove_config::cli_overlays() {
+        if let Some(val) = overlay.get(setting.id).filter(|v| !v.is_null()) {
+            resolved = if had_explicit { layers::merge_values(strategy, resolved, val.clone()) } else { val.clone() };
+            had_explicit = true;
+        }
+        if let Some(val) = overlay.get(&os_key).and_then(Value::as_object).and_then(|m| m.get(setting.id)).filter(|v| !v.is_null()) {
+            resolved = if had_explicit { layers::merge_values(strategy, resolved, val.clone()) } else { val.clone() };
+            had_explicit = true;
+        }
+    }
+    resolved
 }
 
 /// The value of `id` that applies in `root` for a specific `language` (honoring
@@ -775,6 +812,7 @@ fn user_edit(setting: &Setting, user: &mut Values, value: Option<Value>) {
 /// `settings.json`), preserving all user comments, key order, trailing commas,
 /// and indentation verbatim. Refuses to overwrite syntactically broken files.
 fn persist_user_op(setting: &Setting, value: Option<Value>, generation: Option<u64>) -> Result<()> {
+    let _write_guard = paths::lock_settings_write();
     let path = user_file();
     let raw_obj = match super::read_user_file()? {
         Some(Value::Object(map)) => map,
@@ -938,8 +976,8 @@ fn canonical(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
-/// What a row of the page needs: the setting, where it is edited and its
-/// value there.
+/// What a row of the page needs: the setting, where it is edited, its
+/// effective value, and the provenance layer that supplied it.
 pub struct RowCx {
     pub setting: &'static Setting,
     pub scope: Scope,
@@ -948,6 +986,9 @@ pub struct RowCx {
     /// The value that shows in [`Self::scope`].
     pub value: Value,
     pub changed: bool,
+    /// Winning provenance layer for this setting (`Default`, `User`, `Profile`,
+    /// `Os`, `Project`, `Language`, `CliOverlay`).
+    pub provenance: LayerScope,
     /// Drawn among search results: the description says the section too.
     pub in_search: bool,
 }
@@ -956,7 +997,8 @@ impl RowCx {
     pub fn new(setting: &'static Setting, scope: Scope, root: Option<PathBuf>) -> Self {
         let value = shown(setting.id, &scope);
         let changed = is_changed(setting, &scope);
-        Self { setting, scope, root, value, changed, in_search: false }
+        let provenance = resolve_with_provenance(setting.id, scope.root(), None).source;
+        Self { setting, scope, root, value, changed, provenance, in_search: false }
     }
 }
 
@@ -1217,5 +1259,17 @@ mod tests {
         user_edit(&TAB, &mut user, None);
         assert_eq!(resolve(&TAB, &user, None), json!(4));
         assert!(user[&os_key].get("editor.tab_size").is_none());
+    }
+
+    #[test]
+    fn effort_schema_accepts_all_agent_effort_levels() {
+        let effort = SCHEMA_MAP.get("ai.effort").expect("ai.effort schema");
+        for valid in ["off", "auto", "low", "medium", "high", "xhigh", "max"] {
+            assert!(diagnostics::validate_value(effort, &json!(valid)).is_ok(), "ai.effort should accept {valid}");
+        }
+        let lead = SCHEMA_MAP.get("ai.lead_effort").expect("ai.lead_effort schema");
+        for valid in ["off", "low", "medium", "high", "xhigh", "max"] {
+            assert!(diagnostics::validate_value(lead, &json!(valid)).is_ok(), "ai.lead_effort should accept {valid}");
+        }
     }
 }

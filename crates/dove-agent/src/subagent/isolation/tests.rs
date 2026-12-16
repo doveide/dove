@@ -458,11 +458,13 @@ fn the_default_merge_lives_in_config_json() {
     let agent_dir = s.dir.join("agent");
     assert_eq!(default_merge(&agent_dir), MergeMode::Patch);
     fs::create_dir_all(&agent_dir).unwrap();
-    fs::write(agent_dir.join("config.json"), r#"{"thinking": "low", "isolation": {"other": 1}}"#).unwrap();
+    fs::write(agent_dir.join("config.json"), r#"{"thinking": "low"}"#).unwrap();
     set_default_merge(&agent_dir, MergeMode::Review).unwrap();
     assert_eq!(default_merge(&agent_dir), MergeMode::Review);
-    let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(agent_dir.join("config.json")).unwrap()).unwrap();
-    assert_eq!(config, json!({ "thinking": "low", "isolation": { "other": 1, "merge": "review" } }));
+    assert!(agent_dir.join("config.json.bak").exists(), "legacy config.json backed up");
+    let (resolved, _) = dove_config::agent::load_resolved_agent_values(&agent_dir);
+    assert_eq!(resolved[dove_config::agent::keys::EFFORT], json!("low"));
+    assert_eq!(resolved[dove_config::agent::keys::ISOLATION_MERGE], json!("review"));
 }
 
 /// dove closed or crashed under a worker: nothing finished its copy. Brought

@@ -402,10 +402,23 @@ impl SettingsView {
                         .child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_muted)),
                 )
             });
+        let profile_badge = dove_home::active_profile().map(|name| {
+            let scope = dove_config::user_layer_scope();
+            kit::provenance_tag(ElementId::Name(format!("settings-profile-{name}").into()), &scope, &t)
+        });
+        let cli_overlay_badge = dove_config::has_cli_overlays().then(|| {
+            let first = dove_config::cli_overlays().into_iter().next().map(|(p, _)| p).unwrap_or_default();
+            kit::provenance_tag(ElementId::Name("settings-cli-overlays".into()), &dove_config::LayerScope::CliOverlay(first), &t)
+        });
         let scope = div()
             .flex()
             .flex_col()
             .gap(px(5.))
+            .when(profile_badge.is_some() || cli_overlay_badge.is_some(), |this| {
+                this.child(
+                    div().flex().flex_wrap().items_center().gap(px(4.)).pb(px(4.)).children(profile_badge).children(cli_overlay_badge),
+                )
+            })
             .child(
                 div()
                     .text_size(px(10.5))

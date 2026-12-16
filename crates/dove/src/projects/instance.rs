@@ -41,23 +41,51 @@ pub struct Args {
     /// `--foreground`: run in the terminal it was started from instead of
     /// leaving it (see `crate::cli`).
     pub foreground: bool,
+    /// `--profile <name>`: isolated configuration, state, sessions, and
+    /// credentials root under `profiles/<name>/`.
+    pub profile: Option<String>,
+    /// Repeatable `--config <file>` one-shot JSONC overlays (never persisted).
+    pub configs: Vec<PathBuf>,
 }
 
 /// Read the command line (without the program name).
-pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Args {
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     let mut parsed = Args::default();
-    for arg in args {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("-h" | "--help") => parsed.help = true,
             Some("-V" | "--version") => parsed.version = true,
             Some("--new-instance") => parsed.new_instance = true,
             Some("--foreground") => parsed.foreground = true,
+            Some("--profile") => {
+                let name = iter.next().ok_or_else(|| "--profile needs a value".to_owned())?;
+                parsed.profile = Some(name.to_string_lossy().into_owned());
+            }
+            Some(flag) if flag.starts_with("--profile=") => {
+                let value = &flag["--profile=".len()..];
+                if value.is_empty() {
+                    return Err("--profile needs a value".to_owned());
+                }
+                parsed.profile = Some(value.to_owned());
+            }
+            Some("--config") => {
+                let path = iter.next().ok_or_else(|| "--config needs a file path".to_owned())?;
+                parsed.configs.push(PathBuf::from(path));
+            }
+            Some(flag) if flag.starts_with("--config=") => {
+                let value = &flag["--config=".len()..];
+                if value.is_empty() {
+                    return Err("--config needs a file path".to_owned());
+                }
+                parsed.configs.push(PathBuf::from(value));
+            }
             Some(flag) if flag.starts_with("--cwd=") => parsed.cwd = Some(PathBuf::from(&flag["--cwd=".len()..])),
             _ if parsed.folder.is_none() => parsed.folder = Some(PathBuf::from(arg)),
             _ => {}
         }
     }
-    parsed
+    Ok(parsed)
 }
 
 /// The arguments that start dove again as this launch asked: the same flags
@@ -68,6 +96,14 @@ pub fn relaunch_args(args: &Args, cwd: &Path) -> Vec<OsString> {
     let mut out = Vec::new();
     if args.new_instance {
         out.push(OsString::from("--new-instance"));
+    }
+    if let Some(profile) = &args.profile {
+        out.push(OsString::from(format!("--profile={profile}")));
+    }
+    for cfg in &args.configs {
+        let mut flag = OsString::from("--config=");
+        flag.push(cfg.as_os_str());
+        out.push(flag);
     }
     let mut cwd_flag = OsString::from("--cwd=");
     cwd_flag.push(args.cwd.as_deref().unwrap_or(cwd));
@@ -89,11 +125,12 @@ pub enum Launch {
     Isolated { folder: Option<PathBuf> },
 }
 
-/// Decide how to launch: `--new-instance`, or `DOVE_AUTOMATION=1`
-/// (`automation`), keeps to itself.
+/// Decide how to launch: `--new-instance`, `DOVE_AUTOMATION=1` (`automation`),
+/// or `--config` overlays keep to themselves so one-shot overlays are never
+/// dropped by IPC hand-off to an existing instance.
 pub fn decide(args: &Args, automation: bool) -> Launch {
     let folder = args.folder.clone();
-    if args.new_instance || automation { Launch::Isolated { folder } } else { Launch::Shared { folder } }
+    if args.new_instance || automation || !args.configs.is_empty() { Launch::Isolated { folder } } else { Launch::Shared { folder } }
 }
 
 /// What one launch asks the running instance.
@@ -124,9 +161,25 @@ impl Request {
     }
 }
 
-/// The user's instance endpoint.
+/// Short deterministic 16-hex-char token for a profile name so the Unix socket
+/// path stays safely under `sockaddr_un.sun_path` (`104` bytes on macOS) even
+/// for 64-character profile names.
+fn profile_socket_token(profile: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in profile.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// The user's instance endpoint, scoped by active `--profile` so distinct
+/// profiles can run side-by-side without handing off to one another.
 fn endpoint() -> Endpoint {
-    Endpoint::for_user("dove-instance")
+    match dove_home::active_profile() {
+        Some(profile) => Endpoint::for_user(&format!("dove-instance-p{}", profile_socket_token(&profile))),
+        None => Endpoint::for_user("dove-instance"),
+    }
 }
 
 /// Hand `request` to the running instance. True when one took it (this
@@ -288,7 +341,31 @@ mod tests {
     use core::prelude::v1::test;
 
     fn args(list: &[&str]) -> Args {
-        parse_args(list.iter().map(OsString::from))
+        parse_args(list.iter().map(OsString::from)).unwrap()
+    }
+
+    #[test]
+    fn missing_profile_or_config_value_is_an_error() {
+        assert!(parse_args(["--profile"].into_iter().map(OsString::from)).is_err());
+        assert!(parse_args(["--profile="].into_iter().map(OsString::from)).is_err());
+        assert!(parse_args(["--config"].into_iter().map(OsString::from)).is_err());
+        assert!(parse_args(["--config="].into_iter().map(OsString::from)).is_err());
+    }
+
+    #[test]
+    fn config_overlay_forces_isolated_launch() {
+        let folder = Some(PathBuf::from("/code/kestrel"));
+        assert_eq!(decide(&args(&["--config", "./strict.jsonc", "/code/kestrel"]), false), Launch::Isolated { folder });
+    }
+
+    #[test]
+    fn long_profile_socket_token_is_compact_and_deterministic() {
+        let long = "a".repeat(64);
+        let tok1 = profile_socket_token(&long);
+        let tok2 = profile_socket_token(&long);
+        assert_eq!(tok1, tok2);
+        assert_eq!(tok1.len(), 16);
+        assert_ne!(tok1, profile_socket_token("work"));
     }
 
     #[test]

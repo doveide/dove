@@ -92,7 +92,7 @@ mod tests {
         let relaunch = relaunch_args(&args, Path::new(r"C:\Users\me"));
         assert_eq!(relaunch, [r"--new-instance", r"--cwd=C:\Users\me", r"C:\code\kestrel"].map(OsString::from));
         // A launch that was itself relaunched keeps its original directory.
-        let again = crate::projects::instance::parse_args(relaunch);
+        let again = crate::projects::instance::parse_args(relaunch).unwrap();
         assert_eq!(again.cwd.as_deref(), Some(Path::new(r"C:\Users\me")));
         assert_eq!(relaunch_args(&again, Path::new(r"C:\Windows\System32"))[1], OsString::from(r"--cwd=C:\Users\me"));
     }

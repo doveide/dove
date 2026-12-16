@@ -8,7 +8,7 @@
 use gpui_kit::assets::IconName;
 
 use crate::{
-    ai::{ids, mcp, mcp_share, sync_agent_config},
+    ai::{ids, mcp, mcp_share, refresh_agent_state},
     settings::registry::{Choice, Control, Def, Hue, Page, PageDef, Setting},
 };
 
@@ -48,14 +48,14 @@ pub const SETTINGS: &[Setting] = &[
         .desc("Built in · open pages and take screenshots")
         .words("browser tool web screenshot")
         .icon(IconName::Globe)
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(ids::TOOLS_READ, Page::Tools, USE, "Tools that only read", Def::Str("allow"), Control::Select(READ))
         .desc("Searching issues, reading a table.")
         .words("mcp approve read only")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(ids::TOOLS_CHANGE, Page::Tools, USE, "Tools that change things", Def::Str("ask"), Control::Select(CHANGE))
         .desc("Creating issues, writing to a database.")
         .words("mcp approve write change")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new("tools.note", Page::Tools, USE, "", Def::Null, Control::Note("Each server can override these in Manage.")),
 ];

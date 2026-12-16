@@ -35,7 +35,7 @@ pub use approval::{ApprovalMode, ApprovalPolicy, Policy};
 pub use mcp::{McpAuth, McpChange, McpHub, McpPromptArgument, McpPromptInfo, McpServerConfig, McpStatus, McpTransport, load_mcp_configs};
 pub use roles::{
     Defaults, RoleInfo, RoleSource, Routing, assigned_model, load_defaults, load_routing, resolve_roles, save_approval_mode,
-    save_compaction, save_computer_heads_up, save_config_value, save_flock_thinking, save_role, save_routing, save_thinking,
+    save_compaction, save_computer_heads_up, save_flock_thinking, save_role, save_routing, save_thinking,
 };
 pub use runtime::{McpPreview, Overrides, RequestPreview, RuntimeDeps, Thinking, preview_request, start};
 pub use session::{

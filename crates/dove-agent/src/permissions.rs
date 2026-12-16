@@ -24,7 +24,7 @@ use std::{
 
 use serde_json::{Map, Value};
 
-use crate::{approval::Policy, roles::update_config, tools::Tier};
+use crate::{approval::Policy, tools::Tier};
 
 /// A kind of action a call is judged as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,6 +84,34 @@ pub struct Verdict {
 }
 
 impl Rules {
+    /// Parse permission rules from a resolved `dove-config` dotted settings map.
+    pub fn from_resolved_map(map: &Map<String, Value>) -> Self {
+        use dove_config::agent::keys;
+        let policy = |value: Option<&Value>| value.and_then(Value::as_str).and_then(Policy::parse);
+        let mcp_rules = |value: Option<&Value>| McpRules {
+            read: policy(value.and_then(|value| value.get("read"))),
+            change: policy(value.and_then(|value| value.get("change"))),
+        };
+        Self {
+            edit: policy(map.get(keys::ALLOW_EDIT)),
+            run: policy(map.get(keys::ALLOW_RUN)),
+            delete: policy(map.get(keys::ALLOW_DELETE)),
+            internet: policy(map.get(keys::ALLOW_INTERNET)),
+            publish: policy(map.get(keys::ALLOW_PUSH)),
+            allowed_commands: map
+                .get(keys::ALLOWED_COMMANDS)
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).map(normalize).filter(|command| !command.is_empty()).collect())
+                .unwrap_or_default(),
+            mcp: McpRules { read: policy(map.get(keys::TOOLS_READ)), change: policy(map.get(keys::TOOLS_CHANGE)) },
+            mcp_servers: map
+                .get(keys::MCP_SERVER_APPROVALS)
+                .and_then(Value::as_object)
+                .map(|servers| servers.iter().map(|(name, rules)| (name.clone(), mcp_rules(Some(rules)))).collect())
+                .unwrap_or_default(),
+        }
+    }
+
     /// `approvals` of `config.json`.
     pub fn from_json(approvals: Option<&Value>) -> Self {
         let Some(approvals) = approvals else { return Self::default() };
@@ -723,58 +751,44 @@ pub fn load_rules(agent_dir: &Path) -> Rules {
     crate::runtime::Settings::load(agent_dir).0.approval.rules
 }
 
-/// Set `approvals.<key>` (`edit`, `run`, `delete`, `internet`, `publish`)
-/// to `policy`, or remove it (`None`: the default). Other keys are kept.
+/// Set `agents.allow.<key>` (`edit`, `run`, `delete`, `internet`, `publish`/`push`)
+/// in the unified `settings.jsonc`, or remove it (`None`: the default).
 pub fn save_policy(agent_dir: &Path, key: &str, policy: Option<Policy>) -> anyhow::Result<()> {
-    update_config(agent_dir, |object| {
-        let approvals = object_at(object, "approvals");
-        match policy {
-            Some(policy) => {
-                approvals.insert(key.to_owned(), policy.name().into());
-            }
-            None => {
-                approvals.remove(key);
-            }
-        }
-    })
+    let dotted = match key {
+        "edit" => dove_config::agent::keys::ALLOW_EDIT,
+        "run" => dove_config::agent::keys::ALLOW_RUN,
+        "delete" => dove_config::agent::keys::ALLOW_DELETE,
+        "internet" => dove_config::agent::keys::ALLOW_INTERNET,
+        "publish" | "push" => dove_config::agent::keys::ALLOW_PUSH,
+        other => anyhow::bail!("unknown approval policy key `{other}`"),
+    };
+    let val = policy.map(|p| Value::from(p.name()));
+    dove_config::agent::save_agent_setting(agent_dir, dotted, val.as_ref())
 }
 
-/// Set `approvals.allowedCommands`.
+/// Set `agents.allowed_commands` in the unified `settings.jsonc`.
 pub fn save_allowed_commands(agent_dir: &Path, commands: &[String]) -> anyhow::Result<()> {
     let list: Vec<Value> = commands.iter().map(|command| normalize(command)).filter(|c| !c.is_empty()).map(Value::String).collect();
-    update_config(agent_dir, |object| {
-        object_at(object, "approvals").insert("allowedCommands".to_owned(), Value::Array(list));
-    })
+    dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::ALLOWED_COMMANDS, Some(&Value::Array(list)))
 }
 
-/// Set `approvals.mcp.read` / `.change` (`read`: which), or a server's own
-/// (`server`); `None` removes it (the shared one, or the default).
+/// Set `tools.read` / `tools.change` (`read`: which), or a server's own in
+/// `tools.mcp_servers.<server>` inside the unified `settings.jsonc`.
 pub fn save_mcp_policy(agent_dir: &Path, server: Option<&str>, read: bool, policy: Option<Policy>) -> anyhow::Result<()> {
     let key = if read { "read" } else { "change" };
-    update_config(agent_dir, |object| {
-        let mcp = object_at(object_at(object, "approvals"), "mcp");
-        let target = match server {
-            Some(server) => object_at(object_at(mcp, "servers"), server),
-            None => mcp,
-        };
-        match policy {
-            Some(policy) => {
-                target.insert(key.to_owned(), policy.name().into());
-            }
-            None => {
-                target.remove(key);
-            }
+    let val = policy.map(|p| Value::from(p.name()));
+    match server {
+        Some(server) => dove_config::agent::save_agent_nested_key(
+            agent_dir,
+            dove_config::agent::keys::MCP_SERVER_APPROVALS,
+            &[server, key],
+            val.as_ref(),
+        ),
+        None => {
+            let dotted = if read { dove_config::agent::keys::TOOLS_READ } else { dove_config::agent::keys::TOOLS_CHANGE };
+            dove_config::agent::save_agent_setting(agent_dir, dotted, val.as_ref())
         }
-    })
-}
-
-/// The object at `key` of `object`, made one if it isn't.
-fn object_at<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
-    let value = object.entry(key.to_owned()).or_insert_with(|| Value::Object(Map::new()));
-    if !value.is_object() {
-        *value = Value::Object(Map::new());
     }
-    value.as_object_mut().expect("an object")
 }
 
 #[cfg(test)]

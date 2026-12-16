@@ -122,7 +122,11 @@ pub fn roles(cx: &mut App) -> Vec<RoleInfo> {
 
 /// Read the roles again (a role was set, a provider connected).
 pub fn reload_roles(cx: &mut App) {
-    let read = cx.background_executor().spawn(async { (dove_agents::native::roles().unwrap_or_default(), read_configured()) });
+    let read = cx.background_executor().spawn(async {
+        // Flush pending async `settings.jsonc` writes before reading roles from disk.
+        store::flush();
+        (dove_agents::native::roles().unwrap_or_default(), read_configured())
+    });
     let task = cx.spawn(async move |cx| {
         let (list, configured) = read.await;
         cx.update(|cx| {
@@ -152,16 +156,22 @@ pub fn configured_role(role: &str, cx: &mut App) -> Option<String> {
     cx.global::<Roles>().configured.get(role).cloned()
 }
 
-/// `roles` of the runtime's `config.json`: every role's selector.
+/// `ai.roles` of the unified `settings.jsonc`: every role's selector.
 pub(crate) fn read_configured() -> std::collections::HashMap<String, String> {
     let Some(dir) = dove_agents::native::agent_dir() else { return Default::default() };
-    let config: Value =
-        std::fs::read_to_string(dir.join("config.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    config
-        .get("roles")
+    let (resolved, _) = dove_config::agent::load_resolved_agent_values(&dir);
+    let mut out: std::collections::HashMap<String, String> = resolved
+        .get(dove_config::agent::keys::ROLES)
         .and_then(Value::as_object)
         .map(|roles| roles.iter().filter_map(|(role, model)| Some((role.clone(), model.as_str()?.to_string()))).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(sel) = resolved.get(dove_config::agent::keys::SUGGESTIONS_MODEL).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.insert("suggestions".to_owned(), sel.to_owned());
+    }
+    if let Some(sel) = resolved.get(dove_config::agent::keys::TITLES_MODEL).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.insert("titles".to_owned(), sel.to_owned());
+    }
+    out
 }
 
 /// Run `roles` on `model` (`None`: back to their default), then read the

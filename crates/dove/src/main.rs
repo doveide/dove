@@ -103,7 +103,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn usage() -> ! {
     dove_os::process::attach_parent_console();
     println!(
-        "dove {}\n\nUsage: dove [--new-instance] [--foreground] [FOLDER]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, and leave its open and recent projects as they are\n  --foreground    start dove in this terminal and wait for it",
+        "dove {}\n\nUsage: dove [--new-instance] [--foreground] [--profile NAME] [--config FILE]... [FOLDER]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, and leave its open and recent projects as they are\n  --foreground    start dove in this terminal and wait for it\n  --profile NAME  use an isolated profile (config, state, sessions, and credentials under profiles/NAME)\n  --config FILE   apply a one-shot JSONC settings overlay (repeatable; never persisted to disk)",
         VERSION
     );
     std::process::exit(0);
@@ -146,7 +146,14 @@ fn main() {
     // any thread starts.
     dove_os::process::leave_appimage_env();
     let startup = StartupTimer::new();
-    let mut args = projects::instance::parse_args(std::env::args_os().skip(1));
+    let mut args = match projects::instance::parse_args(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(err) => {
+            dove_os::process::attach_parent_console();
+            eprintln!("dove: {err}");
+            std::process::exit(2);
+        }
+    };
     if args.help {
         usage();
     }
@@ -154,6 +161,17 @@ fn main() {
         dove_os::process::attach_parent_console();
         println!("dove {VERSION}");
         std::process::exit(0);
+    }
+    if let Some(profile) = &args.profile {
+        if let Err(err) = dove_home::set_profile(profile) {
+            dove_os::process::attach_parent_console();
+            eprintln!("dove: {err}");
+            std::process::exit(2);
+        }
+    } else if let Err(err) = dove_home::validate_env_profile() {
+        dove_os::process::attach_parent_console();
+        eprintln!("dove: {err}");
+        std::process::exit(2);
     }
     // Opened from Finder or the Dock: the login shell's PATH and the rest,
     // before any thread starts (stale caches refresh only once the GUI starts).
@@ -170,6 +188,23 @@ fn main() {
     // `--cwd=`, since it starts in another one.
     let launched_in = args.cwd.clone().filter(|path| path.is_dir()).or_else(|| std::env::current_dir().ok());
     let fallback = launched_in.as_deref().map(workspace::dunce_canonical).unwrap_or_else(|| PathBuf::from("."));
+    // Resolve relative `--config` overlay paths against the caller's working
+    // directory before `set_cli_overlays`, elevation, or CLI detach so relaunched
+    // processes (macOS LaunchServices CWD `/`, Windows UAC CWD `System32`) still
+    // find them.
+    if !args.configs.is_empty() {
+        for cfg in &mut args.configs {
+            if cfg.is_relative() {
+                let joined = launched_in.as_deref().map_or_else(|| cfg.clone(), |base| base.join(&*cfg));
+                *cfg = std::path::absolute(&joined).unwrap_or(joined);
+            }
+        }
+        if let Err(err) = dove_config::set_cli_overlays(args.configs.clone()) {
+            dove_os::process::attach_parent_console();
+            eprintln!("dove: {err:#}");
+            std::process::exit(2);
+        }
+    }
     // With Settings › General › Run Dove as administrator on (Windows; off by
     // default), a launch without the rights relaunches through UAC and exits.
     elevate::ensure(&args, &fallback, automation);
@@ -192,6 +227,13 @@ fn main() {
             if !automation && cli::detach(&args, &fallback) {
                 return;
             }
+            // Migrate any legacy `agent/config.json` before warming `settings::store`
+            // so `store::CACHE` immediately includes the migrated keys.
+            if let Some(dir) = dove_agents::native::agent_dir()
+                && let Err(err) = dove_config::agent::migrate_legacy_agent_config(&dir)
+            {
+                log::warn!("migrating legacy agent/config.json: {err:#}");
+            }
             // Warm up user settings and ephemeral state once we know this process will run.
             let _ = settings::store::user_raw_values();
             let (set, just_updated) = settings::state::update(|state| {
@@ -205,6 +247,13 @@ fn main() {
         projects::instance::Launch::Isolated { folder } => {
             if !automation && cli::detach(&args, &fallback) {
                 return;
+            }
+            // Migrate any legacy `agent/config.json` before warming `settings::store`
+            // so `store::CACHE` immediately includes the migrated keys.
+            if let Some(dir) = dove_agents::native::agent_dir()
+                && let Err(err) = dove_config::agent::migrate_legacy_agent_config(&dir)
+            {
+                log::warn!("migrating legacy agent/config.json: {err:#}");
             }
             // Warm up user settings and read ephemeral state without auto-persisting migrations.
             let _ = settings::store::user_raw_values();
