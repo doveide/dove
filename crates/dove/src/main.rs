@@ -330,6 +330,10 @@ fn main() {
             let kept = notify::tray::may_keep_running(main_instance) && notify::tray::keep_running(cx);
             if !kept && !(dove_os::tray::lives_in_dock() && main_instance) {
                 cx.quit();
+                return;
+            }
+            if !notify::tray::has_active_agents(cx) {
+                lsp::shutdown_idle(cx);
             }
         })
         .detach();

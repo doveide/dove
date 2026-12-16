@@ -730,6 +730,11 @@ pub fn batch(pending: &[(u64, Kind)]) -> Vec<Batch> {
     out
 }
 
+/// Whether Windows/OS toast notifications are still queued to flush.
+pub(super) fn has_pending_toasts(cx: &App) -> bool {
+    cx.try_global::<Centre>().is_some_and(|centre| centre.flush.is_some() || !centre.pending.is_empty())
+}
+
 fn flush_toasts(cx: &mut App) {
     let centre = cx.global_mut::<Centre>();
     centre.flush = None;
@@ -758,6 +763,7 @@ fn flush_toasts(cx: &mut App) {
     // until the banner goes ([`forget`]).
     let centre = cx.global_mut::<Centre>();
     centre.entries.retain(|entry| !(entry.read && !listed(entry) && pending.contains(&entry.id) && !shown_as_banner.contains(&entry.id)));
+    tray::check_idle(cx);
 }
 
 /// A notification by id.

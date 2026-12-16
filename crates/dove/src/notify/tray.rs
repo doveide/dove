@@ -18,6 +18,7 @@ use gpui_kit::*;
 
 use super::ids;
 use crate::{
+    agents::{AgentStore, is_running},
     kit::Control as _,
     settings::store,
     tasks::{self, Column},
@@ -74,6 +75,10 @@ struct Tray {
     /// them working (or paused) in the tray: the next close keeps Dove
     /// running whatever Settings says.
     keep_once: bool,
+    /// The user chose Pause on close or from the tray menu, so Dove stays in
+    /// the tray until a window reopens or the user quits (even though the
+    /// paused agents are no longer actively working).
+    keep_paused: bool,
 }
 
 impl Global for Tray {}
@@ -117,25 +122,84 @@ pub fn possible(main_instance: bool) -> bool {
     may_keep_running(main_instance) && dove_os::tray::supported()
 }
 
+/// Whether an agent session is actively working or waiting on the user for an
+/// answer. Idle `Status::Interrupted` sessions (left over from an earlier
+/// close) do not count as active work.
+pub(crate) fn session_active(status: &dove_agents::Status, needs_you: bool, subagents: &[dove_agents::Subagent]) -> bool {
+    needs_you || is_running(status) || subagents.iter().any(|agent| is_running(&agent.status))
+}
+
+/// Whether any agent session is actively working or waiting on the user.
+pub fn has_active_agents(cx: &App) -> bool {
+    AgentStore::try_read_global(cx).is_some_and(|store| {
+        store.sessions().iter().any(|session| {
+            let session = session.read(cx);
+            session_active(session.status(), session.needs_you(), session.subagents())
+        })
+    })
+}
+
 /// The window is closing and its agents are to go on (or wait, paused) in
 /// the tray: the coming close keeps Dove running even when Settings ›
 /// Notifications doesn't.
-pub fn keep_on_close(cx: &mut App) {
-    cx.default_global::<Tray>().keep_once = true;
+pub fn keep_on_close(paused: bool, cx: &mut App) {
+    let tray = cx.default_global::<Tray>();
+    tray.keep_once = true;
+    tray.keep_paused = paused;
+}
+
+/// Whether the last window closing should keep Dove running in the tray.
+fn should_keep_in_tray(tray_supported: bool, asked: bool, active_agents: bool, setting_enabled: bool) -> bool {
+    tray_supported && (asked || (active_agents && setting_enabled))
+}
+
+/// What Dove should do once it is in the tray with no windows open and agent
+/// status settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayIdleAction {
+    Stay,
+    ShutdownIdleLsp,
+    HideAndShutdownIdleLsp,
+    Quit,
+}
+
+fn idle_action_in_tray(
+    shown: bool,
+    windows_empty: bool,
+    active_agents: bool,
+    keep_paused: bool,
+    pending_toasts: bool,
+    lives_in_dock: bool,
+) -> TrayIdleAction {
+    if !shown || !windows_empty || active_agents {
+        return TrayIdleAction::Stay;
+    }
+    if keep_paused {
+        return TrayIdleAction::ShutdownIdleLsp;
+    }
+    if pending_toasts {
+        return TrayIdleAction::Stay;
+    }
+    if lives_in_dock { TrayIdleAction::HideAndShutdownIdleLsp } else { TrayIdleAction::Quit }
 }
 
 /// The last window closed: keep running in the tray when agents are at
 /// work and Settings says so (or the close asked and was told to keep
 /// them). `false`: quit as usual. Once in the tray, Dove stays there (the
-/// tray's menu closing is a window closing too) until it is opened again
-/// or quit.
+/// tray's menu closing is a window closing too) until all active agents
+/// finish, a window reopens, or it is quit.
 pub fn keep_running(cx: &mut App) -> bool {
-    if cx.try_global::<Tray>().is_some_and(|tray| tray.shown) {
-        return true;
+    let (shown, asked, keep_paused) =
+        cx.try_global::<Tray>().map_or((false, false, false), |tray| (tray.shown, tray.keep_once, tray.keep_paused));
+    let active = has_active_agents(cx);
+    if shown {
+        if active || keep_paused || super::has_pending_toasts(cx) {
+            return true;
+        }
+        hide(cx);
+        return false;
     }
-    let asked = cx.try_global::<Tray>().is_some_and(|tray| tray.keep_once);
-    let working = tasks::all_tasks(cx).iter().any(|task| matches!(task.column, Column::Working | Column::NeedsYou));
-    if !dove_os::tray::supported() || !(asked || (working && store::get::<bool>(ids::TRAY, None))) {
+    if !should_keep_in_tray(dove_os::tray::supported(), asked, active, store::get::<bool>(ids::TRAY, None)) {
         return false;
     }
     cx.default_global::<Tray>().shown = true;
@@ -145,6 +209,33 @@ pub fn keep_running(cx: &mut App) -> bool {
         return false;
     }
     true
+}
+
+/// Called after agent state or pending toast flushes settle: when Dove stayed
+/// in the tray for working agents and none remain active, release idle LSPs
+/// (macOS) or quit cleanly (Windows / Linux).
+pub(super) fn check_idle(cx: &mut App) {
+    let (shown, keep_paused) = cx.try_global::<Tray>().map_or((false, false), |tray| (tray.shown, tray.keep_paused));
+    let action = idle_action_in_tray(
+        shown,
+        cx.windows().is_empty(),
+        has_active_agents(cx),
+        keep_paused,
+        super::has_pending_toasts(cx),
+        dove_os::tray::lives_in_dock(),
+    );
+    match action {
+        TrayIdleAction::Stay => {}
+        TrayIdleAction::ShutdownIdleLsp => crate::lsp::shutdown_idle(cx),
+        TrayIdleAction::HideAndShutdownIdleLsp => {
+            hide(cx);
+            crate::lsp::shutdown_idle(cx);
+        }
+        TrayIdleAction::Quit => {
+            hide(cx);
+            cx.quit();
+        }
+    }
 }
 
 /// Put Dove in the tray, or bring its words up to date. An icon that can't
@@ -222,6 +313,7 @@ fn working_line(agents: usize, projects: &[String]) -> String {
 pub fn hide(cx: &mut App) {
     let tray = cx.default_global::<Tray>();
     tray.keep_once = false;
+    tray.keep_paused = false;
     tray.shown = false;
     // Dropping it takes the icon away.
     tray.icon = None;
@@ -232,6 +324,7 @@ fn run(command: TrayCommand, cx: &mut App) {
         TrayCommand::Open => reopen(cx),
         TrayCommand::Menu { x, y, scale } => open_menu(x, y, scale, cx),
         TrayCommand::PauseAgents => {
+            cx.default_global::<Tray>().keep_paused = true;
             for task in tasks::all_tasks(cx) {
                 if matches!(task.column, Column::Working | Column::NeedsYou) {
                     tasks::pause(&task.session, None, cx);
@@ -440,6 +533,11 @@ fn set_count(window: &Window, count: usize, description: &str) {
 }
 
 #[cfg(test)]
+pub(crate) fn keep_flags(cx: &App) -> (bool, bool) {
+    cx.try_global::<Tray>().map_or((false, false), |tray| (tray.keep_once, tray.keep_paused))
+}
+
+#[cfg(test)]
 mod tests {
     use std::prelude::rust_2024::test;
 
@@ -452,5 +550,55 @@ mod tests {
         assert_eq!(working_line(0, &[]), "No agents working");
         // The design's card, with "N agents working" and "N need you".
         assert_eq!(menu_height(2), 223.);
+    }
+
+    #[test]
+    fn idle_interrupted_sessions_do_not_keep_dove_in_tray() {
+        use dove_agents::Status;
+
+        assert!(!session_active(&Status::Interrupted, false, &[]));
+        assert!(!session_active(&Status::Done, false, &[]));
+        assert!(!session_active(&Status::Idle, false, &[]));
+        assert!(!session_active(&Status::Exited, false, &[]));
+        assert!(!session_active(&Status::Failed("err".into()), false, &[]));
+
+        assert!(session_active(&Status::Starting, false, &[]));
+        assert!(session_active(&Status::Working, false, &[]));
+        assert!(session_active(&Status::NeedsYou, false, &[]));
+        assert!(session_active(&Status::Interrupted, true, &[]));
+
+        assert!(!should_keep_in_tray(true, false, false, true));
+        assert!(should_keep_in_tray(true, false, true, true));
+        assert!(!should_keep_in_tray(true, false, true, false));
+        assert!(should_keep_in_tray(true, true, false, false));
+        assert!(!should_keep_in_tray(false, true, true, true));
+    }
+
+    #[test]
+    fn tray_idle_action_quits_when_agents_finish_after_toasts_flush() {
+        // Still active or a window (such as the tray menu) is open -> stay.
+        assert_eq!(idle_action_in_tray(true, true, true, false, false, false), TrayIdleAction::Stay);
+        assert_eq!(idle_action_in_tray(true, false, false, false, false, false), TrayIdleAction::Stay);
+        // Wait for pending Windows/Linux toast batch before quitting.
+        assert_eq!(idle_action_in_tray(true, true, false, false, true, false), TrayIdleAction::Stay);
+        // Once idle and flushed: quit on Windows/Linux; hide menu bar & stop LSPs on macOS.
+        assert_eq!(idle_action_in_tray(true, true, false, false, false, false), TrayIdleAction::Quit);
+        assert_eq!(idle_action_in_tray(true, true, false, false, false, true), TrayIdleAction::HideAndShutdownIdleLsp);
+        // Explicitly paused on close: stay in tray but release idle LSPs.
+        assert_eq!(idle_action_in_tray(true, true, false, true, false, false), TrayIdleAction::ShutdownIdleLsp);
+    }
+
+    #[test]
+    fn pause_agents_from_tray_keeps_dove_paused_in_tray() {
+        let cx = gpui_test::TestAppContext::single();
+        let keep_paused = cx.update(|cx| {
+            crate::agents::AgentStore::init(cx);
+            cx.default_global::<Tray>().shown = true;
+            run(TrayCommand::PauseAgents, cx);
+            cx.global::<Tray>().keep_paused
+        });
+        assert!(keep_paused);
+        assert_eq!(idle_action_in_tray(true, true, false, keep_paused, false, false), TrayIdleAction::ShutdownIdleLsp);
+        assert_eq!(idle_action_in_tray(true, true, false, keep_paused, false, true), TrayIdleAction::ShutdownIdleLsp);
     }
 }
