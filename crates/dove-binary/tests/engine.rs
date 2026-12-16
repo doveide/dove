@@ -24,16 +24,22 @@ fn main() {
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("elsewhere.dll"), FIXTURE).unwrap();
 
-    let config = Config { workers: Some(1), worker_program: Some(std::env::current_exe().unwrap()), ..Config::default() };
+    let patches = scratch.join("binary").join("patches");
+    let config = Config {
+        workers: Some(1),
+        worker_program: Some(std::env::current_exe().unwrap()),
+        patch_output: Some(patches.clone()),
+        ..Config::default()
+    };
     let engine = Engine::new(scratch.join("binary"), config);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    runtime.block_on(run(&engine, project, outside));
+    runtime.block_on(run(&engine, project, outside, patches));
     drop(engine);
     let _ = fs::remove_dir_all(&scratch);
     println!("engine: ok");
 }
 
-async fn run(engine: &Engine, project: PathBuf, outside: PathBuf) {
+async fn run(engine: &Engine, project: PathBuf, outside: PathBuf, patches: PathBuf) {
     let view = Client::connect(engine, Some(&project)).await.expect("the Binary view connects");
 
     // A file of the project, by its path in the project.
@@ -46,6 +52,63 @@ async fn run(engine: &Engine, project: PathBuf, outside: PathBuf) {
     let decompiled = view.call("decompile", json!({"binary_id": binary_id, "name": "adjust_sample"})).await.expect("decompile");
     let text = decompiled.to_string();
     assert!(text.contains("adjust_sample") && text.contains("switch"), "{decompiled:#}");
+
+    // The emulator reports which of the function's own instructions ran,
+    // how often, and the jumps taken (dove's coverage patch).
+    let ran = view
+        .call("emulate_function", json!({"binary_id": binary_id, "name": "adjust_sample", "args": [2], "coverage": true}))
+        .await
+        .expect("emulate_function");
+    let coverage = &ran["coverage"];
+    let visited = coverage["instructions"].as_array().unwrap_or_else(|| panic!("no coverage in {ran:#}"));
+    assert!(visited.iter().any(|row| row["at"] == "0x180001000"), "the entry ran: {ran:#}");
+    assert!(visited.iter().all(|row| row["count"].as_u64().is_some_and(|count| count >= 1)), "{ran:#}");
+    assert!(visited.windows(2).all(|pair| pair[0]["at"].as_str() < pair[1]["at"].as_str()), "ascending: {ran:#}");
+    assert_eq!(coverage["truncated"], false, "{ran:#}");
+    assert!(coverage["jumps"].as_array().is_some_and(|jumps| !jumps.is_empty()), "a switch jumps: {ran:#}");
+    let plain = view
+        .call("emulate_function", json!({"binary_id": binary_id, "name": "adjust_sample", "args": [2]}))
+        .await
+        .expect("emulate_function");
+    assert!(plain.get("coverage").is_none(), "off unless asked: {plain:#}");
+
+    // A patched copy: written into the engine's patch folder, the original
+    // untouched.
+    let applied = view
+        .call(
+            "patch",
+            json!({"binary_id": binary_id, "set": "dove-test", "ops": [{"kind": "assemble", "address": "0x180001000", "text": "nop"}]}),
+        )
+        .await
+        .expect("patch");
+    assert_eq!(applied["status"], "applied", "{applied:#}");
+    let offset = applied["added"][0]["file_offset"].as_str().and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok());
+    let offset = offset.unwrap_or_else(|| panic!("no file offset in {applied:#}")) as usize;
+    // Where the user saves it, through the engine; never over a file.
+    let out = patches.parent().unwrap().join("saved").join("switch-patched.dll");
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let written = engine.write_patched_copy(Some(&project), &binary_id, "dove-test", &out).await.expect("the patched copy is written");
+    let copy = fs::read(&out).unwrap_or_else(|error| panic!("no patched copy ({error}): {written:#}"));
+    assert_eq!(copy[offset], 0x90, "the copy has the nop: {written:#}");
+    assert_ne!(FIXTURE[offset], 0x90, "the original had another instruction there");
+    assert_eq!(copy.len(), FIXTURE.len());
+    assert_eq!(fs::read(project.join("switch.dll")).unwrap(), FIXTURE, "the original never changes");
+    let again = engine.write_patched_copy(Some(&project), &binary_id, "dove-test", &out).await;
+    assert!(
+        again.is_err() || again.as_ref().is_ok_and(|answer| answer["status"] != "complete"),
+        "an existing file is never replaced: {again:?}"
+    );
+    assert_eq!(fs::read(&out).unwrap(), copy);
+    // Zword's own patch_write writes only into the engine's patch folder.
+    let confined = view.call("patch_write", json!({"binary_id": binary_id, "set": "dove-test", "out": "switch-patched.dll"})).await;
+    if cfg!(windows) {
+        // Off on Windows until Zword qualifies its handle-relative writer.
+        assert!(confined.is_err(), "{confined:?}");
+    } else {
+        let confined = confined.expect("patch_write");
+        assert!(confined["status"] != "unsupported", "{confined:#}");
+        assert_eq!(fs::read(patches.join("switch-patched.dll")).unwrap(), copy);
+    }
 
     // An answer that finds nothing is still an answer; a file outside the
     // import roots is refused with Zword's failure document.

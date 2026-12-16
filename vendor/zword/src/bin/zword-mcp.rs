@@ -2463,7 +2463,10 @@ struct ImportRequest {
 #[derive(Deserialize, JsonSchema)]
 struct KernelcacheRequest {
     /// IM4P kernelcache, raw kernelcache, or kernel collection within the import root.
-    path: String,
+    path: Option<String>,
+    /// Or the binary_id of an imported or materialized kernelcache (an IPSW
+    /// member). Provide path or binary_id, not both.
+    binary_id: Option<String>,
     /// summary (default), kexts, syscalls, mach_traps, mig, classes, names, find, pointer, or callers.
     view: Option<String>,
     /// Restrict to one image by bundle identifier, e.g. com.apple.iokit.IOSurface.
@@ -2480,9 +2483,31 @@ struct KernelcacheRequest {
 #[derive(Deserialize, JsonSchema)]
 struct KernelcacheSelectRequest {
     /// IM4P kernelcache, raw kernelcache, or kernel collection within the import root.
-    path: String,
+    path: Option<String>,
+    /// Or the binary_id of an imported or materialized kernelcache (an IPSW
+    /// member). Provide path or binary_id, not both.
+    binary_id: Option<String>,
     /// Bundle identifier of the kext, or com.apple.kernel.
     kext: String,
+}
+
+/// dove patch: the kernelcache a kernelcache tool reads, by path in an
+/// import root or by the ID of a stored snapshot. Only paths reached these
+/// tools, so a kernelcache inside an IPSW (materialized, with a binary_id
+/// and no file of its own) could not be queried.
+enum KernelcacheSource {
+    Path(String),
+    Stored(String),
+}
+
+impl KernelcacheSource {
+    fn of(path: Option<String>, binary_id: Option<&str>) -> Result<Self> {
+        match (path, binary_id) {
+            (Some(path), None) => Ok(Self::Path(path)),
+            (None, Some(id)) => Ok(Self::Stored(normalize_id(id)?)),
+            _ => Err(anyhow::anyhow!("provide exactly one of path or binary_id")),
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -4341,6 +4366,10 @@ struct EmulateRequest {
     stack: Option<u64>,
     /// Keep the last N instructions with the registers each wrote (0 to 256).
     trace: Option<usize>,
+    /// dove patch: report the entry function's own executed instructions
+    /// (with how often each ran) and its taken jumps, whatever the run's
+    /// length (at most 4096 of each; `truncated` past that). Default false.
+    coverage: Option<bool>,
     /// List bytes written to the stack among memory_written (counted only
     /// by default).
     include_stack: Option<bool>,
@@ -4380,7 +4409,7 @@ impl EmulateRequest {
             "unknown_calls": self.unknown_calls, "max_instructions": self.max_instructions,
             "max_depth": self.max_depth, "max_written": self.max_written, "heap": self.heap,
             "stack": self.stack, "trace": self.trace, "include_stack": self.include_stack,
-            "offset": self.offset, "limit": self.limit,
+            "offset": self.offset, "limit": self.limit, "coverage": self.coverage,
         })
     }
 }
@@ -5554,23 +5583,38 @@ impl Zword {
             Ok(address) => address,
             Err(error) => return failure(error),
         };
-        self.run(Lane::Heavy, None, None, move |state, _| {
-            let (path, pinned) = state.pin_import_file(&request.path, state.max_input_bytes)?;
-            let options = zword::kernel_query::QueryOptions {
-                kext: request.kext,
-                query: request.query,
-                address,
-                offset: request.offset.unwrap_or(0),
-                limit: request.limit,
-            };
-            let mut result =
-                zword::kernel_query::query(&state.store, pinned.path(), view, &options)?;
-            if result["raw_path"] == pinned.path().display().to_string() {
-                result["raw_path"] = json!(path.display().to_string());
+        let source = match KernelcacheSource::of(request.path, request.binary_id.as_deref()) {
+            Ok(source) => source,
+            Err(error) => return failure(error),
+        };
+        let options = zword::kernel_query::QueryOptions {
+            kext: request.kext,
+            query: request.query,
+            address,
+            offset: request.offset.unwrap_or(0),
+            limit: request.limit,
+        };
+        match source {
+            KernelcacheSource::Path(path) => {
+                self.run(Lane::Heavy, None, None, move |state, _| {
+                    let (path, pinned) = state.pin_import_file(&path, state.max_input_bytes)?;
+                    let mut result =
+                        zword::kernel_query::query(&state.store, pinned.path(), view, &options)?;
+                    if result["raw_path"] == pinned.path().display().to_string() {
+                        result["raw_path"] = json!(path.display().to_string());
+                    }
+                    Ok(result)
+                })
+                .await
             }
-            Ok(result)
-        })
-        .await
+            KernelcacheSource::Stored(id) => {
+                self.run(Lane::Heavy, None, Some(id), move |state, path| {
+                    let path = path.context("missing verified snapshot")?;
+                    zword::kernel_query::query(&state.store, &path, view, &options)
+                })
+                .await
+            }
+        }
     }
 
     #[tool(
@@ -5585,18 +5629,41 @@ impl Zword {
         &self,
         Parameters(request): Parameters<KernelcacheSelectRequest>,
     ) -> CallToolResult {
-        self.run(Lane::Heavy, None, None, move |state, _| {
-            let (path, pinned) = state.pin_import_file(&request.path, state.max_input_bytes)?;
-            let (binary_id, view) = zword::kernel_query::kext_binary_id_from_pinned_path(
-                &state.store,
-                pinned.path(),
-                &path,
-                &request.kext,
-                state.max_input_bytes,
-            )?;
-            Ok(json!({"status": "complete", "binary_id": binary_id, "kernelcache": view}))
-        })
-        .await
+        let source = match KernelcacheSource::of(request.path, request.binary_id.as_deref()) {
+            Ok(source) => source,
+            Err(error) => return failure(error),
+        };
+        let kext = request.kext;
+        match source {
+            KernelcacheSource::Path(path) => {
+                self.run(Lane::Heavy, None, None, move |state, _| {
+                    let (path, pinned) = state.pin_import_file(&path, state.max_input_bytes)?;
+                    let (binary_id, view) = zword::kernel_query::kext_binary_id_from_pinned_path(
+                        &state.store,
+                        pinned.path(),
+                        &path,
+                        &kext,
+                        state.max_input_bytes,
+                    )?;
+                    Ok(json!({"status": "complete", "binary_id": binary_id, "kernelcache": view}))
+                })
+                .await
+            }
+            KernelcacheSource::Stored(id) => {
+                self.run(Lane::Heavy, None, Some(id), move |state, path| {
+                    let path = path.context("missing verified snapshot")?;
+                    let (binary_id, view) = zword::kernel_query::kext_binary_id_from_pinned_path(
+                        &state.store,
+                        &path,
+                        &path,
+                        &kext,
+                        state.max_input_bytes,
+                    )?;
+                    Ok(json!({"status": "complete", "binary_id": binary_id, "kernelcache": view}))
+                })
+                .await
+            }
+        }
     }
 
     #[tool(
@@ -16150,6 +16217,60 @@ pub mod embed {
             &self.notes
         }
 
+        /// dove patch: write the patched copy of patch set `set` of the
+        /// stored binary `binary_id` to `out`, the file the user named in
+        /// dove's save dialog, as `zword patch write` does: from the stored
+        /// original, staged beside `out` and renamed into place, never over
+        /// an existing file, the PE CheckSum fixed and a broken signature
+        /// reported. `patch_write` instead confines an MCP client to the
+        /// operator's output folder, and on Windows waits for its
+        /// handle-relative writer to be qualified; here the program
+        /// embedding the server is the operator and names the file itself.
+        /// The answer is `patch_write`'s.
+        pub async fn write_patched_copy(
+            &self,
+            binary_id: &str,
+            set: &str,
+            out: &std::path::Path,
+        ) -> Result<serde_json::Value> {
+            let binary = super::BinaryRef {
+                binary_id: Some(binary_id.to_owned()),
+                path: None,
+                budget_ms: None,
+                image: None,
+                annotations: None,
+                classes: None,
+            };
+            let arguments =
+                serde_json::json!({"set": set, "out": out, "overwrite": false, "detail": "brief"});
+            let (set, out) = (set.to_owned(), out.to_path_buf());
+            let result = self
+                .zword
+                .one_call(
+                    "patch_write",
+                    binary,
+                    arguments,
+                    super::Needs::FUNCTIONS,
+                    None,
+                    None,
+                    move |session| zword::patch::write::write(session, &set, &out, false, false),
+                )
+                .await;
+            let text = || {
+                result
+                    .content
+                    .iter()
+                    .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            ensure!(result.is_error != Some(true), "{}", text());
+            match result.structured_content.clone() {
+                Some(value) => Ok(value),
+                None => Ok(serde_json::from_str(&text()).context("patch_write answered no JSON")?),
+            }
+        }
+
         /// Serve one MCP client on `io` until it disconnects. `full`: every
         /// tool directly, as Zword's own GUI gets them; otherwise the
         /// `--tools` selection (`compact`: the gateways and the direct tools).
@@ -24990,6 +25111,7 @@ mod tests {
             heap: None,
             stack: None,
             trace: None,
+            coverage: None,
             include_stack: None,
             offset: None,
             limit: None,

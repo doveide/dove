@@ -15,10 +15,12 @@
 
 mod client;
 mod engine;
+pub mod libsets;
 pub mod paths;
 pub mod sniff;
 pub mod stage;
+pub mod wire;
 pub mod worker;
 
 pub use client::{CallError, Client};
-pub use engine::{Config, Engine, Tools};
+pub use engine::{Config, DebugTarget, Engine, Tools};
