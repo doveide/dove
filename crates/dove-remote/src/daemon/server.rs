@@ -54,6 +54,11 @@ impl ServerHandle {
         Self::start_with(state_dir, super::IDLE_TIMEOUT)
     }
 
+    /// Like [`Self::start`], with a custom idle timeout before exiting.
+    pub fn start_with_idle(state_dir: &Path, idle_timeout: Duration) -> io::Result<ServerHandle> {
+        Self::start_with(state_dir, idle_timeout)
+    }
+
     pub(crate) fn start_with(state_dir: &Path, idle_timeout: Duration) -> io::Result<ServerHandle> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
@@ -116,6 +121,11 @@ impl ServerHandle {
     /// Stops serving, kills every session and removes the state file.
     pub fn shutdown(self) {
         self.server.stop();
+        self.finish();
+    }
+
+    /// Blocks until the server stops on its own idle timeout, then tears down.
+    pub fn wait_for_idle(self) {
         self.finish();
     }
 
