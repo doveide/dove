@@ -33,7 +33,6 @@ use crate::{
         installs::{self, Installs, InstallsEvent, Job, LanguageRow, NODE, NodeRow},
     },
     panes::{file_icon, home_relative},
-    settings::Settings,
     theme::{Tokens, tokens},
     toolchains,
 };
@@ -169,16 +168,15 @@ impl LanguageServersPage {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut crate::settings::LanguageServerSettings),
     ) {
-        let mut settings = Settings::load();
-        let entry = settings.language_servers.entry(language.to_owned()).or_default();
+        let mut servers = crate::settings::language_servers();
+        let entry = servers.entry(language.to_owned()).or_default();
         change(entry);
         let updated = entry.clone();
         if updated.is_default() {
-            settings.language_servers.remove(language);
+            servers.remove(language);
         }
-        if let Err(err) = settings.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        let value = (!servers.is_empty()).then(|| serde_json::to_value(&servers).ok()).flatten();
+        crate::settings::store::set(crate::pages::settings::editor::LANGUAGE_SERVERS_ID, &crate::settings::store::Scope::User, value, cx);
         if let Some(row) = self.rows.iter_mut().flatten().find(|row| row.language.id == language) {
             row.settings = updated;
         }

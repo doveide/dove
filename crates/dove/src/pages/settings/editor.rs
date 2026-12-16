@@ -32,6 +32,8 @@ const WHITESPACE: &[Choice] = &[
     Choice::new(Def::Str("all"), "Always").desc("Every space and tab is marked."),
 ];
 
+pub const LANGUAGE_SERVERS_ID: &str = "editor.language_servers";
+
 pub const SETTINGS: &[Setting] = &[
     Setting::new(
         "editor.tab_size",
@@ -124,8 +126,9 @@ pub const SETTINGS: &[Setting] = &[
     )
     .desc("Languages by name, or files by pattern.")
     .words("ai suggestions off disable language files"),
-    Setting::new("editor.language_servers", Page::Editor, "Languages", "Language servers", Def::Null, Control::Block(controls::languages))
-        .words("language server lsp rust-analyzer typescript python install update remove node runtime toolchain"),
+    Setting::new(LANGUAGE_SERVERS_ID, Page::Editor, "Languages", "Language servers", Def::Null, Control::Block(controls::languages))
+        .words("language server lsp rust-analyzer typescript python install update remove node runtime toolchain")
+        .legacy("/language_servers"),
     Setting::new(
         "editor.open_problems_on_failure",
         Page::Editor,

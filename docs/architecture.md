@@ -8,9 +8,10 @@ crates/
     theme.rs       every colour, radius, spacing and font token for Dark and Light; file-type
                    icon table; derives the gpui-component theme and the terminal palette
     motion.rs      the Pace setting, spring presets, staggering and FLIP helpers
-    settings.rs    settings.json (theme, pace, navigation) and layout files
-    settings/      every setting the Settings page shows, declared once (registry.rs), and their
-                   values from settings.json and each project's .dove/settings.json (store.rs)
+    settings.rs    sparse user preferences (settings.json) and layout files
+    settings/      every setting the Settings page shows (registry.rs), their layered values from
+                   settings.json and .dove/settings.json with background writes (store.rs), and
+                   ephemeral UI/session state in <data>/dove/state.json (state.rs)
     shell/         the window's frame: the top bar above every view (top_bar.rs), the status
                    bar below it (status_bar.rs) and the popups their items open (popups/)
     pages/         the Agents, Changes, Run and Settings views, each one page that fills its

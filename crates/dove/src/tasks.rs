@@ -1760,7 +1760,7 @@ pub fn load_models(cx: &mut App) {
         let roles = dove_agents::native::roles().unwrap_or_default();
         // A provider whose key is only in the environment that a role runs
         // on, or a model was picked of, is in use: it stays in the pickers.
-        let recent = crate::settings::Settings::load().recent_models;
+        let recent = crate::settings::state::read(|stored| stored.recent_models.clone());
         let used: Vec<&str> = roles
             .iter()
             .filter_map(|role| role.model.as_ref().map(|model| &*model.provider))

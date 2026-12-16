@@ -47,7 +47,10 @@ use crate::{
     actions::OpenAgentsManager,
     agents::{AgentSession, AgentStore, is_running},
     panes::PaneDeps,
-    settings::Settings,
+    settings::{
+        state,
+        store::{self, Scope},
+    },
 };
 
 /// How the dock brings Dove's window back.
@@ -84,7 +87,7 @@ pub struct DesktopDock {
 impl DesktopDock {
     /// Install the dock. Call after [`AgentStore::init`].
     pub fn init(cx: &mut App) {
-        let settings = Settings::load().desktop_dock;
+        let settings = load_settings();
         let dock = cx.new(|cx| {
             let store = AgentStore::global(cx);
             Self {
@@ -143,7 +146,7 @@ impl DesktopDock {
 
     /// The settings as the dock uses them.
     pub fn settings(cx: &App) -> DockSettings {
-        Self::global(cx).map_or_else(|| Settings::load().desktop_dock, |dock| dock.read(cx).settings.clone())
+        Self::global(cx).map_or_else(load_settings, |dock| dock.read(cx).settings.clone())
     }
 
     /// The dock's window while it is open (automation drives it).
@@ -159,7 +162,7 @@ impl DesktopDock {
         };
         dock.update(cx, |dock, cx| {
             change(&mut dock.settings);
-            persist(&dock.settings);
+            persist_preferences(&dock.settings, cx);
             if let Some((_, view)) = &dock.dock {
                 let settings = dock.settings.clone();
                 view.update(cx, |view, cx| view.set_settings(settings, cx));
@@ -175,8 +178,11 @@ impl DesktopDock {
         };
         dock.update(cx, |dock, _| {
             dock.settings.monitor = Some(monitor.clone());
-            dock.settings.positions.insert(monitor, placement);
-            persist(&dock.settings);
+            dock.settings.positions.insert(monitor.clone(), placement);
+            state::update(|stored| {
+                stored.desktop_dock.monitor = Some(monitor);
+                stored.desktop_dock.positions.insert(dock.settings.monitor.clone().unwrap_or_default(), placement);
+            });
         });
     }
 
@@ -351,11 +357,21 @@ pub(crate) fn transparent_root(window: &mut Window, cx: &mut App) {
     });
 }
 
-/// Save the dock's settings into `settings.json` (load, modify, save).
-fn persist(settings: &DockSettings) {
-    let mut stored = Settings::load();
-    stored.desktop_dock = settings.clone();
-    if let Err(err) = stored.save() {
-        log::warn!("could not save settings: {err:#}");
-    }
+/// Load dock preferences from the settings store and combine with monitor
+/// placement geometry from `state.json`.
+fn load_settings() -> DockSettings {
+    let mut settings: DockSettings = store::get(crate::pages::settings::agents::DOCK_SETTINGS_ID, None);
+    let placement = state::read(|stored| stored.desktop_dock.clone());
+    settings.monitor = placement.monitor;
+    settings.positions = placement.positions;
+    settings
+}
+
+/// Save the dock's user preferences through the unified settings store
+/// (monitor geometry is kept in `state.json` and skipped during serialization).
+fn persist_preferences(settings: &DockSettings, cx: &mut App) {
+    let default_with_pos =
+        DockSettings { monitor: settings.monitor.clone(), positions: settings.positions.clone(), ..DockSettings::default() };
+    let value = if *settings == default_with_pos { None } else { serde_json::to_value(settings).ok() };
+    store::set(crate::pages::settings::agents::DOCK_SETTINGS_ID, &Scope::User, value, cx);
 }

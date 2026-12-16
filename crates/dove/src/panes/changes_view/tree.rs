@@ -26,7 +26,6 @@ use crate::{
         diff_surface::{Shown, TreeFile, TreeRow, count_label, counts, icon_button, row_of, shown, status_tile, tree_rows},
         file_icon,
     },
-    settings::Settings,
     theme::{Tokens, tokens},
 };
 
@@ -82,9 +81,10 @@ impl FilesTree {
             InputEvent::PressEnter { .. } => this.open_first_match(window, cx),
             _ => {}
         });
-        let settings = Settings::load();
-        let width = settings.changes_tree_width.filter(|width| width.is_finite()).unwrap_or(DEFAULT_WIDTH).clamp(MIN_WIDTH, MAX_WIDTH);
-        let hidden = settings.changes_tree_hidden;
+        let (width, hidden) = crate::settings::state::read(|stored| {
+            let width = stored.changes_tree_width.filter(|width| width.is_finite()).unwrap_or(DEFAULT_WIDTH).clamp(MIN_WIDTH, MAX_WIDTH);
+            (width, stored.changes_tree_hidden)
+        });
         let tree = Self {
             rows: Rc::default(),
             stale: true,
@@ -217,12 +217,10 @@ impl ChangesView {
             return;
         }
         self.tree.saved = now;
-        let mut stored = Settings::load();
-        stored.changes_tree_width = Some(now.0);
-        stored.changes_tree_hidden = now.1;
-        if let Err(err) = stored.save() {
-            log::warn!("could not save the files panel: {err:#}");
-        }
+        crate::settings::state::update(|stored| {
+            stored.changes_tree_width = Some(now.0);
+            stored.changes_tree_hidden = now.1;
+        });
     }
 
     /// The panel's right edge is dragged to `x` from the pane's left edge.

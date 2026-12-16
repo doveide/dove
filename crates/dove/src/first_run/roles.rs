@@ -214,7 +214,7 @@ impl FirstRun {
     pub(super) fn enter_roles(&mut self, cx: &mut Context<Self>) {
         if !self.roles_picked {
             self.roles_picked = true;
-            let first_launch = !crate::settings::Settings::load().first_run_done;
+            let first_launch = !crate::settings::state::read(|stored| stored.first_run_done);
             let (pick, limit) = on_entering(any_chosen(), first_launch, store::get::<f64>(DAILY_LIMIT, None));
             if pick {
                 self.lean(Lean::Balanced, cx);

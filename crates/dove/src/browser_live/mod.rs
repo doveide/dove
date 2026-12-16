@@ -43,7 +43,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     motion,
-    settings::Settings,
     theme::{Tokens, tokens},
 };
 use model::{Dot, LiveModel};
@@ -368,7 +367,7 @@ impl LiveView {
             }
             let _ = this.update(cx, |view, cx| view.ended(cx));
         });
-        let remembered = Settings::load().browser_view.unwrap_or_default();
+        let remembered = crate::settings::state::read(|stored| stored.browser_view).unwrap_or_default();
         let offset = STACK * stacked as f32;
         let place = Place { right: remembered.right + offset, top: remembered.top + offset, ..remembered };
         let owned =
@@ -540,11 +539,8 @@ impl LiveView {
 
     /// Keep the place for the next session's window.
     fn remember(&self) {
-        let mut settings = Settings::load();
-        settings.browser_view = Some(self.place);
-        if let Err(err) = settings.save() {
-            log::warn!("browser live view: could not save its place: {err:#}");
-        }
+        let place = self.place;
+        crate::settings::state::update(|stored| stored.browser_view = Some(place));
     }
 
     /// The window's size now (logical px).

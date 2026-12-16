@@ -61,7 +61,7 @@ use crate::{
         welcome::WelcomePanel,
     },
     project::{NoticeLevel, Project, ProjectEvent},
-    settings::{self, NestMode, Settings},
+    settings::{self, CodeLayout, NestMode},
     shell::{Popup, ShellPopups, StatusBar, StatusInfo, TopBar, TopBarInfo, ViewTab},
     tasks,
     theme::{self, ThemeId, tokens},
@@ -476,7 +476,7 @@ pub struct Workspace {
     agents_manager: Entity<AgentsManager>,
     /// The Flock flow editor, over everything while open.
     flow_editor: Entity<FlowEditor>,
-    settings: Settings,
+    code_layout: CodeLayout,
     /// The dock's tab groups in bar order, rebuilt when the layout changes.
     blocks: Vec<Block>,
     /// The block that last held focus (kept while an overlay has focus).
@@ -659,7 +659,7 @@ impl Workspace {
             shell_popups,
             agents_manager,
             flow_editor,
-            settings: Settings::load(),
+            code_layout: settings::code_layout(),
             blocks: Vec::new(),
             focused_block: None,
             last_focus: None,
@@ -740,7 +740,7 @@ impl Workspace {
 
     /// Whether the status bar shows (Settings › Appearance).
     pub(crate) fn status_bar_shown(&self) -> bool {
-        self.settings.code_layout.status_bar
+        self.code_layout.status_bar
     }
 
     pub(crate) fn root(&self, cx: &App) -> PathBuf {
@@ -2965,11 +2965,7 @@ impl Workspace {
         }
         self.save_layout_now(cx);
         self.project.update(cx, |project, cx| project.set_root(root.clone(), cx));
-        let mut stored = Settings::load();
-        stored.last_folder = Some(root);
-        if let Err(err) = stored.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        settings::state::update(|stored| stored.last_folder = Some(root));
         self.active_file = None;
         self.history = History::default();
         self.active_terminal = None;
@@ -3376,7 +3372,7 @@ impl Render for Workspace {
         };
 
         let top_bar = self.top_bar_region(TopBar::new(self.top_bar_info(cx)), cx);
-        let status_bar = self.settings.code_layout.status_bar.then(|| StatusBar::new(self.status_info(cx)));
+        let status_bar = self.code_layout.status_bar.then(|| StatusBar::new(self.status_info(cx)));
         // Ctrl K's dropdown hangs centred under the command field.
         let field = self.field_bounds.get();
 

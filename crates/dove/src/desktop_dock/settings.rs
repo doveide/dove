@@ -126,10 +126,12 @@ pub struct DockSettings {
     #[serde(deserialize_with = "lenient_opacity")]
     pub opacity: u8,
     /// The monitor the dock was last on, by [`super::snap::Monitor::id`].
-    #[serde(deserialize_with = "lenient")]
+    /// Persisted in `state.json`, never written to `settings.json`.
+    #[serde(deserialize_with = "lenient", skip_serializing)]
     pub monitor: Option<String>,
     /// Where the dock was left on each monitor, by id.
-    #[serde(deserialize_with = "lenient")]
+    /// Persisted in `state.json`, never written to `settings.json`.
+    #[serde(deserialize_with = "lenient", skip_serializing)]
     pub positions: BTreeMap<String, Placement>,
 }
 

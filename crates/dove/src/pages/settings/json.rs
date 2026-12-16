@@ -130,11 +130,8 @@ pub fn provide_schema() {
 /// Open the user's settings.json in the editor (made first when missing).
 pub fn open(workspace: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     let path = store::user_file();
-    if !path.exists() {
-        let made = crate::settings::Settings::load().save();
-        if let Err(err) = made {
-            log::warn!("could not make {}: {err:#}", path.display());
-        }
+    if let Err(err) = store::ensure_user_file() {
+        log::warn!("could not make {}: {err:#}", path.display());
     }
     let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
 }

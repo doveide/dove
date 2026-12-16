@@ -1,20 +1,20 @@
-//! The registry's values, layered: the user's `settings.json` (flat dotted
-//! ids next to the older typed fields of [`Settings`]) and each project's
-//! `.dove/settings.json` (the same ids, committed with the project). A
-//! project's value wins for the settings that allow it; then the user's;
-//! then the registry's default.
+//! The registry's values, layered: the user's `settings.json` (sparse flat
+//! dotted ids) and each project's `.dove/settings.json` (the same ids,
+//! committed with the project). A project's value wins for the settings that
+//! allow it; then the user's; then the registry's default.
 //!
 //! Reads ([`get`], [`value`]) come from a cache that needs no `cx`; writes
-//! ([`set`]) go to the file, then bump [`Changed`] so whoever observes it
-//! redraws, and run the setting's `on_change`. The cache reloads when one of
-//! these files is saved in dove's editor ([`file_saved`]), on [`reload`], and
-//! while the Settings page shows, when one was written outside dove
-//! ([`reload_if_moved`]).
+//! ([`set`]) update the in-memory cache immediately, bump [`Changed`] so
+//! whoever observes it redraws, run the setting's `on_change`, and persist
+//! atomically on a dedicated background writer thread so saving never blocks
+//! the UI thread. The cache reloads when one of these files is saved in dove's
+//! editor ([`file_saved`]), on [`reload`], and while the Settings page shows,
+//! when one was written outside dove ([`reload_if_moved`]).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{Condvar, LazyLock, Mutex, Once, PoisonError},
     time::SystemTime,
 };
 
@@ -23,10 +23,7 @@ use gpui_kit::{App, Global};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::{
-    Settings,
-    registry::{self, Setting},
-};
+use super::registry::{self, Setting};
 
 type Values = Map<String, Value>;
 
@@ -73,11 +70,16 @@ struct Cache {
     user: Option<Values>,
     /// The user file's stamp when [`Self::user`] was read.
     user_stamp: Stamp,
+    /// Monotonic generation bumped on every in-memory user edit so an earlier
+    /// async write finishing later never overwrites a newer edit in `user`.
+    user_gen: u64,
     /// Each project's `.dove/settings.json` (empty when it has none, or
     /// when it can't be read).
     projects: HashMap<PathBuf, Values>,
     /// Each project file's stamp when it was read or written.
     project_stamps: HashMap<PathBuf, Stamp>,
+    /// Monotonic generation per project bumped on every in-memory project edit.
+    project_gens: HashMap<PathBuf, u64>,
     /// Why a project's file can't be read, while it can't.
     project_errors: HashMap<PathBuf, String>,
     /// What the user file and each project file held when dove first read
@@ -88,6 +90,72 @@ struct Cache {
 }
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+
+/// Serialized background disk writes for user and project settings files so
+/// UI interactions never block on filesystem I/O.
+enum WriteOp {
+    User { setting: &'static Setting, value: Option<Value>, generation: u64 },
+    Project { setting: &'static Setting, root: PathBuf, value: Option<Value>, generation: u64 },
+}
+
+#[derive(Default)]
+struct WriterQueue {
+    ops: VecDeque<WriteOp>,
+    in_flight: bool,
+}
+
+struct SettingsWriter {
+    queue: Mutex<WriterQueue>,
+    wakeup: Condvar,
+}
+
+static WRITER_STATE: LazyLock<SettingsWriter> =
+    LazyLock::new(|| SettingsWriter { queue: Mutex::new(WriterQueue::default()), wakeup: Condvar::new() });
+static WRITER_THREAD: Once = Once::new();
+
+fn ensure_writer() {
+    WRITER_THREAD.call_once(|| {
+        let _ = std::thread::Builder::new().name("dove-settings-writer".into()).spawn(writer_loop);
+    });
+}
+
+fn writer_loop() {
+    loop {
+        let op = {
+            let mut queue = WRITER_STATE.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            while queue.ops.is_empty() {
+                queue.in_flight = false;
+                WRITER_STATE.wakeup.notify_all();
+                queue = WRITER_STATE.wakeup.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            }
+            queue.in_flight = true;
+            queue.ops.pop_front().expect("checked non-empty")
+        };
+
+        let result = match op {
+            WriteOp::User { setting, value, generation } => persist_user_op(setting, value, Some(generation)),
+            WriteOp::Project { setting, root, value, generation } => persist_project_op(setting, &root, value, Some(generation)),
+        };
+        if let Err(err) = result {
+            log::warn!("could not save setting: {err:#}");
+        }
+    }
+}
+
+fn enqueue_write(op: WriteOp) {
+    ensure_writer();
+    let mut queue = WRITER_STATE.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    queue.ops.push_back(op);
+    WRITER_STATE.wakeup.notify_all();
+}
+
+/// Wait until all pending background settings writes have been flushed to disk.
+pub fn flush() {
+    let mut queue = WRITER_STATE.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    while !queue.ops.is_empty() || queue.in_flight {
+        queue = WRITER_STATE.wakeup.wait(queue).unwrap_or_else(PoisonError::into_inner);
+    }
+}
 
 /// A settings file's keys (none when there is no file); why not when it
 /// can't be read or isn't a JSON object.
@@ -115,8 +183,26 @@ pub fn user_file() -> PathBuf {
     super::settings_path()
 }
 
+/// Create a minimal sparse user settings file (`{}`) if it does not exist yet.
+/// Never dumps default fields into the file.
+pub fn ensure_user_file() -> Result<()> {
+    flush();
+    let path = user_file();
+    if !path.exists() {
+        super::write_text_atomic(&path, "{}\n")?;
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.user_stamp = stamp(&path);
+    }
+    Ok(())
+}
+
+/// A snapshot of the raw key-value map in the user's `settings.json`.
+pub fn user_raw_values() -> Values {
+    with_user(|user, _| user.clone())
+}
+
 fn with_user<R>(f: impl FnOnce(&Values, &Values) -> R) -> R {
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if cache.user.is_none() {
         // Taken before the read: a write in between shows as moved.
         cache.user_stamp = stamp(&user_file());
@@ -129,7 +215,7 @@ fn with_user<R>(f: impl FnOnce(&Values, &Values) -> R) -> R {
 }
 
 fn with_project<R>(root: &Path, f: impl FnOnce(&Values, &Values) -> R) -> R {
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let cache = &mut *cache;
     let errors = &mut cache.project_errors;
     let stamps = &mut cache.project_stamps;
@@ -265,22 +351,68 @@ pub fn awaiting_restart(root: Option<&Path>) -> Vec<&'static Setting> {
 }
 
 /// Write `id` in `scope`: `Some(value)` sets it, None resets it (the user's
-/// to the default, a project's to the user's). Then everyone following
-/// [`Changed`] hears of it and the setting's `on_change` runs.
+/// to the default, a project's to the user's). The in-memory cache updates
+/// immediately, everyone following [`Changed`] hears of it, the setting's
+/// `on_change` runs, and disk persistence happens asynchronously off the UI
+/// thread.
 pub fn set(id: &str, scope: &Scope, value: Option<Value>, cx: &mut App) {
     let Some(setting) = setting(id) else {
         return;
     };
-    let written = match scope {
-        Scope::User => write_user(setting, value),
-        Scope::Project(root) => write_project(setting, root, value),
-    };
-    if let Err(err) = written {
-        log::warn!("could not save setting {id}: {err:#}");
-    }
+    apply_in_memory_and_enqueue(setting, scope, value);
     changed(cx);
     if let Some(run) = setting.on_change {
         run(cx);
+    }
+}
+
+fn apply_in_memory_and_enqueue(setting: &'static Setting, scope: &Scope, value: Option<Value>) {
+    match scope {
+        Scope::User => {
+            // Ensure cache and syntax-error state are loaded before deciding whether to save.
+            with_user(|_, _| ());
+            if super::user_file_error().is_some() {
+                log::warn!("skipping save of {} while settings.json has a syntax error", setting.id);
+                return;
+            }
+            let generation = {
+                let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                cache.user_gen = cache.user_gen.saturating_add(1);
+                if let Some(user) = cache.user.as_mut() {
+                    user_edit(setting, user, value.clone());
+                }
+                cache.user_gen
+            };
+            enqueue_write(WriteOp::User { setting, value, generation });
+        }
+        Scope::Project(root) => {
+            if !has_project_settings(root) {
+                log::warn!("{} is on an SSH host: dove can't keep its own settings there yet", root.display());
+                return;
+            }
+            with_project(root, |_, _| ());
+            let generation = {
+                let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                if cache.project_errors.contains_key(root) {
+                    log::warn!("skipping save of {} while {} has a syntax error", setting.id, project_file(root).display());
+                    return;
+                }
+                let gen_slot = cache.project_gens.entry(root.clone()).or_insert(0);
+                *gen_slot = gen_slot.saturating_add(1);
+                let generation = *gen_slot;
+                let entry = cache.projects.entry(root.clone()).or_default();
+                match &value {
+                    Some(val) => {
+                        entry.insert(setting.id.to_string(), val.clone());
+                    }
+                    None => {
+                        entry.remove(setting.id);
+                    }
+                }
+                generation
+            };
+            enqueue_write(WriteOp::Project { setting, root: root.clone(), value, generation });
+        }
     }
 }
 
@@ -299,23 +431,37 @@ fn user_edit(setting: &Setting, user: &mut Values, value: Option<Value>) {
     };
 }
 
-fn write_user(setting: &Setting, value: Option<Value>) -> Result<()> {
-    let mut user = super::user_values();
+/// Apply one user setting edit directly to the sparse `settings.json` on disk,
+/// preserving all existing keys and never writing unrelated defaults.
+fn persist_user_op(setting: &Setting, value: Option<Value>, generation: Option<u64>) -> Result<()> {
+    let path = user_file();
+    let mut user = match super::read_user_file()? {
+        Some(Value::Object(map)) => map,
+        _ => Values::new(),
+    };
     user_edit(setting, &mut user, value);
-    with_user_values(Settings::load(), user).save()
+    let written = Value::Object(user.clone());
+    super::write_json(&path, &written)?;
+    super::record_user_file_good(written);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if generation.is_none_or(|op_gen| op_gen == cache.user_gen) {
+        cache.user = Some(user);
+        cache.user_stamp = stamp(&path);
+    }
+    Ok(())
 }
 
-/// `settings` with the dotted keys of `user` (the edited file): every
-/// other key, typed or not, stays as it was.
-fn with_user_values(mut settings: Settings, user: Values) -> Settings {
-    settings.values.retain(|key, _| !key.contains('.'));
-    settings.values.extend(user.into_iter().filter(|(key, _)| key.contains('.')));
-    settings
+/// Synchronous user write helper (primarily for tests verifying error
+/// handling and sparse serialization).
+#[cfg(test)]
+pub(crate) fn write_user_sync(id: &str, value: Option<Value>) -> Result<()> {
+    let setting = setting(id).ok_or_else(|| anyhow::anyhow!("unknown setting {id}"))?;
+    persist_user_op(setting, value, None)
 }
 
 /// Write `setting` in the project at `root`'s file. A file that can't be
 /// read (a typo, a comment) is left as it is: writing would drop the rest.
-fn write_project(setting: &Setting, root: &Path, value: Option<Value>) -> Result<()> {
+fn persist_project_op(setting: &Setting, root: &Path, value: Option<Value>, generation: Option<u64>) -> Result<()> {
     if !has_project_settings(root) {
         anyhow::bail!("{} is on an SSH host: dove can't keep its own settings there yet", root.display());
     }
@@ -334,23 +480,26 @@ fn write_project(setting: &Setting, root: &Path, value: Option<Value>) -> Result
     } else {
         super::write_json(&path, &Value::Object(values.clone()))?;
     }
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.projects.insert(root.to_path_buf(), values);
-    cache.project_stamps.insert(root.to_path_buf(), stamp(&path));
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     cache.project_errors.remove(root);
+    if generation.is_none_or(|op_gen| cache.project_gens.get(root).copied().unwrap_or(0) == op_gen) {
+        cache.projects.insert(root.to_path_buf(), values);
+        cache.project_stamps.insert(root.to_path_buf(), stamp(&path));
+    }
     Ok(())
 }
 
-/// Forget the user file's cached copy (it was written).
+/// Forget the user file's cached copy (it was written or needs re-reading).
+#[cfg(test)]
 pub(super) fn forget_user() {
-    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).user = None;
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).user = None;
 }
 
 /// Why the project at `root`'s settings file can't be read (None: it can,
 /// or there is none). Until it's fixed, dove changes nothing in it.
 pub fn project_error(root: &Path) -> Option<String> {
     with_project(root, |_, _| ());
-    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).project_errors.get(root).cloned()
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).project_errors.get(root).cloned()
 }
 
 fn changed(cx: &mut App) {
@@ -361,8 +510,9 @@ fn changed(cx: &mut App) {
 
 /// Read every settings file again (the page opened; a file changed).
 pub fn reload(cx: &mut App) {
+    flush();
     {
-        let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         cache.user = None;
         cache.projects.clear();
         cache.project_stamps.clear();
@@ -386,7 +536,11 @@ fn project_moved(root: &Path, was: &Stamp) -> bool {
 /// it since (another editor, a script, a pull): what is shown follows.
 pub fn reload_if_moved(cx: &mut App) {
     let moved = {
-        let cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queue = WRITER_STATE.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if !queue.ops.is_empty() || queue.in_flight {
+            return;
+        }
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         (cache.user.is_some() && stamp(&user_file()) != cache.user_stamp)
             || cache.project_stamps.iter().any(|(root, was)| project_moved(root, was))
     };
@@ -537,16 +691,6 @@ mod tests {
         "material": "Glass"
     }"#;
 
-    /// Whether `had`'s every key (deep) is in `has` with the same value: a
-    /// typed field may write its defaults beside what the file had.
-    fn kept(had: &Value, has: &Value) -> bool {
-        match (had, has) {
-            (Value::Object(had), Value::Object(has)) => had.iter().all(|(key, was)| has.get(key).is_some_and(|now| kept(was, now))),
-            (Value::Number(had), Value::Number(has)) => had.as_f64() == has.as_f64(),
-            _ => had == has,
-        }
-    }
-
     #[test]
     fn an_older_doves_settings_show_on_the_pages_and_survive_a_change_there() {
         let old: Value = serde_json::from_str(OLD_PROFILE).unwrap();
@@ -565,23 +709,25 @@ mod tests {
         }
         assert!(taken_over >= 14, "only {taken_over} settings read an older field");
 
-        // A change on a page adds its dotted key; the file keeps every
-        // field it had, also one no dove reads any more.
+        // A change on a page adds ONLY its dotted key; the file keeps every
+        // existing field it had without injecting unrelated defaults.
         let mut edited = user.clone();
         let caret = registry::find("appearance.smooth_caret").unwrap();
         user_edit(caret, &mut edited, Some(json!(true)));
-        let saved = serde_json::to_value(with_user_values(Settings::from_json(old.clone()), edited)).unwrap();
-        assert!(kept(&old, &saved), "the file lost or rewrote a field:\n{saved:#}");
-        assert_eq!(saved["appearance.smooth_caret"], json!(true));
-        assert_eq!(resolve(caret, &obj(saved.clone()), None), json!(true));
+        assert_eq!(edited.len(), user.len() + 1, "only the edited key is added");
+        for (key, was) in &user {
+            assert_eq!(edited.get(key), Some(was), "lost {key}");
+        }
+        assert_eq!(edited.get("appearance.smooth_caret"), Some(&json!(true)));
+        assert_eq!(resolve(caret, &edited, None), json!(true));
+    }
 
-        // Saved again (a typed field changed elsewhere), the page's value stays.
-        let again = serde_json::to_value(Settings::from_json(saved.clone())).unwrap();
-        assert_eq!(again, saved);
-        // An older dove still reads its own fields from it.
-        let older: Settings = serde_json::from_value(saved).unwrap();
-        assert_eq!((older.theme.as_deref(), older.pace, older.smooth_caret), (Some("Light"), crate::motion::Pace::Calm, false));
-        assert_eq!(older.terminal_shell.map(|shell| shell.args), Some(vec!["-NoLogo".to_owned()]));
+    #[test]
+    fn saving_one_setting_keeps_settings_json_sparse_with_no_defaults() {
+        let mut user = Values::new();
+        let tab = registry::find("editor.tab_size").unwrap();
+        user_edit(tab, &mut user, Some(json!(2)));
+        assert_eq!(Value::Object(user), json!({"editor.tab_size": 2}));
     }
 
     #[test]
@@ -600,8 +746,8 @@ mod tests {
             std::fs::write(&file, broken).unwrap();
             forget(&root);
             assert!(project_error(&root).is_some(), "{broken}");
-            assert!(write_project(&TAB, &root, Some(json!(8))).is_err(), "{broken}");
-            assert!(write_project(&TAB, &root, None).is_err(), "a reset doesn't delete it");
+            assert!(persist_project_op(&TAB, &root, Some(json!(8)), None).is_err(), "{broken}");
+            assert!(persist_project_op(&TAB, &root, None, None).is_err(), "a reset doesn't delete it");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
         }
         // Saved with a byte order mark (PowerShell 5.1): read, and a change keeps the rest.
@@ -609,7 +755,7 @@ mod tests {
         forget(&root);
         assert_eq!(project_error(&root), None);
         assert_eq!(with_project(&root, |values, _| values.clone()), obj(json!({"editor.tab_size": 2, "files.hide": ["dist"]})));
-        write_project(&TAB, &root, Some(json!(8))).unwrap();
+        persist_project_op(&TAB, &root, Some(json!(8)), None).unwrap();
         let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(written, json!({"editor.tab_size": 8, "files.hide": ["dist"]}));
         let _ = std::fs::remove_dir_all(&root);
@@ -620,7 +766,7 @@ mod tests {
         let root = Path::new("dove-ssh:box/home/me/proj");
         assert!(!has_project_settings(root));
         assert!(has_project_settings(&std::env::temp_dir()));
-        assert!(write_project(&TAB, root, Some(json!(2))).is_err());
+        assert!(persist_project_op(&TAB, root, Some(json!(2)), None).is_err());
         assert!(!Path::new("dove-ssh:box").exists(), "no folder made where dove runs");
         assert_eq!(with_project(root, |values, _| values.clone()), Values::new());
         assert_eq!(project_error(root), None);
@@ -639,12 +785,33 @@ mod tests {
         };
         assert_eq!(with_project(&root, |values, _| values.clone()), obj(json!({"editor.tab_size": 2})));
         assert!(!moved(), "just read");
-        write_project(&TAB, &root, Some(json!(8))).unwrap();
+        persist_project_op(&TAB, &root, Some(json!(8)), None).unwrap();
         assert!(!moved(), "dove wrote it itself");
         // Another editor, a script: a different length is a different stamp
         // whatever the clock's resolution.
         std::fs::write(&file, "{\"editor.tab_size\": 16}").unwrap();
         assert!(moved(), "written outside dove");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_generation_persist_does_not_clobber_newer_project_cache() {
+        let root = std::env::temp_dir().join(format!("dove-project-gen-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".dove")).unwrap();
+        let file = project_file(&root);
+        std::fs::write(&file, "{}").unwrap();
+
+        with_project(&root, |_, _| ());
+        {
+            let mut cache = CACHE.lock().unwrap();
+            cache.project_gens.insert(root.clone(), 2);
+            cache.projects.insert(root.clone(), obj(json!({"editor.tab_size": 8})));
+        }
+        // Older op (gen 1) finishes after gen 2 updated in-memory cache.
+        persist_project_op(&TAB, &root, Some(json!(2)), Some(1)).unwrap();
+        let cached = with_project(&root, |values, _| values.clone());
+        assert_eq!(cached.get("editor.tab_size"), Some(&json!(8)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -17,7 +17,7 @@ use crate::{
         flows::add::{fetch_text, github_api},
         settings::kit,
     },
-    settings::Settings,
+    settings::state::AppState,
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -212,9 +212,9 @@ fn detect_update_for(last_seen: &mut Option<String>, current: &str, commit_subje
 }
 
 /// Detect whether Dove was updated since the last launch and stamp
-/// `settings.last_seen_build` with the current build.
-pub fn detect_update(settings: &mut Settings) -> Option<JustUpdated> {
-    detect_update_for(&mut settings.last_seen_build, &current_build_id(), COMMIT_SUBJECT, COMMIT_DATE)
+/// `state.last_seen_build` with the current build.
+pub fn detect_update(state: &mut AppState) -> Option<JustUpdated> {
+    detect_update_for(&mut state.last_seen_build, &current_build_id(), COMMIT_SUBJECT, COMMIT_DATE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

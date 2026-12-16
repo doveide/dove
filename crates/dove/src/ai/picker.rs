@@ -34,7 +34,6 @@ use super::{
 };
 use crate::{
     chrome::flight_bar::bounds_probe,
-    settings::Settings,
     tasks::{self, ModelChoice},
     theme::{Tokens, tokens, with_alpha},
 };
@@ -337,7 +336,7 @@ impl ModelPicker {
                 cx.notify();
             }
         });
-        let mut recent = Settings::load().recent_models;
+        let mut recent = crate::settings::state::read(|stored| stored.recent_models.clone());
         if let Some(current) = &request.current {
             recent.retain(|id| **id != **current);
             recent.insert(0, current.to_string());

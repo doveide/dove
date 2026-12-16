@@ -89,7 +89,7 @@ fn part_of(panel: &Arc<dyn BasePanelView>, cx: &App) -> Option<Part> {
 impl Workspace {
     /// Settings › Layout: what shows and where the panels sit.
     pub(crate) fn code_layout(&self) -> CodeLayout {
-        self.settings.code_layout
+        self.code_layout
     }
 
     /// The folder the Code view's files are under.
@@ -103,7 +103,7 @@ impl Workspace {
     pub(super) fn add_to_code_bottom(&mut self, panel: Arc<dyn BasePanelView>, window: &mut Window, cx: &mut Context<Self>) {
         let dock = self.views.code().dock.clone();
         let id = panel.panel_id(cx);
-        let shown = self.settings.code_layout.bottom_panel;
+        let shown = self.code_layout.bottom_panel;
         let terminal = self.active_terminal.as_ref().and_then(WeakEntity::upgrade).map(|terminal| PanelId::from(terminal.entity_id()));
         let target = dock
             .read(cx)
@@ -129,12 +129,9 @@ impl Workspace {
     }
 
     fn save_code_layout(&mut self, layout: CodeLayout, cx: &mut Context<Self>) {
-        self.settings.code_layout = layout;
-        let mut stored = Settings::load();
-        stored.code_layout = layout;
-        if let Err(err) = stored.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        self.code_layout = layout;
+        let value = if layout == CodeLayout::default() { None } else { serde_json::to_value(layout).ok() };
+        crate::settings::store::set(crate::pages::settings::appearance::CODE_LAYOUT_ID, &crate::settings::store::Scope::User, value, cx);
         cx.notify();
     }
 
@@ -157,7 +154,7 @@ impl Workspace {
         // A click on the hidden sidebar's strip brings it back on that tab.
         cx.subscribe_in(&sidebar, window, |this, sidebar, event: &SidebarEvent, window, cx| {
             let SidebarEvent::Expand(tab) = *event;
-            if !this.settings.code_layout.sidebar {
+            if !this.code_layout.sidebar {
                 this.toggle_sidebar(window, cx);
             }
             sidebar.update(cx, |sidebar, cx| sidebar.show_tab(tab, window, cx));
@@ -175,7 +172,7 @@ impl Workspace {
     /// shown if hidden) and give it back.
     pub(crate) fn reveal_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<AgentsPanel>> {
         self.enter_code(window, cx);
-        if !self.settings.code_layout.agents_panel {
+        if !self.code_layout.agents_panel {
             self.toggle_agents_panel(window, cx);
         } else if self.part_panel(Part::Agents, cx).is_none() && self.code.rail_agents.is_none() {
             self.unstash(Part::Agents, window, cx);
@@ -267,7 +264,7 @@ impl Workspace {
         self.set_agents_left(false, window, cx);
         self.set_bottom_right(false, window, cx);
         let layout = CodeLayout::default();
-        self.settings.code_layout = layout;
+        self.code_layout = layout;
         self.unstash(Part::Sidebar, window, cx);
         self.unstash(Part::Agents, window, cx);
         let bottom = (!self.dock_area.read(cx).has_dock(DockPlacement::Bottom)).then(|| self.new_bottom_panel(window, cx));
@@ -418,7 +415,7 @@ impl Workspace {
     /// sidebar and the agents panel get their group to themselves.
     pub(super) fn apply_code_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.separate_parts(window, cx);
-        let layout = self.settings.code_layout;
+        let layout = self.code_layout;
         self.dock_area.update(cx, |dock, cx| {
             let arrangement = DockArrangement { bottom_beside: layout.bottom_right, bottom_maximized: false, closed_bottom_strip: false };
             dock.set_arrangement(arrangement, cx);
@@ -438,7 +435,7 @@ impl Workspace {
     /// Read the settings again, as another project or window may have
     /// changed Settings › Layout: the Code view follows on its next fit.
     pub(crate) fn follow_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings = Settings::load();
+        self.code_layout = crate::settings::code_layout();
         self.code.stale = true;
         cx.notify();
     }
@@ -448,7 +445,7 @@ impl Workspace {
     /// agents panel on its side, the bottom panel where it sits, shown or
     /// hidden.
     fn reconcile_code_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = self.settings.code_layout;
+        let layout = self.code_layout;
         self.dock_area.update(cx, |dock, cx| {
             let mut arrangement = dock.arrangement();
             if arrangement.bottom_beside != layout.bottom_right {
@@ -546,7 +543,7 @@ impl Workspace {
     /// sidebar on the left, outermost; the agents panel right, or left
     /// beside the sidebar.
     fn place(&mut self, part: Part, panel: Arc<dyn BasePanelView>, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = self.settings.code_layout;
+        let layout = self.code_layout;
         let placement = match part {
             Part::Agents if !layout.agents_left => DockPlacement::Right,
             _ => DockPlacement::Left,
@@ -589,7 +586,7 @@ impl Workspace {
         self.enter_code(window, cx);
         // A narrow window: Ctrl B opens and closes the sidebar over the
         // editor, or sends a pinned one back to its rail.
-        if self.settings.code_layout.sidebar && Fit::of(window).sidebar_rail {
+        if self.code_layout.sidebar && Fit::of(window).sidebar_rail {
             if self.code.pinned_sidebar {
                 self.code.pinned_sidebar = false;
                 cx.notify();
@@ -599,7 +596,7 @@ impl Workspace {
             }
             return;
         }
-        let mut layout = self.settings.code_layout;
+        let mut layout = self.code_layout;
         layout.sidebar = !layout.sidebar;
         if layout.sidebar {
             self.unstash(Part::Sidebar, window, cx);
@@ -614,7 +611,7 @@ impl Workspace {
         self.enter_code(window, cx);
         // A narrow window: Ctrl L slides the panel over the editor and back,
         // or sends a pinned one back to its rail.
-        if self.settings.code_layout.agents_panel && Fit::of(window).agents_rail {
+        if self.code_layout.agents_panel && Fit::of(window).agents_rail {
             if self.code.pinned_agents {
                 self.code.pinned_agents = false;
                 cx.notify();
@@ -623,7 +620,7 @@ impl Workspace {
             }
             return;
         }
-        let mut layout = self.settings.code_layout;
+        let mut layout = self.code_layout;
         layout.agents_panel = !layout.agents_panel;
         if layout.agents_panel {
             self.unstash(Part::Agents, window, cx);
@@ -644,7 +641,7 @@ impl Workspace {
             return;
         }
         let fit = Fit::of(window);
-        let layout = self.settings.code_layout;
+        let layout = self.code_layout;
         let sidebar = fit.sidebar_rail && layout.sidebar && !self.code.pinned_sidebar;
         let agents = fit.agents_rail && layout.agents_panel && !self.code.pinned_agents;
         let in_code = self.dock_area == self.views.code().dock;
@@ -684,8 +681,8 @@ impl Workspace {
             Part::Agents => self.code.rail_agents.is_some(),
         };
         let shown = match part {
-            Part::Sidebar => self.settings.code_layout.sidebar,
-            Part::Agents => self.settings.code_layout.agents_panel,
+            Part::Sidebar => self.code_layout.sidebar,
+            Part::Agents => self.code_layout.agents_panel,
         };
         if on && !railed {
             let panel = match self.part_panel(part, cx) {
@@ -832,7 +829,7 @@ impl Workspace {
     pub(super) fn reveal_sidebar(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<SidebarPanel>> {
         self.enter_code(window, cx);
         if self.code.rail_sidebar.is_none() {
-            if !self.settings.code_layout.sidebar {
+            if !self.code_layout.sidebar {
                 self.toggle_sidebar(window, cx);
             } else if self.part_panel(Part::Sidebar, cx).is_none() {
                 self.unstash(Part::Sidebar, window, cx);
@@ -859,8 +856,7 @@ impl Workspace {
 
     /// Whether the agents panel is in sight: docked, or sliding over.
     pub(crate) fn agents_panel_in_sight(&self) -> bool {
-        self.settings.code_layout.agents_panel
-            && (self.code.rail_agents.is_none() || self.code.over.is_some_and(|(over, _)| over == Over::Agents))
+        self.code_layout.agents_panel && (self.code.rail_agents.is_none() || self.code.over.is_some_and(|(over, _)| over == Over::Agents))
     }
 
     /// How much of the window's right edge the agents panel takes in the
@@ -871,8 +867,8 @@ impl Workspace {
         if self.views.current() != ViewKind::Code {
             return px(0.);
         }
-        if !self.settings.code_layout.agents_panel {
-            return if self.blank || self.settings.code_layout.agents_left { px(0.) } else { narrow::RAIL_WIDTH + px(1.) };
+        if !self.code_layout.agents_panel {
+            return if self.blank || self.code_layout.agents_left { px(0.) } else { narrow::RAIL_WIDTH + px(1.) };
         }
         if self.code.rail_agents.is_some() {
             let sliding = self.code.over.is_some_and(|(over, opened_in)| over == Over::Agents && opened_in == ViewKind::Code);
@@ -880,7 +876,7 @@ impl Workspace {
         }
         let dock = self.dock_area.read(cx);
         match dock.dock_size(DockPlacement::Right) {
-            Some(size) if !self.settings.code_layout.agents_left && dock.is_dock_open(DockPlacement::Right) => size,
+            Some(size) if !self.code_layout.agents_left && dock.is_dock_open(DockPlacement::Right) => size,
             _ => px(0.),
         }
     }
@@ -914,16 +910,16 @@ impl Workspace {
         let right = (!self.blank
             && matches!(view, ViewKind::Code | ViewKind::Agents)
             && fit.agents_rail
-            && self.settings.code_layout.agents_panel
+            && self.code_layout.agents_panel
             && !self.code.pinned_agents)
             .then(|| narrow::agents_rail(&root, over == Some(Over::Agents), cx).into_any_element());
         // The agents panel hidden (its edge dragged shut, Settings › Layout,
         // the shortcut) keeps its rail on its side, as the hidden sidebar
         // keeps its strip: the bot brings it back. Never with the narrow
         // rail: that one shows only while the panel is shown.
-        let hidden = (!self.blank && view == ViewKind::Code && !self.settings.code_layout.agents_panel)
+        let hidden = (!self.blank && view == ViewKind::Code && !self.code_layout.agents_panel)
             .then(|| narrow::agents_rail(&root, false, cx).into_any_element());
-        let (left, right) = if self.settings.code_layout.agents_left { (left.or(hidden), right) } else { (left, right.or(hidden)) };
+        let (left, right) = if self.code_layout.agents_left { (left.or(hidden), right) } else { (left, right.or(hidden)) };
         let pane = match over {
             Some(Over::Sidebar) => self.code.rail_sidebar.as_ref().map(|panel| narrow::sidebar_over(panel.view(), &t)),
             Some(Over::Agents) => self.code.rail_agents.as_ref().map(|panel| narrow::agents_over(panel.view(), &t)),
@@ -956,7 +952,7 @@ impl Workspace {
     /// Problems and Output.
     pub(super) fn toggle_bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let mut layout = self.settings.code_layout;
+        let mut layout = self.code_layout;
         layout.bottom_panel = !self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
         if layout.bottom_panel && !self.dock_area.read(cx).has_dock(DockPlacement::Bottom) {
             let bottom = self.new_bottom_panel(window, cx);
@@ -987,7 +983,7 @@ impl Workspace {
     }
 
     pub(super) fn toggle_status_bar(&mut self, cx: &mut Context<Self>) {
-        let mut layout = self.settings.code_layout;
+        let mut layout = self.code_layout;
         layout.status_bar = !layout.status_bar;
         self.save_code_layout(layout, cx);
     }
@@ -995,7 +991,7 @@ impl Workspace {
     /// The bottom panel below the editor, or right of it.
     pub(super) fn set_bottom_right(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let mut layout = self.settings.code_layout;
+        let mut layout = self.code_layout;
         if layout.bottom_right == right {
             return;
         }
@@ -1013,12 +1009,12 @@ impl Workspace {
     /// sidebar.
     pub(super) fn set_agents_left(&mut self, left: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let mut layout = self.settings.code_layout;
+        let mut layout = self.code_layout;
         if layout.agents_left == left {
             return;
         }
         layout.agents_left = left;
-        self.settings.code_layout = layout;
+        self.code_layout = layout;
         self.move_agents_panel(window, cx);
         self.save_code_layout(layout, cx);
     }
@@ -1026,7 +1022,7 @@ impl Workspace {
     /// The docked agents panel to the side Settings › Layout gives it:
     /// left beside the sidebar, or right of the editor.
     fn move_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let left = self.settings.code_layout.agents_left;
+        let left = self.code_layout.agents_left;
         let Some(panel) = self.part_panel(Part::Agents, cx) else {
             return;
         };
