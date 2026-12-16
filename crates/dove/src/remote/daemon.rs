@@ -15,9 +15,9 @@
 //! it at all ([`daemon::usable`]): its terminals end when it closes.
 
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Condvar, LazyLock, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -41,15 +41,18 @@ struct Shared {
     changed: Condvar,
     /// This build's daemon dir and the copy of dove it runs from.
     installed: Mutex<Option<daemon::Installed>>,
-    /// Control connections to older builds' daemons, by build.
-    others: Mutex<HashMap<String, Client>>,
+    /// Older builds' daemons already confirmed to have no live or attached
+    /// sessions: an older build never creates new sessions, so skipping them
+    /// stops repeated `list()` polls from reconnecting and resetting their idle
+    /// timer.
+    drained_others: Mutex<HashSet<String>>,
 }
 
 static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared {
     conn: Mutex::new(Conn::Starting),
     changed: Condvar::new(),
     installed: Mutex::new(None),
-    others: Mutex::new(HashMap::new()),
+    drained_others: Mutex::new(HashSet::new()),
 });
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -172,29 +175,50 @@ fn is_broken(err: &io::Error) -> bool {
     )
 }
 
-/// Run `op` on the daemon of an older `build`, if it still runs. Never
-/// starts one: that build's sessions only exist while it does.
+/// Run `op` on the daemon of an older `build`, if it still runs, using a
+/// short-lived control connection so we never pin an idle older daemon alive.
+/// Never starts one: that build's sessions only exist while it does.
 fn with_other<R>(build: &str, mut op: impl FnMut(&mut Client) -> io::Result<R>) -> io::Result<R> {
     daemon::usable()?;
-    let mut others = lock(&SHARED.others);
-    if let Some(client) = others.get_mut(build) {
-        match op(client) {
-            Err(err) if is_broken(&err) => {
-                others.remove(build);
-            }
-            result => return result,
-        }
-    }
     let mut client = Client::connect(&root().join(build))?;
-    let result = op(&mut client);
-    others.insert(build.to_string(), client);
-    result
+    op(&mut client)
 }
 
 /// Whether `build` is another build than this one's.
 fn is_other(build: Option<&str>) -> Option<&str> {
     let build = build?;
     (Some(build) != self::build().as_deref()).then_some(build)
+}
+
+/// Query every alive daemon under `root` other than `ours`, skipping builds
+/// already recorded in `drained`. Each query uses a short-lived connection and
+/// marks builds with no live or attached sessions as drained so they can
+/// idle-exit. `drained` is snapshotted before the loop and updated under a
+/// short lock afterwards so concurrent `list()` callers aren't blocked during
+/// socket I/O.
+fn list_other_daemons(root: &Path, ours: &str, drained: &Mutex<HashSet<String>>) -> Vec<(String, SessionInfo)> {
+    let already_drained = lock(drained).clone();
+    let mut newly_drained = Vec::new();
+    let mut sessions = Vec::new();
+    for dir in daemon::builds(root) {
+        let Some(build) = dir.file_name().map(|name| name.to_string_lossy().into_owned()) else { continue };
+        if build == ours || already_drained.contains(&build) || !daemon::daemon_alive(&dir) {
+            continue;
+        }
+        match Client::connect(&dir).and_then(|mut client| client.list()) {
+            Ok(listed) => {
+                if listed.iter().all(|session| session.exit_code.is_some() && !session.attached) {
+                    newly_drained.push(build.clone());
+                }
+                sessions.extend(listed.into_iter().map(|session| (build.clone(), session)));
+            }
+            Err(err) => log::debug!("daemon of build {build}: {err}"),
+        }
+    }
+    if !newly_drained.is_empty() {
+        lock(drained).extend(newly_drained);
+    }
+    sessions
 }
 
 /// Every running daemon's sessions, each with its daemon's build: this
@@ -205,15 +229,8 @@ pub fn list() -> Option<io::Result<Vec<(String, SessionInfo)>>> {
         Ok(listed) => listed.into_iter().map(|session| (ours.clone(), session)).collect(),
         Err(err) => return Some(Err(err)),
     };
-    for dir in daemon::builds(&root()) {
-        let Some(build) = dir.file_name().map(|name| name.to_string_lossy().into_owned()) else { continue };
-        if build == ours || !daemon::daemon_alive(&dir) {
-            continue;
-        }
-        match with_other(&build, |client| client.list()) {
-            Ok(listed) => sessions.extend(listed.into_iter().map(|session| (build.clone(), session))),
-            Err(err) => log::debug!("daemon of build {build}: {err}"),
-        }
+    if daemon::usable().is_ok() {
+        sessions.extend(list_other_daemons(&root(), &ours, &SHARED.drained_others));
     }
     Some(Ok(sessions))
 }
@@ -238,5 +255,187 @@ pub fn kill(build: Option<&str>, id: u64) -> Option<io::Result<()>> {
     match is_other(build) {
         Some(other) => Some(with_other(other, |client| client.kill(id))),
         None => with_client(|client| client.kill(id)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "dove-remote-daemon-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn exited_session_spec() -> SpawnSpec {
+        let (program, args) = if cfg!(windows) { ("cmd.exe", vec!["/c", "exit 0"]) } else { ("sh", vec!["-c", "exit 0"]) };
+        SpawnSpec {
+            program: program.into(),
+            args: args.into_iter().map(String::from).collect(),
+            cwd: Some(std::env::temp_dir()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            host: "local".into(),
+            group: "tests".into(),
+            title: "exited".into(),
+        }
+    }
+
+    #[test]
+    fn listing_empty_older_daemon_does_not_pin_it_alive() {
+        let root = TempDir::new("drain");
+        let old_build = "0123456789abcdef";
+        let current_build = "fedcba9876543210";
+        let old_dir = root.0.join(old_build);
+
+        let server = daemon::ServerHandle::start_with_idle(&old_dir, Duration::from_millis(200)).unwrap();
+        let stopping = thread::spawn(move || server.wait_for_idle());
+        let drained = Mutex::new(HashSet::new());
+
+        // Repeatedly polling `list_other_daemons` (as the host switcher does)
+        // must close its connection immediately and mark the empty older
+        // daemon drained so its idle monitor can exit instead of staying
+        // pinned alive indefinitely.
+        let listed = list_other_daemons(&root.0, current_build, &drained);
+        assert!(listed.is_empty());
+        assert!(lock(&drained).contains(old_build));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stopping.is_finished() {
+            assert!(Instant::now() < deadline, "older empty daemon stayed alive instead of idle-exiting");
+            // Keep polling while waiting — must not reconnect and reset idle.
+            assert!(list_other_daemons(&root.0, current_build, &drained).is_empty());
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        stopping.join().unwrap();
+        assert!(!daemon::daemon_alive(&old_dir));
+    }
+
+    #[test]
+    fn attached_exited_session_is_not_marked_drained_until_detached() {
+        let root = TempDir::new("attached-exited");
+        let old_build = "1122334455667788";
+        let current_build = "8877665544332211";
+        let old_dir = root.0.join(old_build);
+
+        let server = daemon::ServerHandle::start_with_idle(&old_dir, Duration::from_millis(200)).unwrap();
+        let stopping = thread::spawn(move || server.wait_for_idle());
+        let drained = Mutex::new(HashSet::new());
+
+        let attachment = {
+            let mut client = Client::connect(&old_dir).unwrap();
+            let id = client.create(&exited_session_spec()).unwrap();
+            client.attach(id, 80, 24).unwrap()
+        };
+
+        // Wait for the child to exit while keeping the pane's attachment open.
+        if attachment.info.exit_code.is_none() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for child process to exit");
+                match attachment.events.recv_timeout(remaining) {
+                    Ok(daemon::AttachEvent::Exited(_)) => break,
+                    Ok(daemon::AttachEvent::Output(_)) => continue,
+                    other => panic!("unexpected attach event while waiting for exit: {other:?}"),
+                }
+            }
+        }
+
+        // While attached to the exited session, listing must still report it
+        // and must NOT mark the older build drained.
+        let listed = list_other_daemons(&root.0, current_build, &drained);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, old_build);
+        assert!(listed[0].1.exit_code.is_some());
+        assert!(listed[0].1.attached);
+        assert!(!lock(&drained).contains(old_build));
+
+        // A subsequent poll must still return the attached exited session.
+        let listed_again = list_other_daemons(&root.0, current_build, &drained);
+        assert_eq!(listed_again.len(), 1);
+        assert_eq!(listed_again[0].0, old_build);
+        assert!(!lock(&drained).contains(old_build));
+
+        // Detaching lets the older build drain and idle-exit.
+        drop(attachment);
+
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&drained).contains(old_build) {
+            assert!(Instant::now() < drain_deadline, "detached exited daemon was not marked drained");
+            let _ = list_other_daemons(&root.0, current_build, &drained);
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let idle_deadline = Instant::now() + Duration::from_secs(5);
+        while !stopping.is_finished() {
+            assert!(Instant::now() < idle_deadline, "detached older daemon stayed alive instead of idle-exiting");
+            assert!(list_other_daemons(&root.0, current_build, &drained).is_empty());
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        stopping.join().unwrap();
+        assert!(!daemon::daemon_alive(&old_dir));
+    }
+
+    #[test]
+    fn list_other_daemons_does_not_hold_drained_lock_during_io() {
+        let root = TempDir::new("lock-during-io");
+        let stalled_build = "aabbccddeeff0011";
+        let current_build = "1100ffeeddccbbaa";
+        let stalled_dir = root.0.join(stalled_build);
+        std::fs::create_dir_all(&stalled_dir).unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = serde_json::json!({
+            "port": port,
+            "token": "00",
+            "pid": std::process::id(),
+            "version": daemon::PROTOCOL_VERSION,
+            "started_ms": 0,
+            "elevated": dove_os::process::is_elevated(),
+        });
+        std::fs::write(stalled_dir.join(format!("daemon-v{}.json", daemon::PROTOCOL_VERSION)), serde_json::to_vec(&state).unwrap())
+            .unwrap();
+
+        let drained = Arc::new(Mutex::new(HashSet::new()));
+        let worker_root = root.0.clone();
+        let worker_drained = Arc::clone(&drained);
+        let worker = thread::spawn(move || list_other_daemons(&worker_root, current_build, &worker_drained));
+
+        // Once the listener accepts the connection, `list_other_daemons` is
+        // blocked inside `Client::connect` waiting for the Hello reply. The
+        // `drained` mutex must remain unlocked during this I/O.
+        let (stream, _) = listener.accept().unwrap();
+        assert!(drained.try_lock().is_ok(), "drained mutex was held across daemon socket I/O");
+
+        // Close the stalled peer so `Client::connect` fails immediately instead
+        // of waiting for IO_TIMEOUT.
+        drop(stream);
+        assert!(worker.join().unwrap().is_empty());
+        assert!(!lock(&drained).contains(stalled_build));
     }
 }
