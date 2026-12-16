@@ -6,7 +6,9 @@
 //! a second on every platform.
 
 use std::{
-    env, fs, io,
+    env,
+    ffi::OsString,
+    fs, io,
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -241,6 +243,10 @@ fn parse_workspace_version(cargo_toml: &str) -> Option<String> {
 
 fn run(action: Action, opts: &Options) -> Result<(), String> {
     let root = repo_root()?;
+    #[cfg(target_os = "windows")]
+    if !opts.dry_run && action != Action::Help {
+        sweep_current_exe_old_copies();
+    }
     match action {
         Action::Help => {
             print_help();
@@ -248,31 +254,157 @@ fn run(action: Action, opts: &Options) -> Result<(), String> {
         }
         Action::Update => {
             git_pull_ff_only(&root, opts.dry_run)?;
-            install(&root, opts)
+            if opts.dry_run {
+                install(&root, opts)
+            } else {
+                // Re-invoke `cargo xtask install` so any changes to `crates/xtask`
+                // pulled above take effect for this build and install.
+                reexec_install(&root, opts)
+            }
         }
         Action::Install => install(&root, opts),
         Action::Uninstall => uninstall(opts),
     }
 }
 
-fn git_pull_ff_only(root: &Path, dry_run: bool) -> Result<(), String> {
+fn format_dirty_files(lines: &[&str]) -> String {
+    const LIMIT: usize = 10;
+    let mut out = String::new();
+    for line in lines.iter().take(LIMIT) {
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    if lines.len() > LIMIT {
+        out.push_str(&format!("  ... (+{} more)\n", lines.len() - LIMIT));
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+fn install_args(opts: &Options) -> Vec<OsString> {
+    let mut args = vec![OsString::from("install")];
+    if let Some(prefix) = &opts.prefix {
+        args.push(OsString::from("--prefix"));
+        args.push(prefix.as_os_str().to_owned());
+    }
+    if let Some(app_dir) = &opts.app_dir {
+        args.push(OsString::from("--app-dir"));
+        args.push(app_dir.as_os_str().to_owned());
+    }
+    if let Some(binary) = &opts.binary {
+        args.push(OsString::from("--binary"));
+        args.push(binary.as_os_str().to_owned());
+    }
+    if opts.debug {
+        args.push(OsString::from("--debug"));
+    }
+    if opts.native {
+        args.push(OsString::from("--native"));
+    }
+    if opts.with_cli {
+        args.push(OsString::from("--with-cli"));
+    }
+    if opts.dry_run {
+        args.push(OsString::from("--dry-run"));
+    }
+    args
+}
+
+fn reexec_install(root: &Path, opts: &Options) -> Result<(), String> {
+    // On Windows the OS locks the running `target\debug\xtask.exe`, so Cargo
+    // fails with `Access is denied` when `git pull` updated `crates/xtask` and
+    // Cargo needs to overwrite it. Rename ourselves aside first (matching
+    // `install_windows_exe` and sweeping stale copies), and restore the parked
+    // binary if Cargo exits without writing a replacement.
+    #[cfg(target_os = "windows")]
+    let _parked_exe = {
+        let exe = env::current_exe().map_err(|err| format!("locating current xtask executable: {err}"))?;
+        ParkedWindowsExe::park(&exe)?
+    };
+
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(root).args(["run", "--package", "xtask", "--"]).args(install_args(opts));
+    run_checked(&mut cmd, "cargo xtask install")
+}
+
+fn check_clean_tracked_worktree(root: &Path) -> Result<(), String> {
+    // Ignore untracked files (such as `.dove/settings.json` written when opening
+    // this repository in Dove); `git pull --ff-only` still refuses to overwrite
+    // any untracked file that conflicts with incoming commits.
     let status = Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--untracked-files=no"])
         .current_dir(root)
         .output()
         .map_err(|err| format!("running git status: {err}"))?;
     if !status.status.success() {
         return Err("git status failed; are you inside a git checkout?".to_owned());
     }
-    if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
-        return Err("working tree has uncommitted changes; commit or stash them before running update".to_owned());
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    let dirty: Vec<&str> = stdout.lines().filter(|line| !line.trim().is_empty()).collect();
+    if !dirty.is_empty() {
+        return Err(format!(
+            "working tree has uncommitted changes; commit or stash them before running update:\n{}",
+            format_dirty_files(&dirty)
+        ));
     }
+    Ok(())
+}
+
+fn git_pull_ff_only(root: &Path, dry_run: bool) -> Result<(), String> {
+    check_clean_tracked_worktree(root)?;
     if dry_run {
         println!("[dry-run] git -C {} pull --ff-only", root.display());
         return Ok(());
     }
     println!("Updating repository with git pull --ff-only...");
     run_checked(Command::new("git").args(["pull", "--ff-only"]).current_dir(root), "git pull --ff-only")
+}
+
+#[cfg(unix)]
+fn has_live_instance_socket_in(dir: &Path) -> bool {
+    use std::os::unix::net::UnixStream;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("dove-instance-") && name.ends_with(".sock") && UnixStream::connect(entry.path()).is_ok()
+    })
+}
+
+#[cfg(unix)]
+fn is_dove_running() -> bool {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = env_path("XDG_RUNTIME_DIR") {
+        dirs.push(xdg);
+    }
+    let tmp = env::temp_dir();
+    dirs.push(tmp.clone());
+    if let Ok(entries) = fs::read_dir(&tmp) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("dove-") && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs.into_iter().any(|dir| has_live_instance_socket_in(&dir))
+}
+
+#[cfg(target_os = "windows")]
+fn is_dove_running() -> bool {
+    let Ok(entries) = fs::read_dir(r"\\.\pipe\") else {
+        return false;
+    };
+    entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("dove-instance-"))
+}
+
+fn running_dove_restart_note() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Note: Dove is currently running. Fully quit Dove (Cmd+Q or Quit from the menu bar) and relaunch it to use the new build."
+    } else {
+        "Note: Dove is currently running. Fully quit Dove (or Quit from the system tray) and relaunch it to use the new build."
+    }
 }
 
 // Release installs need the full, current revision for same-version update notices.
@@ -650,6 +782,9 @@ fn install_macos_with_sign(
     if !dir_on_path(&bin_dir) {
         println!("Note: {} is not on your PATH. Add:\n  export PATH=\"{}:$PATH\"", bin_dir.display(), bin_dir.display());
     }
+    if is_dove_running() {
+        println!("{}", running_dove_restart_note());
+    }
     Ok(())
 }
 
@@ -946,6 +1081,9 @@ fn install_linux(root: &Path, version: &str, artifacts: &BuiltArtifacts, opts: &
     if !dir_on_path(&bin_dir) {
         println!("Note: {} is not on your PATH. Add:\n  export PATH=\"{}:$PATH\"", bin_dir.display(), bin_dir.display());
     }
+    if is_dove_running() {
+        println!("{}", running_dove_restart_note());
+    }
     Ok(())
 }
 
@@ -1003,12 +1141,61 @@ fn windows_shortcut_path() -> Option<PathBuf> {
     env_path("APPDATA").map(|dir| dir.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Dove.lnk"))
 }
 
+#[cfg(all(unix, test))]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(target_os = "windows")]
+fn file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
+    }
+
+    let file = fs::File::open(path).ok()?;
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `file.as_raw_handle()` is a valid open file handle and `info` points to aligned writable memory.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `GetFileInformationByHandle` returned non-zero and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    Some((info.volume_serial_number, info.file_index_high, info.file_index_low))
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn same_existing_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
+    if matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb) {
+        return true;
+    }
+    matches!((file_identity(a), file_identity(b)), (Some(ia), Some(ib)) if ia == ib)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1028,14 +1215,62 @@ fn sweep_old_exes(dir: &Path, file_name: &str) {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn install_windows_exe(src: &Path, dst: &Path) -> Result<(), String> {
-    if same_existing_file(src, dst) {
-        return Ok(());
+fn is_cargo_deps_exe_name(candidate: &str, exe_file_name: &str) -> bool {
+    if candidate.eq_ignore_ascii_case(exe_file_name) {
+        return true;
     }
-    let parent = dst.parent().ok_or_else(|| format!("no parent for {}", dst.display()))?;
-    let file_name = dst.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("invalid file name {}", dst.display()))?;
-    fs::create_dir_all(parent).map_err(|err| format!("mkdir {}: {err}", parent.display()))?;
+    let exe_path = Path::new(exe_file_name);
+    let Some(stem) = exe_path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let hashed_prefix = format!("{stem}-");
+    let lower_candidate = candidate.to_ascii_lowercase();
+    if !lower_candidate.starts_with(&hashed_prefix.to_ascii_lowercase()) {
+        return false;
+    }
+    match exe_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => lower_candidate.ends_with(&format!(".{}", ext.to_ascii_lowercase())),
+        None => !lower_candidate.contains('.'),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn sweep_deps_old_exes(deps_dir: &Path, exe_file_name: &str) {
+    let Ok(entries) = fs::read_dir(deps_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let base = name.strip_suffix(".old").or_else(|| name.split_once(".old.").map(|(base, _)| base));
+        if let Some(base) = base
+            && is_cargo_deps_exe_name(base, exe_file_name)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sweep_current_exe_old_copies() {
+    if let Ok(exe) = env::current_exe()
+        && let Some(parent) = exe.parent()
+        && let Some(file_name) = exe.file_name().and_then(|n| n.to_str())
+    {
+        sweep_old_exes(parent, file_name);
+        sweep_deps_old_exes(&parent.join("deps"), file_name);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn move_windows_exe_aside(exe: &Path) -> Result<Option<PathBuf>, String> {
+    let parent = exe.parent().ok_or_else(|| format!("no parent for {}", exe.display()))?;
+    let file_name = exe.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("invalid file name {}", exe.display()))?;
     sweep_old_exes(parent, file_name);
+
+    if !exe.exists() {
+        return Ok(None);
+    }
 
     let pid = std::process::id();
     let mut backup = parent.join(format!("{file_name}.old.{pid}"));
@@ -1045,20 +1280,79 @@ fn install_windows_exe(src: &Path, dst: &Path) -> Result<(), String> {
         backup = parent.join(format!("{file_name}.old.{pid}.{attempt}"));
     }
 
-    let had_existing = dst.exists();
-    if had_existing {
-        fs::rename(dst, &backup).map_err(|err| format!("moving running {} aside: {err}", dst.display()))?;
+    fs::rename(exe, &backup).map_err(|err| format!("moving running {} aside: {err}", exe.display()))?;
+    Ok(Some(backup))
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct ParkedWindowsExe {
+    entries: Vec<(PathBuf, PathBuf)>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ParkedWindowsExe {
+    fn park(exe: &Path) -> Result<Option<Self>, String> {
+        let parent = exe.parent().ok_or_else(|| format!("no parent for {}", exe.display()))?;
+        let file_name = exe.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("invalid file name {}", exe.display()))?;
+        let deps_dir = parent.join("deps");
+        sweep_deps_old_exes(&deps_dir, file_name);
+
+        // Locate any Cargo `deps/` hardlinks sharing `exe`'s file identity
+        // BEFORE moving `exe` aside so `same_existing_file` can compare them.
+        let mut deps_hardlinks = Vec::new();
+        if exe.exists()
+            && let Ok(entries) = fs::read_dir(&deps_dir)
+        {
+            for entry in entries.flatten() {
+                let candidate = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if is_cargo_deps_exe_name(&name, file_name) && same_existing_file(exe, &candidate) {
+                    deps_hardlinks.push(candidate);
+                }
+            }
+        }
+
+        let mut parked = Self { entries: Vec::new() };
+        if let Some(backup) = move_windows_exe_aside(exe)? {
+            parked.entries.push((exe.to_path_buf(), backup));
+        }
+        for dep in deps_hardlinks {
+            if let Some(backup) = move_windows_exe_aside(&dep)? {
+                parked.entries.push((dep, backup));
+            }
+        }
+        Ok((!parked.entries.is_empty()).then_some(parked))
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Drop for ParkedWindowsExe {
+    fn drop(&mut self) {
+        for (original, backup) in self.entries.iter().rev() {
+            if !original.exists() {
+                let _ = fs::rename(backup, original);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn install_windows_exe(src: &Path, dst: &Path) -> Result<bool, String> {
+    if same_existing_file(src, dst) {
+        return Ok(false);
+    }
+    let parent = dst.parent().ok_or_else(|| format!("no parent for {}", dst.display()))?;
+    fs::create_dir_all(parent).map_err(|err| format!("mkdir {}: {err}", parent.display()))?;
+    let backup = move_windows_exe_aside(dst)?;
     if let Err(err) = fs::copy(src, dst) {
-        if had_existing {
-            let _ = fs::rename(&backup, dst);
+        if let Some(backup) = &backup {
+            let _ = fs::rename(backup, dst);
         }
         return Err(format!("copy {} -> {}: {err}", src.display(), dst.display()));
     }
-    if had_existing {
-        let _ = fs::remove_file(&backup);
-    }
-    Ok(())
+    let previous_still_running = backup.is_some_and(|backup| fs::remove_file(&backup).is_err());
+    Ok(previous_still_running)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1170,7 +1464,7 @@ fn install_windows(_root: &Path, version: &str, artifacts: &BuiltArtifacts, opts
     }
 
     fs::create_dir_all(&dir).map_err(|err| format!("mkdir {}: {err}", dir.display()))?;
-    install_windows_exe(&artifacts.dove, &dest)?;
+    let replaced_running_exe = install_windows_exe(&artifacts.dove, &dest)?;
     let pdb = artifacts.dove.with_extension("pdb");
     if pdb.is_file() && !same_existing_file(&pdb, &dir.join("dove.pdb")) {
         let _ = fs::copy(&pdb, dir.join("dove.pdb"));
@@ -1198,6 +1492,9 @@ fn install_windows(_root: &Path, version: &str, artifacts: &BuiltArtifacts, opts
 
     println!("Installed dove {version} -> {}", dest.display());
     println!("Open a new terminal to run: dove .");
+    if replaced_running_exe || is_dove_running() {
+        println!("{}", running_dove_restart_note());
+    }
     Ok(())
 }
 
@@ -1325,14 +1622,185 @@ mod tests {
         fs::write(tmp.join("dove.exe.old"), b"v0").unwrap();
         fs::write(tmp.join("dove.exe.old.999999"), b"v0").unwrap();
 
-        install_windows_exe(&src, &dst).unwrap();
+        assert!(!install_windows_exe(&src, &dst).unwrap());
         assert_eq!(fs::read(&dst).unwrap(), b"v2");
         assert!(!tmp.join("dove.exe.old").exists());
         assert!(!tmp.join("dove.exe.old.999999").exists());
 
         // Replacing a file with itself is a safe no-op.
-        install_windows_exe(&dst, &dst).unwrap();
+        assert!(!install_windows_exe(&dst, &dst).unwrap());
         assert_eq!(fs::read(&dst).unwrap(), b"v2");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parked_windows_exe_sweeps_stale_copies_preserves_replacement_and_restores_on_failure() {
+        let tmp = env::temp_dir().join(format!("dove-xtask-park-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let exe = tmp.join("xtask.exe");
+        let stale_legacy = tmp.join("xtask.exe.old");
+        let stale_pid = tmp.join("xtask.exe.old.999999");
+        let unrelated = tmp.join("xtask.d");
+        fs::write(&exe, b"v1").unwrap();
+        fs::write(&stale_legacy, b"v0").unwrap();
+        fs::write(&stale_pid, b"v0").unwrap();
+        fs::write(&unrelated, b"deps").unwrap();
+
+        // Parking sweeps stale copies and moves the executable out of the way so Cargo can rebuild it.
+        let parked = ParkedWindowsExe::park(&exe).unwrap().expect("existing exe must be parked");
+        assert!(!exe.exists());
+        assert!(!stale_legacy.exists());
+        assert!(!stale_pid.exists());
+        assert!(unrelated.is_file());
+        let first_backup = parked.entries[0].1.clone();
+        assert_eq!(fs::read(&first_backup).unwrap(), b"v1");
+
+        // When Cargo writes a rebuilt binary, dropping the guard keeps the replacement intact.
+        fs::write(&exe, b"v2").unwrap();
+        drop(parked);
+        assert_eq!(fs::read(&exe).unwrap(), b"v2");
+        assert_eq!(fs::read(&first_backup).unwrap(), b"v1");
+
+        // A later run sweeps the earlier parked copy, and restores `exe` if Cargo fails before writing one.
+        let parked = ParkedWindowsExe::park(&exe).unwrap().expect("rebuilt exe must be parked");
+        assert!(!exe.exists());
+        drop(parked);
+        assert_eq!(fs::read(&exe).unwrap(), b"v2");
+        assert!(!first_backup.exists());
+
+        // Parking a missing binary still sweeps stale copies and returns None.
+        fs::remove_file(&exe).unwrap();
+        fs::write(&stale_pid, b"v0").unwrap();
+        assert!(ParkedWindowsExe::park(&exe).unwrap().is_none());
+        assert!(!stale_pid.exists());
+        assert!(unrelated.is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parked_windows_exe_also_parks_and_restores_cargo_deps_hardlinks() {
+        let tmp = env::temp_dir().join(format!("dove-xtask-park-deps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let deps = tmp.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+
+        let exe = tmp.join("xtask.exe");
+        let deps_exe = deps.join("xtask.exe");
+        let deps_hashed = deps.join("xtask-deadbeef.exe");
+        let deps_unrelated = deps.join("xtask-other.exe");
+        let deps_stale = deps.join("xtask-1234abcd.exe.old.99999");
+
+        fs::write(&exe, b"v1").unwrap();
+        fs::hard_link(&exe, &deps_exe).unwrap();
+        fs::hard_link(&exe, &deps_hashed).unwrap();
+        fs::write(&deps_unrelated, b"unrelated").unwrap();
+        fs::write(&deps_stale, b"stale").unwrap();
+
+        let parked = ParkedWindowsExe::park(&exe).unwrap().expect("exe and deps hardlinks must be parked");
+        assert!(!exe.exists());
+        assert!(!deps_exe.exists(), "hardlinked deps/xtask.exe must be parked");
+        assert!(!deps_hashed.exists(), "hardlinked deps/xtask-<hash>.exe must be parked");
+        assert!(deps_unrelated.is_file(), "non-hardlinked deps binary must be untouched");
+        assert!(!deps_stale.exists(), "stale deps .old.* copy must be swept");
+        assert_eq!(parked.entries.len(), 3);
+
+        // If Cargo fails before rebuilding, dropping restores both `exe` and its `deps/` hardlinks.
+        drop(parked);
+        assert_eq!(fs::read(&exe).unwrap(), b"v1");
+        assert_eq!(fs::read(&deps_exe).unwrap(), b"v1");
+        assert_eq!(fs::read(&deps_hashed).unwrap(), b"v1");
+
+        // When Cargo replaces them, dropping keeps the replacements intact.
+        let parked = ParkedWindowsExe::park(&exe).unwrap().expect("re-parked");
+        fs::write(&exe, b"v2").unwrap();
+        fs::write(&deps_exe, b"v2").unwrap();
+        fs::write(&deps_hashed, b"v2").unwrap();
+        drop(parked);
+        assert_eq!(fs::read(&exe).unwrap(), b"v2");
+        assert_eq!(fs::read(&deps_exe).unwrap(), b"v2");
+        assert_eq!(fs::read(&deps_hashed).unwrap(), b"v2");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_args_round_trip_every_option() {
+        let tmp = env::temp_dir().join("dove-xtask-args");
+        let opts = Options {
+            prefix: Some(normalize_lexical(&tmp.join("prefix"))),
+            app_dir: Some(normalize_lexical(&tmp.join("apps"))),
+            binary: Some(normalize_lexical(&tmp.join("dove-bin"))),
+            debug: true,
+            native: true,
+            with_cli: true,
+            dry_run: true,
+        };
+        let forwarded: Vec<String> = install_args(&opts).into_iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        let (action, parsed) = parse_args(&forwarded).unwrap();
+        assert_eq!(action, Action::Install);
+        assert_eq!(parsed, opts);
+    }
+
+    #[test]
+    fn clean_worktree_check_ignores_untracked_files_and_lists_dirty_tracked_files() {
+        let tmp = env::temp_dir().join(format!("dove-xtask-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let git = |args: &[&str]| {
+            let status = Command::new("git").args(args).current_dir(&tmp).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(tmp.join("tracked.txt"), "v1\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "initial"]);
+
+        // Untracked files such as `.dove/settings.json` must not block update.
+        fs::create_dir_all(tmp.join(".dove")).unwrap();
+        fs::write(tmp.join(".dove/settings.json"), "{}\n").unwrap();
+        check_clean_tracked_worktree(&tmp).unwrap();
+
+        // Modified tracked files must still block update and appear in the error.
+        fs::write(tmp.join("tracked.txt"), "v2\n").unwrap();
+        let err = check_clean_tracked_worktree(&tmp).unwrap_err();
+        assert!(err.contains("tracked.txt"), "expected dirty file in error: {err}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_dirty_files_caps_long_lists() {
+        let lines: Vec<String> = (1..=13).map(|i| format!(" M file-{i}.rs")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let formatted = format_dirty_files(&refs);
+        assert!(formatted.contains("file-1.rs"));
+        assert!(formatted.contains("file-10.rs"));
+        assert!(!formatted.contains("file-11.rs"));
+        assert!(formatted.contains("... (+3 more)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_instance_socket_detection_checks_liveness() {
+        use std::os::unix::net::UnixListener;
+
+        let tmp = env::temp_dir().join(format!("dove-xtask-sock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(!has_live_instance_socket_in(&tmp));
+
+        let sock = tmp.join("dove-instance-test.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert!(has_live_instance_socket_in(&tmp));
+
+        drop(listener);
+        assert!(!has_live_instance_socket_in(&tmp), "stale socket must not count as running");
         let _ = fs::remove_dir_all(&tmp);
     }
 
