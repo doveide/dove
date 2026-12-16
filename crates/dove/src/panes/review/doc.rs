@@ -90,6 +90,17 @@ pub(crate) fn has_threads(store: &Store, cx: &App) -> bool {
     }
 }
 
+/// A summary of a message in flight to an agent, for the review bar.
+#[derive(Clone)]
+pub(crate) struct FlightSummary {
+    pub agent: dove_review::Agent,
+    pub threads: usize,
+    pub sending: bool,
+    pub since: std::time::Instant,
+    pub working: bool,
+    pub session: Entity<AgentSession>,
+}
+
 pub(crate) struct ReviewDoc {
     pub(super) review: Arc<Review>,
     /// Per path: the text of the new side the anchors count lines of.
@@ -168,7 +179,7 @@ impl ReviewDoc {
     }
 
     /// The review of `store` in use now, if any is.
-    pub(super) fn live(store: &Store, cx: &App) -> Option<Entity<Self>> {
+    pub fn live(store: &Store, cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<Docs>()?.open.iter().find(|(kept, _)| kept.is(store)).and_then(|(_, doc)| doc.upgrade())
     }
 
@@ -332,6 +343,36 @@ impl ReviewDoc {
     /// The view the comment of thread `id` is being written in.
     pub fn writer(&self, id: ThreadId) -> Option<EntityId> {
         self.writing.get(&id).copied()
+    }
+
+    /// Whether any review message is still awaiting an answer.
+    pub fn has_flights(&self) -> bool {
+        !self.flights.is_empty()
+    }
+
+    /// Whether thread `id` already has a message in flight awaiting an answer.
+    pub fn has_flight_for(&self, id: ThreadId) -> bool {
+        self.flight_of(id).is_some()
+    }
+
+    /// The latest in-flight message's summary, for the review bar.
+    pub fn latest_flight(&self) -> Option<FlightSummary> {
+        let flight = self.flights.last()?;
+        let session = flight.worker.as_ref().map_or_else(|| flight.watch.clone(), |(lead, _)| lead.clone());
+        Some(FlightSummary {
+            agent: flight.agent.clone(),
+            threads: flight.threads.len(),
+            sending: flight.sending(),
+            since: flight.working.unwrap_or(flight.sent),
+            working: flight.working.is_some(),
+            session,
+        })
+    }
+
+    /// What the agent answering `id` is doing now and whether it can be stopped.
+    pub fn flight_for(&self, id: ThreadId, cx: &App) -> Option<(Option<String>, bool)> {
+        let flight = self.flight_of(id)?;
+        Some((flight.activity(cx), flight.stoppable()))
     }
 
     /// Keep the review alive while a message is out, and no longer.
