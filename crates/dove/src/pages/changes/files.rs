@@ -262,6 +262,7 @@ impl ChangesPage {
                 ))
         });
         let menu_path = path.clone();
+        let (comment_count, comment_to_check) = super::comments::file_badge_counts(None, self.root.as_deref(), &file.path, cx);
         div()
             .id(id.clone())
             .control(accesskit::Role::ListItem, file.path.clone(), t)
@@ -318,6 +319,9 @@ impl ChangesPage {
                 this.child(div().flex_none().text_size(px(11.5)).text_color(t.blue).child(format!("{staged} of {total} blocks")))
             })
             .child(div().flex_1())
+            .when(comment_count > 0 && tools.is_none(), |this| {
+                this.child(super::comments::file_comment_badge(comment_count, comment_to_check, t))
+            })
             .map(|this| match tools {
                 Some(tools) => this.child(tools),
                 None => this.child(letter(file.kind, t)),
@@ -504,6 +508,8 @@ impl ChangesPage {
         let counts = file.counts;
         let pick = Pick::Agent { session, path: path.clone() };
         let (menu_group, menu_file) = (group.clone(), file.clone());
+        let (comment_count, comment_to_check) =
+            super::comments::file_badge_counts(Some(&group.task.session), self.root.as_deref(), &file.display, cx);
         div()
             .id(SharedString::from(format!("agent:{session}:{}", file.display)))
             .control(accesskit::Role::ListItem, file.display.clone(), t)
@@ -537,6 +543,7 @@ impl ChangesPage {
             )
             .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(folder))
             .child(div().flex_1())
+            .when(comment_count > 0, |this| this.child(super::comments::file_comment_badge(comment_count, comment_to_check, t)))
             .when_some(counts, |this, counts| this.child(counts_label(counts.added, counts.removed, 11.5, t)))
             .into_any_element()
     }

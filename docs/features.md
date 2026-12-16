@@ -1333,7 +1333,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   runs the repository's git hooks, as in a terminal. Middle: the
   picked file's diff, Unified or Split, hunk by hunk under the code each is in, with Keep
   and Undo for an agent's hunk and Stage, Unstage and Undo for yours, the same for one
-  line under the pointer or lines dragged over in the numbers. Right: History (the commit
+  line under the pointer or lines dragged over in the numbers, plus inline review comments
+  (`+` in the gutter, `Comment` on the hover or selection bar, or `C`): an inline composer
+  with optional code suggestions (Apply/Undo), Add to review (`Enter`), Send now
+  (`Ctrl/Cmd+Enter`), in-thread agent replies and Resolve, and a bottom review bar to send
+  pending comments together (`Ctrl/Cmd+Shift+Enter`). Right: History (the commit
   rail, Show more for older commits, a commit's ⋯ menu: show, explain, check out, branch from here, revert, copy hash,
   open on GitHub), Branches (find, new, switch, delete merged) and Pull requests (`gh`,
   with Pre-review with AI). Reviewing a task goes through its files with Viewed and Next

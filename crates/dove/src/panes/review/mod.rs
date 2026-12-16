@@ -75,10 +75,11 @@ use crate::{
         diff_surface::{DiffSurface, HostLine, HostSlots, KeepEverything, LaneCell},
     },
 };
+pub(crate) use bar::clock;
 pub(crate) use card::{SPLIT_CODE, Tone, UNIFIED_CODE, action, badge};
-use doc::DocEvent;
-pub(crate) use doc::{ReviewDoc, agent_store, has_threads};
+pub(crate) use doc::{DocEvent, ReviewDoc, agent_store, has_threads};
 use lanes::{LaneIndex, marker_line};
+pub(crate) use link::{NEW_SESSION, agent_id, author_of};
 pub(crate) use store::Store;
 
 /// The review's keys: they work anywhere in the Changes pane.
@@ -247,7 +248,7 @@ pub(crate) struct ReviewThreads {
 impl EventEmitter<ReviewEvent> for ReviewThreads {}
 
 /// The time now, as the model stores it.
-fn now() -> Timestamp {
+pub(crate) fn now() -> Timestamp {
     Timestamp(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64))
 }
 

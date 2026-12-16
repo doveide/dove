@@ -11,19 +11,21 @@
 //! syntax colours are worked out off the UI thread ([`load`]).
 
 use std::{
+    collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use dove_diff::{RowKind, Side, SideKind};
+use dove_review::{Thread, ThreadId};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    ChangesPage, Group, Pick,
+    ChangesPage, Group, Pick, comments,
     files::{empty_note, link},
     hunks::{self, FileDiff, Hunk},
     model::{self, Mine},
@@ -37,12 +39,14 @@ use crate::{
 
 /// A line row.
 const ROW: f32 = 20.;
+/// The comment lane left of line numbers.
+const LANE: f32 = 20.;
 /// A line number column.
 const NUMBER: f32 = 38.;
 /// The +/− column.
 const SIGN: f32 = 18.;
 /// Where code starts in a unified row.
-const CODE_X: f32 = NUMBER * 2. + SIGN;
+const CODE_X: f32 = LANE + NUMBER * 2. + SIGN;
 /// The code font's advance at 12.5px, for placing things after a line.
 const ADVANCE: f32 = 7.5;
 /// A hunk's header.
@@ -80,6 +84,7 @@ pub struct Section {
     pub diff: Arc<FileDiff>,
     pub colors: Arc<[Highlights; 2]>,
     pub path: PathBuf,
+    pub display: SharedString,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -224,7 +229,16 @@ impl ChangesPage {
                             } else {
                                 [Highlights::new(&diff.old, language, &theme), Highlights::new(&diff.new, language, &theme)]
                             };
-                            Section { kind, set, file: changed.id, revision, diff: Arc::new(diff), colors: Arc::new(colors), path }
+                            Section {
+                                kind,
+                                set,
+                                file: changed.id,
+                                revision,
+                                diff: Arc::new(diff),
+                                colors: Arc::new(colors),
+                                path,
+                                display: changed.display.clone(),
+                            }
                         })
                         .collect::<Vec<_>>()
                 })
@@ -237,6 +251,7 @@ impl ChangesPage {
                 this.diff.sections = computed;
                 this.diff.hovered = None;
                 this.diff.picked = None;
+                this.rebase_comments(cx);
                 cx.notify();
             });
         }));
@@ -569,6 +584,13 @@ impl ChangesPage {
             // it stopped.
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
+        self.sync_review_doc(cx);
+        let commentable = self.diff.sections.first().is_some_and(|section| section.kind != SectionKind::View);
+        let file_threads: Vec<Thread> = if commentable {
+            self.diff.sections.first().map(|section| self.threads_for_file(&section.display, cx)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let scrolled = -f32::from(self.diff.scroll.offset().y);
         let mut sight = Sight {
             top: scrolled - OVERSCAN,
@@ -581,11 +603,30 @@ impl ChangesPage {
             sight.push(COLUMNS, split_columns(self.diff.sections.first().map(|section| section.kind), &t).into_any_element());
         }
         let several = self.diff.sections.len() > 1;
+        let mut shown_threads = HashSet::new();
         for ix in 0..self.diff.sections.len() {
             if several && sight.sees(STRIP) {
                 sight.push(STRIP, section_strip(self.diff.sections[ix].kind, &t).into_any_element());
             }
-            self.render_section(ix, whole, &mut sight, &t, cx);
+            self.render_section(ix, whole, &file_threads, &mut shown_threads, &mut sight, &t, window, cx);
+        }
+        let remaining: Vec<Thread> = file_threads.iter().filter(|thread| !shown_threads.contains(&thread.id)).cloned().collect();
+        if !remaining.is_empty() {
+            sight.push(
+                STRIP,
+                super::files::section(crate::kit::section_label("Other comments on this file", t.text_muted), None)
+                    .h(px(STRIP))
+                    .pt(px(10.))
+                    .pb(px(6.))
+                    .into_any_element(),
+            );
+            for thread in &remaining {
+                let composing = self.comments.composer.as_ref().is_some_and(|composer| composer.thread == thread.id);
+                let expanded = self.comments.expanded.contains(&thread.id);
+                let height = comments::estimate_thread_height(thread, composing, expanded);
+                let card = self.render_inline_thread(thread, window, cx);
+                sight.push(height, card);
+            }
         }
         sight.close_gap();
         let list = div()
@@ -597,13 +638,24 @@ impl ChangesPage {
             .overflow_y_scroll()
             .track_scroll(&self.diff.scroll)
             .pb(px(10.))
-            .children(sight.rows)
-            .children(self.render_line_tools(whole, &t, cx));
-        div().flex().flex_col().flex_1().min_h_0().relative().child(list).into_any_element()
+            .children(sight.rows);
+        let review_bar = commentable.then(|| self.render_review_bar(cx)).flatten();
+        div().flex().flex_col().flex_1().min_h_0().relative().child(list).children(review_bar).into_any_element()
     }
 
     /// One section's hunks: the rows in `sight` built, the rest blank space.
-    fn render_section(&mut self, ix: usize, whole: bool, sight: &mut Sight, t: &Tokens, cx: &mut Context<Self>) {
+    #[allow(clippy::too_many_arguments)] // Rendering a section threads viewport, file comments, and GPUI window/context together.
+    fn render_section(
+        &mut self,
+        ix: usize,
+        whole: bool,
+        file_threads: &[Thread],
+        shown_threads: &mut HashSet<ThreadId>,
+        sight: &mut Sight,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let section = &self.diff.sections[ix];
         let file = section.diff.clone();
         let colors = section.colors.clone();
@@ -613,15 +665,43 @@ impl ChangesPage {
         let all_new = file.old.is_empty() && whole;
         let total = file.hunks.len();
         let shown = if all_new { total } else { hunks::shown(total, self.diff.expanded) };
+        let has_threads = !file_threads.is_empty();
         for (number, hunk) in file.hunks.iter().take(shown).enumerate() {
             if !all_new && sight.sees(HEADER) {
                 sight.push(HEADER, self.render_hunk_header(ix, number, hunk, kind, t, cx).into_any_element());
             }
             let rows = if split { hunk.side_rows.clone() } else { hunk.rows.clone() };
-            let seen = sight.rows_in_sight(rows.len());
+            // When inline comment cards exist on this file, avoid skipping
+            // rows above the viewport with pure fixed-height estimates so
+            // cards never cause scroll jumps.
+            let seen = if has_threads { 0..rows.len() } else { sight.rows_in_sight(rows.len()) };
             for row in rows.start + seen.start..rows.start + seen.end {
-                let element = if split { side_row(&file, &colors, row, t) } else { self.render_row(ix, row, &file, &colors, kind, t, cx) };
+                let element = if split {
+                    self.render_side_row(ix, row, &file, &colors, kind, file_threads, t, cx)
+                } else {
+                    self.render_row(ix, row, &file, &colors, kind, file_threads, t, cx)
+                };
                 sight.push(ROW, element);
+                if has_threads {
+                    for thread in file_threads {
+                        if shown_threads.contains(&thread.id) {
+                            continue;
+                        }
+                        let attaches = if split {
+                            comments::side_row_ends_anchor(&file.diff.side_row(row), &thread.anchor)
+                        } else {
+                            comments::row_ends_anchor(&file.diff.row(row), &thread.anchor)
+                        };
+                        if attaches {
+                            shown_threads.insert(thread.id);
+                            let composing = self.comments.composer.as_ref().is_some_and(|composer| composer.thread == thread.id);
+                            let expanded = self.comments.expanded.contains(&thread.id);
+                            let height = comments::estimate_thread_height(thread, composing, expanded);
+                            let card = self.render_inline_thread(thread, window, cx);
+                            sight.push(height, card);
+                        }
+                    }
+                }
             }
             sight.skip((rows.len() - seen.end) as f32 * ROW);
         }
@@ -690,7 +770,7 @@ impl ChangesPage {
     }
 
     /// One unified row.
-    #[allow(clippy::too_many_arguments)] // A row needs its section, file and colours; bundling them would only rename the same values.
+    #[allow(clippy::too_many_arguments)] // A row needs its section, file, threads and colours; bundling them would only rename the same values.
     fn render_row(
         &self,
         section: usize,
@@ -698,6 +778,7 @@ impl ChangesPage {
         file: &Arc<FileDiff>,
         colors: &Arc<[Highlights; 2]>,
         kind: SectionKind,
+        file_threads: &[Thread],
         t: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -708,8 +789,17 @@ impl ChangesPage {
             RowKind::Context => (None, "", t.text_faint),
         };
         let picked = self.diff.picked.filter(|picked| picked.section == section).is_some_and(|picked| picked.rows().contains(&row));
+        let picked_first = self
+            .diff
+            .picked
+            .filter(|picked| picked.section == section && !self.diff.dragging)
+            .is_some_and(|picked| picked.rows().start == row);
         let hovered = self.diff.hovered == Some((section, row));
         let changed = at.kind != RowKind::Context;
+        let thread_bar = file_threads
+            .iter()
+            .find(|thread| !thread.state.is_closed() && comments::row_matches_anchor(&at, &thread.anchor))
+            .map(|thread| comments::thread_marker_color(thread, t));
         let (side, line) = match (at.new, at.old) {
             (Some(new), _) if at.kind != RowKind::Removed => (Side::New, new),
             (_, Some(old)) => (Side::Old, old),
@@ -717,6 +807,27 @@ impl ChangesPage {
             (None, None) => (Side::New, 0),
         };
         let code = code_text(file, colors, side, line, at.kind == RowKind::Removed, t);
+        let lane = div().flex().flex_none().items_center().justify_center().w(px(LANE)).h_full().when(
+            hovered && kind != SectionKind::View && !self.diff.dragging,
+            |this| {
+                this.child(
+                    div()
+                        .id(("changes-comment-gutter", section * 1_000_000 + row))
+                        .control(accesskit::Role::Button, "Comment on this line", t)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(15.))
+                        .rounded(px(4.))
+                        .bg(t.blue)
+                        .cursor_pointer()
+                        .hover(|this| this.opacity(0.85))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| this.comment_on_rows(section, row..row + 1, window, cx)))
+                        .child(Icon::new(IconName::Plus).size(px(11.)).text_color(white())),
+                )
+            },
+        );
         let number = |line: Option<usize>| {
             div()
                 .flex()
@@ -778,9 +889,11 @@ impl ChangesPage {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.diff.dragging = false;
-                    // A press without a drag on a context line picks nothing.
+                    // On read-only diffs (History/PR), picking a context line
+                    // offers no actions, so clear it.
                     if let Some(picked) = this.diff.picked
                         && let Some(section) = this.diff.sections.get(picked.section)
+                        && section.kind == SectionKind::View
                         && section.diff.part_of_rows(picked.rows()).is_none()
                     {
                         this.diff.picked = None;
@@ -788,11 +901,15 @@ impl ChangesPage {
                     cx.notify();
                 }),
             )
+            .when(!picked, |this| {
+                this.when_some(thread_bar, |this, color| this.child(div().absolute().left_0().top_0().w(px(3.)).h_full().bg(color)))
+            })
             // The pick lies over the line's own tint, as a selection does.
             .when(picked, |this| {
                 this.child(div().absolute().left_0().top_0().size_full().bg(with_alpha(t.blue, 0x2e)))
                     .child(div().absolute().left_0().top_0().w(px(3.)).h_full().bg(t.blue))
             })
+            .child(lane)
             .child(numbers)
             .child(
                 div()
@@ -811,10 +928,17 @@ impl ChangesPage {
                 let width = file.line(side, line).chars().count() as f32 * ADVANCE;
                 this.child(self.render_line_actions(section, row, kind, CODE_X + width + 69., t, cx))
             })
+            .when(picked_first, |this| {
+                this.children(self.render_line_tools(t, cx).map(|bar| {
+                    div().absolute().left(px(150.)).top(px(-6.)).child(
+                        deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(bar)).with_priority(2),
+                    )
+                }))
+            })
             .into_any_element()
     }
 
-    /// Undo line · Keep line · Ask, at the end of the hovered line.
+    /// Undo line · Keep line · Comment · Ask, at the end of the hovered line.
     fn render_line_actions(&self, section: usize, row: usize, kind: SectionKind, left: f32, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let chip = |id: &'static str, label: &'static str, color: Hsla, act: HunkAct, cx: &mut Context<Self>| {
             div()
@@ -858,6 +982,18 @@ impl ChangesPage {
             .children(chips)
             .child(
                 div()
+                    .id("changes-comment-line")
+                    .control(accesskit::Role::Button, "Comment on this line", t)
+                    .py(px(1.))
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(t.veil(0x12)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.comment_on_rows(section, row..row + 1, window, cx)))
+                    .child(Icon::new(IconName::MessagesSquare).size(px(13.)).text_color(t.blue)),
+            )
+            .child(
+                div()
                     .id("changes-ask-line")
                     .control(accesskit::Role::Button, "Ask AI about this line", t)
                     .py(px(1.))
@@ -870,18 +1006,21 @@ impl ChangesPage {
             )
     }
 
-    /// The bar over picked lines: how many, Keep, Undo, Ask, Back to the
-    /// agent.
-    fn render_line_tools(&self, whole: bool, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The bar over picked lines: how many, Keep/Undo/Stage, Comment, Ask,
+    /// Back to Worker.
+    fn render_line_tools(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picked = self.diff.picked?;
         if self.diff.dragging {
             return None;
         }
         let section = self.diff.sections.get(picked.section)?;
-        let part = section.diff.part_of_rows(picked.rows())?;
-        let lines = part.old.len() + part.new.len();
-        let kind = section.kind;
         let rows = picked.rows();
+        let part = section.diff.part_of_rows(rows.clone());
+        let kind = section.kind;
+        if kind == SectionKind::View && part.is_none() {
+            return None;
+        }
+        let lines = part.as_ref().map_or_else(|| rows.len(), |part| part.old.len() + part.new.len());
         let button = |id: &'static str, label: &'static str, act: HunkAct, cx: &mut Context<Self>| {
             let rows = rows.clone();
             div()
@@ -900,16 +1039,44 @@ impl ChangesPage {
                 }))
                 .child(label)
         };
-        let acts: Vec<Stateful<Div>> = match kind {
-            SectionKind::Agent => {
-                vec![button("changes-keep-lines", "Keep", HunkAct::Keep, cx), button("changes-undo-lines", "Undo", HunkAct::Undo, cx)]
+        let acts: Vec<Stateful<Div>> = if part.is_some() {
+            match kind {
+                SectionKind::Agent => {
+                    vec![button("changes-keep-lines", "Keep", HunkAct::Keep, cx), button("changes-undo-lines", "Undo", HunkAct::Undo, cx)]
+                }
+                SectionKind::Unstaged => {
+                    vec![
+                        button("changes-stage-lines", "Stage", HunkAct::Stage, cx),
+                        button("changes-undo-lines", "Undo", HunkAct::Discard, cx),
+                    ]
+                }
+                SectionKind::Staged => vec![button("changes-unstage-lines", "Unstage", HunkAct::Unstage, cx)],
+                SectionKind::View => Vec::new(),
             }
-            SectionKind::Unstaged => {
-                vec![button("changes-stage-lines", "Stage", HunkAct::Stage, cx), button("changes-undo-lines", "Undo", HunkAct::Discard, cx)]
-            }
-            SectionKind::Staged => vec![button("changes-unstage-lines", "Unstage", HunkAct::Unstage, cx)],
-            SectionKind::View => Vec::new(),
+        } else {
+            Vec::new()
         };
+        let has_acts = !acts.is_empty();
+        let comment = (kind != SectionKind::View).then(|| {
+            let rows = rows.clone();
+            div()
+                .id("changes-comment-lines")
+                .control(accesskit::Role::Button, "Comment on these lines", t)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .py(px(3.))
+                .pl(px(7.))
+                .pr(px(8.))
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(t.blue)
+                .cursor_pointer()
+                .hover(|this| this.bg(t.veil(0x12)))
+                .on_click(cx.listener(move |this, _, window, cx| this.comment_on_rows(picked.section, rows.clone(), window, cx)))
+                .child(Icon::new(IconName::MessagesSquare).size(px(13.)).text_color(t.blue))
+                .child("Comment")
+        });
         let back = (kind == SectionKind::Agent).then(|| {
             let rows = rows.clone();
             div()
@@ -931,15 +1098,8 @@ impl ChangesPage {
                 .child("Back to Worker")
         });
         let ask_rows = rows.clone();
-        // Above the first picked row: rows above it, hunk headers included,
-        // are counted from the section's position in the list.
-        let (_, top) = self.row_place(picked.section, rows.start, whole)?;
-        let top = top - 40.;
         Some(
             div()
-                .absolute()
-                .left(px(150.))
-                .top(px(top.max(4.)))
                 .flex()
                 .items_center()
                 .gap(px(2.))
@@ -955,7 +1115,8 @@ impl ChangesPage {
                     format!("{lines} lines")
                 }))
                 .children(acts)
-                .when(kind != SectionKind::View, |this| this.child(div().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))))
+                .when(has_acts || kind != SectionKind::View, |this| this.child(div().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))))
+                .children(comment)
                 .child(
                     div()
                         .id("changes-ask-lines")
@@ -1142,13 +1303,15 @@ impl ChangesPage {
     /// The picked rows' text, quoted with their file and lines.
     fn quote(&self, section: usize, rows: Range<usize>) -> Option<(String, String)> {
         let section = self.diff.sections.get(section)?;
-        let part = section.diff.part_of_rows(rows.clone())?;
+        let part = section.diff.part_of_rows(rows.clone());
         let display = self
             .root
             .as_deref()
             .and_then(|root| section.path.strip_prefix(root).ok())
             .map_or_else(|| section.path.to_string_lossy().into_owned(), |path| path.to_string_lossy().replace('\\', "/"));
         let mut text = String::new();
+        let mut first_new: Option<usize> = None;
+        let mut last_new: Option<usize> = None;
         for row in rows {
             let at = section.diff.diff.row(row);
             let (sign, side, line) = match at.kind {
@@ -1156,14 +1319,22 @@ impl ChangesPage {
                 RowKind::Added => ('+', Side::New, at.new?),
                 RowKind::Context => (' ', Side::New, at.new?),
             };
+            if side == Side::New {
+                first_new.get_or_insert(line);
+                last_new = Some(line);
+            }
             text.push(sign);
             text.push_str(section.diff.line(side, line));
             text.push('\n');
         }
-        let lines = if part.new.is_empty() {
-            format!("{display} (removed lines near line {})", part.new.start + 1)
-        } else {
-            format!("{display}:{}-{}", part.new.start + 1, part.new.end)
+        let lines = match part {
+            Some(part) if part.new.is_empty() => format!("{display} (removed lines near line {})", part.new.start + 1),
+            Some(part) => format!("{display}:{}-{}", part.new.start + 1, part.new.end),
+            None => match (first_new, last_new) {
+                (Some(start), Some(end)) if start == end => format!("{display}:{}", start + 1),
+                (Some(start), Some(end)) => format!("{display}:{}-{}", start + 1, end + 1),
+                _ => return None,
+            },
         };
         Some((lines, text))
     }
@@ -1190,6 +1361,99 @@ impl ChangesPage {
             )
         });
         self.open_chat(session, window, cx);
+    }
+    /// One side-by-side row: old on the left, new on the right, with a hover
+    /// comment trigger on either side.
+    #[allow(clippy::too_many_arguments)] // Matches render_row's per-row arguments.
+    fn render_side_row(
+        &self,
+        section: usize,
+        row: usize,
+        file: &Arc<FileDiff>,
+        colors: &Arc<[Highlights; 2]>,
+        kind: SectionKind,
+        file_threads: &[Thread],
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let at = file.diff.side_row(row);
+        let hovered = self.diff.hovered == Some((section, row));
+        let thread_bar = file_threads
+            .iter()
+            .find(|thread| !thread.state.is_closed() && comments::side_row_matches_anchor(&at, &thread.anchor))
+            .map(|thread| (thread.anchor.side, comments::thread_marker_color(thread, t)));
+        let half = |line: Option<usize>, side: Side, cx: &mut Context<Self>| {
+            let changed = match at.kind {
+                SideKind::Context => false,
+                SideKind::Modified => true,
+                SideKind::Removed => side == Side::Old,
+                SideKind::Added => side == Side::New,
+            };
+            let bg = changed.then(|| if side == Side::Old { with_alpha(t.red, 0x17) } else { with_alpha(t.green, 0x17) });
+            let bar = thread_bar.filter(|(s, _)| match side {
+                Side::Old => *s == dove_review::Side::Old,
+                Side::New => *s == dove_review::Side::New,
+            });
+            let can_comment = hovered && kind != SectionKind::View && line.is_some();
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .h_full()
+                .when_some(bg, |this, bg| this.bg(bg))
+                .when_some(bar, |this, (_, color)| this.child(div().absolute().left_0().top_0().w(px(3.)).h_full().bg(color)))
+                .child(div().flex().flex_none().items_center().justify_center().w(px(LANE)).h_full().when(can_comment, |this| {
+                    let tag = if side == Side::Old { 0usize } else { 1usize };
+                    this.child(
+                        div()
+                            .id(("changes-side-comment", (section * 2 + tag) * 1_000_000 + row))
+                            .control(accesskit::Role::Button, "Comment on this line", t)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(15.))
+                            .rounded(px(4.))
+                            .bg(t.blue)
+                            .cursor_pointer()
+                            .hover(|this| this.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, window, cx| this.comment_on_side_row(section, side, row, window, cx)))
+                            .child(Icon::new(IconName::Plus).size(px(11.)).text_color(white())),
+                    )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_end()
+                        .w(px(34.))
+                        .pr(px(8.))
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .children(line.map(|line| (line + 1).to_string())),
+                )
+                .children(line.map(|line| code_text(file, colors, side, line, side == Side::Old && changed, t)))
+        };
+        div()
+            .id(("changes-side-row", section * 1_000_000 + row))
+            .flex()
+            .flex_none()
+            .h(px(ROW))
+            .when(hovered, |this| this.bg(t.veil(0x0d)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.diff.hovered = Some((section, row));
+                } else if this.diff.hovered == Some((section, row)) {
+                    this.diff.hovered = None;
+                }
+                cx.notify();
+            }))
+            .child(half(at.old, Side::Old, cx))
+            .child(div().flex_none().w(px(1.)).h_full().bg(t.veil(0x0f)))
+            .child(half(at.new, Side::New, cx))
+            .into_any_element()
     }
 }
 
@@ -1223,48 +1487,6 @@ fn code_text(file: &FileDiff, colors: &[Highlights; 2], side: Side, line: usize,
 
 fn expand_tabs(text: &str) -> SharedString {
     if text.contains('\t') { text.replace('\t', "    ").into() } else { SharedString::from(text.to_string()) }
-}
-
-/// One side-by-side row: old on the left, new on the right.
-fn side_row(file: &FileDiff, colors: &[Highlights; 2], row: usize, t: &Tokens) -> AnyElement {
-    let at = file.diff.side_row(row);
-    let half = |line: Option<usize>, side: Side| {
-        let changed = match at.kind {
-            SideKind::Context => false,
-            SideKind::Modified => true,
-            SideKind::Removed => side == Side::Old,
-            SideKind::Added => side == Side::New,
-        };
-        let bg = changed.then(|| if side == Side::Old { with_alpha(t.red, 0x17) } else { with_alpha(t.green, 0x17) });
-        div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .h_full()
-            .when_some(bg, |this, bg| this.bg(bg))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_end()
-                    .w(px(34.))
-                    .pr(px(8.))
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(11.))
-                    .text_color(t.text_faint)
-                    .children(line.map(|line| (line + 1).to_string())),
-            )
-            .children(line.map(|line| code_text(file, colors, side, line, side == Side::Old && changed, t)))
-    };
-    div()
-        .flex()
-        .flex_none()
-        .h(px(ROW))
-        .child(half(at.old, Side::Old))
-        .child(div().flex_none().w(px(1.)).h_full().bg(t.veil(0x0f)))
-        .child(half(at.new, Side::New))
-        .into_any_element()
 }
 
 /// "Before · last commit | After · now" over a side-by-side diff.

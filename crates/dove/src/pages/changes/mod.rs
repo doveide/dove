@@ -22,6 +22,7 @@
 pub(crate) mod ai;
 pub mod auto_fetch;
 mod branchwork;
+mod comments;
 mod commit;
 mod conflict;
 mod diff;
@@ -149,6 +150,7 @@ pub struct ChangesPage {
     picked: Option<Pick>,
     mode: Mode,
     diff: diff::DiffState,
+    comments: comments::CommentsState,
     side: side::SideState,
     commit: commit::CommitState,
     menu: Option<menu::Open>,
@@ -242,6 +244,7 @@ impl ChangesPage {
             picked: None,
             mode: Mode::Changes,
             diff: diff::DiffState::default(),
+            comments: comments::CommentsState::default(),
             side,
             conflict: conflict::ConflictState::default(),
             ask: cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx).placeholder("Tell AI what to change")),
@@ -279,6 +282,7 @@ impl ChangesPage {
             self.staged = None;
             self.picked = None;
             self.diff = diff::DiffState::default();
+            self.comments = comments::CommentsState::default();
         }
         let Some(root) = root else {
             cx.notify();
@@ -406,6 +410,7 @@ impl ChangesPage {
     /// Show `pick` in the middle.
     fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
         if self.picked.as_ref() != Some(&pick) {
+            self.close_comment_composer(cx);
             self.picked = Some(pick);
             self.diff.reset();
         }
@@ -622,6 +627,7 @@ impl ChangesPage {
         let set = sessions::of_session(&session, cx);
         self.observe_set(&set, cx);
         self.reviewed.remove(&session.entity_id());
+        self.close_comment_composer(cx);
         self.mode = Mode::Review(review::Review::new(session, set, agent));
         self.diff.reset();
         cx.notify();
@@ -779,16 +785,42 @@ impl Render for ChangesPage {
                     }
                 }),
             )
-            // Esc closes a menu or a question before it leaves the view.
+            // Esc closes an inline comment composer, line pick, menu, or
+            // dialog before it leaves the view.
+            // C comments on the picked or hovered diff line.
+            // Cmd/Ctrl+Shift+Enter sends pending review comments.
             // Ctrl+Z (not in a text box) brings back what was undone last.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let keys = &event.keystroke;
-                if keys.key == "escape"
+                if keys.key == "escape" && !keys.modifiers.modified() {
+                    if this.close_comment_composer(cx) {
+                        this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.diff.picked.take().is_some()
+                        || this.menu.take().is_some()
+                        || this.dialog.take().is_some()
+                        || this.side.work.ask.take().is_some()
+                    {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                } else if keys.key == "c"
                     && !keys.modifiers.modified()
-                    && (this.menu.take().is_some() || this.dialog.take().is_some() || this.side.work.ask.take().is_some())
+                    && !this.comments.input_focused(window, cx)
+                    && this.focus_handle.is_focused(window)
+                    && this.comment_here(window, cx)
                 {
                     cx.stop_propagation();
-                    cx.notify();
+                } else if keys.key == "enter"
+                    && (keys.modifiers.control || keys.modifiers.platform)
+                    && keys.modifiers.shift
+                    && !keys.modifiers.alt
+                    && this.comments.doc.is_some()
+                {
+                    this.send_comment_review(false, window, cx);
+                    cx.stop_propagation();
                 } else if keys.key == "z"
                     && (keys.modifiers.control || keys.modifiers.platform)
                     && !keys.modifiers.shift

@@ -22,7 +22,7 @@ use crate::{
 const BAR_HEIGHT: f32 = 48.;
 
 /// "0:04", "12:30": how long since `since`.
-pub(super) fn clock(since: std::time::Instant) -> String {
+pub(crate) fn clock(since: std::time::Instant) -> String {
     let seconds = since.elapsed().as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }

@@ -104,6 +104,8 @@ impl ChangesPage {
             let (name, _) = super::model::name_and_folder(&row.display);
             let role = super::file_role(&session, row, cx);
             let id = row.id;
+            let (comment_count, comment_to_check) =
+                super::comments::file_badge_counts(Some(&session), self.root.as_deref(), &row.display, cx);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("review:{}", row.display)))
@@ -143,6 +145,7 @@ impl ChangesPage {
                     )
                     .when(role == Role::Tester, |this| this.child(role_icon(Role::Tester, 15., &t)))
                     .child(div().flex_1())
+                    .when(comment_count > 0, |this| this.child(super::comments::file_comment_badge(comment_count, comment_to_check, &t)))
                     .when_some(row.counts, |this, counts| this.child(counts_label(counts.added, counts.removed, 11.5, &t))),
             );
         }
