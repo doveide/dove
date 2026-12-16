@@ -910,15 +910,22 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Changes: "‹ Code" or Esc goes back. Every change saves at once; a dot marks a setting changed
   from its default and hovering it offers Reset. Search ("/") looks through every page at once,
   with counts per page. **Applies to: All projects / <project> only** edits the project's own
-  values, kept in `.dove/settings.json` and committed with it; a project value wins and the
-  row says so (not offered for a project on an SSH host yet: its file is on the host). A change that needs a restart shows a banner with Restart now. **Edit
-  settings.json** opens the file with a banner and every option described as you type; a file
-  that stops being valid JSON (the user's or a project's) is never written over: dove keeps
-  the settings it held, and the file's banner, a banner on the Settings page (with Open) and,
-  at launch, a notice say why. A byte order mark before the JSON is fine. While the page shows,
-  a settings file changed in another editor or by a script shows on it within a second. **Import from VS Code
-  or Cursor** brings their settings, keys, theme and language servers across (backing up
-  `settings.json` first).
+  values, kept in `.dove/settings.jsonc` (or `.dove/settings.json`) and committed with it; a project
+  value wins and the row says so (not offered for a project on an SSH host yet: its file is on the
+  host). Ephemeral UI and session state (open/recent projects, recent models, pane widths, monitor
+  positions) lives separately in `<data>/dove/state.json` so `settings.jsonc` stays sparse,
+  symlink-friendly, and git-trackable. A change that needs a restart shows a banner with Restart now.
+  **Edit settings.jsonc** opens the file with a banner and Draft 2019-09 JSON Schema hints for both
+  user and project settings; comments (`//`, `/* */`), trailing commas, OS blocks (`os.macos` /
+  `os.windows` / `os.linux`), and per-language blocks (`"[rust]"`) are supported, and UI edits update
+  only the targeted value while preserving comments and formatting verbatim. A single invalid field
+  reports an in-UI warning while all other settings continue working, and a syntactically broken file
+  is never written over. A global OS file watcher hot-reloads external edits automatically regardless
+  of which view is open. Both `dove` and `flock` read the same unified `settings.jsonc` (migrating
+  legacy `agent/config.json` once with a `.bak` backup), support isolated profiles (`--profile NAME`),
+  repeatable read-only `--config FILE` overlays, and per-key provenance badges (also inspectable via
+  `flock config`). **Import from VS Code or Cursor** brings their settings, keys, theme and language
+  servers across (backing up settings first).
   - **General:** when Dove opens (reopen every project, the last one, or none), check for
     updates (only checks; About and the gear say when a new version is out), run Dove as
     administrator (Windows, on an administrator account, off by default: the profiler then

@@ -151,7 +151,7 @@ fn add(cx: &mut App) {
             share.adding = false;
             share.error = result.err().map(|error| format!("Couldn't add them: {error:#}"));
             super::mcp::reload(cx);
-            super::sync_agent_config(cx);
+            super::refresh_agent_state(cx);
         });
     });
     let share = cx.default_global::<Share>();

@@ -14,14 +14,13 @@
 //! equivalents), anchored on the conversation's model (or a configured
 //! `lead`) so a whole flock stays on one family and subscription.
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
 
-use anyhow::Context as _;
 use dove_llm::{
     Catalog, CredentialSource, Effort, Model,
     catalog::roles::{ROLES, derive_role},
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::{
     approval::ApprovalMode,
@@ -206,36 +205,31 @@ fn roles_info(resolver: &Resolver) -> Vec<RoleInfo> {
         .collect()
 }
 
-/// Set `roles.<role>` in `agent_dir/config.json` to `selector`, or
-/// remove it (`None`: back to the routing default). Other keys are kept.
+/// Set `ai.roles.<role>` (or `ai.model.{suggestions,titles}`) in `settings.jsonc`
+/// to `selector`, or remove it (`None`: back to the routing default). Other keys are kept.
 pub fn save_role(agent_dir: &Path, role: &str, selector: Option<&str>) -> anyhow::Result<()> {
-    update_config(agent_dir, |object| {
-        let roles = object.entry("roles").or_insert_with(|| Value::Object(Map::new()));
-        if !roles.is_object() {
-            *roles = Value::Object(Map::new());
-        }
-        let roles = roles.as_object_mut().expect("roles is an object");
-        match selector.map(str::trim).filter(|selector| !selector.is_empty()) {
-            Some(selector) => {
-                roles.insert(role.to_owned(), Value::String(selector.to_owned()));
-            }
-            None => {
-                roles.remove(role);
-            }
-        }
-    })
+    let val = selector.map(str::trim).filter(|s| !s.is_empty()).map(Value::from);
+    if role == "suggestions" {
+        dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::SUGGESTIONS_MODEL, val.as_ref())?;
+        // Strip any legacy duplicate inside `ai.roles` so resetting `ai.model.suggestions` takes effect.
+        dove_config::agent::save_agent_nested_key(agent_dir, dove_config::agent::keys::ROLES, &["suggestions"], None)?;
+    } else if role == "titles" {
+        dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::TITLES_MODEL, val.as_ref())?;
+        dove_config::agent::save_agent_nested_key(agent_dir, dove_config::agent::keys::ROLES, &["titles"], None)?;
+    } else {
+        dove_config::agent::save_agent_nested_key(agent_dir, dove_config::agent::keys::ROLES, &[role], val.as_ref())?;
+    }
+    Ok(())
 }
 
-/// `routing` in `agent_dir/config.json`.
+/// `ai.routing` in `settings.jsonc`.
 pub fn load_routing(agent_dir: &Path) -> Routing {
     Settings::load(agent_dir).0.routing
 }
 
-/// Set `routing` in `agent_dir/config.json`. Other keys are kept.
+/// Set `ai.routing` in `settings.jsonc`. Other keys are kept.
 pub fn save_routing(agent_dir: &Path, routing: Routing) -> anyhow::Result<()> {
-    update_config(agent_dir, |object| {
-        object.insert("routing".to_owned(), Value::String(routing.as_str().to_owned()));
-    })
+    dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::ROUTING, Some(&Value::String(routing.as_str().to_owned())))
 }
 
 /// The session defaults the settings UI edits.
@@ -252,8 +246,8 @@ pub struct Defaults {
     pub computer_heads_up: bool,
 }
 
-/// `thinking`, `flockThinking`, `approvals.mode`, `compaction.enabled` and
-/// `computer.headsUp` from `agent_dir/config.json` (the defaults where unset).
+/// `ai.effort`, `ai.lead_effort`, `agents.approval_mode`, `agents.compact` /
+/// `agents.compaction.enabled`, and `ai.computer_heads_up` from `settings.jsonc`.
 pub fn load_defaults(agent_dir: &Path) -> Defaults {
     let (settings, _) = Settings::load(agent_dir);
     Defaults {
@@ -265,116 +259,46 @@ pub fn load_defaults(agent_dir: &Path) -> Defaults {
     }
 }
 
-/// Set `thinking` (`off`, `auto` or an effort). Other keys are kept.
+/// Set `ai.effort` (`off`, `auto` or an effort) in `settings.jsonc`.
 pub fn save_thinking(agent_dir: &Path, thinking: Thinking) -> anyhow::Result<()> {
-    update_config(agent_dir, |object| {
-        object.insert("thinking".to_owned(), Value::String(thinking.name()));
-    })
+    dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::EFFORT, Some(&Value::String(thinking.name())))
 }
 
-/// Set `flockThinking` (`None` writes `off`: a lead keeps its session's
-/// level while it leads). Other keys are kept.
+/// Set `ai.lead_effort` (`None` writes `off`: a lead keeps its session's
+/// level while it leads) in `settings.jsonc`.
 pub fn save_flock_thinking(agent_dir: &Path, level: Option<Effort>) -> anyhow::Result<()> {
-    save_effort(agent_dir, "flockThinking", level)
-}
-
-fn save_effort(agent_dir: &Path, key: &str, effort: Option<Effort>) -> anyhow::Result<()> {
-    let value = match effort {
+    let value = match level {
         Some(effort) => serde_json::to_value(effort)?,
         None => Value::String("off".into()),
     };
-    update_config(agent_dir, |object| {
-        object.insert(key.to_owned(), value);
-    })
+    dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::LEAD_EFFORT, Some(&value))
 }
 
-/// Set `approvals.mode` (`yolo`, `write`, `ask`), keeping `approvals.tools`.
+/// Set `agents.approval_mode` (`yolo`, `write`, `ask`) in `settings.jsonc`.
 pub fn save_approval_mode(agent_dir: &Path, mode: ApprovalMode) -> anyhow::Result<()> {
-    let name = mode.name();
-    update_config(agent_dir, |object| {
-        let approvals = object.entry("approvals").or_insert_with(|| Value::Object(Map::new()));
-        if !approvals.is_object() {
-            *approvals = Value::Object(Map::new());
-        }
-        approvals.as_object_mut().expect("approvals is an object").insert("mode".to_owned(), name.into());
-    })
+    dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::APPROVAL_MODE, Some(&Value::from(mode.name())))
 }
 
-/// Set `compaction.enabled`, keeping the other compaction settings.
+/// Set compaction enabled in `settings.jsonc`, keeping other compaction settings.
 pub fn save_compaction(agent_dir: &Path, enabled: bool) -> anyhow::Result<()> {
-    update_config(agent_dir, |object| {
-        let compaction = object.entry("compaction").or_insert_with(|| Value::Object(Map::new()));
-        if !compaction.is_object() {
-            *compaction = Value::Object(Map::new());
-        }
-        compaction.as_object_mut().expect("compaction is an object").insert("enabled".to_owned(), enabled.into());
-    })
+    dove_config::agent::save_agent_nested_key(agent_dir, dove_config::agent::keys::COMPACTION, &["enabled"], Some(&Value::Bool(enabled)))?;
+    if !enabled {
+        dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::COMPACT, Some(&Value::from("off")))?;
+    } else {
+        dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::COMPACT, None)?;
+    }
+    Ok(())
 }
 
-/// Set `computer.headsUp`, keeping the other computer settings.
+/// Set `ai.computer_heads_up` in `settings.jsonc`.
 pub fn save_computer_heads_up(agent_dir: &Path, on: bool) -> anyhow::Result<()> {
-    update_config(agent_dir, |object| {
-        let computer = object.entry("computer").or_insert_with(|| Value::Object(Map::new()));
-        if !computer.is_object() {
-            *computer = Value::Object(Map::new());
-        }
-        computer.as_object_mut().expect("computer is an object").insert("headsUp".to_owned(), on.into());
-    })
-}
-
-/// Set the value at `path` (`["privacy", "neverSend"]`) in
-/// `agent_dir/config.json`, making the objects on the way, or remove it
-/// (`None`). Other keys are kept.
-pub fn save_config_value(agent_dir: &Path, path: &[&str], value: Option<Value>) -> anyhow::Result<()> {
-    let Some((last, parents)) = path.split_last() else { anyhow::bail!("no key to set") };
-    update_config(agent_dir, |object| {
-        let mut at = object;
-        for key in parents {
-            let next = at.entry((*key).to_owned()).or_insert_with(|| Value::Object(Map::new()));
-            if !next.is_object() {
-                *next = Value::Object(Map::new());
-            }
-            at = next.as_object_mut().expect("an object");
-        }
-        match value {
-            Some(value) => {
-                at.insert((*last).to_owned(), value);
-            }
-            None => {
-                at.remove(*last);
-            }
-        }
-    })
-}
-
-/// Read `config.json` (an object, or nothing yet), change it, write it.
-pub(crate) fn update_config(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> anyhow::Result<()> {
-    // Settings writes several values at once from background threads: each
-    // read-change-write holds this lock, and the file is replaced whole
-    // (written beside it, then renamed), so no write lands over another's.
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let path = agent_dir.join("config.json");
-    let mut root = match fs::read_to_string(&path) {
-        Ok(text) if !text.trim().is_empty() => {
-            serde_json::from_str::<Value>(&text).with_context(|| format!("{} isn't valid JSON", path.display()))?
-        }
-        Ok(_) => Value::Object(Map::new()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
-        Err(error) => return Err(error).with_context(|| format!("can't read {}", path.display())),
-    };
-    let object = root.as_object_mut().with_context(|| format!("{} isn't a JSON object", path.display()))?;
-    change(object);
-    fs::create_dir_all(agent_dir).with_context(|| format!("can't create {}", agent_dir.display()))?;
-    let text = serde_json::to_string_pretty(&root)?;
-    let next = agent_dir.join("config.json.writing");
-    fs::write(&next, text + "\n").with_context(|| format!("can't write {}", next.display()))?;
-    fs::rename(&next, &path).with_context(|| format!("can't replace {}", path.display()))
+    dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::HEADS_UP, Some(&Value::Bool(on)))
 }
 
 #[cfg(test)]
 mod tests {
     use dove_llm::{Api, Compat, ErrorClass, Pricing, ResolvedAuth};
+    use std::fs;
 
     use super::*;
 
@@ -535,10 +459,11 @@ mod tests {
         assert_eq!((runner.source, runner.model.as_ref().map(|m| &*m.id)), (RoleSource::Derived, Some("claude-haiku-5-5")));
 
         save_role(&dir, "worker", None).unwrap();
-        let saved: Value = serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
-        assert_eq!(saved["thinking"], "low");
-        assert_eq!(saved["routing"], "mixed");
-        assert_eq!(saved["roles"], serde_json::json!({"runner": "gone/model"}));
+        let (saved, _) = dove_config::agent::load_resolved_agent_values(&dir);
+        assert_eq!(saved[dove_config::agent::keys::EFFORT], "low");
+        assert_eq!(saved[dove_config::agent::keys::ROUTING], "mixed");
+        assert_eq!(saved[dove_config::agent::keys::ROLES], serde_json::json!({"runner": "gone/model"}));
+        assert!(dir.join("config.json.bak").exists());
         let none = Creds(vec![]);
         assert!(resolve_roles(&catalog, &none, &dir).iter().all(|role| role.source == RoleSource::Unavailable));
         fs::remove_dir_all(&dir).unwrap();
@@ -551,7 +476,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("config.json"),
-            r#"{"roles":{"lead":"x/y"},"approvals":{"tools":{"bash":"ask"}},"compaction":{"reserveTokens":9},"computer":{"other":1}}"#,
+            r#"{"roles":{"lead":"x/y"},"approvals":{"tools":{"bash":"ask"}},"compaction":{"reserveTokens":9}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -581,17 +506,21 @@ mod tests {
         );
         save_thinking(&dir, Thinking::Level(Effort::XHigh)).unwrap();
         save_flock_thinking(&dir, Some(Effort::Low)).unwrap();
-        let saved: Value = serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
-        assert_eq!((&saved["thinking"], &saved["flockThinking"]), (&Value::from("xhigh"), &Value::from("low")));
+        let (saved, _) = dove_config::agent::load_resolved_agent_values(&dir);
+        assert_eq!(
+            (&saved[dove_config::agent::keys::EFFORT], &saved[dove_config::agent::keys::LEAD_EFFORT]),
+            (&Value::from("xhigh"), &Value::from("low"))
+        );
         assert_eq!(load_defaults(&dir).flock_thinking, Some(Effort::Low));
         save_thinking(&dir, Thinking::Auto).unwrap();
         assert_eq!(load_defaults(&dir).thinking, Thinking::Auto);
-        let saved: Value = serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
-        assert_eq!(saved["thinking"], "auto");
-        assert_eq!(saved["approvals"], serde_json::json!({"tools": {"bash": "ask"}, "mode": "ask"}));
-        assert_eq!(saved["compaction"], serde_json::json!({"reserveTokens": 9, "enabled": false}));
-        assert_eq!(saved["computer"], serde_json::json!({"other": 1, "headsUp": false}));
-        assert_eq!(saved["roles"]["lead"], "x/y");
+        let (saved, _) = dove_config::agent::load_resolved_agent_values(&dir);
+        assert_eq!(saved[dove_config::agent::keys::EFFORT], "auto");
+        assert_eq!(saved[dove_config::agent::keys::APPROVAL_MODE], "ask");
+        assert_eq!(saved[dove_config::agent::keys::TOOL_APPROVALS], serde_json::json!({"bash": "ask"}));
+        assert_eq!(saved[dove_config::agent::keys::COMPACTION], serde_json::json!({"reserveTokens": 9, "enabled": false}));
+        assert_eq!(saved[dove_config::agent::keys::HEADS_UP], false);
+        assert_eq!(saved[dove_config::agent::keys::ROLES]["lead"], "x/y");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

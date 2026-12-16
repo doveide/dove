@@ -9,7 +9,7 @@
 use gpui_kit::assets::IconName;
 
 use crate::{
-    ai::{ids, providers, sync_agent_config, ui},
+    ai::{ids, providers, refresh_agent_state, ui},
     settings::registry::{Choice, Control, Def, Page, PageDef, Setting},
 };
 
@@ -69,15 +69,15 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new(ids::SUGGESTIONS_MODEL, Page::Ai, WHO, "Suggestions while typing", Def::Str(""), Control::Custom(ui::setting_model))
         .desc("Runs on every pause in typing, so a fast model works best.")
         .words("completion inline ghost text model")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(ids::TITLES_MODEL, Page::Ai, WHO, "Titles and summaries", Def::Str(""), Control::Custom(ui::setting_model))
         .desc("Small jobs like naming tasks and writing commit messages.")
         .words("title summary commit message model")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(ids::EFFORT, Page::Ai, WHO, "Effort", Def::Str("medium"), Control::Segmented(EFFORT))
         .desc("Higher effort thinks longer before answering. Costs more.")
         .words("thinking reasoning effort")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(
         ids::NEVER_SEND,
         Page::Ai,
@@ -88,11 +88,11 @@ pub const SETTINGS: &[Setting] = &[
     )
     .desc("Agents can't read, search or attach matched files. Commands an agent runs can still open them.")
     .words("privacy secrets ignore exclude")
-    .on_change(sync_agent_config),
+    .on_change(refresh_agent_state),
     Setting::new(ids::FILE_LIST, Page::Ai, "What gets sent", "Send the project's file list", Def::Bool(true), Control::Toggle)
         .desc("Helps AI find things. Only names, not contents.")
         .words("privacy digest files tree")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(
         "ai.sent.note",
         Page::Ai,
@@ -108,7 +108,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new(ids::SHOWN, Page::Ai, PROVIDERS, "Models shown in pickers", Def::Null, Control::Note("")).when(never_shown),
     Setting::new(ids::ROUTING, Page::Ai, "Advanced", "Roles without a model", Def::Str("inherit"), Control::Segmented(ROUTING))
         .words("routing mixed inherit roles")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
     Setting::new(
         ids::LEAD_EFFORT,
         Page::Ai,
@@ -118,9 +118,9 @@ pub const SETTINGS: &[Setting] = &[
         Control::Select(LEAD_EFFORT),
     )
     .words("thinking lead effort")
-    .on_change(sync_agent_config),
+    .on_change(refresh_agent_state),
     Setting::new(ids::HEADS_UP, Page::Ai, "Advanced", "Heads-up before using the computer", Def::Bool(true), Control::Toggle)
         .desc("Before an agent first clicks or types in a window, it says so and waits a moment.")
         .words("computer use mouse keyboard")
-        .on_change(sync_agent_config),
+        .on_change(refresh_agent_state),
 ];

@@ -197,8 +197,7 @@ struct ConfigState {
 }
 
 fn config_stamp(agent_dir: &Path) -> Option<(SystemTime, u64)> {
-    let metadata = fs::metadata(agent_dir.join("config.json")).ok()?;
-    Some((metadata.modified().ok()?, metadata.len()))
+    dove_config::agent::agent_config_stamp(agent_dir)
 }
 
 /// The flow a session runs, why, and as which choice (a test run's previews
@@ -711,45 +710,59 @@ impl Settings {
     }
 
     fn load_file(agent_dir: &Path) -> (Self, Option<String>) {
-        let path = agent_dir.join("config.json");
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
-            Err(error) => return (Self::default(), Some(format!("Can't read {}: {error}", path.display()))),
-        };
-        match serde_json::from_str::<Value>(&text) {
-            Ok(value) => (Self::from_json(&value), None),
-            Err(error) => (Self::default(), Some(format!("Ignoring {}: {error}", path.display()))),
-        }
+        let (values, warning) = dove_config::agent::load_resolved_agent_values(agent_dir);
+        (Self::from_resolved_map(&values), warning)
     }
 
+    #[cfg(test)]
     pub fn from_json(value: &Value) -> Self {
+        let mut merged = dove_config::agent::translate_legacy_agent_config(value);
+        if let Some(obj) = value.as_object() {
+            for (k, v) in obj {
+                if k.contains('.') && !v.is_null() {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        Self::from_resolved_map(&merged)
+    }
+
+    /// Parse runtime settings from a resolved `dove-config` dotted settings map.
+    pub fn from_resolved_map(map: &serde_json::Map<String, Value>) -> Self {
+        use dove_config::agent::keys;
         let mut settings = Self::default();
-        if let Some(level) = value.get("thinking").and_then(Value::as_str) {
+        if let Some(level) = map.get(keys::EFFORT).and_then(Value::as_str) {
             settings.default_thinking = Thinking::parse(level).unwrap_or(Thinking::Off);
         }
-        if let Some(level) = value.get("flockThinking").and_then(Value::as_str) {
+        if let Some(level) = map.get(keys::LEAD_EFFORT).and_then(Value::as_str) {
             settings.flock_thinking = parse_effort(level);
         }
-        if let Some(roles) = value.get("roles").and_then(Value::as_object) {
+        if let Some(roles) = map.get(keys::ROLES).and_then(Value::as_object) {
             settings.roles = roles.iter().filter_map(|(role, selector)| Some((role.clone(), selector.as_str()?.to_owned()))).collect();
         }
-        if let Some(routing) = value.get("routing").and_then(Value::as_str).and_then(Routing::parse) {
+        if let Some(sel) = map.get(keys::SUGGESTIONS_MODEL).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            settings.roles.insert("suggestions".to_owned(), sel.to_owned());
+        }
+        if let Some(sel) = map.get(keys::TITLES_MODEL).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            settings.roles.insert("titles".to_owned(), sel.to_owned());
+        }
+        if let Some(routing) = map.get(keys::ROUTING).and_then(Value::as_str).and_then(Routing::parse) {
             settings.routing = routing;
         }
-        let approvals = value.get("approvals");
-        if let Some(mode) = approvals.and_then(|a| a.get("mode")).and_then(Value::as_str).and_then(ApprovalMode::parse) {
+        if let Some(mode) = map.get(keys::APPROVAL_MODE).and_then(Value::as_str).and_then(ApprovalMode::parse) {
             settings.approval.mode = mode;
         }
-        if let Some(per_tool) = approvals.and_then(|a| a.get("tools")).and_then(Value::as_object) {
+        if let Some(per_tool) = map.get(keys::TOOL_APPROVALS).and_then(Value::as_object) {
             for (tool, policy) in per_tool {
                 if let Some(policy) = policy.as_str().and_then(Policy::parse) {
                     settings.approval.per_tool.insert(tool.clone(), policy);
                 }
             }
         }
-        settings.approval.rules = crate::permissions::Rules::from_json(approvals);
-        if let Some(compaction) = value.get("compaction") {
+        settings.approval.rules = crate::permissions::Rules::from_resolved_map(map);
+
+        // Compaction: first apply advanced object if present, then the UI's `agents.compact`.
+        if let Some(compaction) = map.get(keys::COMPACTION).and_then(Value::as_object) {
             let number = |key: &str| compaction.get(key).and_then(Value::as_u64);
             let c = &mut settings.compaction;
             if let Some(enabled) = compaction.get("enabled").and_then(Value::as_bool) {
@@ -769,25 +782,34 @@ impl Settings {
                 c.carry_factor = (factor > 0.0).then_some(factor as f32);
             }
         }
-        if let Some(mode) = value.pointer("/isolation/merge").and_then(Value::as_str).and_then(MergeMode::parse) {
+        if let Some(compact) = map.get(keys::COMPACT).and_then(Value::as_str) {
+            if compact == "off" {
+                settings.compaction.enabled = false;
+            } else if let Ok(percent) = compact.parse::<f64>() {
+                settings.compaction.enabled = true;
+                settings.compaction.threshold_percent = Some((percent / 100.0) as f32);
+            }
+        }
+
+        if let Some(mode) = map.get(keys::ISOLATION_MERGE).and_then(Value::as_str).and_then(MergeMode::parse) {
             settings.isolation_merge = mode;
         }
-        if let Some(on) = value.pointer("/computer/headsUp").and_then(Value::as_bool) {
+        if let Some(on) = map.get(keys::HEADS_UP).and_then(Value::as_bool) {
             settings.computer_heads_up = on;
         }
-        if let Some(on) = value.pointer("/tools/editDiagnostics").and_then(Value::as_bool) {
+        if let Some(on) = map.get(keys::EDIT_DIAGNOSTICS).and_then(Value::as_bool) {
             settings.edit_diagnostics = on;
         }
-        if let Some(mode) = value.pointer("/tools/editMode").and_then(Value::as_str).and_then(EditMode::parse) {
+        if let Some(mode) = map.get(keys::EDIT_MODE).and_then(Value::as_str).and_then(EditMode::parse) {
             settings.edit_mode = mode;
         }
-        if let Some(list) = value.pointer("/privacy/neverSend").and_then(Value::as_array) {
+        if let Some(list) = map.get(keys::NEVER_SEND).and_then(Value::as_array) {
             settings.never_send = list.iter().filter_map(Value::as_str).map(str::to_owned).collect();
         }
-        if let Some(on) = value.pointer("/tools/browser").and_then(Value::as_bool) {
+        if let Some(on) = map.get(keys::BROWSER).and_then(Value::as_bool) {
             settings.browser = on;
         }
-        if let Some(on) = value.pointer("/privacy/fileList").and_then(Value::as_bool) {
+        if let Some(on) = map.get(keys::FILE_LIST).and_then(Value::as_bool) {
             settings.file_list = on;
         }
         settings

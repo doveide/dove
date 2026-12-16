@@ -171,6 +171,32 @@ pub fn project_tag(text: impl Into<SharedString>, t: &Tokens) -> Div {
         .child(div().text_size(px(11.)).line_height(px(13.)).text_color(t.yellow).child(text.into()))
 }
 
+/// An override provenance badge ("CLI --config", "OS: macos", "[rust]") with a
+/// tooltip naming the exact config file that set the effective value.
+pub fn provenance_tag(id: ElementId, scope: &dove_config::LayerScope, t: &Tokens) -> Stateful<Div> {
+    let (accent, text) = match scope {
+        dove_config::LayerScope::CliOverlay(_) => (t.blue, scope.badge()),
+        dove_config::LayerScope::Os { .. } | dove_config::LayerScope::Language { .. } => (t.text_secondary, scope.badge()),
+        dove_config::LayerScope::Profile { .. } => (t.blue, scope.badge()),
+        _ => (t.text_muted, scope.badge()),
+    };
+    let tip = match scope.path() {
+        Some(path) => format!("Set by {} ({})", scope.badge(), path.display()),
+        None => format!("Set by {}", scope.badge()),
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(with_alpha(accent, 0x1a))
+        .child(div().text_size(px(11.)).line_height(px(13.)).text_color(accent).child(text))
+        .tooltip(move |window, cx| reset_tooltip(tip.clone(), window, cx))
+}
+
 /// A group: its title over its card.
 pub fn section(title: impl Into<SharedString>, card: impl IntoElement, t: &Tokens) -> Div {
     div()
@@ -1195,12 +1221,16 @@ pub fn control(row: &RowCx, window: &mut Window, cx: &mut App) -> (Option<AnyEle
             (Some(element), error)
         }
         Control::Chips { add } => {
-            // A project's list that adds to the user's edits its own items.
-            let own =
-                (setting.adds && row.scope != Scope::User).then(|| store::own(setting.id, &row.scope).unwrap_or(Value::Array(Vec::new())));
-            let items: Vec<String> = own
-                .as_ref()
-                .unwrap_or(&row.value)
+            // Mutate only the scope's own (non-overlaid) list so read-only CLI
+            // `--config` overlays never leak onto disk when editing chips.
+            let base = match &row.scope {
+                Scope::User => store::own(setting.id, &Scope::User).unwrap_or_else(|| setting.default.value()),
+                Scope::Project(_) if setting.adds => store::own(setting.id, &row.scope).unwrap_or(Value::Array(Vec::new())),
+                Scope::Project(_) => store::own(setting.id, &row.scope)
+                    .or_else(|| store::own(setting.id, &Scope::User))
+                    .unwrap_or_else(|| setting.default.value()),
+            };
+            let items: Vec<String> = base
                 .as_array()
                 .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
@@ -1303,6 +1333,11 @@ pub fn setting_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
         .group_hover(group.clone(), |this| this.visible())
         .tooltip(move |window, cx| reset_tooltip(back_to.clone(), window, cx))
     });
+    let provenance_badge = matches!(
+        row.provenance,
+        dove_config::LayerScope::CliOverlay(_) | dove_config::LayerScope::Os { .. } | dove_config::LayerScope::Language { .. }
+    )
+    .then(|| provenance_tag(ElementId::Name(format!("prov-{}", setting.id).into()), &row.provenance, &t));
     let label_line = div()
         .flex()
         .flex_wrap()
@@ -1311,6 +1346,7 @@ pub fn setting_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
         .when(row.changed, |this| this.child(changed_dot(&t)))
         .when_some(setting.icon, |this, icon| this.child(Icon::new(icon).size(px(13.)).text_color(t.text_secondary)))
         .child(label(setting.label, &t))
+        .children(provenance_badge)
         .children(marker)
         .children(reset);
     // A value that doesn't fit: the red line goes under the description.

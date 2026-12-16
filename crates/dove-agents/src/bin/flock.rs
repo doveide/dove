@@ -39,9 +39,11 @@ Runs one prompt with Flock, dove's agent, and prints what it does.
 
 options:
   --cwd DIR              project directory (default: the current directory)
+  --profile NAME         use an isolated profile (config, state, sessions, credentials under profiles/NAME)
+  --config FILE          one-shot JSONC settings overlay (repeatable; never persisted to disk)
   --model SEL            the lead's model: provider/id or @role, optionally :effort (wins over --effort)
   --effort LEVEL         how hard the session thinks: auto (low, then high once the task proves hard),
-                         off, or an effort (low, medium, high, xhigh, max); default: `thinking` in config.json
+                         off, or an effort (low, medium, high, xhigh, max); default: `ai.effort` in settings.jsonc
   --role-map R=SEL,...   assign roles for this run (lead, worker, runner, reviewer)
   --flow FLOW            the Flock flow to run: a .dove-flow file, a saved flow's id or name, a flow
                          in this project's .dove/flows, or `flock` (\"Default team\") for the
@@ -65,6 +67,12 @@ options:
 
 environment:
   FLOCK_LOG=LEVEL        print the runtime's log lines to stderr (warn, info, debug)
+  DOVE_PROFILE=NAME      default profile when --profile is not given
+
+config:
+  flock config [--cwd DIR] [--profile NAME] [--config FILE]... [--json]
+                         print resolved settings with per-key provenance (default, user, profile,
+                         OS, project, CLI --config overlay) and active config file paths
 
 guards:
   flock guards list [--cwd DIR] [--json]
@@ -128,6 +136,10 @@ struct Cli {
     stats: bool,
     /// `--flow`: a file, a saved flow's id or name, or `flock`.
     flow: Option<String>,
+    /// `--profile`: isolated config/state/credentials root.
+    profile: Option<String>,
+    /// Repeatable `--config <file>` one-shot JSONC overlays.
+    configs: Vec<PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -152,6 +164,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "-h" | "--help" => return Ok(Parsed::Help),
             "-p" | "--print" => set_prompt(&mut prompt, value(&flag)?)?,
             "--cwd" => cli.cwd = Some(PathBuf::from(value(&flag)?)),
+            "--profile" => {
+                let name = value(&flag)?;
+                dove_home::validate_profile_name(&name)?;
+                cli.profile = Some(name);
+            }
+            "--config" => cli.configs.push(PathBuf::from(value(&flag)?)),
             "--model" => cli.model = Some(value(&flag)?),
             "--role-map" => cli.roles.extend(parse_role_map(&value(&flag)?)?),
             "--flow" => cli.flow = Some(value(&flag)?),
@@ -492,9 +510,19 @@ fn main() -> ExitCode {
     dove_os::process::silence_error_boxes();
     init_log();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Extract global `--profile` and `--config` flags before dispatching subcommands
+    // so `flock --profile work config` and `flock config --profile work` both work.
+    if let Err(err) = apply_global_config_flags(&mut args) {
+        eprintln!("flock: {err}");
+        return ExitCode::from(2);
+    }
     if args.first().is_some_and(|first| first == "guards") {
         args.remove(0);
         return guards_cli(args);
+    }
+    if args.first().is_some_and(|first| first == "config") {
+        args.remove(0);
+        return config_cli(args);
     }
     let cli = match parse_args(args) {
         Ok(Parsed::Run(cli)) => cli,
@@ -524,6 +552,222 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Strip `--profile` and `--config` from `args` (respecting `--` and
+/// value-taking flags) and activate them process-wide before subcommands run.
+/// Skips loading overlays / failing on invalid `DOVE_PROFILE` when `-h`/`--help`
+/// is requested.
+fn apply_global_config_flags(args: &mut Vec<String>) -> Result<(), String> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut profile: Option<String> = None;
+    let mut configs: Vec<PathBuf> = Vec::new();
+    let mut help_requested = false;
+    let mut iter = std::mem::take(args).into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            rest.push(arg);
+            rest.extend(iter);
+            break;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        match flag.as_str() {
+            "-h" | "--help" => {
+                help_requested = true;
+                rest.push(arg);
+            }
+            "--profile" => {
+                let name = inline.or_else(|| iter.next()).ok_or("--profile needs a value")?;
+                dove_home::validate_profile_name(&name)?;
+                profile = Some(name);
+            }
+            "--config" => {
+                let path = inline.or_else(|| iter.next()).ok_or("--config needs a file path")?;
+                configs.push(PathBuf::from(path));
+            }
+            // Value-taking flags across `flock`, `flock guards`, and `flock config`:
+            // pass their argument(s) through verbatim without interpreting them as global flags.
+            "-p" | "--print" | "--cwd" | "--model" | "--role-map" | "--flow" | "--routing" | "--approve" | "--resume" | "--max-turns"
+            | "--compact-at" | "--keep-recent" | "--effort" | "--flock-thinking" | "--text" | "--file" | "--tool" | "--path" | "--role"
+            | "--sessions" | "--days" | "--stream"
+                if inline.is_none() =>
+            {
+                rest.push(arg);
+                if let Some(val) = iter.next() {
+                    rest.push(val);
+                }
+            }
+            "--then" => {
+                rest.push(arg);
+                if inline.is_none()
+                    && let Some(secs) = iter.next()
+                {
+                    rest.push(secs);
+                }
+                if let Some(prompt) = iter.next() {
+                    rest.push(prompt);
+                }
+            }
+            _ => rest.push(arg),
+        }
+    }
+    *args = rest;
+    if help_requested {
+        return Ok(());
+    }
+    if let Some(name) = profile {
+        dove_home::set_profile(&name)?;
+    } else {
+        dove_home::validate_env_profile()?;
+    }
+    if !configs.is_empty() {
+        dove_config::set_cli_overlays(configs).map_err(|err| format!("{err:#}"))?;
+    }
+    Ok(())
+}
+
+/// `flock config [--cwd DIR] [--json]`: inspect resolved settings and per-key
+/// provenance across User/Profile, OS, Project, and CLI `--config` overlays.
+fn config_cli(args: Vec<String>) -> ExitCode {
+    let mut cwd: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        match flag.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "--cwd" => match inline.or_else(|| iter.next()) {
+                Some(p) => cwd = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("flock config: --cwd needs a value");
+                    return ExitCode::from(2);
+                }
+            },
+            "--json" => json_out = true,
+            other => {
+                eprintln!("flock config: unknown option `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let project_root = cwd.or_else(|| std::env::current_dir().ok());
+    if let Some(agent_dir) = native::agent_dir() {
+        let _ = dove_config::agent::migrate_legacy_agent_config(&agent_dir);
+    }
+
+    let user_path = dove_config::user_settings_file();
+    let user_scope = dove_config::user_layer_scope();
+    let user_values = std::fs::read_to_string(&user_path)
+        .ok()
+        .and_then(|t| dove_config::jsonc::parse_object(&t).ok().flatten())
+        .map(|mut m| {
+            dove_config::migrations::migrate_in_memory(&mut m);
+            m
+        })
+        .unwrap_or_default();
+
+    let mut layers = vec![dove_config::ConfigLayer { scope: user_scope.clone(), values: user_values, is_project: false }];
+    let mut project_path = None;
+    if let Some(root) = &project_root {
+        let pf = dove_config::project_settings_file(root);
+        if pf.exists() {
+            let pvals =
+                std::fs::read_to_string(&pf).ok().and_then(|t| dove_config::jsonc::parse_object(&t).ok().flatten()).unwrap_or_default();
+            layers.push(dove_config::ConfigLayer { scope: dove_config::LayerScope::Project(pf.clone()), values: pvals, is_project: true });
+            project_path = Some(pf);
+        }
+    }
+    layers.extend(dove_config::cli_overlay_layers());
+
+    // Collect every key present across all active layers plus core agent keys.
+    let mut all_keys = std::collections::BTreeSet::new();
+    for layer in &layers {
+        for k in layer.values.keys() {
+            if !dove_config::diagnostics::is_os_block(k) && !dove_config::diagnostics::is_language_block(k) && k != "schema_version" {
+                all_keys.insert(k.clone());
+            }
+        }
+        let os_key = format!("os.{}", dove_config::current_os());
+        if let Some(os_map) = layer.values.get(&os_key).and_then(Value::as_object) {
+            for k in os_map.keys() {
+                all_keys.insert(k.clone());
+            }
+        }
+    }
+
+    let ctx = dove_config::ResolveContext::default();
+    let mut rows = Vec::new();
+    for key in all_keys {
+        let merge = if key == dove_config::agent::keys::ALLOWED_COMMANDS || key == "files.hide" {
+            dove_config::MergeStrategy::ExtendingVec
+        } else {
+            dove_config::registered_specs().find(|s| s.id == key).map_or(dove_config::MergeStrategy::Replace, |s| s.merge)
+        };
+        let entry = dove_config::SchemaEntry {
+            id: key.clone(),
+            description: String::new(),
+            default: Value::Null,
+            kind: dove_config::SchemaKind::Any,
+            merge,
+            project_allowed: true,
+            trust_gated: false,
+            legacy: None,
+            dynamic_enum: None,
+        };
+        let resolved = dove_config::resolve_key(&entry, &layers, &ctx);
+        rows.push((key, resolved));
+    }
+
+    if json_out {
+        let entries: Vec<Value> = rows
+            .iter()
+            .map(|(k, r)| {
+                serde_json::json!({
+                    "key": k,
+                    "value": r.value,
+                    "source": r.source.badge(),
+                    "path": r.source.path().map(|p| p.display().to_string()),
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "profile": dove_home::active_profile(),
+            "settings_file": user_path.display().to_string(),
+            "project_file": project_path.as_ref().map(|p| p.display().to_string()),
+            "cli_overlays": dove_config::cli_overlays().into_iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>(),
+            "resolved": entries,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else {
+        println!("profile: {}", dove_home::active_profile().as_deref().unwrap_or("default"));
+        println!("settings: {}", user_path.display());
+        if let Some(pf) = &project_path {
+            println!("project:  {}", pf.display());
+        }
+        for (p, _) in dove_config::cli_overlays() {
+            println!("overlay:  {}", p.display());
+        }
+        if rows.is_empty() {
+            println!("\n(all settings at defaults)");
+        } else {
+            println!();
+            for (k, r) in &rows {
+                let loc = r.source.path().map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                println!("  {k:<32} = {}  [{}{loc}]", r.value, r.source.badge());
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 /// The session's directory, overrides and start options from the flags.
@@ -1460,8 +1704,38 @@ mod tests {
                 effort: Some(Thinking::Auto),
                 stats: false,
                 flow: Some("Reverse engineering".into()),
+                profile: None,
+                configs: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn parses_profile_and_repeatable_config_overlays() {
+        let Parsed::Run(cli) = args(&["check", "--profile", "work", "--config", "a.jsonc", "--config=b.jsonc"]).unwrap() else {
+            panic!("not a run")
+        };
+        assert_eq!(cli.profile.as_deref(), Some("work"));
+        assert_eq!(cli.configs, vec![PathBuf::from("a.jsonc"), PathBuf::from("b.jsonc")]);
+        assert!(args(&["check", "--profile", "../bad"]).is_err());
+    }
+
+    #[test]
+    fn global_config_flag_extractor_respects_value_flags_double_dash_and_help() {
+        // `-p --config` treats `--config` as the prompt value, not a global flag.
+        let mut a = vec!["-p".into(), "--config".into()];
+        apply_global_config_flags(&mut a).unwrap();
+        assert_eq!(a, vec!["-p", "--config"]);
+
+        // `--` stops global flag extraction.
+        let mut b = vec!["--".into(), "--profile".into(), "foo".into()];
+        apply_global_config_flags(&mut b).unwrap();
+        assert_eq!(b, vec!["--", "--profile", "foo"]);
+
+        // `--help` skips loading missing `--config` files.
+        let mut c = vec!["--config".into(), "/nonexistent-overlay-for-help.jsonc".into(), "--help".into()];
+        apply_global_config_flags(&mut c).unwrap();
+        assert_eq!(c, vec!["--help"]);
     }
 
     #[test]

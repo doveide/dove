@@ -1024,8 +1024,11 @@ pub fn default_permission(cx: &App) -> Permission {
 
 /// Read the config's approval mode again (Settings changed it).
 pub fn reload_default_permission(cx: &mut App) {
-    let default =
-        dove_agents::native::agent_dir().map(|dir| Permission::of_mode(dove_agent::load_defaults(&dir).approval)).unwrap_or_default();
+    let default = crate::settings::store::value(crate::ai::ids::APPROVAL_MODE, None)
+        .as_str()
+        .and_then(dove_agent::ApprovalMode::parse)
+        .map(Permission::of_mode)
+        .unwrap_or_default();
     cx.default_global::<Permissions>().default = default;
 }
 
@@ -1039,8 +1042,8 @@ pub fn init(cx: &mut App) {
     if cx.try_global::<Permissions>().is_some_and(|permissions| permissions.watching.is_some()) {
         return;
     }
-    reload_default_permission(cx);
     crate::ai::init(cx);
+    reload_default_permission(cx);
     let store = AgentStore::global(cx);
     let watching = cx.observe(&store, |store, cx| {
         let sessions: Vec<Entity<AgentSession>> = store.read(cx).sessions().to_vec();

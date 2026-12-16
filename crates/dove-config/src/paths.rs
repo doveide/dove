@@ -7,7 +7,10 @@
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result};
@@ -39,14 +42,26 @@ pub fn resolve_settings_file(dir: &Path) -> PathBuf {
     jsonc
 }
 
-/// Resolve the user's configuration root directory (`<config>/dove`).
+/// Resolve the user's configuration root directory (`<config>/dove`, or
+/// `<config>/dove/profiles/<name>` when `--profile <name>` is active).
 pub fn user_config_dir() -> PathBuf {
-    dove_home::config_dir().unwrap_or_else(std::env::temp_dir).join("dove")
+    dove_home::dove_config_root().unwrap_or_else(|| std::env::temp_dir().join("dove"))
 }
 
-/// Resolve the user's data directory (`<data>/dove`).
+/// Resolve the user's data directory (`<data>/dove`, or
+/// `<data>/dove/profiles/<name>` when `--profile <name>` is active).
 pub fn user_data_dir() -> PathBuf {
-    dove_home::data_dir().unwrap_or_else(std::env::temp_dir).join("dove")
+    dove_home::dove_data_root().unwrap_or_else(|| std::env::temp_dir().join("dove"))
+}
+
+/// Return the [`crate::LayerScope`] corresponding to the active user or
+/// profile settings file.
+pub fn user_layer_scope() -> crate::LayerScope {
+    let path = user_settings_file();
+    match dove_home::active_profile() {
+        Some(name) => crate::LayerScope::Profile { name, path },
+        None => crate::LayerScope::User(path),
+    }
 }
 
 /// Resolve the user's settings file (`<config>/dove/settings.jsonc`, falling
@@ -62,6 +77,14 @@ pub fn project_settings_file(root: &Path) -> PathBuf {
 }
 
 static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquire the process-wide lock serializing writes and migrations to unified
+/// user settings files (`settings.jsonc` / `settings.json`) across Settings UI
+/// persistence and agent config helpers.
+pub fn lock_settings_write() -> MutexGuard<'static, ()> {
+    SETTINGS_WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Resolve the final destination for an atomic write: if `path` is a symlink
 /// (including a dangling symlink whose target does not exist yet), follow it

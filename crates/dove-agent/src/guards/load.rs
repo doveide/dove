@@ -32,7 +32,6 @@ use super::{
     packs::{PACKS, builtin_guards},
     spec::{Guard, parse_guard, problem},
 };
-use crate::roles::update_config;
 
 /// The user's guard settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,8 +105,10 @@ impl GuardSettings {
     }
 
     pub(crate) fn load(agent_dir: &Path) -> Self {
-        let config = fs::read_to_string(agent_dir.join("config.json")).ok().and_then(|text| serde_json::from_str(&text).ok());
-        Self::from_config(config.as_ref())
+        let (values, _) = dove_config::agent::load_resolved_agent_values(agent_dir);
+        let guards_obj = values.get(dove_config::agent::keys::GUARDS).cloned();
+        let wrapper = guards_obj.map(|g| serde_json::json!({ "guards": g }));
+        Self::from_config(wrapper.as_ref())
     }
 
     fn pack_on(&self, pack: &str) -> bool {
@@ -280,8 +281,8 @@ pub(crate) fn stamp(cwd: &Path, agent_dir: &Path) -> u64 {
         dir.hash(&mut hasher);
         files.hash(&mut hasher);
     }
-    if let Ok(metadata) = fs::metadata(agent_dir.join("config.json")) {
-        (metadata.len(), metadata.modified().ok()).hash(&mut hasher);
+    if let Some(stamp) = dove_config::agent::agent_config_stamp(agent_dir) {
+        stamp.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -370,13 +371,7 @@ pub fn team_ask_first(agent_dir: &Path) -> bool {
 }
 
 fn update_guards(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> anyhow::Result<()> {
-    update_config(agent_dir, |config| {
-        let guards = config.entry("guards").or_insert_with(|| Value::Object(Map::new()));
-        if !guards.is_object() {
-            *guards = Value::Object(Map::new());
-        }
-        change(guards.as_object_mut().expect("an object"));
-    })
+    dove_config::agent::update_agent_object_setting(agent_dir, dove_config::agent::keys::GUARDS, change)
 }
 
 /// Write guard `id` to `dir/<id>.md` (a project or personal guards folder)

@@ -34,9 +34,9 @@ fn always_blocked_path(path: &Path) -> bool {
         return true;
     }
     if let Some(config) = dove_home::config_dir() {
-        let agent = crate::tools::util::canonical_key(&config.join("dove").join("agent"));
+        let dove_root = crate::tools::util::canonical_key(&config.join("dove"));
         let target = crate::tools::util::canonical_key(path);
-        if dove_os::paths::within(&agent, &target)
+        if dove_os::paths::within(&dove_root, &target)
             && let Some(name) = target.file_name().and_then(|n| n.to_str()).map(str::to_lowercase)
             && matches!(
                 name.as_str(),
@@ -206,5 +206,14 @@ mod tests {
         assert!(blocked(project.path(), &project.path().join("notes.txt"), false), "a file that leads to .env");
         project.write("plain.txt", "x");
         assert!(!blocked(project.path(), &project.path().join("plain.txt"), false));
+    }
+
+    #[test]
+    fn named_profile_credentials_and_mcp_trust_are_always_blocked() {
+        let Some(config) = dove_home::config_dir() else { return };
+        let profile_agent = config.join("dove").join("profiles").join("work").join("agent");
+        assert!(always_blocked_path(&profile_agent.join("auth.key")));
+        assert!(always_blocked_path(&profile_agent.join("auth.db")));
+        assert!(always_blocked_path(&profile_agent.join("mcp-trust.json")));
     }
 }

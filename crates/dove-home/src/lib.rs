@@ -15,10 +15,126 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 /// The variable a test harness sets to give dove a home folder of its own.
 pub const OVERRIDE: &str = "DOVE_HOME";
+
+/// Environment variable selecting an isolated Dove profile (`--profile <name>`).
+pub const PROFILE_ENV: &str = "DOVE_PROFILE";
+
+static ACTIVE_PROFILE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Returns true for Windows reserved device names (`CON`, `PRN`, `AUX`,
+/// `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive).
+fn is_windows_reserved_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validate a profile name: non-empty, at most 64 characters, does not start
+/// with `-`, not a Windows reserved device name, and contains only ASCII
+/// letters, digits, `-`, or `_` (never a path separator or `..`).
+pub fn validate_profile_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("profile name must not be empty".to_owned());
+    }
+    if trimmed.len() > 64 {
+        return Err("profile name must be at most 64 characters".to_owned());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("invalid profile name `{name}`: must not start with `-`"));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(format!("invalid profile name `{name}`: use only letters, digits, `-`, and `_`"));
+    }
+    if is_windows_reserved_name(trimmed) {
+        return Err(format!("invalid profile name `{name}`: reserved device name on Windows"));
+    }
+    Ok(trimmed)
+}
+
+/// Validate `DOVE_PROFILE` from the environment if set (and no explicit
+/// `--profile` override is already active), allowing callers to fail fast at
+/// startup instead of silently falling back to the unisolated default profile.
+pub fn validate_env_profile() -> Result<Option<String>, String> {
+    if let Some(name) = ACTIVE_PROFILE.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        return Ok(Some(name));
+    }
+    match std::env::var(PROFILE_ENV) {
+        Ok(raw) if !raw.is_empty() => validate_profile_name(&raw).map(|valid| Some(valid.to_owned())),
+        _ => Ok(None),
+    }
+}
+
+/// Set the active profile for this process (`--profile <name>`), isolating
+/// configuration, ephemeral state, sessions, and credentials under
+/// `<config>/dove/profiles/<name>/` and `<data>/dove/profiles/<name>/`.
+pub fn set_profile(name: &str) -> Result<(), String> {
+    let valid = validate_profile_name(name)?;
+    *ACTIVE_PROFILE.lock().unwrap_or_else(PoisonError::into_inner) = Some(valid.to_owned());
+    Ok(())
+}
+
+/// Clear the process-wide profile override (used in tests).
+#[cfg(test)]
+pub fn clear_profile() {
+    *ACTIVE_PROFILE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// The active profile name, if set via [`set_profile`] or `DOVE_PROFILE`.
+pub fn active_profile() -> Option<String> {
+    if let Some(name) = ACTIVE_PROFILE.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        return Some(name);
+    }
+    std::env::var(PROFILE_ENV).ok().and_then(|raw| validate_profile_name(&raw).ok().map(str::to_owned))
+}
+
+/// Dove's configuration root (`<config>/dove`, or
+/// `<config>/dove/profiles/<name>` when a profile is active).
+pub fn dove_config_root() -> Option<PathBuf> {
+    let base = config_dir()?.join("dove");
+    Some(match active_profile() {
+        Some(name) => base.join("profiles").join(name),
+        None => base,
+    })
+}
+
+/// Dove's ephemeral data root (`<data>/dove`, or
+/// `<data>/dove/profiles/<name>` when a profile is active).
+pub fn dove_data_root() -> Option<PathBuf> {
+    let base = data_dir()?.join("dove");
+    Some(match active_profile() {
+        Some(name) => base.join("profiles").join(name),
+        None => base,
+    })
+}
 
 /// `DOVE_HOME` when it is set and not empty.
 pub fn overridden() -> Option<PathBuf> {
@@ -139,5 +255,29 @@ mod tests {
         assert_eq!(data_folder(Folder::Local, &env(&vars)).as_ref(), Some(&local));
         // A relative one is ignored.
         assert_eq!(data_folder(Folder::Config, &env(&[("APPDATA", "AppData")])), dirs::config_dir());
+    }
+
+    #[test]
+    fn profile_names_validate_and_isolate_roots() {
+        assert!(validate_profile_name("work").is_ok());
+        assert!(validate_profile_name("client-alpha_2").is_ok());
+        assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name("../escape").is_err());
+        assert!(validate_profile_name("a/b").is_err());
+        assert!(validate_profile_name("--new-instance").is_err());
+        assert!(validate_profile_name("-x").is_err());
+        assert!(validate_profile_name("CON").is_err());
+        assert!(validate_profile_name("nul").is_err());
+        assert!(validate_profile_name("Com1").is_err());
+        assert!(validate_profile_name("lpt9").is_err());
+
+        set_profile("work-test").unwrap();
+        assert_eq!(active_profile().as_deref(), Some("work-test"));
+        let cfg = dove_config_root().unwrap();
+        let data = dove_data_root().unwrap();
+        assert!(cfg.ends_with(Path::new("dove").join("profiles").join("work-test")), "got {}", cfg.display());
+        assert!(data.ends_with(Path::new("dove").join("profiles").join("work-test")), "got {}", data.display());
+        clear_profile();
+        assert_eq!(active_profile(), None);
     }
 }

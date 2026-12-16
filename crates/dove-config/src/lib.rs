@@ -20,10 +20,12 @@
 //! - [`paths`]: `settings.jsonc` discovery (with seamless `settings.json`
 //!   fallback) and symlink-safe atomic writes.
 
+pub mod agent;
 pub mod diagnostics;
 pub mod jsonc;
 pub mod layers;
 pub mod migrations;
+pub mod overlay;
 pub mod paths;
 pub mod schema;
 pub mod watch;
@@ -32,9 +34,10 @@ pub use diagnostics::{ConfigDiagnostic, Severity, validate_layer, validate_value
 pub use jsonc::{ParseError, mask_jsonc, parse_object, parse_value, set_key_in_path, set_top_level_key, strip_jsonc};
 pub use layers::{ConfigLayer, LayerScope, ResolveContext, ResolvedValue, current_os, merge_values, resolve_key};
 pub use migrations::{CURRENT_SCHEMA_VERSION, Migration, MigrationReport, migrate_file, migrate_in_memory};
+pub use overlay::{clear_cli_overlays, cli_overlay_layers, cli_overlays, has_cli_overlays, set_cli_overlays};
 pub use paths::{
     SETTINGS_JSON, SETTINGS_JSONC, STARTER_SETTINGS_JSONC, is_settings_filename, project_settings_file, resolve_settings_file,
-    resolve_write_target, user_config_dir, user_data_dir, user_settings_file, write_text_atomic,
+    resolve_write_target, user_config_dir, user_data_dir, user_layer_scope, user_settings_file, write_text_atomic,
 };
 pub use schema::{
     DefaultValue, DynamicEnumKind, DynamicEnums, MergeStrategy, SchemaEntry, SchemaKind, SchemaTarget, SettingSpec, ValueSpec,

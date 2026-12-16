@@ -95,16 +95,10 @@ pub fn default_merge(agent_dir: &Path) -> MergeMode {
     crate::runtime::Settings::load(agent_dir).0.isolation_merge
 }
 
-/// Set `isolation.merge` in `config.json`, keeping everything else;
+/// Set `agents.isolation_merge` in `settings.jsonc`, keeping everything else;
 /// running sessions take it for agents that finish afterwards.
 pub fn set_default_merge(agent_dir: &Path, mode: MergeMode) -> anyhow::Result<()> {
-    crate::roles::update_config(agent_dir, |object| {
-        let isolation = object.entry("isolation").or_insert_with(|| serde_json::Value::Object(Default::default()));
-        if !isolation.is_object() {
-            *isolation = serde_json::Value::Object(Default::default());
-        }
-        isolation.as_object_mut().expect("isolation is an object").insert("merge".to_owned(), mode.name().into());
-    })
+    dove_config::agent::save_agent_setting(agent_dir, dove_config::agent::keys::ISOLATION_MERGE, Some(&serde_json::json!(mode.name())))
 }
 
 /// Where a worker's copy is, so paths can move between it and the lead's

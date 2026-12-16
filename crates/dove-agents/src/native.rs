@@ -21,12 +21,12 @@ use crate::model::{AgentInfo, InstallState, Session, StartOptions};
 /// Flock's display name.
 pub const NAME: &str = "Flock";
 
-/// dove's agent directory (`%APPDATA%\dove\agent` on Windows, under
-/// `DOVE_HOME` in a test instance): sessions, credentials, the model cache
-/// and user config. Handed to `dove-agent` and `dove-llm`, which never pick
-/// it themselves.
+/// dove's agent directory (`%APPDATA%\dove\agent` on Windows, or under
+/// `profiles/<name>/agent` when `--profile <name>` is active, or under
+/// `DOVE_HOME` in a test instance): sessions, credentials, and model cache.
+/// Handed to `dove-agent` and `dove-llm`, which never pick it themselves.
 pub fn agent_dir() -> Option<PathBuf> {
-    dove_home::config_dir().map(|config| config.join("dove").join("agent"))
+    dove_home::dove_config_root().map(|root| root.join("agent"))
 }
 
 /// What every Flock session shares.
@@ -51,10 +51,11 @@ fn runtime() -> anyhow::Result<Arc<Runtime>> {
     let agent_dir = agent_dir().context("no configuration directory")?;
     std::fs::create_dir_all(&agent_dir).with_context(|| format!("can't create {}", agent_dir.display()))?;
     let catalog = Arc::new(Catalog::load(&agent_dir).context("can't load the model catalog")?);
-    // A test instance (`DOVE_AUTOMATION=1`) or a profile of its own
-    // (`DOVE_HOME`, as tests set) keeps its master key beside its store: it
-    // never reads or asks for the user's keyring.
-    let auth = if keeps_key_beside(std::env::var_os("DOVE_AUTOMATION").as_deref(), dove_home::overridden().is_some()) {
+    // A test instance (`DOVE_AUTOMATION=1`), a custom `DOVE_HOME`, or a named
+    // `--profile <name>` keeps its master key beside its store so credentials
+    // stay isolated and never mix across profiles or touch the OS keyring.
+    let isolated_home = dove_home::overridden().is_some() || dove_home::active_profile().is_some();
+    let auth = if keeps_key_beside(std::env::var_os("DOVE_AUTOMATION").as_deref(), isolated_home) {
         AuthStore::open_isolated(&agent_dir)
     } else {
         AuthStore::open(&agent_dir)
