@@ -16,6 +16,7 @@ dove-flow.workspace = true
 dove-llm.workspace = true
 anyhow.workspace = true
 dove-home.workspace = true
+dove-config.workspace = true
 log.workspace = true
 serde_json.workspace = true
 smol.workspace = true

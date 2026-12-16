@@ -14,6 +14,7 @@ dove-agent-model.workspace = true
 dove-flow.workspace = true
 dove-llm.workspace = true
 dove-home.workspace = true
+dove-config.workspace = true
 # build: the project's build system, its diagnostics and test runners.
 dove-build.workspace = true
 dove-tests.workspace = true

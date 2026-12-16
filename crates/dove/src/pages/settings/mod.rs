@@ -94,15 +94,12 @@ const TWO_COLUMN_MIN_LEFT: f32 = 500.;
 /// How long a jump to a setting (Board › Flows, "Raise the budget") keeps
 /// its section at the top while the page above it still fills in.
 const GOTO_HOLD: Duration = Duration::from_millis(1500);
-/// How often the page looks whether a settings file was written outside
-/// dove while it shows.
-const WATCH_EVERY: Duration = Duration::from_secs(1);
 
-/// Once at startup: settings.json's schema for the JSON server's hints, and
-/// General › Check for updates (the gear's Check for updates row and About
-/// say what was found).
+/// Once at startup: settings.jsonc schemas for the JSON server's hints, the
+/// global OS settings watcher, and General › Check for updates.
 pub fn init(cx: &mut App) {
     json::provide_schema();
+    store::start_watcher(cx);
     if crate::settings::store::get::<bool>(general::CHECK_UPDATES, None) {
         crate::shell::updates::check_now(cx);
     }
@@ -130,9 +127,6 @@ pub struct SettingsView {
     later: Vec<&'static str>,
     import: Option<Entity<import::ImportDialog>>,
     _subscriptions: Vec<Subscription>,
-    /// While the page shows, settings.json edited in another editor or by a
-    /// script shows here.
-    _watch: Task<()>,
 }
 
 impl SettingsView {
@@ -153,19 +147,6 @@ impl SettingsView {
         if let Some(permissions) = crate::system_permissions::Permissions::global(cx) {
             subscriptions.push(cx.observe(&permissions, |_, _, cx| cx.notify()));
         }
-        let watch = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(WATCH_EVERY).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.deps.workspace.upgrade().is_some_and(|workspace| workspace.read(cx).shown_view() == ViewKind::Settings) {
-                        store::reload_if_moved(cx);
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
         Self {
             deps,
             focus_handle: cx.focus_handle(),
@@ -180,7 +161,6 @@ impl SettingsView {
             later: Vec::new(),
             import: None,
             _subscriptions: subscriptions,
-            _watch: watch,
         }
     }
 
@@ -516,6 +496,8 @@ impl SettingsView {
                 .child(Icon::new(icon).size(px(12.)))
                 .child(div().text_size(px(12.5)).line_height(px(15.)).child(text))
         };
+        let edit_label =
+            if store::user_file().extension().is_some_and(|ext| ext == "jsonc") { "Edit settings.jsonc" } else { "Edit settings.json" };
         let foot = div()
             .flex()
             .flex_col()
@@ -525,7 +507,7 @@ impl SettingsView {
             .px(px(16.))
             .border_t_1()
             .border_color(t.veil(0x12))
-            .child(foot_link("settings-edit-json", IconName::Braces, "Edit settings.json").on_click(cx.listener(|this, _, window, cx| {
+            .child(foot_link("settings-edit-json", IconName::Braces, edit_label).on_click(cx.listener(|this, _, window, cx| {
                 let workspace = this.deps.workspace.clone();
                 window.defer(cx, move |window, cx| json::open(&workspace, window, cx));
             })))
@@ -852,20 +834,79 @@ impl SettingsView {
         )
     }
 
-    /// A settings file dove can't read (the user's, the project's): why,
-    /// and Open to fix it. Until then dove keeps the settings it had and
-    /// saves no change to that file.
+    /// A settings file dove can't read (syntax error), per-field validation
+    /// diagnostics, or an optional legacy-key migration banner.
     fn render_unreadable(&self, pad_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (file, name, why) = match crate::settings::user_file_error() {
-            Some(why) => (store::user_file(), "settings.json", why),
-            None => {
-                let root = self.root(cx)?;
-                let why = store::project_error(&root)?;
-                (store::project_file(&root), ".dove/settings.json", why)
+        let user_path = store::user_file();
+        let user_name = user_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "settings.jsonc".to_owned());
+
+        let (file, name, headline, detail, show_migrate) = if let Some(why) = crate::settings::user_file_error() {
+            (
+                user_path,
+                user_name.clone(),
+                format!("dove can't read {user_name}, so it keeps the settings it had and saves no change there until it's fixed."),
+                why,
+                false,
+            )
+        } else if let Some((proj_file, proj_name, why)) = self.root(cx).and_then(|root| {
+            let why = store::project_error(&root)?;
+            let pf = store::project_file(&root);
+            let pname =
+                pf.file_name().map(|n| format!(".dove/{}", n.to_string_lossy())).unwrap_or_else(|| ".dove/settings.jsonc".to_owned());
+            Some((pf, pname, why))
+        }) {
+            (
+                proj_file,
+                proj_name.clone(),
+                format!("dove can't read {proj_name}, so it keeps the settings it had and saves no change there until it's fixed."),
+                why,
+                false,
+            )
+        } else {
+            let user_diags = store::user_diagnostics();
+            if !user_diags.is_empty() {
+                let detail = user_diags.iter().take(3).map(dove_config::ConfigDiagnostic::summary).collect::<Vec<_>>().join(" \u{b7} ");
+                (
+                    user_path,
+                    user_name.clone(),
+                    format!("Some settings in {user_name} are invalid and fell back to their defaults; all other settings still apply."),
+                    detail,
+                    false,
+                )
+            } else if let Some((proj_file, proj_name, proj_diags)) = self.root(cx).and_then(|root| {
+                let diags = store::project_diagnostics(&root);
+                if diags.is_empty() {
+                    return None;
+                }
+                let pf = store::project_file(&root);
+                let pname =
+                    pf.file_name().map(|n| format!(".dove/{}", n.to_string_lossy())).unwrap_or_else(|| ".dove/settings.jsonc".to_owned());
+                Some((pf, pname, diags))
+            }) {
+                let detail = proj_diags.iter().take(3).map(dove_config::ConfigDiagnostic::summary).collect::<Vec<_>>().join(" \u{b7} ");
+                (
+                    proj_file,
+                    proj_name.clone(),
+                    format!("Some settings in {proj_name} are invalid and fell back to their defaults; all other settings still apply."),
+                    detail,
+                    false,
+                )
+            } else if store::needs_migration() {
+                (
+                    user_path,
+                    user_name.clone(),
+                    format!("{user_name} uses legacy setting keys (loaded in memory without modifying your file)."),
+                    "Migrate to canonical dotted keys when ready (a .bak backup is saved first).".to_owned(),
+                    true,
+                )
+            } else {
+                return None;
             }
         };
+
         let t = tokens(cx);
         let workspace = self.deps.workspace.clone();
+        let accent = if show_migrate { t.blue } else { t.warning };
         Some(
             div()
                 .flex()
@@ -876,10 +917,10 @@ impl SettingsView {
                 .py(px(9.))
                 .pl(px(pad_x))
                 .pr(px(pad_x.min(20.)))
-                .bg(with_alpha(t.warning, 0x1a))
+                .bg(with_alpha(accent, 0x1a))
                 .border_b_1()
-                .border_color(with_alpha(t.warning, 0x59))
-                .child(Icon::new(IconName::TriangleAlert).size(px(15.)).text_color(t.warning))
+                .border_color(with_alpha(accent, 0x59))
+                .child(Icon::new(if show_migrate { IconName::Settings } else { IconName::TriangleAlert }).size(px(15.)).text_color(accent))
                 .child(
                     div()
                         .flex_1()
@@ -887,11 +928,16 @@ impl SettingsView {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(format!(
-                            "dove can't read {name}, so it keeps the settings it had and saves no change there until it's fixed."
-                        )))
-                        .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_secondary).child(why)),
+                        .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(headline))
+                        .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_secondary).child(detail)),
                 )
+                .when(show_migrate, |this| {
+                    this.child(kit::primary_button("settings-migrate-now", "Migrate keys", &t, |_, cx| {
+                        if let Err(err) = store::migrate_user_file(cx) {
+                            log::warn!("could not migrate settings file: {err:#}");
+                        }
+                    }))
+                })
                 .child(kit::outline_button("settings-open-unreadable", format!("Open {name}"), &t, move |window, cx| {
                     let file = file.clone();
                     let workspace = workspace.clone();

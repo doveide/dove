@@ -82,6 +82,10 @@ crates/
     app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
                    submenus of the dove mark's menu, after the places visited most
     history.rs     Back and Forward through the files that were in front
+  dove-config/     GPUI-free configuration engine: JSONC parsing and tree-sitter surgical editing,
+                   per-field validation diagnostics, in-memory versioned migrations, layered merge
+                   (User, OS, Project, Language), Draft 2019-09 JSON Schema generation, and global
+                   OS file watching (`notify`) with fine-grained key diffs
   dove-terminal/   TerminalView: alacritty_terminal + PTY, rendered with GPUI
   dove-remote/     ssh_config and `wsl -l -v` parsing, host keys and latency probes, the SFTP
                    pool (russh / `ssh -s sftp`), and the persistence daemon (PTYs, scrollback,

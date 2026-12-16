@@ -586,7 +586,7 @@ const HANDLED_KEYS: &[&str] = &[
 ];
 
 fn parse(text: &str, vars: &Vars) -> Result<Vec<LaunchConfig>, String> {
-    let json: Value = serde_json::from_str(&strip_jsonc(text)).map_err(|err| err.to_string())?;
+    let json: Value = dove_config::jsonc::parse_value(text).map_err(|err| err.to_string())?;
     let entries = json.get("configurations").and_then(Value::as_array).ok_or_else(|| "no \"configurations\" list".to_owned())?;
     let mut configs = Vec::new();
     let mut skipped = Vec::new();
@@ -743,76 +743,10 @@ fn relative(root: &Path, path: &Path) -> String {
     }
 }
 
-/// JSON with comments and trailing commas made plain JSON.
+/// JSON with comments and trailing commas made plain JSON (delegated to `dove-config`).
+#[cfg(test)]
 fn strip_jsonc(text: &str) -> String {
-    // Comments first, keeping strings intact.
-    let mut plain = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            plain.push(c);
-            match c {
-                '\\' => {
-                    if let Some(escaped) = chars.next() {
-                        plain.push(escaped);
-                    }
-                }
-                '"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        match (c, chars.peek()) {
-            ('"', _) => {
-                in_string = true;
-                plain.push(c);
-            }
-            ('/', Some('/')) => {
-                for skipped in chars.by_ref() {
-                    if skipped == '\n' {
-                        plain.push('\n');
-                        break;
-                    }
-                }
-            }
-            ('/', Some('*')) => {
-                chars.next();
-                let mut previous = '\0';
-                for skipped in chars.by_ref() {
-                    if previous == '*' && skipped == '/' {
-                        break;
-                    }
-                    if skipped == '\n' {
-                        plain.push('\n');
-                    }
-                    previous = skipped;
-                }
-                plain.push(' ');
-            }
-            _ => plain.push(c),
-        }
-    }
-    // Then commas before a closing bracket.
-    let mut out = String::with_capacity(plain.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for (at, c) in plain.char_indices() {
-        if in_string {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => in_string = false,
-                _ => {}
-            }
-        } else if c == '"' {
-            in_string = true;
-        } else if c == ',' && matches!(plain[at + 1..].trim_start().chars().next(), Some('}' | ']')) {
-            continue;
-        }
-        out.push(c);
-    }
-    out
+    dove_config::jsonc::strip_jsonc(text)
 }
 
 #[cfg(test)]

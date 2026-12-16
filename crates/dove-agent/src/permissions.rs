@@ -175,7 +175,7 @@ impl ProjectRules {
 /// changes.
 pub fn project_rules(cwd: &Path) -> Arc<ProjectRules> {
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, Arc<ProjectRules>)>>> = LazyLock::new(Mutex::default);
-    let path = cwd.join(".dove").join("settings.json");
+    let path = dove_config::paths::project_settings_file(cwd);
     let stamp = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((known, rules)) = cache.get(&path)
@@ -183,8 +183,7 @@ pub fn project_rules(cwd: &Path) -> Arc<ProjectRules> {
     {
         return rules.clone();
     }
-    let root: Option<Value> =
-        std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok());
+    let root: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|text| dove_config::jsonc::parse_value(&text).ok());
     let policy = |id: &str| root.as_ref().and_then(|root| root.get(id)).and_then(Value::as_str).and_then(Policy::parse);
     let rules = Arc::new(ProjectRules {
         commands: root

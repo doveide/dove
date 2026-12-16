@@ -1,13 +1,15 @@
-//! "Edit settings.json": the same settings as the Settings page, as the
-//! file they live in. It opens in the editor under a banner ("Same settings
+//! "Edit settings.jsonc": the same settings as the Settings page, as the
+//! JSONC file they live in. Opens in the editor under a banner ("Same settings
 //! as the Settings screen. Changes apply when you save." and Open the
-//! Settings screen); the JSON server describes every option in place from
-//! a schema made from the registry ([`schema`]), so typing a key offers
-//! the ids with their kind, default and description. Saving the file (or a
-//! project's `.dove/settings.json`) applies it (`store::file_saved`).
+//! Settings screen); the JSON server describes every option in place from live
+//! Draft 2019-09 schemas ([`user_schema`], [`project_schema`]), including
+//! dynamic enums (themes, languages), `Def::Null` structured settings, OS
+//! overrides, and `[language]` overrides. Saving or editing externally applies
+//! automatically via the global file watcher (`store::start_watcher`).
 
 use std::path::Path;
 
+use dove_config::{DynamicEnums, SchemaTarget, paths};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _, WindowExt as _,
@@ -16,11 +18,11 @@ use gpui_kit::component::{
     notification::{Notification, NotificationType},
 };
 use gpui_kit::*;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 
 use crate::{
     settings::{
-        registry::{self, Control, Def, Setting},
+        registry::{Control, Def, Setting},
         store,
     },
     theme::{tokens, with_alpha},
@@ -62,72 +64,42 @@ pub fn hint(setting: &Setting) -> String {
     }
 }
 
-/// settings.json's schema: every setting of the registry, by id.
-pub fn schema() -> Value {
-    let mut properties = Map::new();
-    for setting in registry::all().filter(|setting| setting.has_value()) {
-        let page = setting.page.def().title;
-        let mut words = format!("{}: {}.", hint(setting), setting.label);
-        if !setting.description.is_empty() {
-            words.push(' ');
-            words.push_str(setting.description);
-        }
-        words.push_str(&format!(" Same as Settings \u{203a} {page} \u{203a} {}.", setting.label));
-        if setting.project {
-            words.push_str(" A project can set its own in .dove/settings.json.");
-        }
-        let mut property = json!({
-            "description": words,
-            "default": setting.default.value(),
-        });
-        match setting.control {
-            Control::Select(choices) | Control::Segmented(choices) => {
-                property["enum"] = Value::from(choices.iter().map(|choice| choice.value.value()).collect::<Vec<_>>());
-                property["enumDescriptions"] = Value::from(
-                    choices
-                        .iter()
-                        .map(|choice| {
-                            if choice.description.is_empty() {
-                                choice.label.to_string()
-                            } else {
-                                format!("{}: {}", choice.label, choice.description)
-                            }
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-            Control::Number { min, max, .. } => {
-                property["type"] = Value::from(kind(setting));
-                property["minimum"] = Value::from(min);
-                property["maximum"] = Value::from(max);
-            }
-            Control::Chips { .. } => {
-                property["type"] = Value::from("array");
-                property["items"] = json!({ "type": "string" });
-            }
-            Control::Toggle | Control::Text { .. } => property["type"] = Value::from(kind(setting)),
-            _ => {}
-        }
-        properties.insert(setting.id.to_string(), property);
+fn dynamic_enums() -> DynamicEnums {
+    let languages = dove_lsp::registry::registry().languages.iter().map(|lang| lang.id.clone()).collect();
+    DynamicEnums {
+        themes: vec!["dark".into(), "light".into(), "system".into()],
+        fonts: vec!["JetBrains Mono".into(), "Inter".into()],
+        languages,
+        actions: Vec::new(),
     }
-    json!({
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "dove settings (settings.json, .dove/settings.json)",
-        "description": "The same settings as dove's Settings screen. Changes apply when you save.",
-        "type": "object",
-        "properties": properties,
-    })
 }
 
-/// Hand the schema to the JSON server (before it starts).
+/// Complete Draft 2019-09 JSON Schema for user `settings.jsonc` / `settings.json`.
+pub fn schema() -> Value {
+    dove_config::schema::generate_schema(&store::all_schema_entries(), SchemaTarget::User, &dynamic_enums())
+}
+
+/// Complete Draft 2019-09 JSON Schema for project `.dove/settings.jsonc` /
+/// `.dove/settings.json` (project-allowed settings only).
+pub fn project_schema() -> Value {
+    dove_config::schema::generate_schema(&store::all_schema_entries(), SchemaTarget::Project, &dynamic_enums())
+}
+
+/// Hand both the user (`dove:settings`) and project (`dove:project-settings`)
+/// Draft 2019-09 schemas to the JSON server (before it starts).
 pub fn provide_schema() {
     match serde_json::to_string_pretty(&schema()) {
         Ok(text) => dove_lsp::registry::provide_schema("settings", text),
-        Err(err) => log::warn!("could not write settings.json's schema: {err}"),
+        Err(err) => log::warn!("could not write settings schema: {err}"),
+    }
+    match serde_json::to_string_pretty(&project_schema()) {
+        Ok(text) => dove_lsp::registry::provide_schema("project-settings", text),
+        Err(err) => log::warn!("could not write project-settings schema: {err}"),
     }
 }
 
-/// Open the user's settings.json in the editor (made first when missing).
+/// Open the user's `settings.jsonc` (or existing `settings.json`) in the
+/// editor, creating a sparse starter file when missing.
 pub fn open(workspace: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     let path = store::user_file();
     if let Err(err) = store::ensure_user_file() {
@@ -136,9 +108,10 @@ pub fn open(workspace: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App
     let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
 }
 
-/// Whether `path` is a settings file the Settings page reads.
+/// Whether `path` is a settings file the Settings page reads (`settings.jsonc`
+/// or `settings.json`, user or `.dove/`).
 pub fn is_settings_file(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == "settings.json")
+    path.file_name().is_some_and(paths::is_settings_filename)
         && (path.parent().and_then(Path::file_name).is_some_and(|dir| dir == ".dove")
             || std::fs::canonicalize(path).ok() == std::fs::canonicalize(store::user_file()).ok())
 }
@@ -150,17 +123,28 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
     }
     let t = tokens(cx);
     let project = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == ".dove");
-    // Saved with a mistake in it: the settings it held last stay.
     let error =
         if project { path.parent().and_then(Path::parent).and_then(store::project_error) } else { crate::settings::user_file_error() };
-    let text: SharedString = match (&error, project) {
-        (Some(why), _) => {
+    let diags = if project {
+        path.parent().and_then(Path::parent).map(store::project_diagnostics).unwrap_or_default()
+    } else {
+        store::user_diagnostics()
+    };
+    let has_warning = error.is_some() || !diags.is_empty();
+    let text: SharedString = match (&error, diags.as_slice(), project) {
+        (Some(why), _, _) => {
             format!("dove can't read this file ({why}). Until it's fixed, dove keeps the settings it had and saves no change to it.").into()
         }
-        (None, true) => "This project's own settings, the same as the Settings screen's. Changes apply when you save.".into(),
-        (None, false) => "Same settings as the Settings screen. Changes apply when you save.".into(),
+        (None, [first, rest @ ..], _) => {
+            let suffix = if rest.is_empty() { String::new() } else { format!(" (+{} more)", rest.len()) };
+            format!("Ignoring invalid setting: {}{suffix}. Other settings still apply.", first.summary()).into()
+        }
+        (None, [], true) => "This project's own settings (comments & trailing commas supported). Changes apply automatically.".into(),
+        (None, [], false) => {
+            "Same settings as the Settings screen (comments & trailing commas supported). Changes apply automatically.".into()
+        }
     };
-    let hue = if error.is_some() { t.warning } else { t.blue };
+    let hue = if has_warning { t.warning } else { t.blue };
     Some(
         div()
             .flex()
@@ -173,7 +157,7 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
             .bg(with_alpha(hue, 0x14))
             .border_b_1()
             .border_color(t.veil(0x0f))
-            .child(Icon::new(if error.is_some() { IconName::TriangleAlert } else { IconName::Settings }).size(px(19.)).text_color(hue))
+            .child(Icon::new(if has_warning { IconName::TriangleAlert } else { IconName::Settings }).size(px(19.)).text_color(hue))
             .child(div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(text))
             .child(
                 div()
@@ -190,18 +174,20 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
     )
 }
 
-/// dove started with a settings.json it can't read (`why`): it says so in
-/// the first window until dismissed, with Open settings.json.
+/// dove started with a settings file it can't read (`why`): it says so in
+/// the first window until dismissed, with an Open button.
 pub fn unreadable_notice(why: String, window: &mut Window, cx: &mut App) {
+    let filename = store::user_file().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "settings.jsonc".to_owned());
     let notification = Notification::new()
         .with_type(NotificationType::Warning)
-        .title("dove can't read settings.json")
+        .title(format!("dove can't read {filename}"))
         .message(format!("{why}. Until it's fixed, dove starts with the default settings and saves no change to the file."))
         .autohide(false)
-        .content(|_, _, cx| {
+        .content(move |_, _, cx| {
+            let label = format!("Open {filename}");
             h_flex()
                 .mt(px(8.))
-                .child(Button::new("settings-unreadable-open").primary().small().label("Open settings.json").on_click(cx.listener(
+                .child(Button::new("settings-unreadable-open").primary().small().label(label).on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| {
                         if let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) {
                             let file = store::user_file();
@@ -220,20 +206,36 @@ pub fn unreadable_notice(why: String, window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::registry::{Choice, Page};
+    use crate::settings::registry::{self, Choice, Page};
     // Not gpui's `test` (the glob brings it): the standard one.
     use std::prelude::rust_2024::test;
 
     #[test]
     fn every_value_setting_is_described_in_the_schema() {
-        let schema = schema();
-        let properties = schema["properties"].as_object().unwrap();
+        let user_schema = schema();
+        assert_eq!(user_schema["$schema"], "https://json-schema.org/draft/2019-09/schema");
+        let properties = user_schema["properties"].as_object().unwrap();
         for setting in registry::all().filter(|setting| setting.has_value()) {
             let property = &properties[setting.id];
             assert_eq!(property["default"], setting.default.value(), "{}", setting.id);
             assert!(property["description"].as_str().unwrap().contains(setting.label), "{}", setting.id);
         }
-        assert!(properties.keys().all(|id| registry::find(id).is_some()));
+        // Structured Def::Null settings and schema_version are also present.
+        assert!(properties.contains_key("schema_version"));
+        assert!(properties.contains_key("terminal.shell"));
+        assert!(properties.contains_key("editor.language_servers"));
+        assert!(properties.contains_key("appearance.code_layout"));
+        assert!(properties.contains_key("desktop_dock.settings"));
+        assert!(properties.contains_key("keyboard.bindings"));
+        // Fonts offer suggestions without a restrictive enum.
+        assert!(properties["appearance.code_font"].get("enum").is_none());
+        assert!(properties["terminal.font"].get("enum").is_none());
+
+        // Project schema contains only project-allowed settings.
+        let proj_schema = project_schema();
+        let proj_props = proj_schema["properties"].as_object().unwrap();
+        assert!(proj_props.contains_key("editor.tab_size"));
+        assert!(!proj_props.contains_key("appearance.theme"));
     }
 
     #[test]

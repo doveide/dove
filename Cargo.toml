@@ -20,6 +20,7 @@ members = [
     "crates/dove-diff",
     "crates/dove-review",
     "crates/dove-home",
+    "crates/dove-config",
     "crates/dove-flow",
     "crates/dove-share",
     "crates/dove-os",
@@ -88,6 +89,8 @@ imara-diff = "0.2"
 dove-review = { path = "crates/dove-review" }
 # The user's home folder, with the DOVE_HOME override test instances use.
 dove-home = { path = "crates/dove-home" }
+# GPUI-free configuration engine: JSONC editing, validation, migrations, layered merge, watcher.
+dove-config = { path = "crates/dove-config" }
 # dove's own agent runtime (Flock): the session model, LLM
 # providers/catalog/auth, and the loop/tools/sessions/MCP.
 dove-agent-model = { path = "crates/dove-agent-model" }

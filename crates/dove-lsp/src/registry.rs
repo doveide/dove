@@ -268,7 +268,7 @@ static PROVIDED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::n
 
 /// The schemas the app provides while it runs ([`provide_schema`]): their
 /// `dove:<name>` URLs are known though no file of them is built in.
-const RUNTIME_SCHEMAS: &[&str] = &["settings"];
+const RUNTIME_SCHEMAS: &[&str] = &["settings", "project-settings"];
 
 /// Serve `text` as the schema of `dove:<name>` URLs in servers' settings.
 pub fn provide_schema(name: &str, text: String) {
@@ -545,13 +545,17 @@ mod tests {
         // The static dove starts with: a panic here is dove dying at launch.
         let json = registry().server("vscode-json-language-server").unwrap();
         provide_schema("settings", r#"{"type":"object"}"#.to_owned());
+        provide_schema("project-settings", r#"{"type":"object","title":"project"}"#.to_owned());
         let dir = tempfile::tempdir().unwrap();
         let settings = json.workspace_settings(Some(dir.path())).unwrap();
         let schemas = settings["json"]["schemas"].as_array().unwrap();
-        let own = schemas.iter().find(|schema| schema["fileMatch"][0] == "dove/settings.json").unwrap();
+        let own = schemas.iter().find(|schema| schema["fileMatch"][0] == "dove/settings.jsonc").unwrap();
         let written = dir.path().join("schemas").join("settings.json");
         assert_eq!(own["url"], crate::path_to_uri(&written).as_str());
         assert_eq!(std::fs::read_to_string(&written).unwrap(), r#"{"type":"object"}"#);
+        let proj = schemas.iter().find(|schema| schema["fileMatch"][0] == ".dove/settings.jsonc").unwrap();
+        let proj_written = dir.path().join("schemas").join("project-settings.json");
+        assert_eq!(proj["url"], crate::path_to_uri(&proj_written).as_str());
     }
 
     #[test]
