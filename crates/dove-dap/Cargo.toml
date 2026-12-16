@@ -12,6 +12,7 @@ dove-os.workspace = true
 dove-build.workspace = true
 anyhow.workspace = true
 dove-home.workspace = true
+dove-config.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true

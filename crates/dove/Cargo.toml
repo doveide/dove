@@ -47,6 +47,7 @@ gpui-kit.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 dove-home.workspace = true
+dove-config.workspace = true
 # Flock flows' On file save globs (src/flow_triggers.rs).
 globset.workspace = true
 ignore.workspace = true

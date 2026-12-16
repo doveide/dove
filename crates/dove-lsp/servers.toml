@@ -304,7 +304,8 @@ format = { enable = true }
 schemas = [
     { fileMatch = [".dove/launch.json"], url = "dove:launch" },
     # dove's own settings (made from its settings registry while it runs).
-    { fileMatch = ["dove/settings.json", ".dove/settings.json"], url = "dove:settings" },
+    { fileMatch = ["dove/settings.jsonc", "dove/settings.json", "dove/profiles/*/settings.jsonc", "dove/profiles/*/settings.json"], url = "dove:settings" },
+    { fileMatch = [".dove/settings.jsonc", ".dove/settings.json"], url = "dove:project-settings" },
     { fileMatch = ["package.json"], url = "https://json.schemastore.org/package.json" },
     { fileMatch = ["tsconfig.json", "tsconfig.*.json"], url = "https://json.schemastore.org/tsconfig.json" },
     { fileMatch = ["jsconfig.json", "jsconfig.*.json"], url = "https://json.schemastore.org/jsconfig.json" },

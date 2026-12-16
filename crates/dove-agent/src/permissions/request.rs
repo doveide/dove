@@ -481,10 +481,13 @@ pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Pa
     let guarded_files: Vec<PathBuf> = [
         Some(rules::project_file(cwd)),
         Some(cwd.join(".dove").join("settings.json")),
+        Some(cwd.join(".dove").join("settings.jsonc")),
         Some(cwd.join(".mcp.json")),
         Some(cwd.join("mcp.json")),
         agent_dir.map(rules::user_file),
         agent_dir.map(|dir| dir.join("config.json")),
+        agent_dir.and_then(Path::parent).map(|dir| dir.join("settings.json")),
+        agent_dir.and_then(Path::parent).map(|dir| dir.join("settings.jsonc")),
         agent_dir.map(super::trust::file),
         agent_dir.map(|dir| dir.join("mcp-trust.json")),
         agent_dir.map(|dir| dir.join("mcp.json")),

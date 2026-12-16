@@ -21,16 +21,12 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{
-        Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, PoisonError},
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 pub mod registry;
@@ -165,17 +161,17 @@ pub(crate) fn lenient_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result
 
 /// The platform configuration directory (`<config>/dove`).
 pub fn config_dir() -> PathBuf {
-    dove_home::config_dir().unwrap_or_else(std::env::temp_dir).join("dove")
+    dove_config::paths::user_config_dir()
 }
 
 /// The platform data directory (`<data>/dove`), where ephemeral state such as
 /// `state.json` lives.
 pub fn data_dir() -> PathBuf {
-    dove_home::data_dir().unwrap_or_else(std::env::temp_dir).join("dove")
+    dove_config::paths::user_data_dir()
 }
 
 pub(crate) fn settings_path() -> PathBuf {
-    config_dir().join("settings.json")
+    dove_config::paths::user_settings_file()
 }
 
 /// The Code view's layout preferences from the unified settings store.
@@ -218,14 +214,6 @@ fn last_good() -> Option<serde_json::Value> {
     USER_FILE.lock().unwrap_or_else(PoisonError::into_inner).good.clone()
 }
 
-/// Record a newly persisted `settings.json` value as the latest good snapshot
-/// so fallback reads never drop recent UI edits if the file later breaks.
-pub(crate) fn record_user_file_good(value: serde_json::Value) {
-    let mut last = USER_FILE.lock().unwrap_or_else(PoisonError::into_inner);
-    last.good = Some(value);
-    last.error = None;
-}
-
 /// The keys settings.json holds; while it can't be read, the ones it held
 /// when it last could.
 pub(crate) fn user_values() -> serde_json::Map<String, serde_json::Value> {
@@ -245,22 +233,34 @@ pub fn user_file_error() -> Option<String> {
     USER_FILE.lock().unwrap_or_else(PoisonError::into_inner).error.clone()
 }
 
-/// A settings file's JSON object (the user's, a project's, or state.json): None
-/// when there is none (or it is blank), why not when it can't be read or isn't
-/// a JSON object. A byte order mark before it is fine.
+/// A settings file's JSONC object (the user's, a project's, or state.json):
+/// None when there is none (or it is blank / comments-only), why not when it
+/// can't be read or isn't a JSON object. Supports `//` and `/* */` comments,
+/// trailing commas, and UTF-8 BOM.
 pub(crate) fn read_settings_file(path: &Path) -> std::result::Result<Option<serde_json::Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    if text.trim().is_empty() {
-        return Ok(None);
+    match dove_config::jsonc::parse_object(&text) {
+        Ok(Some(map)) => Ok(Some(serde_json::Value::Object(map))),
+        Ok(None) => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(raw) if raw.is_object() => Ok(Some(raw)),
-        Ok(_) => Err("it isn't a JSON object".to_owned()),
+}
+
+/// Read both the raw text and parsed JSONC object of `path`.
+pub(crate) fn read_settings_file_with_text(
+    path: &Path,
+) -> std::result::Result<(Option<String>, Option<serde_json::Map<String, serde_json::Value>>), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(err) => return Err(err.to_string()),
+    };
+    match dove_config::jsonc::parse_object(&text) {
+        Ok(map) => Ok((Some(text), map)),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -280,50 +280,16 @@ pub fn layout_path(root: &Path) -> PathBuf {
     config_dir().join("layouts").join(format!("{safe}-{:016x}.json", hasher.finish()))
 }
 
-static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Resolve the write destination for `path`: if `path` is a symlink (including
-/// a dangling symlink whose target does not exist yet), follow it to its target
-/// so atomic renames update the target file rather than replacing the user's
-/// dotfiles symlink with a regular file.
-fn resolve_write_target(path: &Path) -> PathBuf {
-    let mut current = path.to_path_buf();
-    for _ in 0..32 {
-        if !std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            break;
-        }
-        let Ok(target) = std::fs::read_link(&current) else {
-            break;
-        };
-        current =
-            if target.is_absolute() { target } else { current.parent().map_or_else(|| target.clone(), |parent| parent.join(&target)) };
-    }
-    current
-}
-
 /// Write `value` as pretty JSON, atomically (write a sibling then rename),
 /// preserving symlinks (such as git-tracked dotfiles).
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let json = serde_json::to_string_pretty(value)?;
-    write_text_atomic(path, &json)
+    dove_config::paths::write_text_atomic(path, &json)
 }
 
 /// Write UTF-8 `text` atomically to `path`, preserving symlinks.
 pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
-    let target = resolve_write_target(path);
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let seq = WRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = target.file_name().map(OsString::from).unwrap_or_else(|| OsString::from("settings"));
-    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
-    let tmp = target.with_file_name(tmp_name);
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    if let Err(err) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("replacing {}", target.display()));
-    }
-    Ok(())
+    dove_config::paths::write_text_atomic(path, text)
 }
 
 #[cfg(test)]
@@ -410,18 +376,26 @@ mod tests {
         assert_eq!(store::value("editor.tab_size", None), serde_json::json!(2));
         assert_eq!(user_file_error(), None);
 
-        // A trailing comma typed in the editor and saved.
-        let broken = good.replace("\"editor.tab_size\": 2}", "\"editor.tab_size\": 2,}");
-        std::fs::write(settings_path(), &broken).unwrap();
+        // Trailing commas and comments are valid JSONC!
+        let with_comments = "// user comment\n{\"theme\": \"Light\", \"pace\": \"Calm\", \"editor.tab_size\": 2,}\n";
+        std::fs::write(settings_path(), with_comments).unwrap();
         store::forget_user();
         assert_eq!(store::value("appearance.pace", None), serde_json::json!("Calm"));
         assert_eq!(store::value("editor.tab_size", None), serde_json::json!(2));
-        assert!(user_file_error().is_some_and(|why| why.contains("trailing comma")), "{:?}", user_file_error());
+        assert_eq!(user_file_error(), None);
+
+        // Actual syntax error (missing closing brace): keeps last good values and never overwrites.
+        let broken = "{\"theme\": \"Light\", \"editor.tab_size\": 2";
+        std::fs::write(settings_path(), broken).unwrap();
+        store::forget_user();
+        assert_eq!(store::value("appearance.pace", None), serde_json::json!("Calm"));
+        assert_eq!(store::value("editor.tab_size", None), serde_json::json!(2));
+        assert!(user_file_error().is_some(), "{:?}", user_file_error());
         assert!(store::write_user_sync("editor.tab_size", Some(serde_json::json!(4))).is_err());
         assert_eq!(std::fs::read_to_string(settings_path()).unwrap(), broken, "never written over");
 
         // Fixed (saved with a byte order mark, as PowerShell does): read again.
-        std::fs::write(settings_path(), format!("\u{feff}{good}")).unwrap();
+        std::fs::write(settings_path(), format!("\u{feff}{with_comments}")).unwrap();
         store::forget_user();
         assert_eq!(store::value("appearance.pace", None), serde_json::json!("Calm"));
         assert_eq!(user_file_error(), None);

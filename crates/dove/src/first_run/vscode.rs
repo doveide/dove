@@ -17,21 +17,17 @@ pub struct Imported {
 
 /// Parse JSON with comments and trailing commas (VS Code's files).
 pub fn parse_value(text: &str) -> Option<Value> {
-    serde_json::from_str(&strip_jsonc(text)).ok()
+    dove_config::jsonc::parse_value(text).ok()
 }
 
 /// [`parse_value`] when it is an object.
 pub fn parse_object(text: &str) -> Option<serde_json::Map<String, Value>> {
-    match parse_value(text)? {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
+    dove_config::jsonc::parse_object(text).ok().flatten()
 }
 
 /// Parse VS Code's `settings.json` text. `None` when it isn't a JSON object.
 pub fn parse(text: &str) -> Option<Imported> {
-    let value: Value = serde_json::from_str(&strip_jsonc(text)).ok()?;
-    let settings = value.as_object()?;
+    let settings = parse_object(text)?;
     let theme = if settings.get("window.autoDetectColorScheme").and_then(Value::as_bool) == Some(true) {
         Some(ThemeChoice::System)
     } else {
@@ -42,72 +38,6 @@ pub fn parse(text: &str) -> Option<Imported> {
     };
     let vim = settings.keys().any(|key| key.starts_with("vim."));
     Some(Imported { theme, keymap: if vim { Keymap::Vim } else { Keymap::VsCode } })
-}
-
-/// Drop `//` and `/* */` comments and trailing commas outside strings.
-fn strip_jsonc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_string = false;
-    let mut chars = text.char_indices().peekable();
-    while let Some((ix, c)) = chars.next() {
-        if in_string {
-            out.push(c);
-            match c {
-                '\\' => {
-                    if let Some((_, escaped)) = chars.next() {
-                        out.push(escaped);
-                    }
-                }
-                '"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        let next = chars.peek().map(|(_, next)| *next);
-        match c {
-            '"' => {
-                in_string = true;
-                out.push(c);
-            }
-            '/' if next == Some('/') => {
-                for (_, c) in chars.by_ref() {
-                    if c == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if next == Some('*') => {
-                chars.next();
-                let mut last = '\0';
-                for (_, c) in chars.by_ref() {
-                    if last == '*' && c == '/' {
-                        break;
-                    }
-                    last = c;
-                }
-            }
-            // A comma whose next significant character closes the object
-            // or array is a trailing comma.
-            ',' if matches!(strip_leading_comments(&text[ix + 1..]).chars().next(), Some('}' | ']')) => {}
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// `text` without its leading whitespace and comments.
-fn strip_leading_comments(mut text: &str) -> &str {
-    loop {
-        text = text.trim_start();
-        if let Some(rest) = text.strip_prefix("//") {
-            text = rest.split_once('\n').map_or("", |(_, rest)| rest);
-        } else if let Some(rest) = text.strip_prefix("/*") {
-            text = rest.split_once("*/").map_or("", |(_, rest)| rest);
-        } else {
-            return text;
-        }
-    }
 }
 
 /// VS Code's commands with an action of dove's that does the same.

@@ -194,91 +194,14 @@ fn read(path: &Path) -> Option<String> {
 /// opencode, Gemini and VS Code-style configs allow.
 fn read_json(path: &Path) -> Option<Value> {
     let text = read(path)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    serde_json::from_str(text)
-        .or_else(|_| serde_json::from_str(&strip_jsonc(text)))
-        .map_err(|err| log::debug!("ignoring malformed {}: {err}", path.display()))
-        .ok()
+    dove_config::jsonc::parse_value(&text).map_err(|err| log::debug!("ignoring malformed {}: {err}", path.display())).ok()
 }
 
-/// Remove `//` and `/* */` comments, then trailing commas, outside strings.
+/// Remove `//` and `/* */` comments, then trailing commas, outside strings
+/// (delegated to `dove-config`).
+#[cfg(test)]
 fn strip_jsonc(text: &str) -> String {
-    strip_trailing_commas(&strip_comments(text))
-}
-
-fn strip_comments(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_string = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.push(b);
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1]);
-                i += 2;
-                continue;
-            }
-            in_string = b != b'"';
-            i += 1;
-            continue;
-        }
-        match (b, bytes.get(i + 1)) {
-            (b'/', Some(b'/')) => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            (b'/', Some(b'*')) => {
-                i += 2;
-                while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            _ => {
-                in_string = b == b'"';
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    // Only ASCII delimiters decide what's dropped, and comments go whole, so
-    // the bytes are still UTF-8.
-    String::from_utf8(out).unwrap_or_default()
-}
-
-/// Drop commas directly (modulo whitespace) before `}` or `]`, outside strings.
-fn strip_trailing_commas(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut in_string = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.push(b);
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1]);
-                i += 2;
-                continue;
-            }
-            in_string = b != b'"';
-        } else if b == b'"' {
-            in_string = true;
-            out.push(b);
-        } else if b == b',' {
-            let next = bytes[i + 1..].iter().position(|c| !c.is_ascii_whitespace());
-            if !next.is_some_and(|n| matches!(bytes[i + 1 + n], b'}' | b']')) {
-                out.push(b);
-            }
-        } else {
-            out.push(b);
-        }
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_default()
+    dove_config::jsonc::strip_jsonc(text)
 }
 
 /// Paths as Claude Code keys them in `projects`: forward slashes, no
