@@ -1,6 +1,7 @@
 //! The top bar (frame "Dove IDE · Code view", layer "Top bar"): the dove
 //! mark (dove's menu), the project chip, the four views (Code, Agents,
-//! Changes, Run) with what waits in them, the command field (Ctrl K), the
+//! Changes, Run) with what waits in them and Binary while the project has a
+//! binary open, the command field (Ctrl K), the
 //! branch chip, the settings gear and the window's buttons. Its empty space
 //! drags the window.
 
@@ -21,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::{CommandPalette, OpenSettings, ShowAgentsView, ShowBranches, ShowChangesView, ShowCodeView, ShowRunView},
+    actions::{CommandPalette, OpenSettings, ShowAgentsView, ShowBinaryView, ShowBranches, ShowChangesView, ShowCodeView, ShowRunView},
     app_menu,
     chrome::top_strip::{caption_buttons, leading_inset, window_moves},
     kit::{self, Control as _, Segmented, Tone},
@@ -38,17 +39,24 @@ const GAP: Pixels = px(10.);
 const FIELD_WIDTH: Pixels = px(376.);
 const FIELD_PLACEHOLDER: &str = "Search files, run a command, or ask AI";
 
-/// The four views the bar switches between.
+/// The views the bar switches between: four, and Binary while the project
+/// has a binary open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewTab {
     Code,
     Agents,
     Changes,
     Run,
+    Binary,
 }
 
 impl ViewTab {
-    const ALL: [ViewTab; 4] = [ViewTab::Code, ViewTab::Agents, ViewTab::Changes, ViewTab::Run];
+    const ALL: [ViewTab; 5] = [ViewTab::Code, ViewTab::Agents, ViewTab::Changes, ViewTab::Run, ViewTab::Binary];
+
+    /// The tabs the bar shows: Binary only with a binary open.
+    pub fn shown(binary: bool) -> &'static [ViewTab] {
+        if binary { &Self::ALL } else { &Self::ALL[..4] }
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -56,6 +64,7 @@ impl ViewTab {
             ViewTab::Agents => "Agents",
             ViewTab::Changes => "Changes",
             ViewTab::Run => "Run",
+            ViewTab::Binary => "Binary",
         }
     }
 
@@ -65,6 +74,7 @@ impl ViewTab {
             ViewTab::Agents => IconName::Bot,
             ViewTab::Changes => IconName::GitBranch,
             ViewTab::Run => IconName::Play,
+            ViewTab::Binary => IconName::Binary,
         }
     }
 
@@ -75,6 +85,7 @@ impl ViewTab {
             ViewTab::Agents => 19.,
             ViewTab::Changes => 14.,
             ViewTab::Run => 15.,
+            ViewTab::Binary => 14.,
         }
     }
 
@@ -84,6 +95,7 @@ impl ViewTab {
             ViewTab::Agents => Box::new(ShowAgentsView),
             ViewTab::Changes => Box::new(ShowChangesView),
             ViewTab::Run => Box::new(ShowRunView),
+            ViewTab::Binary => Box::new(ShowBinaryView),
         }
     }
 }
@@ -92,8 +104,10 @@ impl ViewTab {
 pub struct TopBarInfo {
     /// The open project's name, its letter and tile colour. None without one.
     pub project: Option<(SharedString, SharedString, Hsla)>,
-    /// The view shown, when it is one of the four.
+    /// The view shown, when it is one of the bar's.
     pub view: Option<ViewTab>,
+    /// The project has a binary open: the Binary tab shows.
+    pub binary: bool,
     /// Tasks waiting on you (the Agents tab's tag).
     pub needs_you: usize,
     /// Changed files (the Changes tab's count).
@@ -531,14 +545,28 @@ fn settings_button(
 impl RenderOnce for TopBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
-        let TopBarInfo { project, view, needs_you, changes, branch, input, field_bounds, popups, anchors, open, settings_page, views_off } =
-            self.info;
+        let TopBarInfo {
+            project,
+            view,
+            binary,
+            needs_you,
+            changes,
+            branch,
+            input,
+            field_bounds,
+            popups,
+            anchors,
+            open,
+            settings_page,
+            views_off,
+        } = self.info;
         // A narrow window (`crate::narrow`): the Agents tag is its count, the
         // tabs then lose their labels, the field shrinks and the branch
-        // chip leaves.
-        let fit = crate::narrow::Fit::of(window);
-        let selected = view.and_then(|view| ViewTab::ALL.iter().position(|tab| *tab == view));
-        let views = ViewTab::ALL.iter().fold(Segmented::new("top-bar-views").large().name("Views"), |control, tab| {
+        // chip leaves. A fifth tab (Binary) needs the room sooner.
+        let fit = crate::narrow::Fit::of_tabs(window, binary);
+        let tabs = ViewTab::shown(binary);
+        let selected = view.and_then(|view| tabs.iter().position(|tab| *tab == view));
+        let views = tabs.iter().fold(Segmented::new("top-bar-views").large().name("Views"), |control, tab| {
             let trailing = match tab {
                 ViewTab::Agents if needs_you > 0 => Some(
                     kit::tag(
@@ -560,8 +588,10 @@ impl RenderOnce for TopBar {
             let (label, tooltip) = if fit.icon_tabs { ("", Some(SharedString::from(tab.label()))) } else { (tab.label(), None) };
             control.item_with(label, Some(tab.icon()), trailing, tooltip).icon_size(tab.icon_size())
         });
-        let views = views.selected(selected).on_select(|ix, window, cx| {
-            window.dispatch_action(ViewTab::ALL[ix].action(), cx);
+        let views = views.selected(selected).on_select(move |ix, window, cx| {
+            if let Some(tab) = tabs.get(ix) {
+                window.dispatch_action(tab.action(), cx);
+            }
         });
         let captions = caption_buttons(window, cx, &t);
         let bar = window_moves(
@@ -624,6 +654,13 @@ mod tests {
     use super::*;
     // Not gpui's `test` (the glob brings it): the standard one.
     use std::prelude::rust_2024::test;
+
+    #[test]
+    fn the_binary_tab_shows_only_with_a_binary_open() {
+        assert!(!ViewTab::shown(false).contains(&ViewTab::Binary));
+        assert_eq!(ViewTab::shown(true).last(), Some(&ViewTab::Binary), "it comes after Run");
+        assert_eq!(&ViewTab::shown(true)[..4], ViewTab::shown(false), "the four keep their places");
+    }
 
     #[test]
     fn the_gear_turns_eased_and_stops_at_the_end() {

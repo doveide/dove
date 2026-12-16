@@ -208,13 +208,14 @@ pub const MAX_SETS: usize = 256;
 
 /// Match `sets` (ids, from [`crate::libsets`]) against `binary_id`'s
 /// function starts; more than [`MAX_SETS`], or none: every stored set that
-/// fits. Never the engine's own search of the machine, which knows only
-/// Linux and MinGW paths. One row is enough in the reply: the listing reads
-/// them all.
-pub fn apply_arguments(binary_id: &str, sets: &[String]) -> Value {
+/// fits. `system`: the static libraries the engine's own search finds on
+/// this computer as well (libc.a on Linux); it knows Linux and MinGW paths,
+/// so Windows has Visual Studio's and the SDK's sets built by dove instead.
+/// One row is enough in the reply: the listing reads them all.
+pub fn apply_arguments(binary_id: &str, sets: &[String], system: bool) -> Value {
     let mut arguments = json!({
         "binary_id": binary_id,
-        "build_system_sets": false,
+        "build_system_sets": system,
         "limit": 1,
         "time_limit_ms": TIME_LIMIT_MS,
     });

@@ -97,6 +97,14 @@ impl TaskView {
             };
             let mut steps = guard::with_guards(steps(range.clone(), &facts), items, session.guards());
             agents::name_agents(&mut steps, self.session.read(cx).subagents());
+            // The lead's own request is a card under the chat (E2): the call
+            // it holds is not a step of a log above it too.
+            if from == From::Shown && self.agent.is_none() {
+                steps.retain(|step| step.end != End::NeedsYou);
+                if steps.is_empty() {
+                    return div().into_any_element();
+                }
+            }
             // A log waiting on you, or one you stopped, stays open on where
             // it is; so does the last one of a run you stopped, whatever
             // its own calls say (the lead stopped waiting on its agents).
@@ -276,7 +284,7 @@ impl TaskView {
         } else {
             line.into_any_element()
         };
-        let indent = (if chevrons { 21. } else { 0. }) + icon_size(step.icon) + 9.;
+        let indent = (if chevrons { 21. } else { 0. }) + super::step_icon_size(step, t) + 9.;
         let body = bodies.get(&step.item).filter(|_| open || step.shows_body).and_then(|item| {
             let body = Body { at, indent, view: self, t };
             let inner = match item {
@@ -548,6 +556,7 @@ fn step_line(
 ) -> Div {
     let running = step.end == End::Running;
     let object = object_view(step, object, at, t, cx);
+    let style = kind(step.kind).icon_style(step, t);
     h_flex()
         .w_full()
         .min_h(px(16.))
@@ -557,13 +566,11 @@ fn step_line(
         .when(step.kind == guard::ID, |this| this.flex_wrap().gap_y(px(2.)))
         .when(chevrons, |this| this.child(div().flex_none().w(px(14.)).flex().justify_center().children(chevron)))
         // A guard's shield is yellow while its pause waits for you.
-        .child(Icon::new(step.icon).size(px(icon_size(step.icon))).text_color(
-            if step.kind == guard::ID && step.badge.as_ref().is_some_and(|badge| badge.tone == Tone::Needs) {
-                t.yellow
-            } else {
-                t.text_muted
-            },
-        ))
+        .child(Icon::new(step.icon).size(px(style.map_or_else(|| icon_size(step.icon), |(_, size)| size))).text_color(match style {
+            Some((color, _)) => color,
+            None if step.kind == guard::ID && step.badge.as_ref().is_some_and(|badge| badge.tone == Tone::Needs) => t.yellow,
+            None => t.text_muted,
+        }))
         .child(
             div()
                 .min_w_0()
@@ -583,7 +590,7 @@ fn step_line(
                 .children(step.detail.clone().map(|detail| div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(detail)))
                 .children(step.counts.map(|counts| counts_view(counts, t)).into_iter().flatten()),
         )
-        .children(step.badge.as_ref().map(|badge| badge_view(badge, t)))
+        .children(step.badge.as_ref().map(|badge| kind(step.kind).pill(badge, t).unwrap_or_else(|| badge_view(badge, t))))
         // A running step's time before its spinner, a failed one's after
         // what failed.
         .children(step.time.filter(|_| running).map(|time| time_view(super::clock(time), t)))

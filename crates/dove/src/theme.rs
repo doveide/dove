@@ -114,6 +114,21 @@ pub struct SyntaxTokens {
     pub tag: Hsla,
     pub attribute: Hsla,
     pub title: Hsla,
+    /// Machine code (the Binary design's listings): registers, immediates
+    /// and addresses in operands, branch and call mnemonics, and the
+    /// instruction's own address.
+    pub register: Hsla,
+    pub immediate: Hsla,
+    pub branch: Hsla,
+    pub address: Hsla,
+    /// The address of the selected instruction.
+    pub address_selected: Hsla,
+    /// The address of the instruction a paused program stopped at.
+    pub address_paused: Hsla,
+    /// Bytes of the selected C line's other instructions.
+    pub byte_related: Hsla,
+    /// String literals in the Binary view (its strings, its C).
+    pub literal: Hsla,
 }
 
 /// The profiler's flame graph bars (frame 12720).
@@ -219,6 +234,18 @@ pub struct FileTypeColors {
     pub python: Hsla,
     pub typescript: Hsla,
     pub zig: Hsla,
+    /// Programs, libraries and what they come in (the Binary design's
+    /// file-type icons).
+    pub exe: Hsla,
+    pub dll: Hsla,
+    pub android: Hsla,
+    pub hex: Hsla,
+    pub zip: Hsla,
+    pub settings: Hsla,
+    pub javaclass: Hsla,
+    pub console: Hsla,
+    pub disc: Hsla,
+    pub webassembly: Hsla,
 }
 
 /// The glyph a file is drawn with: a brand icon from `assets/icons/filetypes`
@@ -240,6 +267,16 @@ const ICON_CMAKE: &str = "icons/filetypes/cmake.svg";
 const ICON_PYTHON: &str = "icons/filetypes/python.svg";
 const ICON_TYPESCRIPT: &str = "icons/filetypes/typescript.svg";
 const ICON_ZIG: &str = "icons/filetypes/zig.svg";
+const ICON_EXE: &str = "icons/filetypes/exe.svg";
+const ICON_DLL: &str = "icons/filetypes/dll.svg";
+const ICON_ANDROID: &str = "icons/filetypes/android.svg";
+const ICON_HEX: &str = "icons/filetypes/hex.svg";
+const ICON_ZIP: &str = "icons/filetypes/zip.svg";
+const ICON_SETTINGS: &str = "icons/filetypes/settings.svg";
+const ICON_JAVACLASS: &str = "icons/filetypes/javaclass.svg";
+const ICON_CONSOLE: &str = "icons/filetypes/console.svg";
+const ICON_DISC: &str = "icons/filetypes/disc.svg";
+const ICON_WEBASSEMBLY: &str = "icons/filetypes/webassembly.svg";
 
 impl Tokens {
     /// The icon and colour for a file, by name and extension. `None` colour
@@ -266,6 +303,15 @@ impl Tokens {
         if is("Cargo.lock") || is("poetry.lock") {
             return (FileGlyph::Brand(ICON_TOML), Some(ft.toml));
         }
+        // An app's manifest and resource table, an Apple property list, a
+        // PlayStation disc's boot file: what the Binary view's trees show.
+        if is("AndroidManifest.xml") || is("resources.arsc") || is("SYSTEM.CNF") {
+            return (FileGlyph::Brand(ICON_SETTINGS), Some(ft.settings));
+        }
+        // Versioned shared libraries ("libssl.so.3").
+        if name.contains(".so.") {
+            return (FileGlyph::Brand(ICON_DLL), Some(ft.dll));
+        }
         let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
         let ext = |candidates: &[&str]| candidates.iter().any(|candidate| extension.eq_ignore_ascii_case(candidate));
         if ext(&["rs"]) {
@@ -290,6 +336,28 @@ impl Tokens {
             (FileGlyph::Brand(ICON_ZIG), Some(ft.zig))
         } else if ext(&["lock"]) {
             (FileGlyph::Lucide(IconName::Lock), None)
+        } else if ext(&["exe", "sys", "efi", "com", "scr"]) {
+            // Programs and libraries: the Binary view reads them.
+            (FileGlyph::Brand(ICON_EXE), Some(ft.exe))
+        } else if ext(&["dll", "so", "dylib", "ocx", "cpl"]) {
+            (FileGlyph::Brand(ICON_DLL), Some(ft.dll))
+        } else if ext(&["apk", "apks", "xapk"]) {
+            (FileGlyph::Brand(ICON_ANDROID), Some(ft.android))
+        } else if ext(&["zip", "ipa", "ipsw", "aab"]) {
+            (FileGlyph::Brand(ICON_ZIP), Some(ft.zip))
+        } else if ext(&["dex", "class", "jar"]) {
+            (FileGlyph::Brand(ICON_JAVACLASS), Some(ft.javaclass))
+        } else if ext(&["wasm"]) {
+            (FileGlyph::Brand(ICON_WEBASSEMBLY), Some(ft.webassembly))
+        } else if ext(&["elf", "xbe", "xex", "self", "nro", "nso"]) {
+            (FileGlyph::Brand(ICON_CONSOLE), Some(ft.console))
+        } else if ext(&["iso", "cso", "xiso", "img", "dmg"]) {
+            (FileGlyph::Brand(ICON_DISC), Some(ft.disc))
+        } else if ext(&["plist", "arsc"]) {
+            (FileGlyph::Brand(ICON_SETTINGS), Some(ft.settings))
+        } else if ext(&["pdb", "dbg", "bin", "hex", "o", "obj"]) {
+            // Debug info and raw machine code.
+            (FileGlyph::Brand(ICON_HEX), Some(ft.hex))
         } else {
             (FileGlyph::Lucide(IconName::File), None)
         }
@@ -479,6 +547,8 @@ pub struct Tokens {
     /// The cards Settings groups its rows in: a faint lift off the page on
     /// the dark theme, white on the light one.
     pub card_bg: Hsla,
+    /// A selected card on a canvas (the Binary graph's selected block).
+    pub selected_card_bg: Hsla,
     /// A plan's done step in its step bar.
     pub step_done: Hsla,
     /// Light red ink for error text set in code: a failed assertion, a
@@ -706,6 +776,16 @@ impl Tokens {
                 python: hex(0x7ea9d6),
                 typescript: hex(0x6fa3e0),
                 zig: hex(0xe3a64e),
+                exe: hex(0xe64a19),
+                dll: hex(0x42a5f5),
+                android: hex(0x8bc34a),
+                hex: hex(0x26a69a),
+                zip: hex(0xafb42b),
+                settings: hex(0x42a5f5),
+                javaclass: hex(0x1e88e5),
+                console: hex(0xff7043),
+                disc: hex(0xb0bec5),
+                webassembly: hex(0x7c4dff),
             },
             syntax: SyntaxTokens {
                 keyword: hex(0xa3b5ff),
@@ -719,6 +799,14 @@ impl Tokens {
                 tag: hex(0xa3b5ff),
                 attribute: hex(0x7fd8cf),
                 title: text,
+                register: hex(0xe5b4e8),
+                immediate: hex(0xf2a97e),
+                branch: hex(0xc7a6f5),
+                address: hex(0x6e6e78),
+                address_selected: hex(0x8fb8e8),
+                address_paused: hex(0xe8d9a0),
+                byte_related: hex(0xc9ddf5),
+                literal: hex(0xb5d99c),
             },
             flame: FlameTokens {
                 system: hex(0x5a5a5e),
@@ -852,6 +940,7 @@ impl Tokens {
             removed_code: hex(0xe08a85),
             added_ink: hex(0x9be9a8),
             card_bg: hexa(0xffffff07),
+            selected_card_bg: hex(0x26324a),
             step_done: hex(0xaeaeb2),
             error_text: hex(0xffb4ae),
             struck_text: hex(0x9a6a6a),
@@ -945,6 +1034,14 @@ impl Tokens {
                 tag: hex(0x3f51d6),
                 attribute: hex(0x0e8a7e),
                 title: text,
+                register: hex(0x9c3d9e),
+                immediate: hex(0xb8541f),
+                branch: hex(0x7a3fc4),
+                address: hex(0x8a8a93),
+                address_selected: hex(0x2f6fbf),
+                address_paused: hex(0x8a6a00),
+                byte_related: hex(0x1f4f8f),
+                literal: hex(0x3d7a2a),
             },
             flame: FlameTokens {
                 system: hex(0xaeaeb2),
@@ -1030,6 +1127,7 @@ impl Tokens {
             removed_code: hex(0xb3443c),
             added_ink: hex(0x1a7f37),
             card_bg: panel_bg,
+            selected_card_bg: hex(0xe3eefc),
             step_done: hex(0x8e8e93),
             error_text: hex(0xb3261e),
             struck_text: hex(0x9a6a6a),

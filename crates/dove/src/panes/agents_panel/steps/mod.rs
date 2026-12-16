@@ -49,6 +49,7 @@
 mod after_log;
 mod agents;
 mod asks;
+mod binary;
 mod card;
 mod console;
 mod debugger;
@@ -271,6 +272,13 @@ pub(super) trait Kind: Sync {
         None
     }
 
+    /// What an open log counts when each of its steps is a `call` like
+    /// this one ("3 runs"); `None`: steps.
+    fn noun(&self, call: &ToolCall) -> Option<(&'static str, &'static str)> {
+        let _ = call;
+        None
+    }
+
     /// What shows under a log at work after its steps, from the calls of
     /// this kind in it (the browser's Show browser); its ids from
     /// [`At::id`] (`at`: the log's first item).
@@ -306,6 +314,21 @@ pub(super) trait Kind: Sync {
         None
     }
 
+    /// The colour and size of `step`'s icon, when the kind draws them its
+    /// own way (a binary step's pink pencil); `None`: the muted icon at
+    /// [`icon_size`].
+    fn icon_style(&self, step: &Step, t: &Tokens) -> Option<(Hsla, f32)> {
+        let _ = (step, t);
+        None
+    }
+
+    /// `badge` drawn the kind's own way (a binary step's dotted "complete"
+    /// chip); `None`: the plain pill.
+    fn pill(&self, badge: &Badge, t: &Tokens) -> Option<AnyElement> {
+        let _ = (badge, t);
+        None
+    }
+
     /// Fold step `next` into `last`, the step just before it and of this
     /// kind ("Stepped over 3 times"): `true` once `last` stands for both.
     fn merge(&self, last: &mut Step, next: &Step) -> bool {
@@ -326,6 +349,7 @@ static KINDS: &[&dyn Kind] = &[
     &testing::Testing,
     &console::Console,
     &web::Web,
+    &binary::Binary,
     &mcp::Mcp,
     &agents::Agents,
     &asks::Asks,
@@ -340,10 +364,16 @@ fn kind_of(call: &ToolCall) -> &'static dyn Kind {
 /// Whether `call` is a card of its own between the logs ([`Kind::is_card`]),
 /// not a step.
 pub(super) fn stands_alone(call: &ToolCall) -> bool {
-    call.card.is_some() && kind_of(call).is_card(call)
+    (call.card.is_some() || crate::ai::binary::shows_a_place(call)) && kind_of(call).is_card(call)
+}
+
+/// The size `step`'s icon is drawn at.
+pub(super) fn step_icon_size(step: &Step, t: &Tokens) -> f32 {
+    kind(step.kind).icon_style(step, t).map_or_else(|| icon_size(step.icon), |(_, size)| size)
 }
 
 pub(super) use asks::pause_said_again;
+pub(super) use binary::allowed_card;
 pub(super) use log::open_path_at;
 pub(super) use web::shows_image;
 
@@ -784,7 +814,10 @@ pub(super) fn header(steps: &[Step], items: &[Item], live: bool, open: bool, too
     let rest: Vec<String> = if live || open || stopped || waiting {
         let changed = changed_files(steps, items).len();
         [
-            (steps.len() > 1).then(|| count(steps.len(), "step", "steps")),
+            (steps.len() > 1).then(|| {
+                let (one, many) = shared_noun(steps, items).unwrap_or(("step", "steps"));
+                count(steps.len(), one, many)
+            }),
             (changed > 0).then(|| format!("{} changed", count(changed, "file", "files"))),
         ]
         .into_iter()
@@ -796,6 +829,13 @@ pub(super) fn header(steps: &[Step], items: &[Item], live: bool, open: bool, too
         tallies(steps, items)
     };
     (title, rest.into_iter().map(|part| format!(" · {part}")).collect())
+}
+
+/// What every step of `steps` is, when they are all one thing ("run").
+fn shared_noun(steps: &[Step], items: &[Item]) -> Option<(&'static str, &'static str)> {
+    let mut nouns = steps.iter().map(|step| call_at(items, step.item).and_then(|call| kind(step.kind).noun(call)));
+    let first = nouns.next().flatten()?;
+    nouns.all(|noun| noun == Some(first)).then_some(first)
 }
 
 /// When the work of `range` started and how long it took: from the

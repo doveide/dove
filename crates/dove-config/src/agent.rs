@@ -48,6 +48,12 @@ pub mod keys {
     pub const ISOLATION_MERGE: &str = "agents.isolation_merge";
     pub const HEADS_UP: &str = "ai.computer_heads_up";
     pub const GUARDS: &str = "agents.guards";
+    pub const BINARY_READ: &str = "binary.allow.read";
+    pub const BINARY_CHANGE: &str = "binary.allow.change";
+    pub const BINARY_EMULATE: &str = "binary.allow.emulate";
+    pub const BINARY_DEBUG: &str = "binary.allow.debug";
+    pub const BINARY_LIBRARIES: &str = "binary.allow.libraries";
+    pub const BINARY_WRITE: &str = "binary.allow.write";
 }
 
 /// Determine the `settings.jsonc` / `settings.json` path corresponding to
@@ -99,6 +105,11 @@ pub fn translate_legacy_agent_config(legacy: &Value) -> Map<String, Value> {
         ("/isolation/merge", keys::ISOLATION_MERGE),
         ("/computer/headsUp", keys::HEADS_UP),
         ("/guards", keys::GUARDS),
+        ("/approvals/binary/change", keys::BINARY_CHANGE),
+        ("/approvals/binary/emulate", keys::BINARY_EMULATE),
+        ("/approvals/binary/debug", keys::BINARY_DEBUG),
+        ("/approvals/binary/libraries", keys::BINARY_LIBRARIES),
+        ("/approvals/binary/write", keys::BINARY_WRITE),
     ];
 
     for (ptr, target) in simple_pointers {

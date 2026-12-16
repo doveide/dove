@@ -33,6 +33,7 @@ use serde_json::Map;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
+    builtin::Builtins,
     config::{McpServerConfig, McpTransport},
     connect::{self, Connection, Context, Failure, ProgressRoutes, token_key},
     tool::{self, McpTool},
@@ -198,8 +199,23 @@ impl McpHub {
     /// first is the project directory); `auth` supplies tokens for remote
     /// servers.
     pub fn start(configs: Vec<McpServerConfig>, roots: Vec<PathBuf>, auth: Option<Arc<dyn McpAuth>>) -> Arc<Self> {
+        Self::start_with(configs, roots, auth, Builtins::new())
+    }
+
+    /// [`Self::start`], with the app's own servers that the `configs` of
+    /// [`McpTransport::Builtin`] name. A config under a name a built-in
+    /// server reserves that isn't that built-in is left out (logged), so
+    /// its tools can't pass for the built-in's.
+    pub fn start_with(configs: Vec<McpServerConfig>, roots: Vec<PathBuf>, auth: Option<Arc<dyn McpAuth>>, builtins: Builtins) -> Arc<Self> {
         let servers: Vec<Server> = configs
             .into_iter()
+            .filter(|config| {
+                let runs = super::builtin::may_run(config);
+                if !runs {
+                    log::warn!("MCP server {} is left out: its tools would pass for those of a server dove builds in", config.name);
+                }
+                runs
+            })
             .map(|config| {
                 let status = if !config.enabled {
                     McpStatus::Disabled
@@ -228,7 +244,7 @@ impl McpHub {
             state: Mutex::new(State { servers, closed: false, runtime: None, generation: 0 }),
             changed: Condvar::new(),
             subscribers: Mutex::default(),
-            cx: Arc::new(Context { roots, auth }),
+            cx: Arc::new(Context { roots, auth, builtins }),
             worker: Mutex::default(),
             supervisors: Mutex::default(),
         });
@@ -452,7 +468,7 @@ impl McpHub {
     /// a server whose config changed is restarted with it (a failing one
     /// too), and a disconnected one is connected again.
     pub fn refresh(&self, configs: &[McpServerConfig]) {
-        for config in configs {
+        for config in configs.iter().filter(|config| super::builtin::may_run(config)) {
             let Some(index) = self.inner.index(&config.name) else { continue };
             let changed = {
                 let mut state = self.inner.lock();

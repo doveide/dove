@@ -17,14 +17,13 @@ use dove_disasm::{
     analysis::{self, Analysis, InsightKind},
     compile::{self, IrLine, Remark, RemarkKind, Source, Variant},
     isa::{self, Flow},
-    lanes::{self, Arrow},
     mca::InsnInfo,
     objdump::{self, Insn},
     process::{self, Cancel},
     tools::{self, InstallPlan, Tool},
 };
 use gpui_kit::base::input::{DiagnosticSeverity, LineAnnotation, LineAnnotationCollection};
-use gpui_kit::component::input::{EditorState, LineBackground, RopeExt as _};
+use gpui_kit::component::input::{EditorState, GutterDecoration, GutterDecorationCollection, LineBackground, RopeExt as _};
 use gpui_kit::*;
 
 use crate::{
@@ -74,38 +73,41 @@ pub(crate) enum Status {
     MissingTools,
 }
 
-/// One row of the assembly listing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RowKind {
-    /// "total_weight(std::span<Particle const>):"
-    Function,
-    /// ".LBB0_4:", for block `block`.
-    Label { block: usize, label: SharedString },
-    /// Instruction `insn` of the listing.
-    Insn { insn: usize },
-}
-
+/// One row of the machine code: an instruction (E3's rows: address,
+/// mnemonic, operands, `line N`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
-    pub kind: RowKind,
+    /// Instruction `insn` of the listing.
+    pub insn: usize,
     /// (file index, line) of the code.
     pub line: Option<(u32, u32)>,
     /// Which band colour its source line has.
     pub band: Option<usize>,
-    /// ":15", or "queue.h:21" for another file.
+    /// "line 15", or "queue.h:21" for another file.
     pub line_label: Option<SharedString>,
-    /// The operands with jump targets named (".LBB0_6", "memcpy").
-    pub operands: SharedString,
+    /// "140412a38": the address without its `0x`.
+    pub address: SharedString,
     pub mnemonic: SharedString,
+    /// The operands as the design writes them ("rax, [rcx+0x48]"), without
+    /// a jump's or call's target.
+    pub operands: SharedString,
+    /// Where a direct jump or call goes: an address in this function
+    /// ("0x140412a9e"), or the function called, by its short name
+    /// ("Timer::reset", `true`).
+    pub target: Option<(SharedString, bool)>,
+    /// A jump, branch, call or return: its mnemonic in the branch colour.
+    pub branch: bool,
 }
 
-/// A jump arrow, between rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ArrowRow {
-    pub from: usize,
-    pub to: usize,
-    pub lane: usize,
-    pub backward: bool,
+impl Row {
+    /// The operands with the target, as text ("rdx, 0x140001004").
+    pub(crate) fn operand_text(&self) -> String {
+        match (&self.target, self.operands.is_empty()) {
+            (Some((target, _)), true) => target.to_string(),
+            (Some((target, _)), false) => format!("{}, {target}", self.operands),
+            (None, _) => self.operands.to_string(),
+        }
+    }
 }
 
 /// An IR line with its band.
@@ -140,6 +142,8 @@ struct EditorLink {
     path: PathBuf,
     editor: WeakEntity<EditorState>,
     backgrounds: LineFade,
+    /// The bands' 3px bars in the gutter, after the line numbers.
+    bars: GutterDecorationCollection,
     annotations: LineAnnotationCollection,
     _observe: Subscription,
 }
@@ -147,20 +151,25 @@ struct EditorLink {
 /// How many band colours cycle.
 pub(crate) const BANDS: usize = 4;
 
-/// The band colours: the design's function, type, link and accent tints.
-pub(crate) fn band_color(band: usize, t: &Tokens) -> Hsla {
+/// A band's own colour, for the 3px bars beside the source line and its
+/// instructions: blue, green, yellow, purple in turn (E3).
+pub(crate) fn band_solid(band: usize, t: &Tokens) -> Hsla {
     match band % BANDS {
-        0 => t.syntax.function.opacity(0.14),
-        1 => t.syntax.type_.opacity(0.15),
-        2 => t.link.opacity(0.17),
-        _ => t.accent.opacity(0.17),
+        0 => t.blue,
+        1 => t.green,
+        2 => t.yellow,
+        _ => t.purple,
     }
+}
+
+/// The band's fill behind its source line and instructions (9%).
+pub(crate) fn band_color(band: usize, t: &Tokens) -> Hsla {
+    band_solid(band, t).opacity(0.09)
 }
 
 /// The same band, emphasised (its source line is the one in focus).
 pub(crate) fn band_emphasis(band: usize, t: &Tokens) -> Hsla {
-    let base = band_color(band, t);
-    base.opacity((base.a * 2.).min(0.4))
+    band_solid(band, t).opacity(0.18)
 }
 
 pub(crate) struct Disasm {
@@ -169,7 +178,9 @@ pub(crate) struct Disasm {
     pub binary: Option<Arc<Binary>>,
     pub listing: Option<Arc<Listing>>,
     pub rows: Vec<Row>,
-    pub arrows: Vec<ArrowRow>,
+    /// The calls inlined into the function: (line of the call, the
+    /// function inlined), for the footnote.
+    inlined: Vec<(u32, String)>,
     /// The function's main source file (index into the listing's files).
     pub main_file: Option<u32>,
     pub selected: Option<usize>,
@@ -197,8 +208,6 @@ pub(crate) struct Disasm {
     /// show.
     attached: Option<EntityId>,
     link: Option<EditorLink>,
-    /// The bytes and rows in the header ("18 lines · 64 bytes").
-    pub meta: SharedString,
     load_cancel: Option<Cancel>,
     /// Loads for the current listing (IR, remarks, timings, comparisons);
     /// dropped, so cancelled, when another function loads.
@@ -230,7 +239,7 @@ impl Disasm {
             binary: None,
             listing: None,
             rows: Vec::new(),
-            arrows: Vec::new(),
+            inlined: Vec::new(),
             main_file: None,
             selected: None,
             hovered: None,
@@ -250,7 +259,6 @@ impl Disasm {
             hot_label: None,
             attached: None,
             link: None,
-            meta: SharedString::default(),
             load_cancel: None,
             tasks: Vec::new(),
             install_tasks: Vec::new(),
@@ -346,6 +354,7 @@ impl Disasm {
         self.ir = Lazy::Idle;
         self.remarks = Lazy::Idle;
         self.build_rows(cx);
+        self.read_inlined(cx);
         self.refresh_hot(cx);
         self.resolve_source(cx);
         self.link_editor(cx);
@@ -363,10 +372,68 @@ impl Disasm {
     }
 
     pub(crate) fn insn_of(&self, row: usize) -> Option<usize> {
-        match self.rows.get(row)?.kind {
-            RowKind::Insn { insn } => Some(insn),
+        Some(self.rows.get(row)?.insn)
+    }
+
+    /// The build's profile for the header's tag: "release" or "debug" from
+    /// where cargo put it, else what the compile command says.
+    pub(crate) fn profile(&self) -> Option<SharedString> {
+        let binary = self.binary.as_ref()?;
+        let from_path = binary.path.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()).and_then(|name| match name {
+            "release" => Some("release"),
+            "debug" => Some("debug"),
+            _ => None,
+        });
+        if let Some(profile) = from_path {
+            return Some(profile.into());
+        }
+        match &self.source {
+            Some(Source::Cargo { profile, .. }) if matches!(profile.as_str(), "dev" | "test") => Some("debug".into()),
+            Some(Source::Cargo { profile, .. }) => Some(profile.clone().into()),
             _ => None,
         }
+    }
+
+    /// The note under the instructions (243109).
+    pub(crate) fn footnote(&self) -> SharedString {
+        footnote_text(&self.inlined).into()
+    }
+
+    /// Read which calls the compiler inlined into the function, for the
+    /// footnote, as (line of the call, the function's own name).
+    fn read_inlined(&mut self, cx: &mut Context<Self>) {
+        self.inlined.clear();
+        let (Some(binary), Some(listing)) = (self.binary.clone(), self.listing.clone()) else {
+            return;
+        };
+        let main_file = self.main_file;
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let inlined = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut calls: Vec<(u32, String)> = Vec::new();
+                    for call in binary.inlined(&listing.function) {
+                        let Some(ix) = listing.insns.partition_point(|insn| insn.addr <= call.addr).checked_sub(1) else {
+                            continue;
+                        };
+                        if let Some((file, line)) = listing.lines[ix]
+                            && Some(file) == main_file
+                        {
+                            let call = (line, last_name(&call.name));
+                            if !calls.contains(&call) {
+                                calls.push(call);
+                            }
+                        }
+                    }
+                    calls.sort();
+                    calls
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.inlined = inlined;
+                cx.notify();
+            });
+        }));
     }
 
     /// Lay the listing out as rows (see [`layout_rows`]).
@@ -374,89 +441,89 @@ impl Disasm {
         let Some(listing) = self.listing.clone() else {
             return;
         };
-        let (rows, arrows) = layout_rows(&listing, self.binary.as_deref(), self.main_file);
-        self.arrows = arrows;
-        self.meta = format!("{} lines · {} bytes", rows.len(), listing.bytes()).into();
-        self.rows = rows;
+        self.rows = layout_rows(&listing, self.binary.as_deref(), self.main_file);
         cx.notify();
     }
 }
 
-/// The listing laid out as rows, with labels, names for jump targets and
-/// source bands, and the jump arrows between them.
-pub(crate) fn layout_rows(listing: &Listing, binary: Option<&Binary>, main_file: Option<u32>) -> (Vec<Row>, Vec<ArrowRow>) {
-    let mut rows = Vec::with_capacity(listing.insns.len() + listing.labels.len() + 1);
-    rows.push(Row {
-        kind: RowKind::Function,
-        line: None,
-        band: None,
-        line_label: None,
-        operands: SharedString::default(),
-        mnemonic: format!("{}:", listing.function.name).into(),
-    });
+/// The listing laid out as rows: each instruction with its address, its
+/// operands as the design writes them, its jump or call target named, and
+/// its source line's band.
+pub(crate) fn layout_rows(listing: &Listing, binary: Option<&Binary>, main_file: Option<u32>) -> Vec<Row> {
     let mut bands: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut row_of_insn = vec![0; listing.insns.len()];
-    let label_of = |addr: u64| -> Option<String> {
-        let ix = listing.insns.binary_search_by_key(&addr, |insn| insn.addr).ok()?;
-        listing.labels.get(listing.cfg.block_of[ix])?.clone()
-    };
-    for (ix, insn) in listing.insns.iter().enumerate() {
-        let block = listing.cfg.block_of[ix];
-        if listing.cfg.blocks[block].start == ix
-            && let Some(label) = &listing.labels[block]
-        {
-            rows.push(Row {
-                kind: RowKind::Label { block, label: label.clone().into() },
-                line: None,
-                band: None,
-                line_label: None,
-                operands: SharedString::default(),
-                mnemonic: format!("{label}:").into(),
-            });
-        }
-        let line = listing.lines[ix];
-        let band = line.map(|key| {
-            let next = bands.len();
-            *bands.entry(key).or_insert(next) % BANDS
-        });
-        let line_label = line.map(|(file, number)| {
-            if Some(file) == main_file {
-                SharedString::from(format!(":{number}"))
-            } else {
-                let name = listing.files[file as usize].file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                SharedString::from(format!("{name}:{number}"))
-            }
-        });
-        let operands = display_operands(insn, listing, binary, &label_of);
-        row_of_insn[ix] = rows.len();
-        rows.push(Row {
-            kind: RowKind::Insn { insn: ix },
-            line,
-            band,
-            line_label,
-            operands: operands.into(),
-            mnemonic: pad_mnemonic(&insn.mnemonic).into(),
-        });
-    }
-    // Jump arrows between rows of this function.
-    let mut arrows = Vec::new();
-    for (ix, insn) in listing.insns.iter().enumerate() {
-        let flow = isa::flow(listing.arch, &insn.mnemonic, &insn.operands);
-        if !matches!(flow, Flow::Jump | Flow::Branch) {
-            continue;
-        }
-        let Some(target) = insn.target.and_then(|target| listing.insns.binary_search_by_key(&target, |insn| insn.addr).ok()) else {
-            continue;
-        };
-        arrows.push(Arrow { from: row_of_insn[ix], to: row_of_insn[target] });
-    }
-    let lanes = lanes::assign(&arrows, super::asm::MAX_LANES);
-    let arrows = arrows
+    listing
+        .insns
         .iter()
-        .zip(lanes)
-        .map(|(arrow, lane)| ArrowRow { from: arrow.from, to: arrow.to, lane, backward: arrow.is_backward() })
-        .collect();
-    (rows, arrows)
+        .enumerate()
+        .map(|(ix, insn)| {
+            let line = listing.lines[ix];
+            let band = line.map(|key| {
+                let next = bands.len();
+                *bands.entry(key).or_insert(next) % BANDS
+            });
+            let line_label = line.map(|(file, number)| {
+                if Some(file) == main_file {
+                    SharedString::from(format!("line {number}"))
+                } else {
+                    let name = listing.files[file as usize].file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    SharedString::from(format!("{name}:{number}"))
+                }
+            });
+            let flow = isa::flow(listing.arch, &insn.mnemonic, &insn.operands);
+            Row {
+                insn: ix,
+                line,
+                band,
+                line_label,
+                address: format!("{:x}", insn.addr).into(),
+                mnemonic: insn.mnemonic.clone().into(),
+                operands: compact_operands(&insn.operands).into(),
+                target: target_label(insn, listing, binary),
+                branch: matches!(flow, Flow::Jump | Flow::Branch | Flow::Call | Flow::Return),
+            }
+        })
+        .collect()
+}
+
+/// The footnote: what the colours mean, then the calls inlined ("The push
+/// on line 43 is inlined.").
+pub(crate) fn footnote_text(inlined: &[(u32, String)]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = "Colors pair each source line with the instructions built from it.".to_owned();
+    if inlined.is_empty() {
+        return text;
+    }
+    let mut parts: Vec<String> = inlined.iter().take(SHOWN).map(|(line, name)| format!("the {name} on line {line}")).collect();
+    if inlined.len() > SHOWN {
+        let more = inlined.len() - SHOWN;
+        parts.push(if more == 1 { "1 more call".to_owned() } else { format!("{more} more calls") });
+    }
+    let listed = match parts.as_slice() {
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => unreachable!("inlined is not empty"),
+    };
+    let verb = if inlined.len() == 1 { "is" } else { "are" };
+    let mut sentence = format!("{listed} {verb} inlined.");
+    sentence[..1].make_ascii_uppercase();
+    text.push(' ');
+    text.push_str(&sentence);
+    text
+}
+
+/// Each source line's band and the band's lines, in the order the
+/// instructions first reach them: the pairs the colours make.
+pub(crate) fn line_bands(rows: &[Row], file: u32) -> Vec<(u32, usize)> {
+    let mut seen: Vec<(u32, usize)> = Vec::new();
+    for row in rows {
+        if let (Some((f, line)), Some(band)) = (row.line, row.band)
+            && f == file
+            && !seen.iter().any(|(known, _)| *known == line)
+        {
+            seen.push((line, band));
+        }
+    }
+    seen
 }
 
 impl Disasm {
@@ -958,8 +1025,12 @@ impl Disasm {
             return;
         };
         let editor = file.read(cx).editor().clone();
-        let (backgrounds, annotations) = editor.update(cx, |editor, cx| {
-            (editor.create_line_backgrounds_collection(Vec::new(), cx), editor.create_line_annotations_collection(Vec::new(), cx))
+        let (backgrounds, bars, annotations) = editor.update(cx, |editor, cx| {
+            (
+                editor.create_line_backgrounds_collection(Vec::new(), cx),
+                editor.create_gutter_decorations_collection(Vec::new(), cx),
+                editor.create_line_annotations_collection(Vec::new(), cx),
+            )
         });
         let observe = cx.observe(&editor, |this, editor, cx| {
             let line = editor.read(cx).cursor_position().line + 1;
@@ -973,6 +1044,7 @@ impl Disasm {
             path,
             editor: editor.downgrade(),
             backgrounds: LineFade::new(backgrounds),
+            bars,
             annotations,
             _observe: observe,
         });
@@ -989,6 +1061,7 @@ impl Disasm {
     fn unlink_editor(&mut self, cx: &mut Context<Self>) {
         if let Some(link) = self.link.take() {
             link.backgrounds.dispose(cx);
+            link.bars.dispose(cx);
             link.annotations.dispose(cx);
         }
     }
@@ -1039,15 +1112,8 @@ impl Disasm {
             let row = line.checked_sub(1)? as usize;
             (row < rope.lines_len()).then(|| rope.line_start_offset(row)..rope.line_end_offset(row))
         };
-        let mut seen: HashMap<u32, usize> = HashMap::new();
-        for row in &self.rows {
-            if let (Some((f, line)), Some(band)) = (row.line, row.band)
-                && f == file
-            {
-                seen.entry(line).or_insert(band);
-            }
-        }
-        let mut backgrounds: Vec<LineBackground> = seen
+        let pairs = line_bands(&self.rows, file);
+        let mut backgrounds: Vec<LineBackground> = pairs
             .iter()
             .filter_map(|(line, band)| {
                 let color = if Some(*line) == focus_line { band_emphasis(*band, &t) } else { band_color(*band, &t) };
@@ -1055,6 +1121,12 @@ impl Disasm {
             })
             .collect();
         backgrounds.sort_by_key(|background| background.range().start);
+        // The matching bar in the gutter, as the instructions have it.
+        let mut bars: Vec<GutterDecoration> = pairs
+            .iter()
+            .filter_map(|(line, band)| Some(GutterDecoration::new(range_of(*line)?).with_color(band_solid(*band, &t))))
+            .collect();
+        bars.sort_by_key(|bar| bar.range().start);
         // Pills: missed vectorization remarks on the function's lines.
         let mut pills: Vec<(u32, String)> = self
             .function_remarks()
@@ -1088,6 +1160,7 @@ impl Disasm {
             .filter_map(|(line, text)| Some(LineAnnotation::new(range_of(line)?, DiagnosticSeverity::Warning, text)))
             .collect();
         link.backgrounds.set(backgrounds, cx);
+        link.bars.set(bars, cx);
         link.annotations.set(annotations, cx);
     }
 
@@ -1119,18 +1192,14 @@ impl Disasm {
         }
         let mut asm = String::new();
         for row in &self.rows {
-            match &row.kind {
-                RowKind::Function | RowKind::Label { .. } => asm.push_str(&row.mnemonic),
-                RowKind::Insn { .. } => {
-                    asm.push_str("    ");
-                    asm.push_str(row.mnemonic.trim_end());
-                    asm.push(' ');
-                    asm.push_str(&row.operands);
-                    if let Some(label) = &row.line_label {
-                        asm.push_str("    ; ");
-                        asm.push_str(label);
-                    }
-                }
+            asm.push_str(&row.address);
+            asm.push_str("  ");
+            asm.push_str(&row.mnemonic);
+            asm.push(' ');
+            asm.push_str(&row.operand_text());
+            if let Some(label) = &row.line_label {
+                asm.push_str("    ; ");
+                asm.push_str(label);
             }
             asm.push('\n');
         }
@@ -1171,33 +1240,145 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     dove_disasm::binary::normalize(a) == dove_disasm::binary::normalize(b)
 }
 
-/// "test" padded to eight columns, as the frame's listing.
-fn pad_mnemonic(mnemonic: &str) -> String {
-    format!("{mnemonic:<8}")
+/// Where a direct jump or call goes: an address inside this function, else
+/// the function called by its short name ("Timer::reset", or
+/// "Timer::reset+0x10" inside it), else the address.
+fn target_label(insn: &Insn, listing: &Listing, binary: Option<&Binary>) -> Option<(SharedString, bool)> {
+    let target = insn.target?;
+    if listing.function.range().contains(&target) {
+        return Some((format!("0x{target:x}").into(), false));
+    }
+    let named = binary.and_then(|binary| binary.function_at(target).map(|ix| &binary.functions[ix])).map(|function| {
+        let name = short_name(&function.name);
+        if function.addr == target { name } else { format!("{name}+0x{:x}", target - function.addr) }
+    });
+    Some(match named {
+        Some(name) => (name.into(), true),
+        None => (format!("0x{target:x}").into(), false),
+    })
 }
 
-/// The operands, with a jump's target named: a label in this function, the
-/// called function's name, else its address.
-fn display_operands(insn: &Insn, listing: &Listing, binary: Option<&Binary>, label_of: &impl Fn(u64) -> Option<String>) -> String {
-    let Some(target) = insn.target else {
-        return insn.operands.clone();
+/// A function's name as the pane's header and call targets show it: the
+/// type and the function ("GutterWatcher::schedule" for
+/// "dove_git::gutter::GutterWatcher::schedule", "Queue::submit" for
+/// "render::Queue::submit(render::Cmd)"), without generic arguments or
+/// parameters.
+pub(crate) fn short_name(name: &str) -> String {
+    // Generic arguments and the parameter list, at any depth, go.
+    let mut plain = String::with_capacity(name.len());
+    let mut depth = 0usize;
+    for ch in name.chars() {
+        match ch {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => plain.push(ch),
+            _ => {}
+        }
+    }
+    let parts: Vec<&str> = plain.split("::").map(str::trim).filter(|part| !part.is_empty()).collect();
+    match parts.as_slice() {
+        [] => name.to_owned(),
+        [one] => (*one).to_owned(),
+        [.., owner, function] => format!("{owner}::{function}"),
+    }
+}
+
+/// The function's own name, for the tab ("schedule").
+pub(crate) fn last_name(name: &str) -> String {
+    let short = short_name(name);
+    short.rsplit("::").next().unwrap_or(&short).to_owned()
+}
+
+/// Operand sizes llvm-objdump spells out ("qword ptr").
+const SIZES: [&str; 10] = ["byte", "word", "dword", "qword", "tbyte", "fword", "oword", "xmmword", "ymmword", "zmmword"];
+
+/// Operands as the design writes them: "rax, [rcx+0x48]" for llvm-objdump's
+/// "rax, qword ptr [rcx + 0x48]", "[rdx+rax*8]" for "[rdx + 8*rax]". A
+/// size stays where nothing else gives it (a memory operand with an
+/// immediate, or alone).
+pub(crate) fn compact_operands(operands: &str) -> String {
+    let parts = split_top(operands);
+    // A register operand gives the access's size.
+    let sized_by_register = parts.len() > 1 && parts.iter().any(|part| !part.contains('[') && !is_number(part));
+    let parts: Vec<String> = parts
+        .into_iter()
+        .map(|part| {
+            let mut part = part.trim().to_owned();
+            if sized_by_register
+                && let Some(rest) = SIZES.iter().find_map(|size| part.strip_prefix(size).and_then(|rest| rest.strip_prefix(" ptr ")))
+            {
+                part = rest.to_owned();
+            }
+            compact_memory(&part)
+        })
+        .collect();
+    parts.join(", ")
+}
+
+/// Operands split at the commas outside brackets.
+fn split_top(operands: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (at, ch) in operands.char_indices() {
+        match ch {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&operands[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if !operands[start..].trim().is_empty() {
+        parts.push(&operands[start..]);
+    }
+    parts
+}
+
+fn is_number(text: &str) -> bool {
+    let text = text.trim().trim_start_matches('-');
+    text.strip_prefix("0x").map_or_else(
+        || !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
+        |hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+    )
+}
+
+/// "[rdx + 8*rax - 0x10]" as "[rdx+rax*8-0x10]".
+fn compact_memory(operand: &str) -> String {
+    let Some(open) = operand.find('[') else {
+        return operand.to_owned();
     };
-    let name =
-        if listing.function.range().contains(&target) {
-            label_of(target).unwrap_or_else(|| format!("0x{target:x}"))
+    let Some(close) = operand[open..].find(']').map(|at| open + at) else {
+        return operand.to_owned();
+    };
+    let inside: String = operand[open + 1..close].split_whitespace().collect();
+    // Terms keep their signs: "rdx", "+8*rax", "-0x10".
+    let mut terms: Vec<String> = Vec::new();
+    for ch in inside.chars() {
+        if (ch == '+' || ch == '-') && !terms.is_empty() {
+            terms.push(ch.to_string());
+        } else if let Some(last) = terms.last_mut() {
+            last.push(ch);
         } else {
-            binary
-                .and_then(|binary| binary.function_at(target).map(|ix| &binary.functions[ix]))
-                .map(|function| {
-                    if function.addr == target {
-                        function.name.clone()
-                    } else {
-                        format!("{}+0x{:x}", function.name, target - function.addr)
-                    }
-                })
-                .unwrap_or_else(|| format!("0x{target:x}"))
-        };
-    if insn.operands.is_empty() { name } else { format!("{}, {name}", insn.operands) }
+            terms.push(ch.to_string());
+        }
+    }
+    let terms: Vec<String> = terms
+        .into_iter()
+        .map(|term| {
+            let (sign, body) = match term.strip_prefix(['+', '-']) {
+                Some(body) => (&term[..1], body),
+                None => ("", term.as_str()),
+            };
+            match body.split_once('*') {
+                // The scale after the register, as the design writes it.
+                Some((scale, register)) if is_number(scale) && !is_number(register) => format!("{sign}{register}*{scale}"),
+                _ => format!("{sign}{body}"),
+            }
+        })
+        .collect();
+    format!("{}[{}]{}", &operand[..open], terms.concat(), &operand[close + 1..])
 }
 
 /// Find the binary and function `request` names, and disassemble it.
@@ -1223,7 +1404,7 @@ fn resolve(
         None => build_outputs(root, request.source.as_ref().map(|(path, _)| path.as_path()), selected, cancel),
     };
     if candidates.is_empty() {
-        return Err("No build output found: build the project first, or choose a binary".to_owned());
+        return Err("No build of this code yet. Build it to see its machine code.".to_owned());
     }
     let mut first_binary = None;
     for path in &candidates {
@@ -1288,7 +1469,10 @@ fn build_outputs(root: &Path, source: Option<&Path>, selected: Option<PathBuf>, 
     {
         push(binary);
     }
-    if let Some(project) = dove_build::detect(root) {
+    // The source's own build (the crate it is in), else the project's.
+    let nearest = source
+        .and_then(|source| source.ancestors().skip(1).take_while(|dir| dir.starts_with(root) && *dir != root).find_map(dove_build::detect));
+    if let Some(project) = nearest.or_else(|| dove_build::detect(root)) {
         let options = project.run_options();
         let configs: Vec<Option<String>> =
             if options.configs.is_empty() { vec![None] } else { options.configs.iter().map(|config| Some(config.name.clone())).collect() };
@@ -1411,41 +1595,50 @@ mod tests {
 ";
 
     #[test]
-    fn rows_have_labels_bands_and_arrows() {
+    fn rows_pair_lines_with_bands_and_show_targets_as_the_design_does() {
         let function = Function { name: "sum(int const*, int)".to_owned(), symbol: None, addr: 0x140001000, size: 0x10 };
         let listing = Listing::from_objdump(function, Arch::X86_64, objdump::parse(LOOP, Arch::X86_64));
         assert_eq!(listing.insns.len(), 8);
         let main_file = listing.main_file().map(|(ix, _)| ix);
-        let (rows, arrows) = layout_rows(&listing, None, main_file);
+        let rows = layout_rows(&listing, None, main_file);
+        assert_eq!(rows.len(), 8);
 
-        assert_eq!(rows[0].kind, RowKind::Function);
-        assert_eq!(rows[0].mnemonic.as_ref(), "sum(int const*, int):");
-        let insns = rows.iter().filter(|row| matches!(row.kind, RowKind::Insn { .. })).count();
-        let labels: Vec<&Row> = rows.iter().filter(|row| matches!(row.kind, RowKind::Label { .. })).collect();
-        assert_eq!(insns, 8);
-        // The loop header (jumped back to) and the exit (jumped forward to).
-        assert_eq!(labels.len(), 2);
+        // One band per source line, in the order the code reaches them.
+        assert_eq!(rows[0].line_label.as_deref(), Some("line 3"));
+        assert_eq!(rows[0].band, rows[1].band);
+        assert_ne!(rows[1].band, rows[2].band);
+        assert_eq!(rows[4].line_label.as_deref(), Some("line 5"));
+        let pairs = line_bands(&rows, main_file.unwrap());
+        assert_eq!(pairs, [(3, 0), (4, 1), (5, 2), (6, 3)]);
 
-        // One band per source line, labelled with the line in the main file.
-        let row_of = |insn: usize| rows.iter().position(|row| row.kind == RowKind::Insn { insn }).unwrap();
-        assert_eq!(rows[row_of(0)].line_label.as_deref(), Some(":3"));
-        assert_eq!(rows[row_of(0)].band, rows[row_of(1)].band);
-        assert_ne!(rows[row_of(1)].band, rows[row_of(2)].band);
-        assert_eq!(rows[row_of(4)].line_label.as_deref(), Some(":5"));
-        assert_eq!(rows[row_of(0)].mnemonic.as_ref(), "xor     ");
+        // Address without 0x; the mnemonic alone; jumps inside the
+        // function go to an address, in the branch colour.
+        assert_eq!(rows[0].address.as_ref(), "140001000");
+        assert_eq!(rows[0].mnemonic.as_ref(), "xor");
+        assert!(!rows[0].branch);
+        assert!(rows[3].branch && rows[7].branch);
+        assert_eq!(rows[3].target, Some(("0x14000100f".into(), false)));
+        assert_eq!(rows[4].operands.as_ref(), "eax, [rdi+rcx*4]");
+    }
 
-        // The forward exit and the backward loop edge, each on a lane.
-        assert_eq!(arrows.len(), 2);
-        let back = arrows.iter().find(|arrow| arrow.backward).unwrap();
-        assert_eq!((back.from, back.to), (row_of(6), row_of(2)));
-        let exit = arrows.iter().find(|arrow| !arrow.backward).unwrap();
-        assert_eq!((exit.from, exit.to), (row_of(3), row_of(7)));
-        assert_ne!(back.lane, exit.lane);
-        // Jump operands name the block they land on.
-        let exit_label = listing.labels[listing.cfg.block_of[7]].clone().unwrap();
-        assert_eq!(rows[row_of(3)].operands.as_ref(), exit_label);
+    #[test]
+    fn operands_read_as_the_design_writes_them() {
+        assert_eq!(compact_operands("rax, qword ptr [rcx + 0x48]"), "rax, [rcx+0x48]");
+        assert_eq!(compact_operands("xmmword ptr [rdx + 8*rax], xmm0"), "[rdx+rax*8], xmm0");
+        assert_eq!(compact_operands("rcx, [rbx + 0x58]"), "rcx, [rbx+0x58]");
+        assert_eq!(compact_operands("qword ptr [rsp - 0x10], 0x0"), "qword ptr [rsp-0x10], 0x0");
+        assert_eq!(compact_operands("dword ptr [rax]"), "dword ptr [rax]");
+        assert_eq!(compact_operands("rsp, 0x30"), "rsp, 0x30");
+        assert_eq!(compact_operands(""), "");
+    }
 
-        assert_eq!(listing.cfg.loops.len(), 1);
-        assert_eq!(listing.loop_for(None), Some(0));
+    #[test]
+    fn names_show_the_type_and_the_function() {
+        assert_eq!(short_name("dove_git::gutter::GutterWatcher::schedule"), "GutterWatcher::schedule");
+        assert_eq!(short_name("render::Queue::submit(render::Cmd)"), "Queue::submit");
+        assert_eq!(short_name("<alloc::vec::Vec<T> as core::clone::Clone>::clone"), "clone");
+        assert_eq!(short_name("core::ptr::drop_in_place<dove::App>"), "ptr::drop_in_place");
+        assert_eq!(short_name("main"), "main");
+        assert_eq!(last_name("dove_git::gutter::GutterWatcher::schedule"), "schedule");
     }
 }

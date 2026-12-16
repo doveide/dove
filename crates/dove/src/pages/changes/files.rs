@@ -482,6 +482,9 @@ impl ChangesPage {
                         cx.listener(move |this, _, _, cx| this.keep_group(&keep, cx)),
                     )),
             );
+            for binary in self.task_binaries(&group.task.session, cx) {
+                rows = rows.child(self.render_agent_binary_row(&group.task.session, &binary, t, cx));
+            }
             for file in &group.files {
                 rows = rows.child(self.render_agent_row(group, file, t, cx));
             }

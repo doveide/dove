@@ -36,6 +36,10 @@ const SHORT_FIELD_BELOW: f32 = 1240.;
 const COMPACT_BAR_BELOW: f32 = 1100.;
 const ICON_TABS_BELOW: f32 = 880.;
 const BOARD_TABS_BELOW: f32 = 1200.;
+/// The room the Binary tab takes in the top bar (its icon, its label and
+/// the gap before it): the bar's parts that make room adapt this much
+/// sooner while it shows.
+const BINARY_TAB: f32 = 100.;
 
 /// A rail's width (each sits beside a 1px hairline).
 pub const RAIL_WIDTH: Pixels = px(44.);
@@ -80,6 +84,23 @@ impl Fit {
     /// What `window`, at its width now, shows.
     pub fn of(window: &Window) -> Self {
         Self::for_width(window.viewport_size().width)
+    }
+
+    /// What the top bar of a window `width` wide shows, with the Binary
+    /// tab (`binary`) or without: the field, the branch chip and the tabs'
+    /// labels give it its room.
+    pub fn for_tabs(width: Pixels, binary: bool) -> Self {
+        let fit = Self::for_width(width);
+        if !binary {
+            return fit;
+        }
+        let bar = Self::for_width(width - px(BINARY_TAB));
+        Self { short_field: bar.short_field, compact_bar: bar.compact_bar, icon_tabs: bar.icon_tabs, ..fit }
+    }
+
+    /// [`Self::for_tabs`] at `window`'s width now.
+    pub fn of_tabs(window: &Window, binary: bool) -> Self {
+        Self::for_tabs(window.viewport_size().width, binary)
     }
 }
 
@@ -352,6 +373,17 @@ fn side_shadow(x: f32, t: &Tokens) -> BoxShadow {
 mod tests {
     use super::*;
     use std::prelude::rust_2024::test;
+
+    #[test]
+    fn the_binary_tab_takes_its_room_from_the_bar_only() {
+        let width = px(SHORT_FIELD_BELOW + 50.);
+        assert!(!Fit::for_tabs(width, false).short_field);
+        let five = Fit::for_tabs(width, true);
+        assert!(five.short_field, "the field shortens sooner with five tabs");
+        assert_eq!((five.sidebar_rail, five.agents_rail), (false, false), "the docks keep their widths");
+        assert!(Fit::for_tabs(px(ICON_TABS_BELOW + 50.), true).icon_tabs);
+        assert_eq!(Fit::for_tabs(px(1600.), true), Fit::default(), "a wide window has room for all");
+    }
 
     #[test]
     fn each_width_adapts_as_the_sheet_draws_it() {

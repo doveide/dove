@@ -48,6 +48,8 @@ pub fn settle(reply: Result<Value, CallError>) -> Settled {
         Status::Preparing => Settled::Again { after_ms: PREPARING_RETRY_MS, preparing: Some(Preparing::parse(&reply)) },
         Status::Busy => Settled::Again { after_ms: reply["retry_after_ms"].as_u64().unwrap_or(250).clamp(50, 5_000), preparing: None },
         status if status.has_answer() => Settled::Answer(reply),
+        // A write's outcome (`annotate`, `apply_type`): its caller reads it.
+        Status::Other(written) if matches!(written.as_str(), "applied" | "unchanged") => Settled::Answer(reply),
         status => Settled::Failed(reply_message(&reply, &format!("The engine answered {}.", status.label()))),
     }
 }
@@ -71,6 +73,10 @@ mod tests {
             Settled::Failed("no function at 0x10".to_owned())
         );
         assert_eq!(settle(Ok(json!({"status": "complete", "error": "boom"}))), Settled::Failed("boom".to_owned()));
+        // A rename in the C is a write: applied, or nothing to change.
+        for written in ["applied", "unchanged"] {
+            assert_eq!(settle(Ok(json!({"status": written}))), Settled::Answer(json!({"status": written})), "{written}");
+        }
         assert_eq!(settle(Err(CallError::Disconnected)), Settled::Failed("the binary analysis engine is not running".to_owned()));
     }
 

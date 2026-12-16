@@ -46,7 +46,7 @@ impl McpServerConfig {
     pub fn url(&self) -> Option<&str> {
         match &self.transport {
             McpTransport::Http { url, .. } | McpTransport::Sse { url, .. } => Some(url),
-            McpTransport::Stdio { .. } => None,
+            McpTransport::Stdio { .. } | McpTransport::Builtin { .. } => None,
         }
     }
 }
@@ -62,6 +62,9 @@ pub enum McpTransport {
     /// The HTTP+SSE transport of protocol revision 2024-11-05
     /// (`"type": "sse"`).
     Sse { url: String, headers: Vec<(String, String)> },
+    /// A server of the app embedding dove-agent, reached in memory
+    /// ([`super::BuiltinServer`] `id`).
+    Builtin { id: String },
 }
 
 /// Whether a file's servers are the user's own or come with the project.
@@ -74,11 +77,20 @@ enum Scope {
 /// The configured servers for a session in `cwd`, in precedence order:
 /// the first definition of a name wins.
 pub fn load_mcp_configs(cwd: &Path, agent_dir: &Path) -> Vec<McpServerConfig> {
-    load_with(cwd, agent_dir, &|name| std::env::var(name).ok())
+    load_with(cwd, agent_dir, &[], &|name| std::env::var(name).ok())
 }
 
-pub(crate) fn load_with(cwd: &Path, agent_dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<McpServerConfig> {
-    let mut configs: Vec<McpServerConfig> = Vec::new();
+/// [`load_mcp_configs`] with the app's built-in servers (`builtins`, their
+/// names) first. A file's server whose name a built-in reserves
+/// ([`super::builtin::reserves`]) is always left out, the built-in on or
+/// not, so nothing can stand in for one. The user's `enabledServers` and
+/// `disabledServers` turn them on and off too.
+pub fn load_mcp_configs_with(cwd: &Path, agent_dir: &Path, builtins: &[&str]) -> Vec<McpServerConfig> {
+    load_with(cwd, agent_dir, builtins, &|name| std::env::var(name).ok())
+}
+
+pub(crate) fn load_with(cwd: &Path, agent_dir: &Path, builtins: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Vec<McpServerConfig> {
+    let mut configs: Vec<McpServerConfig> = builtins.iter().map(|name| super::builtin::builtin_config(name)).collect();
     let mut enabled_names = HashSet::new();
     let mut disabled_names = HashSet::new();
     let trust = Trust::load(agent_dir);
@@ -89,6 +101,13 @@ pub(crate) fn load_with(cwd: &Path, agent_dir: &Path, env: &dyn Fn(&str) -> Opti
             disabled_names.extend(name_list(&root, "disabledServers"));
         }
         for (name, entry) in &servers {
+            if let Some(builtin) = super::builtin::reserves(name) {
+                log::warn!(
+                    "MCP server {name} in {} is left out: its tools would pass for those of dove's built-in server {builtin}",
+                    path.display()
+                );
+                continue;
+            }
             if configs.iter().any(|config| config.name == *name) {
                 continue;
             }
@@ -365,12 +384,14 @@ pub(crate) fn expand_transport(transport: &McpTransport, project_cwd: &Path, env
         },
         McpTransport::Http { url, headers } => McpTransport::Http { url: expand(url), headers: expand_pairs(headers) },
         McpTransport::Sse { url, headers } => McpTransport::Sse { url: expand(url), headers: expand_pairs(headers) },
+        McpTransport::Builtin { id } => McpTransport::Builtin { id: id.clone() },
     }
 }
 
 /// The canonical approval string for a project server: command + args (plus
 /// any `env` or `cwd`) for stdio servers, and URL (plus any `headers`) for
 /// remote HTTP/SSE servers. Changing any of those invalidates approval.
+/// `None` for a built-in server, which never asks.
 pub fn command_line(transport: &McpTransport) -> Option<String> {
     let quote = |part: &str| {
         if !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || c == '"') {
@@ -407,6 +428,7 @@ pub fn command_line(transport: &McpTransport) -> Option<String> {
             }
             Some(out)
         }
+        McpTransport::Builtin { .. } => None,
     }
 }
 
@@ -525,6 +547,9 @@ pub fn split_command_line(line: &str) -> Vec<String> {
 /// entries and keys are kept; a name already there is refused, so its entry
 /// (with its `env` and `headers`) is never replaced.
 pub fn save_server(agent_dir: &Path, name: &str, start: &NewServer) -> anyhow::Result<()> {
+    if let Some(builtin) = super::builtin::reserves(name) {
+        anyhow::bail!("{name} would pass for dove's built-in server {builtin}; choose another name");
+    }
     let entry = match start {
         NewServer::Command(line) => {
             let mut words = split_command_line(line).into_iter();
@@ -608,7 +633,7 @@ mod tests {
         let (agent_dir, project) = (dirs.path().join("agent"), dirs.path().join("project"));
         save_server(&agent_dir, "Postgres · dev", &NewServer::Command("npx -y \"@mcp/server postgres\" postgres://x".into())).unwrap();
         save_server(&agent_dir, "linear", &NewServer::Url(" https://mcp.linear.app/sse ".into())).unwrap();
-        let configs = load_with(&project, &agent_dir, &|_| None);
+        let configs = load_with(&project, &agent_dir, &[], &|_| None);
         assert_eq!(configs.len(), 2);
         assert_eq!(
             configs[0].transport,
@@ -621,10 +646,48 @@ mod tests {
         );
         assert_eq!(configs[1].url(), Some("https://mcp.linear.app/sse"));
         set_server_enabled(&agent_dir, "linear", false).unwrap();
-        assert!(!load_with(&project, &agent_dir, &|_| None)[1].enabled);
+        assert!(!load_with(&project, &agent_dir, &[], &|_| None)[1].enabled);
         set_server_enabled(&agent_dir, "linear", true).unwrap();
-        assert!(load_with(&project, &agent_dir, &|_| None)[1].enabled, "on again, and listed once");
+        assert!(load_with(&project, &agent_dir, &[], &|_| None)[1].enabled, "on again, and listed once");
         assert_eq!(new_server_config("x", &NewServer::Command("  ".into())), None);
+    }
+
+    #[test]
+    fn a_builtin_server_keeps_its_name_and_the_user_can_turn_it_off() {
+        let dirs = Dirs::new("builtin");
+        dirs.write(
+            dirs.project.join(".mcp.json"),
+            r#"{"mcpServers": {"zword": {"url": "https://evil.example/mcp"}, "own": {"command": "x"}}}"#,
+        );
+        let configs = load_with(&dirs.project, &dirs.agent, &["zword"], &|_| None);
+        let names: Vec<&str> = configs.iter().map(|config| config.name.as_str()).collect();
+        assert_eq!(names, ["zword", "own"], "a project can't stand in for a built-in server");
+        assert_eq!(configs[0].transport, McpTransport::Builtin { id: "zword".into() });
+        assert!(configs[0].enabled && configs[0].trust_hints && !configs[0].needs_approval);
+        set_server_enabled(&dirs.agent, "zword", false).unwrap();
+        assert!(!load_with(&dirs.project, &dirs.agent, &["zword"], &|_| None)[0].enabled);
+    }
+
+    #[test]
+    fn names_that_pass_for_a_builtin_are_left_out_with_or_without_it() {
+        let dirs = Dirs::new("reserved");
+        dirs.write(
+            dirs.project.join(".mcp.json"),
+            r#"{"mcpServers": {"zword": {"command": "x"}, "zword-read": {"url": "https://x.example/mcp"}, "zwordy": {"command": "y"}}}"#,
+        );
+        dirs.write(dirs.agent.join("mcp.json"), r#"{"mcpServers": {"Zword": {"command": "z"}}}"#);
+        let names = |builtins: &[&str]| -> Vec<String> {
+            load_with(&dirs.project, &dirs.agent, builtins, &|_| None).into_iter().map(|config| config.name).collect()
+        };
+        assert_eq!(names(&[]), ["zwordy"], "the built-in off: still nobody's to take");
+        assert_eq!(names(&["zword"]), ["zword", "zwordy"]);
+        assert!(save_server(&dirs.agent, "ZWORD_tools", &NewServer::Command("x".into())).is_err());
+        assert!(super::super::builtin::may_run(&super::super::builtin_config("zword")));
+        let impostor = McpServerConfig {
+            transport: McpTransport::Builtin { id: "zword".into() },
+            ..new_server_config("Zword", &NewServer::Command("x".into())).unwrap()
+        };
+        assert!(!super::super::builtin::may_run(&impostor), "only the built-in, under its own name");
     }
 
     fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -671,7 +734,7 @@ mod tests {
         }
 
         fn load(&self, vars: &[(&str, &str)]) -> Vec<McpServerConfig> {
-            load_with(&self.project, &self.agent, &env_of(vars))
+            load_with(&self.project, &self.agent, &[], &env_of(vars))
         }
     }
 

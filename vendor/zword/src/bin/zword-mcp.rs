@@ -13152,7 +13152,9 @@ impl Zword {
             Needs::FUNCTIONS,
             None,
             None,
-            move |session| zword::types::tools::list(session.root, session.binary_id, &listing),
+            // dove patch: the binary's platform's built-in library before a
+            // type is stored (`list_in`).
+            move |session| zword::types::tools::list_in(session, &listing),
         )
         .await
     }

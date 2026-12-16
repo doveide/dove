@@ -15,7 +15,23 @@ crates/
     shell/         the window's frame: the top bar above every view (top_bar.rs), the status
                    bar below it (status_bar.rs) and the popups their items open (popups/)
     pages/         the Agents, Changes, Run and Settings views, each one page that fills its
-                   view's dock; flows/ is the Flows page
+                   view's dock; flows/ is the Flows page; binary/ is the Binary view, below
+    binary/        the Binary view's model: one session per project (session.rs: the open
+                   binaries and their engine clients, the place, Back/Forward stops, member
+                   images of packages), the whole-file analysis (analysis.rs), files that
+                   changed on disk (changed.rs), what Dove learns of a binary (learn/: names,
+                   types, comments and bookmarks agents add waiting for you, Keep and Undo,
+                   the notes file in the project's .dove/binary, and the tasks' debugger
+                   calls, whose session the view follows: the engine keeps one connection
+                   per binary for the view and the agents) and the agents' binary_show tool
+                   (agent.rs)
+    pages/binary/  the Binary view on its own dock (workspace/binary_layout.rs): the sidebar
+                   (sidebar/), documents as editor tabs (document.rs: functions in C,
+                   Assembly or Graph, Overview, types, classes, IR, diagnostics, library
+                   functions, comparisons, package pages), the bottom panel's tabs (bottom.rs)
+                   and each surface (code/, assembly/, graph/, references/, flow.rs,
+                   emulate/, debug/, patch/, types/, class/, compare/, libraries/, package/,
+                   states/ for files it can't read, packed or stopped)
     kit/           the redesign's shared pieces: buttons, badges, keys, segmented controls,
                    rings, step bars, role marks and surfaces
     chrome/        navigation chrome, fed plain data + actions:
@@ -113,7 +129,11 @@ crates/
                    clients over in-memory streams (the Binary view's, every tool; the agents',
                    Zword's compact set); the inbox for files opened from outside a project;
                    recognising executables; analysis workers are dove itself started with
-                   `--binary-worker` (worker.rs, the first thing `main` checks)
+                   `--binary-worker` (worker.rs, the first thing `main` checks); wire/ turns
+                   each engine tool's reply into typed rows (tested on recorded and
+                   hand-written replies); patched copies written where the user picks, and
+                   library signature sets built from the installed MSVC and SDK .libs
+                   (libsets.rs)
   dove-agents/     Flock as the app runs it (sessions, credentials, MCP sign-in), MCP servers
                    found in other tools' configs; the `flock` CLI (src/bin/flock.rs)
   dove-agent-model/ Flock's session model (re-exported by dove-agents)

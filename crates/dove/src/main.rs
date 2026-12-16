@@ -19,6 +19,7 @@ mod app_menu;
 mod approvals;
 mod assets;
 mod automation;
+mod binary;
 mod browser_live;
 mod capture;
 mod changes;

@@ -37,6 +37,16 @@ actions!(
         /// The Run view: tasks, tests, the debugger and what runs in the
         /// background.
         ShowRunView,
+        /// The Binary view: the project's open binaries as C, assembly and
+        /// bytes (while one is open).
+        ShowBinaryView,
+        /// Pick a program or library and open it in the Binary view.
+        OpenBinaryFile,
+        /// The file pane's executable in the Binary view (Ctrl Alt B).
+        OpenFileInBinary,
+        /// Close the binary in front in the Binary view (Ctrl W there);
+        /// the view closes with the last one.
+        CloseBinary,
         /// The branch menu: switch, create, or go to an agent's branch.
         ShowBranches,
         /// The branch menu, asking for a new branch's name.
@@ -209,9 +219,9 @@ actions!(
         OpenProfile,
         /// The profiler's panes.
         ShowProfiler,
-        /// The assembly of the function at the file pane's cursor, beside
-        /// it, with the loop analysis under it.
-        ShowDisassembly,
+        /// The machine code of the function at the file pane's cursor,
+        /// beside it, with the loop analysis under it.
+        ShowMachineCode,
         /// The problems block.
         ShowProblems,
         /// Jump to the next problem (wrapping around).
@@ -319,6 +329,16 @@ pub const IMAGE_CONTEXT: &str = "DoveImage";
 pub const FLOW_CANVAS_CONTEXT: &str = "DoveFlowCanvas";
 /// Key context of a terminal (`dove_terminal::TerminalView`).
 const TERMINAL_CONTEXT: &str = "Terminal";
+/// Key context of a file pane showing an executable's card, beside
+/// [`FILE_CONTEXT`]: Ctrl Alt B opens it in the Binary view there.
+pub const EXECUTABLE_CONTEXT: &str = "DoveExecutable";
+/// Key context of the Binary view's panes: Alt Left and Alt Right walk its
+/// stops, Ctrl O opens a binary, Ctrl P goes to a function.
+pub const BINARY_CONTEXT: &str = "DoveBinary";
+/// Key context of a document of the Binary view, inside [`BINARY_CONTEXT`]:
+/// its single keys (G, Tab, N, ;, Y, X, Enter, F7, F8; state 24), never
+/// while a field in it (a rename in place) has the keys.
+pub const BINARY_DOCUMENT_CONTEXT: &str = "BinaryDocument && !Input";
 /// Key context of a request's card (`approvals::card`): Alt A, D and W
 /// answer it.
 pub const REQUEST_CONTEXT: &str = "DoveRequest";
@@ -414,6 +434,7 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("2"), ShowAgentsView, None),
         KeyBinding::new(secondary!("3"), ShowChangesView, None),
         KeyBinding::new(secondary!("4"), ShowRunView, None),
+        KeyBinding::new(secondary!("5"), ShowBinaryView, None),
         KeyBinding::new("alt-shift-a", OpenAgentsManager, None),
         KeyBinding::new("ctrl-shift-`", NewTerminal, None),
         KeyBinding::new("ctrl-`", ToggleTerminalDock, None),
@@ -439,6 +460,23 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-shift-r", RevealInFiles, Some(FILE_CONTEXT)),
         KeyBinding::new("ctrl-alt-`", OpenTerminalHere, Some(FILE_CONTEXT)),
         KeyBinding::new("ctrl-alt-b", ToggleBlame, Some(FILE_CONTEXT)),
+        KeyBinding::new("alt-left", GoBack, Some(BINARY_CONTEXT)),
+        KeyBinding::new("f9", crate::panes::debug::ToggleBreakpoint, Some(BINARY_CONTEXT)),
+        KeyBinding::new("alt-right", GoForward, Some(BINARY_CONTEXT)),
+        // The Binary view's keys (state 24): the same as Zword's and IDA's.
+        KeyBinding::new(secondary!("o"), OpenBinaryFile, Some(BINARY_CONTEXT)),
+        KeyBinding::new(secondary!("p"), crate::binary::GoToFunction, Some(BINARY_CONTEXT)),
+        KeyBinding::new(secondary!("shift-d"), crate::binary::ShowBookmarks, Some(BINARY_CONTEXT)),
+        KeyBinding::new(secondary!("d"), crate::binary::learn::ToggleBookmark, Some(BINARY_CONTEXT)),
+        KeyBinding::new(secondary!("y"), crate::binary::learn::KeepHere, Some(BINARY_CONTEXT)),
+        KeyBinding::new("g", crate::binary::GoToAddress, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new("tab", crate::binary::ToggleCodeAssembly, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new("n", crate::binary::Rename, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new(";", crate::binary::Comment, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new("y", crate::binary::SetType, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new("x", crate::binary::FindReferences, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new(secondary!("shift-c"), crate::binary::CopyAddress, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new("enter", crate::binary::FollowCall, Some(BINARY_DOCUMENT_CONTEXT)),
         KeyBinding::new(secondary!("i"), AskAgentAboutSelection, Some(FILE_CONTEXT)),
         // Over the editor's own Cmd/Ctrl+. (its code actions menu): the
         // same depth, bound later, so this one wins.
@@ -503,6 +541,10 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         // Settings ▸ Quit Dove says Ctrl Q (macOS binds Cmd Q itself too).
         KeyBinding::new(secondary!("q"), crate::app_menu::Quit, None),
         KeyBinding::new(secondary!("alt-b"), CheckProject, None),
+        // An executable has no blame and nothing to check: Ctrl Alt B
+        // opens it in Binary (bound after Blame and Check, which tie with
+        // it in the file pane, so this one wins there).
+        KeyBinding::new("ctrl-alt-b", OpenFileInBinary, Some(EXECUTABLE_CONTEXT)),
         KeyBinding::new(secondary!("shift-t"), TestProject, None),
         KeyBinding::new(secondary!("alt-t"), RerunFailedTests, None),
         // F5 starts debugging (crate::panes::debug); Run without it is Ctrl+F5.
@@ -510,7 +552,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("shift-m"), ShowProblems, None),
         KeyBinding::new("f8", NextProblem, None),
         KeyBinding::new("shift-f8", PreviousProblem, None),
-        KeyBinding::new("ctrl-alt-d", ShowDisassembly, None),
+        // In a binary document F7 and F8 step through the code (state 24):
+        // bound after Next problem, which ties with them there.
+        KeyBinding::new("f7", crate::binary::StepInto, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new("f8", crate::binary::StepOver, Some(BINARY_DOCUMENT_CONTEXT)),
+        KeyBinding::new("ctrl-alt-d", ShowMachineCode, None),
         // The focused block, whatever it is: each pane group takes Close for
         // its shown pane (a file asks to save first). With nothing left to
         // close, the window closes on macOS (`ProjectShell`).
@@ -591,6 +637,8 @@ pub enum CommandGroup {
     Git,
     File,
     Build,
+    /// The Binary view's commands (state 11).
+    Binary,
 }
 
 impl CommandGroup {
@@ -602,6 +650,7 @@ impl CommandGroup {
             CommandGroup::Git => "Git",
             CommandGroup::File => "File",
             CommandGroup::Build => "Build",
+            CommandGroup::Binary => "Binary",
         }
     }
 }
@@ -647,6 +696,24 @@ pub const NEEDS_PROJECT: &str = "needs a project: open a folder first";
 
 /// What Run tests says in a project no test runner serves.
 pub const NO_TESTS: &str = "no tests here: no test runner found in this project";
+
+/// What Show binary view says while the project has no binary open.
+pub const NO_BINARY: &str = "no binary open: open a program or library first";
+
+/// Mark Close binary and the Binary commands that act on one (all but Open
+/// a binary…) [`CommandSpec::unavailable`]: the project has no binary open.
+/// Show binary view stays: it shows the view's empty state (state 1).
+pub fn no_binary(commands: &mut [CommandSpec]) {
+    use std::any::TypeId;
+    for command in commands {
+        let id = command.action.as_any().type_id();
+        let needs_one =
+            id == TypeId::of::<CloseBinary>() || (command.group == CommandGroup::Binary && id != TypeId::of::<OpenBinaryFile>());
+        if command.unavailable.is_none() && needs_one {
+            command.unavailable = Some(SharedString::new_static(NO_BINARY));
+        }
+    }
+}
 
 /// Mark the commands that run tests [`CommandSpec::unavailable`]: the
 /// project has none (an empty folder, a README).
@@ -808,6 +875,27 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::FileCode,
             ShowCodeView,
         ),
+        spec(View, "Show binary view", Some("the open binaries as C, assembly and bytes"), IconName::Binary, ShowBinaryView),
+        // Ctrl K's BINARY group (state 11), in its order.
+        spec(Binary, "Open a binary…", None, IconName::FolderOpen, OpenBinaryFile),
+        spec(Binary, "Go to address…", None, IconName::MapPin, crate::binary::GoToAddress),
+        spec(Binary, "Go to function…", None, IconName::SquareFunction, crate::binary::GoToFunction),
+        spec(Binary, "Find a constant…", None, IconName::Hash, crate::binary::FindConstant),
+        spec(Binary, "Find bytes…", None, IconName::Binary, crate::binary::FindBytes),
+        spec(Binary, "Compare with another build…", None, IconName::ArrowLeftRight, crate::binary::CompareBuilds),
+        spec(Binary, "Name library functions", None, IconName::LibraryBig, crate::binary::NameLibraryFunctions),
+        spec(Binary, "Load debug info…", None, IconName::FingerprintPattern, crate::binary::LoadDebugInfo),
+        spec(Binary, "Ask AI about this function", None, IconName::Sparkles, crate::binary::AskAboutFunction),
+        spec(Build, "Emulate this function", None, IconName::Play, crate::pages::binary::emulate::EmulateFunction),
+        spec(File, "Close binary", Some("the binary in front in the Binary view, and its documents"), IconName::X, CloseBinary),
+        spec(View, "All bookmarks", Some("the bookmarks of the binary in front"), IconName::Bookmark, crate::binary::ShowBookmarks),
+        spec(
+            View,
+            "Bookmark",
+            Some("the place you are at in the binary, or remove its bookmark"),
+            IconName::Bookmark,
+            crate::binary::learn::ToggleBookmark,
+        ),
         spec(Git, "Flow board", Some("issues, TODO.md, branches and PRs by workflow stage"), IconName::Workflow, OpenFlowBoard),
         spec(Git, "Switch branch…", Some("the branch menu: switch, stash and switch, agents' branches"), IconName::GitBranch, ShowBranches),
         spec(Git, "New branch…", Some("from here, taking your changes along"), IconName::GitBranch, NewBranch),
@@ -875,7 +963,13 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         ),
         spec(Build, "Profile: open file…", Some("samply, pprof or speedscope (py-spy, dotnet-trace)"), IconName::FolderOpen, OpenProfile),
         spec(View, "Show profiler", None, IconName::Flame, ShowProfiler),
-        spec(Build, "Show disassembly", Some("the function at the cursor: assembly, loops, llvm-mca"), IconName::Binary, ShowDisassembly),
+        spec(
+            Build,
+            "Show machine code",
+            Some("the function at the cursor, built: its instructions beside the source"),
+            IconName::Cpu,
+            ShowMachineCode,
+        ),
     ]);
     for theme in ThemeId::ALL {
         let (icon, description) = match theme {
@@ -913,6 +1007,54 @@ mod tests {
         let stack: Vec<KeyContext> = contexts.iter().map(|context| KeyContext::parse(context).unwrap()).collect();
         let (bindings, _) = keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack);
         bindings.first().map(|binding| binding.action().name())
+    }
+
+    #[test]
+    fn ctrl_alt_b_opens_an_executable_in_binary_and_blames_other_files() {
+        let file = ["Root", "DoveWorkspace", FILE_CONTEXT];
+        let executable = ["Root", "DoveWorkspace", "DoveFile DoveExecutable"];
+        assert_eq!(action_for("ctrl-alt-b", &executable), Some("dove::OpenFileInBinary"));
+        assert_ne!(action_for("ctrl-alt-b", &file), Some("dove::OpenFileInBinary"), "other files keep their Ctrl Alt B");
+        assert_eq!(action_for(secondary!("5"), &file), Some("dove::ShowBinaryView"));
+        let binary = ["Root", "DoveWorkspace", BINARY_CONTEXT];
+        assert_eq!(action_for("alt-left", &binary), Some("dove::GoBack"));
+        assert_eq!(action_for("alt-right", &binary), Some("dove::GoForward"));
+        assert_eq!(action_for("alt-left", &file), None, "Alt Left is the editor's elsewhere");
+        assert_eq!(action_for(secondary!("w"), &binary), Some("dock::ClosePanel"), "Close takes the document in front");
+        assert_eq!(action_for(secondary!("w"), &file), Some("dock::ClosePanel"));
+        assert_eq!(action_for(secondary!("o"), &binary), Some("dove::OpenBinaryFile"));
+        assert_eq!(action_for(secondary!("p"), &binary), Some("binary::GoToFunction"), "Go to function, not Find a file");
+        let document = ["Root", "DoveWorkspace", "DoveBinary BinaryDocument"];
+        assert_eq!(action_for("g", &document), Some("binary::GoToAddress"));
+        assert_eq!(action_for("tab", &document), Some("binary::ToggleCodeAssembly"));
+        assert_eq!(action_for("g", &binary), None, "the sidebar's filter takes G as text");
+        // State 24's single keys, in a document and in the C or assembly
+        // that has the focus there (F8 is Next problem everywhere else, and
+        // a binding without a context matches as deep as the focus); a field
+        // in it (a rename in place) takes them as text.
+        let code = ["Root", "DoveWorkspace", "DoveBinary BinaryDocument", "BinaryDocument BinaryCode"];
+        let assembly = ["Root", "DoveWorkspace", "DoveBinary BinaryDocument", "BinaryDocument BinaryAssembly"];
+        for stack in [&document[..], &code[..], &assembly[..]] {
+            for (keys, action) in [
+                ("n", "binary::Rename"),
+                (";", "binary::Comment"),
+                ("y", "binary::SetType"),
+                ("x", "binary::FindReferences"),
+                (secondary!("shift-c"), "binary::CopyAddress"),
+                ("enter", "binary::FollowCall"),
+                ("tab", "binary::ToggleCodeAssembly"),
+                ("f7", "binary::StepInto"),
+                ("f8", "binary::StepOver"),
+            ] {
+                assert_eq!(action_for(keys, stack), Some(action), "{keys} in {stack:?}");
+            }
+        }
+        let field = ["Root", "DoveWorkspace", "DoveBinary BinaryDocument", "BinaryDocument BinaryCode", "Input"];
+        for keys in ["n", "g", "y", "x", ";"] {
+            assert_ne!(action_for(keys, &field).map(|name| name.starts_with("binary::")), Some(true), "{keys} types in a field");
+        }
+        assert_eq!(action_for("f8", &file), Some("dove::NextProblem"), "F8 is the next problem elsewhere");
+        assert_eq!(action_for(secondary!("shift-d"), &binary), Some("binary::ShowBookmarks"));
     }
 
     #[test]

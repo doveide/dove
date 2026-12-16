@@ -1,7 +1,8 @@
 //! A project's views: full-window layouts of its own panes. The top bar
-//! switches between the four of the design (Code, Agents, Changes, Run);
-//! the Flow board, the profiler and an agent run's orchestration are views
-//! too, opened from Ctrl K.
+//! switches between the four of the design (Code, Agents, Changes, Run),
+//! and Binary while it is open (a binary open, or asked for); the Flow board, the
+//! profiler and an agent run's orchestration are views too, opened from
+//! Ctrl K.
 //!
 //! [`ViewKind::Code`] is the workspace's everyday layout. Each open view
 //! keeps its own live dock area, so its panes stay alive while another view
@@ -16,7 +17,11 @@
 use std::any::TypeId;
 
 use crate::{
-    pages::{agents::AgentsPage, run::RunPage},
+    pages::{
+        agents::AgentsPage,
+        binary::{DocumentPanel, SidebarPanel, bottom::ToolPanel},
+        run::RunPage,
+    },
     panes::{
         flow::{FlowCardPanel, FlowPanel},
         orchestration::{lead::LeadPanel, needs::NeedsPanel, workers::WorkersPanel},
@@ -36,6 +41,9 @@ pub enum ViewKind {
     Changes,
     /// Tasks, tests, the debugger and what runs in the background.
     Run,
+    /// The project's open binaries: a dock of their documents (C,
+    /// assembly, graph, the Overview), the sidebar and the bottom panel.
+    Binary,
     /// The Flow board and its card pane.
     Flow,
     /// The profile, its top functions and the hot source.
@@ -55,6 +63,7 @@ impl ViewKind {
             ViewKind::Agents => "agents",
             ViewKind::Changes => "changes",
             ViewKind::Run => "run",
+            ViewKind::Binary => "binary",
             ViewKind::Flow => "flow",
             ViewKind::Profiler => "profiler",
             ViewKind::Orchestration => "orchestration",
@@ -70,6 +79,7 @@ impl ViewKind {
             ViewKind::Agents => "dove-view-agents",
             ViewKind::Changes => "dove-view-changes",
             ViewKind::Run => "dove-view-run",
+            ViewKind::Binary => "dove-view-binary",
             ViewKind::Flow => "dove-view-flow",
             ViewKind::Profiler => "dove-view-profiler",
             ViewKind::Orchestration => "dove-view-orchestration",
@@ -90,6 +100,8 @@ pub fn home_of(pane: TypeId) -> ViewKind {
         ViewKind::Agents
     } else if is(&[TypeId::of::<RunPage>()]) {
         ViewKind::Run
+    } else if is(&[TypeId::of::<SidebarPanel>(), TypeId::of::<DocumentPanel>(), TypeId::of::<ToolPanel>()]) {
+        ViewKind::Binary
     } else if is(&[TypeId::of::<crate::pages::settings::SettingsView>()]) {
         ViewKind::Settings
     } else if is(&[TypeId::of::<FlowPanel>(), TypeId::of::<FlowCardPanel>()]) {
@@ -264,6 +276,9 @@ mod tests {
         assert_eq!(home_of(TypeId::of::<crate::pages::changes::ChangesPage>()), ViewKind::Changes);
         assert_eq!(home_of(TypeId::of::<AgentsPage>()), ViewKind::Agents);
         assert_eq!(home_of(TypeId::of::<RunPage>()), ViewKind::Run);
+        assert_eq!(home_of(TypeId::of::<SidebarPanel>()), ViewKind::Binary);
+        assert_eq!(home_of(TypeId::of::<DocumentPanel>()), ViewKind::Binary);
+        assert_eq!(home_of(TypeId::of::<ToolPanel>()), ViewKind::Binary);
         assert_eq!(home_of(TypeId::of::<FlowPanel>()), ViewKind::Flow);
         assert_eq!(home_of(TypeId::of::<FlowCardPanel>()), ViewKind::Flow);
         assert_eq!(home_of(TypeId::of::<ProfilePanel>()), ViewKind::Profiler);

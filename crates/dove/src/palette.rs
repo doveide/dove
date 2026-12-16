@@ -136,6 +136,22 @@ fn chord_name(key: &str) -> SharedString {
     actions::keys_name(&format!("{secondary}-k {secondary}-{key}"))
 }
 
+/// The Binary group's commands, in their order, when `query` names the
+/// group (at least "bin" of "binary") and any of them can run.
+fn binary_group(query: &str, commands: &[CommandSpec]) -> Option<Vec<usize>> {
+    let query = query.trim().to_lowercase();
+    if query.len() < 3 || !"binary".starts_with(&query) {
+        return None;
+    }
+    let rows: Vec<usize> = commands
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| command.group == actions::CommandGroup::Binary && command.unavailable.is_none())
+        .map(|(ix, _)| ix)
+        .collect();
+    (!rows.is_empty()).then_some(rows)
+}
+
 /// The keys menus print for `action`: its Ctrl K chord, else its binding
 /// ("Ctrl Shift B"). None when it has neither.
 pub fn keys_for(action: &dyn Action, cx: &App) -> Option<SharedString> {
@@ -216,6 +232,9 @@ pub struct PaletteContext {
     pub branch: Option<SharedString>,
     /// The file in front, for Run tests to name (and run) its package.
     pub active: Option<PathBuf>,
+    /// The project has a binary open (else Show binary view is listed
+    /// disabled).
+    pub binary: bool,
 }
 
 /// What the query is.
@@ -640,6 +659,9 @@ impl Palette {
     /// Open on `mode`'s list with `context`, or start over when open.
     pub fn open(&mut self, mode: PaletteMode, context: PaletteContext, window: &mut Window, cx: &mut Context<Self>) {
         self.commands = actions::commands(&context.shell, active_theme(cx), context.nest, context.project);
+        if !context.binary {
+            actions::no_binary(&mut self.commands);
+        }
         self.command_keys = self
             .commands
             .iter()
@@ -1347,6 +1369,13 @@ impl Palette {
 
     /// Typing a name: Ask AI, then what matches by kind.
     fn found(&self, query: &str, cx: &App) -> Vec<Entry> {
+        // "binary" names the Binary view's group (state 11): its commands,
+        // in their order, and nothing else.
+        if let Some(rows) = binary_group(query, &self.commands) {
+            let mut entries = vec![Entry::Section("Binary".into())];
+            entries.extend(rows.into_iter().map(|ix| Entry::Row(self.command_row(ix))));
+            return entries;
+        }
         let mut entries = vec![Entry::Row(self.ask_row(format!("Ask AI about “{query}”"), cx))];
         if let Some(context) = &self.context {
             let contents: Vec<&(String, String)> = if self.contents_query == query { self.contents.iter().collect() } else { Vec::new() };
@@ -2614,6 +2643,32 @@ mod tests {
     use crate::theme::ThemeId;
 
     #[test]
+    fn typing_binary_lists_the_binary_group_as_state_11_does() {
+        let mut commands = actions::commands("pwsh", ThemeId::default(), false, true);
+        let labels =
+            |rows: Vec<usize>, commands: &[CommandSpec]| rows.into_iter().map(|ix| commands[ix].label.to_string()).collect::<Vec<_>>();
+        let rows = binary_group("binary", &commands).unwrap();
+        assert_eq!(
+            labels(rows, &commands),
+            [
+                "Open a binary…",
+                "Go to address…",
+                "Go to function…",
+                "Find a constant…",
+                "Find bytes…",
+                "Compare with another build…",
+                "Name library functions",
+                "Load debug info…",
+                "Ask AI about this function",
+            ]
+        );
+        assert!(binary_group("bi", &commands).is_none() && binary_group("binge", &commands).is_none());
+        // With no binary open, only Open a binary… can run.
+        actions::no_binary(&mut commands);
+        assert_eq!(labels(binary_group("bin", &commands).unwrap(), &commands), ["Open a binary…"]);
+    }
+
+    #[test]
     fn only_ctrl_and_a_chord_key_after_ctrl_k_is_a_chord() {
         let run = |keys: &'static str| match chord(&Keystroke::parse(keys).unwrap()) {
             Some(Chord::Shortcuts) => "shortcuts".to_string(),
@@ -2971,6 +3026,7 @@ mod tests {
             new_files: HashSet::new(),
             branch: None,
             active: None,
+            binary: false,
         };
         cx.update(|window, cx| palette.update(cx, |palette, cx| palette.open(PaletteMode::All, context, window, cx)));
         assert_eq!(

@@ -36,17 +36,29 @@ Commands: `key {keys}` (GPUI keystrokes, sequences separated by spaces), `type {
 Esc), `release {x,y}` (the held button let go there),
 `scroll {x,y,dx?,dy}` (lines, positive down/right), `drop {x,y,paths}` (files dropped there,
 as from the file manager), `action {name,data?}` (e.g.
-`dove::OpenSettings`), `screenshot {path}`, `state` (window, focus contexts, the shown view,
+`dove::OpenSettings`; the Binary view's `dove::OpenInBinary {path}`, `dove::ShowInBinary
+{binary, function?, address?}` and `dove::CompareWith {path, other}` take their data),
+`screenshot {path}`, `state` (window, focus contexts, the shown view,
 dock blocks, panes and bounds, active file, overlays, the open confirmation under `confirm`:
 its title, detail and buttons with their bounds and which one Enter and Esc take, answered
-with `click` or `key`; last 50 log lines), `stats` (live
+with `click` or `key`; the shown project's open binaries under `binary`: each one's key, name,
+path, `load` (`opening`, `ready` or `failed` with `error`), `binary_id`, format, architecture,
+entry, `place` (function, address, name) and `page` (`kind`, `key`: the Overview or another
+page the binary shows instead of a place), the `active` key, whether Back and Forward can go,
+the `document` in front in the Binary view (`binary`, `kind` such as `function` or
+`overview`, `title`, `mode` `C`/`Assembly`/`Graph`, `line`, and the `status` words it gives
+the status bar) and how many engine `notes` the Output tab holds; under `binary_learn`, what
+Dove learned of each binary: the agents' changes waiting for you (`kind`, `key`, `value`, `task`,
+`agent`), how many were kept, the bookmarks and the notes file; last 50 log lines), `stats` (live
 entity count, and per window the frames drawn and presented and the input events dispatched
 since it opened; reading it draws nothing, so two readings tell whether dove is drawing and
 whether anything, a mouse over the window included, gave it a reason to; `frame_sources`
 names what started each frame since the previous `stats`: the view that notified, or a
 refresh or animation frame, and the source line that asked), `active {active}` (tell the
 window it is the active window, or not, without taking the foreground, so a parked test
-window shows and blinks its caret), `wait {ms}`, `record {dir,fps?,seconds}` (Windows only: on
+window shows and blinks its caret), `resize {width,height}` (the client area resized to that
+many logical pixels, answered with the size it got, so screenshots compare with a design of
+the same size), `wait {ms}`, `record {dir,fps?,seconds}` (Windows only: on
 macOS and Linux it answers with an error, as GPUI has no frame tap there; the window
 sampled `fps` times a second, 30 by default, into `dir` as PNGs, an unchanged frame written
 once, with `frames.json` saying when each sample was taken; it blocks its connection until

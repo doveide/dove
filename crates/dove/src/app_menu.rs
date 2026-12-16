@@ -57,6 +57,7 @@ fn menus() -> Vec<Menu> {
     let mut file = vec![
         Item::action("Open File…", FileFinder),
         Item::action("Open Folder…", OpenFolder),
+        Item::action("Open a Binary…", OpenBinaryFile),
         Item::separator(),
         Item::action("Save", SaveFile),
         Item::action("Save All", SaveAll),
@@ -114,6 +115,7 @@ fn menus() -> Vec<Menu> {
             Item::action("Flow Board", OpenFlowBoard),
             Item::action("Pull Requests", OpenPullRequests),
             Item::action("Profiler", ShowProfiler),
+            Item::action("Binary", ShowBinaryView),
             Item::separator(),
             Item::action("Left Side", ToggleLeftDock),
             Item::action("Bottom Panel", ToggleTerminalDock),

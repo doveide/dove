@@ -617,6 +617,17 @@ streams, and its workers are dove started again (`dove --binary-worker`):
   with `__`, as IDA and Ghidra allow, so library functions keep their names
   (`__security_check_cookie`, `__chkstk`, `__scrt_*`) from signatures or an
   import; variable names keep the prefix reserved for the printer's own.
+- `src/annotations.rs` (`set_directory`): a set's folder without its `log`
+  folder yet reads as no annotations. The first writer makes `v1` and then
+  `log`; a worker reading the set in between refused it ("local cached file
+  could not be privately admitted"), and the Types list kept that error
+  until Try again.
+- `src/types/tools.rs` (`list_in`), `src/bin/zword-mcp.rs` (`types`):
+  before a type is stored there is no ABI in a binary's annotations, and
+  `types` with `builtin` listed the POSIX library for every binary (28 types
+  under a Windows program's "From Windows headers"). The server lists the
+  binary's own platform's library then, as the tool's description says;
+  stored types keep the ABI stored with them.
 - `src/bin/zword-mcp.rs`: `kernelcache` and `kernelcache_select_kext` take
   `binary_id` as well as `path`, so a kernelcache inside an IPSW (a
   materialized member, which has no file of its own) can be queried.

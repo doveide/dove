@@ -60,6 +60,7 @@ pub enum Page {
     Agents,
     Spending,
     Tools,
+    Binary,
     Git,
     Keys,
     Projects,
@@ -129,6 +130,8 @@ pub enum Hue {
     Green,
     Yellow,
     Red,
+    /// The secondary text's grey (Settings › Binary analysis's choices).
+    Muted,
 }
 
 /// One choice of a select or a segmented control.
@@ -487,8 +490,23 @@ mod tests {
     #[test]
     fn pages_are_listed_once_in_the_navigations_order() {
         use Page::*;
-        let order =
-            [General, Notifications, Permissions, Appearance, Editor, Terminal, Ai, Agents, Spending, Tools, Git, Keys, Projects, About];
+        let order = [
+            General,
+            Notifications,
+            Permissions,
+            Appearance,
+            Editor,
+            Terminal,
+            Ai,
+            Agents,
+            Spending,
+            Tools,
+            Binary,
+            Git,
+            Keys,
+            Projects,
+            About,
+        ];
         assert_eq!(pages().iter().map(|page| page.id).collect::<Vec<_>>(), order.to_vec());
     }
 

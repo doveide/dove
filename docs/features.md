@@ -1658,19 +1658,116 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   marked the same way, and steps there go one instruction; a watch that can't resolve in
   such a frame says "not available in this frame". Breakpoints and watches are kept per
   project.
-- **Disassembly** (`crates/dove-disasm`, `panes/disasm`; Ctrl+Alt+D, the editor's right-click
-  "Show disassembly", or the palette's "Show disassembly") — the function at the cursor,
+- **Machine code** (`crates/dove-disasm`, `panes/disasm`; Ctrl+Alt+D, the editor's right-click
+  "Show machine code", or the palette's "Show machine code") — the function at the cursor,
   found in the build's output (PE, ELF, Mach-O; lines from DWARF, `.dSYM` or the PDB) and
-  disassembled with llvm-objdump, opens in an **Assembly** pane right of the file: each
-  source line and its instructions share a colour band (in the editor too), jump arrows,
-  register highlighting on hover, an instruction tooltip (what it does, latency and ports),
-  the profiler's hot instructions, and Asm / LLVM IR / Opt remarks views (clang, GCC via
-  `compile_commands.json`, `cargo rustc`, `go build`); ⋯ picks another function or binary,
-  and the editor group's ⋯ menu has Reload the binary while the Assembly pane is in front.
-  The **Loop analysis** pane under it runs llvm-mca on the loop around the selection
+  disassembled with llvm-objdump, opens in a **`<function> · machine code`** pane right of the file:
+  a header with the function's name, the build (`release` / `debug`), where its names and lines
+  come from and **Open in Binary** (the same build in the Binary view, at the function); rows of
+  address, instruction and `line N`, each source line and its instructions sharing a colour (behind
+  the line and as a bar in the editor's gutter too); register highlighting on hover, an instruction
+  tooltip (what it does, latency and ports), the profiler's hot instructions; the ⋯ menu switches to
+  LLVM IR or optimisation remarks (clang, GCC via `compile_commands.json`, `cargo rustc`, `go
+  build`), picks another function or binary, and the editor group's ⋯ menu has Reload the binary.
+  With no build yet it says "No build of this code yet. Build it to see its machine code."
+  The **Loop analysis** pane (the machine code pane's ⋯ menu) runs llvm-mca on the loop around the selection
   (cycles per iteration, IPC, vector width, the bottleneck, branches and loads) and compares
   it with an -O3, -O2 or native-CPU build; the compiler's "not vectorized" remarks show as
   pills in the editor. Missing LLVM tools are offered for install (the system's package manager: winget, Homebrew, apt, dnf, pacman or zypper; or rustup).
+- **Binary view** (`crates/dove-binary` with the Zword engine in `vendor/zword`, `binary`,
+  `pages/binary`; the top bar's Binary tab while a binary is open, Ctrl+5) — reads programs,
+  libraries, firmware, app packages and disc images (PE, ELF, Mach-O, .NET, Java, WebAssembly,
+  APK, IPSW and kernelcaches, ISO and console formats, raw firmware) as C and assembly; nothing
+  in them runs. Open one with **Open in Binary** (Ctrl+Alt+B) on its card in Files, the
+  explorer's menu, Ctrl K's Open a binary…, or by dropping it on the view; with nothing open
+  the view offers Open a file…, From this project and the recent ones. Each project has one
+  engine in Dove's process and does the analysis in worker processes (a file that crashes a
+  parser can't take Dove down, and one that runs out of memory stops alone: "Try again with
+  4 GB"); what it reads is kept in Dove's local data folder, and a file from outside the
+  project is copied in first. Big files are read in the background, functions opening as
+  they finish. The view is a dock of its own:
+  - **Sidebar**: the binary picker; Functions (filter with `.*` regex; All, Named, Unnamed,
+    Imports, Exports, Partial, Changed by agents, Bookmarked), Strings (All, UTF-16, ASCII,
+    Used, with how many functions use each), Types and C++ classes from type information,
+    and Search for text, bytes, instructions or constants (the Known menu) grouped by
+    function; a package shows its contents as a tree.
+  - **Documents** in editor tabs, with Split: a function as **C**, **Assembly** or **Graph**
+    (header: name, the name it had, Complete or Partial, range, bytes, blocks; the breadcrumb's
+    "Ask about this function" puts it in the composer), the Overview (facts, analysis,
+    imports, exports, sections with entropy, resources, debug info), Types, a class with its
+    virtual table, IR, SSA and HIR, diagnostics, library functions, a comparison, a package's
+    pages. C lines carry their addresses; a line opens its instructions and bytes; folds read
+    as a one-line summary; lines the engine couldn't model are amber. Assembly writes
+    operands as `0x…` with the names calls and jumps reach, the arguments a call sets up and
+    each instruction's C line; Graph draws the blocks with their edges and the C beside it
+    following the selected block.
+  - **Bottom panel**: References (callers with each call's C, calls with imports first,
+    users of a string, calls through a virtual table slot), Call tree, Bytes (with an
+    inspector), Output (the engine's log), Terminal, and the tabs a task adds: Flow ("Where
+    does … come from?": the value's origin and what callers pass), Preview, Emulate, Patch,
+    the debugger's tabs, Manifest and Resources.
+  - **Editing what Dove knows**: N renames in place, `;` comments, Y sets a type, X shows
+    references, Enter follows a call, G goes to an address (names, addresses, file offsets
+    and sums like `detect_encoding + 0x52`, previewed first), Ctrl+D bookmarks (a field under
+    the line takes a note for it; Ctrl+Shift+D lists them), Tab switches C and assembly, F7/F8
+    step through the code (nothing runs), Alt+←/→ go back and forward, and right-click and
+    hover cards on names and addresses.
+    The ⋯ menu on a function has Show IR/SSA/HIR, Diagnostics, Copy as C, Export C…, Create a
+    function here and Analyze this function again.
+  - **Emulator** (Emulate tab): runs one function with its arguments (numbers, bytes, text),
+    calls outside the file stubbed; Run, Run until…; marks the lines that ran and which way
+    each branch went.
+  - **Debugger**: runs a program under a debug target from Settings (a gdbserver-style
+    command: gdbserver in WSL on Windows, gdbserver itself on Linux, a Linux computer's over
+    SSH from a Mac), paused at breakpoints: Continue, Step over, Step into,
+    Stop, registers with what changed lit, memory, stack, breakpoints and the console. When
+    an agent runs a program under the debugger, the view follows its session: the bar, the
+    paused line, its breakpoints and the memory it read ("v1 + 0x100").
+  - **Patching**: double-click an instruction in Assembly to type over it; it assembles as
+    you type ("a nop fills the gap"), the Patch tab shows the C and assembly before and after,
+    and **Save a patched copy…** writes a new file (never over one; the checksum is fixed, a
+    broken signature is said). The file itself never changes. A patch an agent drafts opens
+    the same way, its bar over the function it changes.
+  - **Compare two builds** (a card's Compare with…, Ctrl K): matched, changed, added and
+    removed functions, and changed functions side by side or inline. When an open binary
+    changes on disk, Dove offers to read the new version and carries names and notes over to
+    every function that still matches.
+  - **Library functions**: matches the C runtime and other static libraries from signatures
+    built from the installed Visual Studio and Windows SDK `.lib` files (on Linux and macOS,
+    from the static libraries installed there, such as `libc.a`), with confidence, and
+    names the ones you keep; names come in from IDA (`.idc`, `.map`, `.i64`), Ghidra XML, CSV,
+    symbol lists or debug info (PDB, DWARF) and go out as an IDAPython or Ghidra script, a
+    map, CSV, JSON or symbols.
+  - **Packages**: an Android app's classes and methods as code, its native libraries linked
+    to their Java side, the manifest and resources; an iPhone update's kernel (kexts, system
+    calls, Mach traps, MIG); an encrypted volume asks for its key, which isn't saved; raw
+    firmware asks for its CPU and load address. A disc opens as a tree under its own row
+    ("PlayStation 2", "Xbox"): a PlayStation 2 disc's SYSTEM.CNF and the boot program its BOOT2
+    line names come first (that row selected, with what it is: "ELF · R5900"), its textures and
+    sounds share one row ("214 textures · 38 sounds") and open as pictures in the image viewer
+    and as audio in the computer's player, and its other files say what opening them does
+    ("Xbox", "raw · asks for CPU and base").
+- **Agents and binaries** — agents get the engine's tools through a tool server built into
+  Dove (Settings › Binary analysis › Agents can analyse binaries); each call shows in chat as
+  a step (Opened, Found, Decompiled, Renamed, Emulated, Drafted patch…) with Show in Binary,
+  and a place an agent shows you opens behind your view with its note. Names, types,
+  comments and bookmarks an agent adds wait for you: pink in the code, "renamed 2 names
+  here" with Undo and Keep (Ctrl+Y), and in Changes as `<binary> · analysis · N changes`
+  with Undo and Keep per row. What you keep is written to the project's `.dove/binary` notes
+  (or kept on this computer), read again when the binary opens. Running a program, the
+  emulator, reading library files and saving files ask first, in plain words, unless
+  Settings › Binary analysis allows them (Allow / Ask / Never; "Allow for this project").
+  A program you let run under the debugger asks once: continuing, stepping, breakpoints and
+  reading its memory are steps of that run, while writing into it or calling into it ask
+  again. What you allowed shows in the chat before the work it allowed ("You let AI run tar
+  once · tar -tf sample.tar, in WSL, through gdbserver").
+- **Settings › Binary analysis** — when the Binary tab shows, whether the whole file is
+  analysed when it opens, where Dove keeps what it learns, what agents may do with binaries,
+  debug targets, and the engine's workers, memory per worker and symbol path.
+- **Programs in Files** — a program, library or package opens as a card: what it is, Open in
+  Binary, Ask AI about it, Compare with…, the facts read from the file (entry point, image
+  base, sections, imports, exports, debug info, SHA-256) and what Dove can do with it; the
+  Files tree labels binaries with their format and size.
 
 
 ## Keybindings
@@ -1712,11 +1809,20 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+Shift+G | Toggle git panel |
 | Ctrl+Alt+G | Changes view |
 | Esc (tool view) | Back to the code view (when the pane has no use for Esc) |
-| Ctrl+Shift+B / Ctrl+Alt+B | Build / check the project |
+| Ctrl+Shift+B / Ctrl+Alt+B | Build / check the project (Ctrl+Alt+B on a program's card in Files: Open in Binary) |
 | Ctrl+Shift+T / Ctrl+Alt+T | Run every test / rerun failed tests (test explorer) |
 | F5 | Build and debug the selected target (continue when paused) |
 | Ctrl+F5 | Build and run the selected target without the debugger |
-| Ctrl+Alt+D | Show disassembly of the function at the cursor (assembly and loop analysis) |
+| Ctrl+Alt+D | Show machine code of the function at the cursor (and its loop analysis) |
+| Ctrl+5 | Binary view |
+| Ctrl+O / Ctrl+P (Binary view) | Open a binary / go to a function |
+| N / ; / Y / X (a binary's code) | Rename / comment / set a type / show references, at the selection |
+| G / Tab / Enter (a binary's code) | Go to an address / C or assembly / follow the call |
+| F7 / F8 (a binary's code) | Step into / over the code (nothing runs) |
+| Alt+← / Alt+→ (Binary view) | Back / forward through the places shown |
+| Ctrl+D / Ctrl+Shift+D (Binary view) | Bookmark the place / all bookmarks |
+| Ctrl+Shift+C (a binary's code) | Copy the address of the selection |
+| Ctrl+Y (Binary view) | Keep the agent's change at the selection |
 | F9 (editor) | Toggle a breakpoint on the cursor's line |
 | F10 / F11 / Shift+F11 | Step over / into / out |
 | Shift+F5 / Ctrl+Shift+F5 / F6 | Stop / restart / pause debugging |

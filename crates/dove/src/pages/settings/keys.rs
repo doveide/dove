@@ -106,13 +106,18 @@ impl Entry {
         }
     }
 
+    /// An action whose row says where it works from its keys' context.
+    fn keyed(group: &'static str, label: &str, action: impl Action) -> Self {
+        Self { group, label: label.to_string().into(), detail: Detail::FromKeys, action: Box::new(action) }
+    }
+
     fn name(&self) -> &'static str {
         self.action.name()
     }
 }
 
 /// The groups, in the page's order.
-const GROUPS: [&str; 6] = ["Everywhere", "Editor", "Agents", "Run and debug", "Git", "Panes"];
+const GROUPS: [&str; 7] = ["Everywhere", "Editor", "Agents", "Run and debug", "Git", "Panes", "Binary"];
 
 fn group_of(group: CommandGroup) -> &'static str {
     match group {
@@ -122,6 +127,7 @@ fn group_of(group: CommandGroup) -> &'static str {
         CommandGroup::Build => "Run and debug",
         CommandGroup::Git => "Git",
         CommandGroup::Blocks => "Panes",
+        CommandGroup::Binary => "Binary",
     }
 }
 
@@ -150,6 +156,7 @@ fn context_words(context: &str) -> Option<&'static str> {
         "DoveEmptyEditor" => "With no file open",
         "DoveChanges" => "In a diff",
         "AgentsPage" => "On a card",
+        "DoveBinary" | "BinaryDocument" => "In Binary",
         _ => return None,
     })
 }
@@ -190,6 +197,20 @@ fn catalogue(cx: &App) -> Vec<Entry> {
         Entry::new("Run and debug", "Pause", Some("While debugging"), debug::PauseDebugging),
         Entry::new("Run and debug", "Stop debugging", Some("While debugging"), debug::StopDebugging),
         Entry::new("Run and debug", "Restart debugging", Some("While debugging"), debug::RestartDebugging),
+        // State 24's keys, as the design words them.
+        Entry::keyed("Binary", "Rename", crate::binary::Rename),
+        Entry::keyed("Binary", "Comment", crate::binary::Comment),
+        Entry::keyed("Binary", "Set type", crate::binary::SetType),
+        Entry::keyed("Binary", "References", crate::binary::FindReferences),
+        Entry::keyed("Binary", "Go to address", crate::binary::GoToAddress),
+        Entry::keyed("Binary", "Go to function", crate::binary::GoToFunction),
+        Entry::keyed("Binary", "C or assembly", crate::binary::ToggleCodeAssembly),
+        Entry::keyed("Binary", "Follow the call", crate::binary::FollowCall),
+        Entry::keyed("Binary", "Step into", crate::binary::StepInto),
+        Entry::keyed("Binary", "Step over", crate::binary::StepOver),
+        Entry::keyed("Binary", "Bookmark", crate::binary::learn::ToggleBookmark),
+        Entry::keyed("Binary", "All bookmarks", crate::binary::ShowBookmarks),
+        Entry::keyed("Binary", "Copy address", crate::binary::CopyAddress),
     ];
     for command in actions::commands("", active_theme(cx), true, true) {
         let name = command.action.name();

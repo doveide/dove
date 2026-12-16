@@ -11,7 +11,7 @@ use std::{
 use anyhow::Context as _;
 use dove_agent::{
     McpAuth, McpStatus, Overrides, RoleInfo, RuntimeDeps, SessionStore, load_mcp_configs,
-    mcp::{McpHub, allow_project_server, command_line},
+    mcp::{Builtins, McpHub, McpServerConfig, allow_project_server, command_line, load_mcp_configs_with},
     tools::HostTool,
 };
 use dove_llm::{AuthStore, Catalog, LoginUi, Providers};
@@ -176,6 +176,26 @@ pub fn start_watched(
     start_overridden(options, Overrides { host_tools, watch, ..Overrides::default() })
 }
 
+/// The app's own MCP servers (dove's `zword`), set by the app.
+static BUILTINS: Mutex<Builtins> = Mutex::new(Vec::new());
+
+/// Run `servers`, the app's own MCP servers, with the configured ones in
+/// sessions started from now on, and count them as configured wherever
+/// the project's servers are listed or compared ([`mcp_tools`],
+/// [`check_flow`], MCP prompts). The `flock` CLI sets none.
+pub fn set_builtin_servers(servers: Builtins) {
+    *BUILTINS.lock().unwrap_or_else(PoisonError::into_inner) = servers;
+}
+
+/// The servers a session in `cwd` runs, the app's own first, then the
+/// configured ones ([`load_mcp_configs_with`]); and the app's servers to
+/// start them with. What a running session's hub is compared with.
+fn session_configs(cwd: &Path, agent_dir: &Path) -> (Vec<McpServerConfig>, Builtins) {
+    let builtins = BUILTINS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let names: Vec<&str> = builtins.iter().map(|server| server.name()).collect();
+    (load_mcp_configs_with(cwd, agent_dir, &names), builtins)
+}
+
 /// [`start`], with per-session `overrides` (the `flock` CLI's flags).
 pub fn start_overridden(options: StartOptions, overrides: Overrides) -> anyhow::Result<Session> {
     let runtime = runtime()?;
@@ -201,15 +221,18 @@ pub fn preview(options: StartOptions, overrides: Overrides) -> anyhow::Result<do
 }
 
 /// What a session runs on, with its MCP hub (started when servers are
-/// configured, and registered for sign-in reconnects).
+/// configured or the app brings its own, and registered for sign-in
+/// reconnects).
 fn session_deps(runtime: &Arc<Runtime>, options: &StartOptions, overrides: Overrides) -> (RuntimeDeps, Option<Arc<McpHub>>) {
     // Unpromoted read-only `/btw` side threads never spawn extra MCP child
     // processes (preventing MCP sprawl when multiple side threads are open).
     let read_only_side = overrides.read_only
         || options.resume.as_deref().and_then(|id| runtime.sessions.side_thread(id).ok().flatten()).is_some_and(|side| side.read_only);
-    let configs = if read_only_side { Vec::new() } else { load_mcp_configs(&options.cwd, &runtime.agent_dir) };
+    let (configs, builtins) =
+        if read_only_side { (Vec::new(), Builtins::new()) } else { session_configs(&options.cwd, &runtime.agent_dir) };
     let mcp = (!configs.is_empty()).then(|| {
-        let hub = McpHub::start(configs, vec![options.cwd.clone()], Some(runtime.mcp_auth.clone() as Arc<dyn McpAuth>));
+        let auth = Some(runtime.mcp_auth.clone() as Arc<dyn McpAuth>);
+        let hub = McpHub::start_with(configs, vec![options.cwd.clone()], auth, builtins);
         let mut hubs = runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner);
         hubs.retain(|hub| hub.strong_count() > 0);
         hubs.push(Arc::downgrade(&hub));
@@ -416,7 +439,7 @@ pub fn mcp_tools(cwd: &Path) -> anyhow::Result<Vec<McpServerTools>> {
 /// when one exists and returns empty otherwise so typing `/` never stalls.
 pub fn mcp_prompts(cwd: &Path) -> Vec<dove_agent::McpPromptInfo> {
     let Ok(runtime) = runtime() else { return Vec::new() };
-    let configs = load_mcp_configs(cwd, &runtime.agent_dir);
+    let (configs, _) = session_configs(cwd, &runtime.agent_dir);
     if configs.is_empty() {
         return Vec::new();
     }
@@ -457,7 +480,7 @@ pub fn get_mcp_prompt(
 /// them (`false`), else a new short-lived one (`true`: shut it down after).
 /// `None` when the project has no MCP servers.
 fn project_hub(runtime: &Runtime, cwd: &Path) -> Option<(Arc<McpHub>, bool)> {
-    let configs = load_mcp_configs(cwd, &runtime.agent_dir);
+    let (configs, builtins) = session_configs(cwd, &runtime.agent_dir);
     if configs.is_empty() {
         return None;
     }
@@ -474,7 +497,7 @@ fn project_hub(runtime: &Runtime, cwd: &Path) -> Option<(Arc<McpHub>, bool)> {
         Some(hub) => (hub, false),
         None => {
             let auth = Some(runtime.mcp_auth.clone() as Arc<dyn McpAuth>);
-            (McpHub::start(configs, vec![cwd.to_path_buf()], auth), true)
+            (McpHub::start_with(configs, vec![cwd.to_path_buf()], auth, builtins), true)
         }
     })
 }
@@ -777,6 +800,38 @@ fn reply_text(message: dove_llm::AssistantMessage) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Unreachable;
+
+    impl dove_agent::mcp::BuiltinServer for Unreachable {
+        fn name(&self) -> &str {
+            "zword"
+        }
+
+        fn open(&self, _: &Path) -> dove_agent::mcp::BuiltinOpen {
+            Box::pin(async { anyhow::bail!("not in this test") })
+        }
+    }
+
+    #[test]
+    fn listings_see_the_servers_a_session_runs() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (project, agent) = (dirs.path().join("project"), dirs.path().join("agent"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(project.join(".mcp.json"), r#"{"mcpServers": {"notes": {"command": "notes-mcp"}}}"#).unwrap();
+        set_builtin_servers(vec![Arc::new(Unreachable)]);
+        let (configs, builtins) = session_configs(&project, &agent);
+        set_builtin_servers(Builtins::new());
+        let names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
+        assert_eq!(names, ["zword", "notes"]);
+        // A session's hub lists them in that order, so the prompt list and
+        // the flow editor find it instead of starting a hub without Zword.
+        let hub = McpHub::start_with(configs, vec![project.clone()], None, builtins);
+        assert_eq!(hub.statuses().into_iter().map(|(name, _)| name).collect::<Vec<_>>(), names);
+        hub.shutdown(MCP_SHUTDOWN);
+        assert_eq!(session_configs(&project, &agent).0.len(), 1, "without the app's servers, the file's alone");
+    }
 
     #[test]
     fn installed_only_with_a_credential_or_local_model() {
