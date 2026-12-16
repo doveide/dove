@@ -238,8 +238,10 @@ pub fn parse_written(reply: &Value) -> Written {
 }
 
 /// The tools that write annotations, by the name an agent calls.
+/// `patch` among them: the engine keeps a patch set in the annotations
+/// (kind `patch.set`), so an agent's patch is read like its names.
 pub const WRITING_TOOLS: &[&str] =
-    &["annotate", "define_types", "apply_type", "remove_types", "import_annotations", "interop_import", "load_debug_info"];
+    &["annotate", "define_types", "apply_type", "remove_types", "import_annotations", "interop_import", "load_debug_info", "patch"];
 
 /// The binary and revision a writing tool's reply saved: what attributes
 /// the entries of that revision to the call's agent.

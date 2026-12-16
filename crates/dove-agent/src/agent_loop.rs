@@ -4638,7 +4638,8 @@ impl Agent {
                         (Some(desk), Some(name)) if self.headless => {
                             let id: Arc<str> = format!("{name}-approval-{}", self.approvals_requested).into();
                             let title = format!("[{name}] {asked}");
-                            let mut approval = approval_request(&id, &target, &title, detail, reason.as_deref(), None);
+                            let granted = crate::permissions::binary::grant_key(&target, &target_args);
+                            let mut approval = approval_request(&id, &granted, &title, detail, reason.as_deref(), None);
                             approval.request = Some(request);
                             // Its own transcript shows it too (its watch
                             // view), tied to its tool item; same id.
@@ -4650,8 +4651,9 @@ impl Agent {
                         }
                         _ => {
                             let id: Arc<str> = format!("approval-{}", self.approvals_requested).into();
+                            let granted = crate::permissions::binary::grant_key(&target, &target_args);
                             let mut approval =
-                                approval_request(&id, &target, &asked, detail, reason.as_deref(), Some(call.item.id.clone()));
+                                approval_request(&id, &granted, &asked, detail, reason.as_deref(), Some(call.item.id.clone()));
                             approval.request = Some(request);
                             self.approval = Some(PendingApproval { id, index: at, grant: reason.is_none() });
                             (self.emit)(Event::ApprovalRequested(approval));
@@ -4947,20 +4949,28 @@ impl Agent {
                     | crate::approval::Answer::AllowAlways
                     | crate::approval::Answer::AllowWith(_)) => {
                         let (target, target_args) = self.effective_call(&name, &args);
+                        let for_task = answer == crate::approval::Answer::AllowAlways && pending.grant;
+                        // What you let it do with a binary stays in the
+                        // chat, under the request ("You let AI run tar
+                        // once"); the model doesn't read it.
+                        if let Some(record) = crate::permissions::binary::allowed_notice(&target, &target_args, for_task) {
+                            self.saved_notice(NoticeLevel::Info, record);
+                        }
                         // A grant the dialog didn't offer (a safety
                         // override's) allows this call once.
-                        if answer == crate::approval::Answer::AllowAlways && pending.grant {
+                        if for_task {
                             // Any website, for this task only: every way of
                             // reaching the internet, not the tool (a `bash`
                             // grant would let any command run unasked).
                             let request = crate::permissions::request::describe(&target, &target_args, Tier::Exec, None, None);
                             let grant = if request.kind == dove_agent_model::RequestKind::Internet {
-                                crate::approval::INTERNET_GRANT
+                                crate::approval::INTERNET_GRANT.to_owned()
                             } else {
-                                target.as_str()
+                                // A Zword gateway call: the tool it ran.
+                                crate::permissions::binary::grant_key(&target, &target_args)
                             };
-                            self.policy.grant(grant);
-                            self.keep_grant(grant);
+                            self.policy.grant(&grant);
+                            self.keep_grant(&grant);
                         }
                         // The user's own version of the command runs
                         // instead, wherever the call carries it (a `tool`
@@ -6006,7 +6016,7 @@ pub(crate) fn system_prompt(
     } else {
         Vec::new()
     };
-    let inputs = PromptInputs {
+    let mut inputs = PromptInputs {
         tools,
         on_demand,
         mcp_instructions: mcp.map(|mcp| mcp.instructions.clone()).unwrap_or_default(),
@@ -6018,6 +6028,13 @@ pub(crate) fn system_prompt(
         max_agents: (!flow.is_builtin()).then_some(flow.limits.max_agents),
         ..PromptInputs::discover(cwd, main, &home, &shared.agent_dir)
     };
+    // dove's own skills for the MCP servers this agent can use.
+    if let (Some(_), Some(hub)) = (mcp, &shared.mcp) {
+        let statuses = hub.statuses();
+        let servers: Vec<&str> =
+            statuses.iter().filter(|(_, status)| *status != crate::mcp::McpStatus::Disabled).map(|(name, _)| name.as_str()).collect();
+        crate::prompt::add_bundled(&mut inputs.skills, &shared.agent_dir, &servers);
+    }
     (build_system_prompt(&inputs), inputs.skill_warnings)
 }
 

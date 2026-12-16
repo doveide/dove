@@ -49,6 +49,8 @@ enum Look {
         status: RunStatus,
     },
     Problems(usize),
+    /// A tab with a count after its name (the Binary view's "Breakpoints 1").
+    Counted(SharedString, usize),
     Other(SharedString),
 }
 
@@ -71,6 +73,11 @@ fn look(panel: &std::sync::Arc<dyn BasePanelView>, shells: usize, cx: &App) -> L
     if view.clone().downcast::<ProblemsPanel>().is_ok() {
         let (errors, warnings) = problems::counts(cx);
         return Look::Problems(errors + warnings);
+    }
+    if let Ok(tool) = view.clone().downcast::<crate::pages::binary::bottom::ToolPanel>()
+        && let Some(count) = tool.read(cx).count()
+    {
+        return Look::Counted(tool.read(cx).tool().label().into(), count);
     }
     Look::Other(
         PanelHandle::of(panel).and_then(|handle| handle.tab_name(cx)).unwrap_or_else(|| SharedString::new_static(panel.panel_name(cx))),
@@ -124,6 +131,10 @@ pub(super) fn render(
     terminal::warm_up_shells();
     let cover = cover_state(group, window, cx);
     let menu = menus::slot(ElementId::NamedInteger("dove-panel-menu".into(), node.as_u64()), window, cx);
+    // The Binary view's bottom panel (frame A3): its fixed tabs have no ✕,
+    // the shown one is filled, and it has no + (its terminal is one of
+    // its fixed tabs).
+    let binary = super::is_binary(area, cx);
     let covered = cover.read(cx).shown && terminals(group, cx) == 0;
     let shown = (!covered).then(|| group.active_panel().map(|panel| panel.panel_id(cx))).flatten();
     let (maximized, in_bottom) = area
@@ -151,7 +162,10 @@ pub(super) fn render(
         let selected = shown == Some(id);
         let hovered = window.use_keyed_state(ElementId::NamedInteger("dove-panel-tab-hover".into(), id.as_u64()), cx, |_, _| false);
         let ends = TabEnds { id, hovered, workspace: workspace.clone(), menu: menu.clone() };
-        let tab = render_tab(group, ix, &look, selected, &cover, &ends, cx);
+        // The Binary view's tabs draw no ✕ (frame A3); its Show commands bring
+        // back one closed from its menu.
+        let closable = panel.closable(cx) && !binary;
+        let tab = render_tab(group, ix, &look, selected, (binary, closable), &cover, &ends, cx);
         match look {
             Look::Agent { .. } => agents.push(tab),
             _ => plain.push(tab),
@@ -193,7 +207,7 @@ pub(super) fn render(
                 .when(!agents.is_empty(), |this| this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1a))).children(agents)),
         )
         .child(div().flex_1())
-        .child(new_button(node.as_u64() as usize, workspace, &menu, cx))
+        .when(!binary, |this| this.child(new_button(node.as_u64() as usize, workspace, &menu, cx)))
         .when(in_bottom, |this| this.child(maximize_button(node.as_u64() as usize, maximized, workspace, cx)))
         .children(menus::overlay(&menu, cx))
         .into_any_element()
@@ -209,22 +223,24 @@ struct TabEnds {
     menu: Entity<MenuSlot>,
 }
 
+#[allow(clippy::too_many_arguments)] // why: a tab needs its group, its look, whether it is shown, the view it is in and its ends.
 fn render_tab(
     group: &TabGroupContext,
     ix: usize,
     look: &Look,
     selected: bool,
+    (binary, closable): (bool, bool),
     cover: &Entity<Cover>,
     ends: &TabEnds,
     cx: &App,
 ) -> AnyElement {
     let t = tokens(cx);
     let label = match look {
-        Look::Shell { label, .. } | Look::Other(label) => label.clone(),
+        Look::Shell { label, .. } | Look::Other(label) | Look::Counted(label, _) => label.clone(),
         Look::Agent { name, .. } => name.clone(),
         Look::Problems(_) => "Problems".into(),
     };
-    let show_close = selected || *ends.hovered.read(cx);
+    let show_close = (selected || *ends.hovered.read(cx)) && closable;
     let (underline, filled) = match look {
         Look::Agent { status: RunStatus::Failed, .. } => (t.red, true),
         Look::Agent { role, .. } => (role.color(&t), true),
@@ -239,7 +255,7 @@ fn render_tab(
         .gap(px(7.))
         .h_full()
         .px(px(11.))
-        .when(selected && filled, |tab| tab.bg(t.veil(0x0a)))
+        .when(selected && (filled || binary), |tab| tab.bg(t.veil(0x0a)))
         .text_size(px(12.5))
         .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
         .text_color(if selected { t.text } else { t.text_secondary })
@@ -258,6 +274,7 @@ fn render_tab(
                     RunStatus::Running => format!("{name}, working"),
                 },
                 Look::Problems(count) => format!("Problems, {count}"),
+                Look::Counted(label, count) => format!("{label}, {count}"),
             };
             // The shown tab is the bar's Tab stop.
             if selected { tab.control(accesskit::Role::Tab, label, &t) } else { tab.role(accesskit::Role::Tab).aria_label(label) }
@@ -280,6 +297,9 @@ fn render_tab(
             }
             Look::Problems(count) => tab
                 .child("Problems")
+                .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(count.to_string())),
+            Look::Counted(label, count) => tab
+                .child(label.clone())
                 .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(count.to_string())),
             Look::Other(name) => tab.child(name.clone()),
         })

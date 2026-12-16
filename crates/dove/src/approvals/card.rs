@@ -341,6 +341,10 @@ fn primary_of(id: SharedString, label: SharedString, words: impl IntoElement, bl
 /// The card of `approval` from `session`'s task, drawn `at` a place, or
 /// `None` when it is no call asking permission.
 pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mut App) -> Option<AnyElement> {
+    // What an agent would do with a binary has a card of its own (E2).
+    if let Some(card) = super::binary::card(session, approval, at, cx) {
+        return Some(card);
+    }
     let request = approval.request.as_deref()?.clone();
     let (standalone, keyboard, board) = match at {
         At::Panel { standalone, keyboard } => (standalone, keyboard, false),

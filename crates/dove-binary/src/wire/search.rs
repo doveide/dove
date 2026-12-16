@@ -171,6 +171,8 @@ pub struct Hit {
     /// The instruction text (instructions joined by `; `), or a constant
     /// hit's kind and width.
     pub text: Option<String>,
+    /// `text` is instructions (the engine's, MASM-style), not a kind.
+    pub instruction: bool,
     /// The original text for copying when the shown text differs.
     pub raw_text: Option<String>,
     /// The function that holds the hit (inferred).
@@ -184,20 +186,18 @@ pub struct Hit {
 impl Hit {
     fn parse(hit: &Value) -> Hit {
         let function = if hit["function"].is_object() { &hit["function"] } else { &hit["reached_in"] };
-        let text = hit["text"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| {
-                let instructions = hit["instructions"].as_array()?;
-                let texts: Vec<&str> = instructions.iter().filter_map(|insn| insn["text"].as_str()).collect();
-                (!texts.is_empty()).then(|| texts.join("; "))
+        let instruction = hit["text"].as_str().map(str::to_owned).or_else(|| {
+            let instructions = hit["instructions"].as_array()?;
+            let texts: Vec<&str> = instructions.iter().filter_map(|insn| insn["text"].as_str()).collect();
+            (!texts.is_empty()).then(|| texts.join("; "))
+        });
+        let is_instruction = instruction.is_some();
+        let text = instruction.or_else(|| {
+            hit["kind"].as_str().map(|kind| match hit["width"].as_u64() {
+                Some(width) => format!("{kind} · {width}-bit"),
+                None => kind.to_owned(),
             })
-            .or_else(|| {
-                hit["kind"].as_str().map(|kind| match hit["width"].as_u64() {
-                    Some(width) => format!("{kind} · {width}-bit"),
-                    None => kind.to_owned(),
-                })
-            });
+        });
         let (text, raw_text) = text.as_deref().map_or((None, None), |value| {
             let (shown, raw) = text::listing(value);
             (Some(shown), raw)
@@ -216,6 +216,7 @@ impl Hit {
                 .filter(|bytes| bytes.len() <= text::MAX_VALUE_BYTES && bytes.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b' '))
                 .map(str::to_owned),
             text,
+            instruction: is_instruction,
             raw_text,
             function: parse_address(&function["address"]),
             function_name: function["name"].as_str().map(text::label),
@@ -296,6 +297,7 @@ impl HitPage {
                         section: None,
                         bytes: None,
                         text: None,
+                        instruction: false,
                         raw_text: None,
                         function: address,
                         function_name: name.clone(),

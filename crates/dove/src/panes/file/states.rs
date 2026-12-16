@@ -90,7 +90,7 @@ fn progress_label(read: u64, total: u64) -> String {
 }
 
 /// "2.4 MB", "812 KB", "96 bytes".
-fn size_label(bytes: u64) -> String {
+pub(super) fn size_label(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * 1024;
     match bytes {
@@ -175,6 +175,9 @@ impl FilePanel {
             Err(error) => {
                 self.binary = (error.as_ref() == NOT_TEXT).then_some(total);
                 self.load_error = Some(error);
+                if self.binary.is_some() {
+                    self.probe_executable(cx);
+                }
             }
         }
         cx.emit(gpui_kit::component::dock::PanelEvent::LayoutChanged);
@@ -187,7 +190,7 @@ impl FilePanel {
     }
 
     /// Show as hex: the bytes as a read-only hex dump.
-    fn show_as_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_as_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.path.clone();
         let dump = cx.background_executor().spawn(async move {
             let mut bytes = Vec::new();
@@ -203,6 +206,7 @@ impl FilePanel {
                     this.view_only = true;
                     this.load_error = None;
                     this.binary = None;
+                    this.executable = None;
                     this.saved = dump.clone();
                     this.editor.update(cx, |editor, cx| {
                         editor.set_highlighter("text", cx);
@@ -229,6 +233,7 @@ impl FilePanel {
             Ok((text, line_ending)) => {
                 self.load_error = None;
                 self.binary = None;
+                self.executable = None;
                 self.line_ending = line_ending;
                 self.saved = text.clone();
                 self.editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
@@ -238,6 +243,9 @@ impl FilePanel {
             Err(error) => {
                 self.binary = (error.as_ref() == NOT_TEXT).then(|| file_size(&self.path).unwrap_or(0));
                 self.load_error = Some(error);
+                if self.binary.is_some() {
+                    self.probe_executable(cx);
+                }
             }
         }
         cx.notify();
@@ -252,8 +260,11 @@ impl FilePanel {
         }
         let error = self.load_error.clone()?;
         let path: PathBuf = self.path.clone();
-        let body = match self.binary {
-            Some(size) => empty_state(
+        let body = match (self.binary, &self.executable) {
+            // A program or library: its page, from the top left as A1 lays
+            // it out.
+            (Some(_), Some(summary)) => return Some(self.render_executable(summary, &t, cx)),
+            (Some(size), None) => empty_state(
                 IconName::FileText,
                 format!("{} isn't a text file", self.name),
                 format!("{} of binary data. Dove shows text files and images.", size_label(size)),
@@ -269,7 +280,7 @@ impl FilePanel {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.show_as_hex(window, cx))),
                     ),
             ),
-            None => empty_state(IconName::FileX, format!("{} can't be opened", self.name), error.to_string(), &t).child(
+            (None, _) => empty_state(IconName::FileX, format!("{} can't be opened", self.name), error.to_string(), &t).child(
                 actions().child(
                     outline_button("file-try-again", "Try again", &t)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.try_again(window, cx))),

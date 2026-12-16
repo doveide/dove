@@ -29,7 +29,7 @@ use crate::{
     actions::{
         AskAgentAboutSelection, CloseFile, CopyPath, CopyRelativePath, FILE_CONTEXT, FindReferences, FormatDocument, GoToImplementation,
         GoToTypeDefinition, KeepChanges, OpenMarkdownPreview, OpenTerminalHere, QuickFix, RenameSymbol, RevealInFiles, SaveFile,
-        ShowDisassembly, ToggleMarkdownMode,
+        ShowMachineCode, ToggleMarkdownMode,
     },
     chrome::{
         confirm::Confirm,
@@ -61,6 +61,7 @@ mod blame;
 mod caret;
 mod disk;
 mod editorconfig;
+mod executable;
 mod explain;
 mod find;
 mod gutter;
@@ -246,6 +247,11 @@ pub struct FilePanel {
     /// The size of a file that isn't text (it shows Open with system app
     /// and Show as hex).
     binary: Option<u64>,
+    /// What such a file is when it is a program or library: its card
+    /// offers Open in Binary.
+    executable: Option<crate::binary::summary::Summary>,
+    /// What the engine read of its headers, for the page's facts.
+    executable_facts: executable::FactsState,
     /// Shown, not edited: a very large file, or a hex dump. Never saved.
     view_only: bool,
     /// The image view, for a picture (by its name, or by its first bytes
@@ -498,6 +504,8 @@ impl FilePanel {
             load_error,
             loading: None,
             binary,
+            executable: None,
+            executable_facts: executable::FactsState::default(),
             view_only: false,
             image,
             hunks: Vec::new(),
@@ -537,6 +545,9 @@ impl FilePanel {
         this.agent_changes.schedule(cx);
         if let Some(total) = large {
             this.start_loading(total, window, cx);
+        }
+        if this.binary.is_some() {
+            this.probe_executable(cx);
         }
         this.lsp_status = this.lsp.as_ref().and_then(|lsp| lsp.status_label(cx));
         this.lsp_missing = this.lsp.as_ref().is_some_and(|lsp| lsp.missing(cx).is_some());
@@ -1413,6 +1424,10 @@ impl FilePanel {
         };
         let led = lead.is_some();
         let last = parts.len().saturating_sub(1);
+        // A program's page has no symbol after its name: the name is the
+        // crumb in front, the folders a step back (A1).
+        let (folder_color, name_color) =
+            if self.executable.is_some() { (t.text_secondary, t.text) } else { (t.text_muted, t.text_secondary) };
         let chevron = || Icon::new(IconName::ChevronRight).flex_none().size(px(12.)).text_color(t.text_faint);
         let symbol = (!self.rendered && self.load_error.is_none())
             .then(|| {
@@ -1436,7 +1451,7 @@ impl FilePanel {
                     .gap(px(6.))
                     .flex_none()
                     .when(ix > 0 || led, |this| this.child(chevron()))
-                    .child(div().when(ix == last, |this| this.text_color(t.text_secondary)).child(part.clone()))
+                    .child(div().text_color(if ix == last { name_color } else { folder_color }).child(part.clone()))
             }))
             .when_some(symbol, |this, symbol| this.child(chevron()).child(div().min_w_0().truncate().text_color(t.text).child(symbol)))
             .child(div().flex_1())
@@ -1737,8 +1752,13 @@ impl Render for FilePanel {
         let bounds = self.bounds.clone();
         let toolbar = self.render_selection_toolbar(window, cx);
         let peek = self.render_peek(cx);
+        let mut context = KeyContext::default();
+        context.add(FILE_CONTEXT);
+        if self.executable.is_some() {
+            context.add(crate::actions::EXECUTABLE_CONTEXT);
+        }
         v_flex()
-            .key_context(FILE_CONTEXT)
+            .key_context(context)
             .size_full()
             .relative()
             .child(canvas(move |pane, _, _| bounds.set(pane), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
@@ -1747,6 +1767,7 @@ impl Render for FilePanel {
             .pb(px(4.))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.blame_pointer_moved(event.position, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::ToggleBlame, _, cx| this.toggle_blame(cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::OpenFileInBinary, window, cx| this.open_in_binary(window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::ShowFileHistory, _, cx| this.open_file_history(cx)))
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::RevertFile, window, cx| this.revert(window, cx)))
@@ -1805,7 +1826,7 @@ impl Render for FilePanel {
                 let line = this.editor.read(cx).cursor_position().line as usize;
                 this.editor.update(cx, |editor, cx| editor.toggle_fold_around(line, cx));
             }))
-            .on_action(cx.listener(|this, _: &ShowDisassembly, window, cx| {
+            .on_action(cx.listener(|this, _: &ShowMachineCode, window, cx| {
                 if this.load_error.is_none() && !this.rendered {
                     // After this pane's update: it reads the cursor.
                     let file = cx.entity();
@@ -1829,8 +1850,10 @@ impl Render for FilePanel {
                 }
             }))
             // A file that is loading, isn't text or can't be read shows no
-            // breadcrumb.
-            .when(!self.is_loading() && (self.load_error.is_none() || self.image.is_some()), |this| this.child(self.render_breadcrumb(cx)))
+            // breadcrumb; a program's page does (A1).
+            .when(!self.is_loading() && (self.load_error.is_none() || self.image.is_some() || self.executable.is_some()), |this| {
+                this.child(self.render_breadcrumb(cx))
+            })
             .children(self.render_blame_bar(cx))
             .children(self.render_disk_banner(cx))
             .children(crate::pages::settings::json::banner(&self.path, cx))

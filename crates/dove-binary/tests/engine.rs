@@ -32,14 +32,15 @@ fn main() {
         ..Config::default()
     };
     let engine = Engine::new(scratch.join("binary"), config);
+    let store = dove_binary::paths::store(&scratch.join("binary"));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    runtime.block_on(run(&engine, project, outside, patches));
+    runtime.block_on(run(&engine, project, outside, patches, store));
     drop(engine);
     let _ = fs::remove_dir_all(&scratch);
     println!("engine: ok");
 }
 
-async fn run(engine: &Engine, project: PathBuf, outside: PathBuf, patches: PathBuf) {
+async fn run(engine: &Engine, project: PathBuf, outside: PathBuf, patches: PathBuf, store: PathBuf) {
     let view = Client::connect(engine, Some(&project)).await.expect("the Binary view connects");
 
     // A file of the project, by its path in the project.
@@ -71,6 +72,23 @@ async fn run(engine: &Engine, project: PathBuf, outside: PathBuf, patches: PathB
         .await
         .expect("emulate_function");
     assert!(plain.get("coverage").is_none(), "off unless asked: {plain:#}");
+
+    // An annotation set its first writer is still making (`v1`, its `log`
+    // not yet) reads as no annotations (dove's patch), not as a refusal.
+    let set = store.join("objects").join(&binary_id[..2]).join(&binary_id).join("annotations").join("v1");
+    let made = set.parent().is_some_and(|annotations| !annotations.exists());
+    fs::create_dir_all(&set).unwrap();
+    let types = view.call("types", json!({"binary_id": binary_id})).await.expect("types while a set is made");
+    assert!(types["status"] != "failed", "{types:#}");
+    fs::remove_dir(&set).unwrap();
+    if made {
+        fs::remove_dir(set.parent().unwrap()).unwrap();
+    }
+    // Before a type is stored, the built-in library is the binary's own
+    // platform's (dove's patch): Windows' for a DLL.
+    let builtin = view.call("types", json!({"binary_id": binary_id, "builtin": true, "name": "DWORD"})).await.expect("built-in types");
+    assert_eq!(builtin["platform"], "windows", "{builtin:#}");
+    assert_eq!(builtin["total"], 1, "{builtin:#}");
 
     // A patched copy: written into the engine's patch folder, the original
     // untouched.

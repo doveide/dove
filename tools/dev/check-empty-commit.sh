@@ -10,10 +10,12 @@ export CARGO_TARGET_DIR="$scratch/target"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset RUSTC_WORKSPACE_WRAPPER CLIPPY_ARGS
 
-mkdir -p .cargo assets/brand crates/dove/src crates/dove-llm/src/catalog vendor
+mkdir -p .cargo assets/brand crates/dove/src crates/dove-llm/src/catalog vendor/zword
 cp "$root/crates/dove/build.rs" crates/dove/
 printf '2000-01-01\n' >crates/dove-llm/src/catalog/bundled.date
 cp "$root/assets/brand/dove-dark.ico" assets/brand/
+# The binary engine's version for Settings › Binary analysis.
+cp "$root/vendor/zword/Cargo.toml" vendor/zword/
 cp "$root/Cargo.lock" .
 touch .cargo/config.toml
 cat >Cargo.toml <<'EOF'

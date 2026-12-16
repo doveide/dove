@@ -80,7 +80,14 @@ fn weight(category: Category) -> u8 {
         Category::Delete => 4,
         Category::Internet => 3,
         Category::Edit => 2,
-        Category::McpChange | Category::McpRead | Category::Run => 1,
+        Category::McpChange
+        | Category::McpRead
+        | Category::BinaryChange
+        | Category::BinaryEmulate
+        | Category::BinaryDebug
+        | Category::BinaryLibraries
+        | Category::BinaryWrite
+        | Category::Run => 1,
     }
 }
 
@@ -667,6 +674,14 @@ const MCP_QUOTE: usize = 48;
 pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard, args: &Value, cwd: Option<&Path>) {
     let McpCard::Call { server, mcp_name, arguments, signed_in } = card else { return };
     let title = server_title(server);
+    if server == super::binary::SERVER {
+        of_binary(request, mcp_name, args);
+        request.kind = RequestKind::Mcp;
+        // The engine stays unnamed in what people read ("Wants to use binary
+        // analysis"): it is Dove's own.
+        request.server = Some(BINARY_SERVER_TITLE.to_owned());
+        return;
+    }
     let words = tool_words(mcp_name);
     let place = arguments.iter().find(|argument| MCP_PLACES.contains(&argument.name.as_str()));
     let quote = arguments
@@ -718,6 +733,46 @@ pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard, args: &Val
     // Whatever its arguments look like (a `command` reads as a shell's).
     request.kind = RequestKind::Mcp;
     request.server = Some(title);
+}
+
+/// How a request names Dove's binary analysis server.
+const BINARY_SERVER_TITLE: &str = "binary analysis";
+
+/// A call of a Zword tool, named by what it does to which function of
+/// which binary ("emulate function adjust_sample in switch-O0.dll"); a
+/// gateway call (`invoke_tool`) as the tool it runs.
+fn of_binary(request: &mut PermissionRequest, mcp_name: &str, args: &Value) {
+    let (tool, args) = super::binary::target(mcp_name, args);
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+    let function = ["name", "function", "symbol"].iter().find_map(|key| text(key)).map(str::to_owned).or_else(|| {
+        args.get("address").and_then(|address| match address {
+            Value::Number(number) => number.as_u64().map(|address| format!("{address:#x}")),
+            Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            _ => None,
+        })
+    });
+    let binary = text("path")
+        .map(|path| Path::new(path).file_name().map_or_else(|| path.to_owned(), |name| name.to_string_lossy().into_owned()))
+        .or_else(|| text("binary_id").map(|id| id.chars().take(12).collect()));
+    let words = tool_words(&tool);
+    let target = text("profile").or_else(|| text("socket"));
+    request.subject = match (function, binary) {
+        (Some(function), Some(binary)) => format!("{words} {function} in {binary}"),
+        (Some(one), None) | (None, Some(one)) => format!("{words} {one}"),
+        (None, None) => words,
+    };
+    if let Some(target) = target {
+        request.subject.push_str(&format!(" ({target})"));
+    }
+    request.facts = vec![match super::binary::of(&tool) {
+        Category::McpRead => fact(FactMark::Check, "Only reads the binary"),
+        Category::BinaryChange => fact(FactMark::Outside, "Saves names, types or comments in Dove's analysis, not in the file"),
+        Category::BinaryEmulate => fact(FactMark::Lock, "Runs the code in Dove's emulator, not on this computer"),
+        Category::BinaryDebug => fact(FactMark::Warn, "Starts or controls a program on this computer under the debugger"),
+        Category::BinaryLibraries => fact(FactMark::Eye, "Reads the static libraries installed on this computer"),
+        Category::BinaryWrite => fact(FactMark::Warn, "Writes a file from the binary"),
+        _ => fact(FactMark::Warn, "Can change things through this tool"),
+    }];
 }
 
 /// The arguments of an MCP tool call that name local files, as sent: the
@@ -931,6 +986,28 @@ mod tests {
         assert_eq!(request.subject, "create issue \"Gutter flickers\"", "the first short argument, quoted");
         assert_eq!(marks(&request), [(FactMark::Check, "Only reads from GitHub")]);
         assert_eq!(asked(&card(Vec::new(), false), Tier::Write).subject, "create issue");
+    }
+
+    #[test]
+    fn a_zword_request_names_the_function_and_the_binary_it_acts_on() {
+        let asked = |mcp_name: &str, args: Value| {
+            let card = McpCard::Call { server: "zword".into(), mcp_name: mcp_name.into(), arguments: Vec::new(), signed_in: false };
+            let mut request = describe(&format!("mcp__zword_{mcp_name}"), &args, Tier::Write, None, None);
+            of_mcp_server(&mut request, &card, &args, None);
+            request
+        };
+        let emulate = asked("emulate_function", json!({ "path": "bin/switch-O0.dll", "name": "adjust_sample", "args": [1] }));
+        assert_eq!(
+            (emulate.server.as_deref(), emulate.subject.as_str()),
+            (Some("binary analysis"), "emulate function adjust_sample in switch-O0.dll")
+        );
+        assert_eq!(marks(&emulate), [(FactMark::Lock, "Runs the code in Dove's emulator, not on this computer")]);
+        let gateway = asked(
+            "invoke_tool",
+            json!({ "name": "patch_write", "arguments": "{\"binary_id\":\"867816f8a714a87f5f573e\",\"address\":6442455040}" }),
+        );
+        assert_eq!(gateway.subject, "patch write 0x180001000 in 867816f8a714", "the tool the gateway runs, its JSON arguments read");
+        assert_eq!(marks(&gateway), [(FactMark::Warn, "Writes a file from the binary")]);
     }
 
     #[test]

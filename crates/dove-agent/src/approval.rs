@@ -323,7 +323,7 @@ impl ApprovalPolicy {
             }
         }
         let internet = verdict.category == Some(permissions::Category::Internet) && self.is_granted(INTERNET_GRANT);
-        if policy == Some(Policy::Allow) || self.is_granted(tool) || internet {
+        if policy == Some(Policy::Allow) || self.is_granted(&permissions::binary::grant_key(tool, args)) || internet {
             self.record(tool, args, cwd, verdict.category, None);
             return Decision::Allow;
         }
@@ -353,7 +353,7 @@ impl ApprovalPolicy {
         permissions::request::reaches_outside(tool, args, cwd)
             && self.effective_mode() != ApprovalMode::Yolo
             && self.per_tool.get(tool) != Some(&Policy::Allow)
-            && !self.is_granted(tool)
+            && !self.is_granted(&permissions::binary::grant_key(tool, args))
     }
 
     /// Note a call that runs without asking (one that only reads isn't).
@@ -372,7 +372,13 @@ impl ApprovalPolicy {
             permissions::Category::Internet => "site",
             permissions::Category::Edit => "edit",
             permissions::Category::Delete => "delete",
-            permissions::Category::McpRead | permissions::Category::McpChange => "tool",
+            permissions::Category::McpRead
+            | permissions::Category::McpChange
+            | permissions::Category::BinaryChange
+            | permissions::Category::BinaryEmulate
+            | permissions::Category::BinaryDebug
+            | permissions::Category::BinaryLibraries
+            | permissions::Category::BinaryWrite => "tool",
         };
         let what = if request.subject.is_empty() { tool.to_owned() } else { request.subject };
         rules::record(
@@ -559,6 +565,22 @@ mod tests {
         assert!(matches!(per_tool.decide("write", &tier(Tier::Write)), Decision::Deny(_)));
         per_tool.grant("edit");
         assert_eq!(per_tool.decide("edit", &tier(Tier::Write)), Decision::Allow);
+    }
+
+    #[test]
+    fn a_zword_gateway_grant_allows_only_the_tool_it_ran() {
+        let policy = ApprovalPolicy::new(ApprovalMode::Write);
+        let gateway = "mcp__zword_invoke_tool";
+        let call = |name: &str| json!({ "name": name, "arguments": { "path": "a.dll" } });
+        let asks = Decision::Prompt { reason: None };
+        assert_eq!(policy.decide_call(gateway, &call("emulate_function"), &tier(Tier::Write), None), asks);
+        // "Allow for the rest of this session", as the loop keeps it.
+        policy.grant(&permissions::binary::grant_key(gateway, &call("emulate_function")));
+        assert_eq!(policy.decide_call(gateway, &call("emulate_function"), &tier(Tier::Write), None), Decision::Allow);
+        assert_eq!(policy.decide_call("mcp__zword_emulate_function", &json!({}), &tier(Tier::Write), None), Decision::Allow);
+        for other in ["debug_open", "patch_write", "apply_signatures", "emulate_until"] {
+            assert_eq!(policy.decide_call(gateway, &call(other), &tier(Tier::Write), None), asks, "{other} still asks");
+        }
     }
 
     #[test]

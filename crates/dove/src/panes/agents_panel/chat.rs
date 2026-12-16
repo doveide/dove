@@ -421,7 +421,11 @@ pub(super) fn build_with_fork(inputs: &Inputs, forked: Option<(usize, usize)>, s
 /// ([`stands_alone`]) stays a part of its own, between the logs; a
 /// screenshot a step shows ([`shows_image`]) is the log's.
 fn logs_of(parts: &[Part], shapes: &[Shape], items: &[Item]) -> Vec<Part> {
-    let joins = |at: usize| matches!(shapes[at], Shape::Blank | Shape::Covered) || (shapes[at] == Shape::Image && shows_image(items, at));
+    // A binary record between steps went up before the log (`turns`): the
+    // log goes on over it.
+    let joins = |at: usize| {
+        matches!(shapes[at], Shape::Blank | Shape::Covered | Shape::Allowed) || (shapes[at] == Shape::Image && shows_image(items, at))
+    };
     let mut merged: Vec<Part> = Vec::new();
     for part in parts {
         let range = match part {
@@ -972,6 +976,7 @@ impl TaskView {
             }
             Row::Brief(text) => self.render_brief(text, &t, cx),
             Row::Notice(item) => super::steps::mcp::notice(self, ix, item, &t, cx)
+                .or_else(|| super::steps::allowed_card(self, item, &t, cx))
                 .or_else(|| self.failed_card(item, &t, cx))
                 .unwrap_or_else(|| self.render_notice(item, &t, cx)),
             Row::Retrying(item) => self.retry_card(item, &t, cx),
@@ -1074,7 +1079,9 @@ impl TaskView {
             column = column.child(self.render_unsent(item, t, cx));
         } else if confirming {
             column = column.child(self.render_rewind_confirm(t, window, cx));
-        } else {
+        } else if show_actions {
+            // Under it while hovered only: at rest the chat keeps its
+            // messages close (15832 · 1, 3).
             column = column.child(self.user_actions(item, user, &copied_text(&text), show_actions, t, cx));
         }
         self.hover_wrapper(ix, column, cx)
@@ -1356,7 +1363,10 @@ impl TaskView {
                 )
             })
             .child(self.reply_actions(item, hovered, t, cx));
-        let wrapper = v_flex().w_full().gap(px(6.)).child(column).when(!streaming, |this| this.child(footer));
+        // Its actions while hovered or their menu is open, what you said
+        // of it always (15832 · 2, 3).
+        let footed = hovered || good.is_some() || self.reply_menu == Some(item);
+        let wrapper = v_flex().w_full().gap(px(6.)).child(column).when(!streaming && footed, |this| this.child(footer));
         self.hover_wrapper(ix, wrapper, cx)
     }
 
@@ -1991,7 +2001,7 @@ fn quote_target(quote: &Quote) -> Option<(PathBuf, u32)> {
             let path = quote.excerpt.path.trim();
             (!path.is_empty()).then(|| (PathBuf::from(path), quote.excerpt.first as u32))
         }
-        Source::Output | Source::Problems | Source::Declaration => None,
+        Source::Output | Source::Problems | Source::Declaration | Source::Binary { .. } => None,
     }
 }
 

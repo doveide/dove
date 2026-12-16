@@ -192,6 +192,16 @@ fn main() {
         None => panic!("bundled.date is {date:?}, not a YYYY-MM-DD date"),
     };
     println!("cargo:rustc-env=DOVE_PRICES_UPDATED={prices}");
+    // The binary engine's version, for Settings › Binary analysis ("Dove's
+    // engine for this is Zword 0.2.2"): the vendored crate's own.
+    println!("cargo:rerun-if-changed=../../vendor/zword/Cargo.toml");
+    let zword = std::fs::read_to_string("../../vendor/zword/Cargo.toml").expect("reading vendor/zword/Cargo.toml");
+    let zword = zword
+        .lines()
+        .find_map(|line| line.strip_prefix("version").map(str::trim_start).and_then(|rest| rest.strip_prefix('=')))
+        .map(|version| version.trim().trim_matches('"').to_owned())
+        .expect("vendor/zword/Cargo.toml names its version");
+    println!("cargo:rustc-env=DOVE_ZWORD_VERSION={zword}");
     // `cfg(automation)`: where the automation server runs (src/automation):
     // every OS with a dove_os::ipc endpoint.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

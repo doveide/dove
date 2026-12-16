@@ -8,6 +8,7 @@
 //! CLI). Legacy `agent/config.json` files are migrated once on startup (with
 //! a `.bak` backup copy) via `dove_config::agent::migrate_legacy_agent_config`.
 
+pub mod binary;
 pub mod budget;
 pub mod dialog;
 pub mod embedded;
@@ -72,6 +73,25 @@ pub mod ids {
     pub const TASKS_AT_ONCE: &str = "agents.tasks_at_once";
     /// Reopened tasks that were cut off go on by themselves.
     pub const RESUME: &str = "agents.resume_interrupted";
+    /// Agents get the binary analysis tools (Settings › Binary analysis).
+    pub const BINARY_AGENT_TOOLS: &str = "binary.agent_tools";
+    pub const BINARY_READ: &str = "binary.allow.read";
+    pub const BINARY_CHANGE: &str = "binary.allow.change";
+    pub const BINARY_EMULATE: &str = "binary.allow.emulate";
+    pub const BINARY_DEBUG: &str = "binary.allow.debug";
+    pub const BINARY_LIBRARIES: &str = "binary.allow.libraries";
+    pub const BINARY_WRITE: &str = "binary.allow.write";
+    /// Analysis worker processes per binary analysis server.
+    pub const BINARY_WORKERS: &str = "binary.workers";
+    /// Each worker's memory limit in MiB; 0: chosen for this computer.
+    pub const BINARY_WORKER_MEMORY: &str = "binary.worker_memory_mb";
+    /// Where symbol files are found (`_NT_SYMBOL_PATH` syntax); empty: the
+    /// environment's.
+    pub const BINARY_SYMBOL_PATH: &str = "binary.symbol_path";
+    pub const BINARY_SHOW_TAB: &str = "binary.show_tab";
+    pub const BINARY_ANALYZE_ON_OPEN: &str = "binary.analyze_on_open";
+    pub const BINARY_KEEP_IN: &str = "binary.keep_in";
+    pub const BINARY_DEBUG_TARGETS: &str = "binary.debug_targets";
 }
 
 /// How full a task's context is when it warns: "Context almost full" and
@@ -125,6 +145,8 @@ pub fn init(cx: &mut App) {
             Err(err) => log::warn!("migrating legacy agent/config.json: {err:#}"),
         }
     }
+    binary::configure_engine(cx);
+    binary::register_agent_servers(cx);
     refresh_agent_state(cx);
     refresh_spend(cx);
 }

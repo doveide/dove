@@ -957,12 +957,15 @@ impl AgentSession {
         crate::lsp::serve_agents(cx);
         // The screenshot tool only where this OS can capture a window (not
         // under Wayland).
-        let mut tools = vec![crate::panes::debug::agent::agent_tool(cx)];
+        let mut tools = vec![crate::panes::debug::agent::agent_tool(cx), crate::binary::agent::agent_tool(cx)];
         if dove_os::window::supported(dove_os::window::Op::Capture) {
             tools.insert(0, capture::screenshot_tool(capture));
         }
         let owner = crate::browser_live::Owner { session: cx.entity_id(), cwd: this.cwd.clone() };
         let watch = crate::tool_watch::watch(owner, cx);
+        // Zword's binary analysis tools, as the MCP server `zword`, as the
+        // setting says now.
+        crate::ai::binary::register_agent_servers(cx);
         // Start Flock on the background executor so SQLite session loading
         // (which can contend with startup history/spending queries on a large
         // `dove.db`) and MCP server spawns never freeze the UI thread.

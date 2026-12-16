@@ -1038,6 +1038,16 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
             Err(error) => return Err(error).context("opening the annotation set"),
             Ok(_) => {}
         }
+        // dove patch: the first writer makes `v1`, then `log` and `tmp`; a
+        // reader in another process between the two (a worker reading the
+        // set while an agent's first annotation is saved) found no `log` to
+        // admit and refused the store as not private. No log is no
+        // published revision: the set reads as empty.
+        match fs::symlink_metadata(requested.join("log")) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("opening the annotation set"),
+            Ok(_) => {}
+        }
         #[cfg(target_os = "macos")]
         macos_path_trust::admit_original_path(
             &requested,

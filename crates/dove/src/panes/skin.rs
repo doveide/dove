@@ -37,7 +37,7 @@ use gpui_kit::*;
 
 use crate::{theme::tokens, workspace::Workspace};
 
-pub(crate) use edges::{DESIGN_FRAME, Holds, default_dock_size, holds};
+pub(crate) use edges::{DESIGN_FRAME, Holds, default_dock_size, holds, pane_size};
 
 /// The Code view's left panel (Files, Search, Outline), which draws its own
 /// header.
@@ -71,11 +71,13 @@ pub fn dock_area(
     window: &mut Window,
     cx: &mut App,
 ) -> (Entity<DockArea>, Rc<DockSkin>) {
+    let id: SharedString = id.into();
+    let binary = id == crate::views::ViewKind::Binary.dock_id();
     let mut skin = None;
     let area = cx.new(|cx| {
         let inner = DockSkin::new(cx);
         skin = Some(inner.clone());
-        let renderer = Rc::new(DoveDock { inner, area: cx.weak_entity(), workspace, edges: Rc::default() });
+        let renderer = Rc::new(DoveDock { inner, area: cx.weak_entity(), workspace, edges: Rc::default(), binary });
         let mut area = DockArea::new(id, version, window, cx).with_renderer(renderer);
         // A hidden bottom panel takes no room: Settings › Layout and the
         // panel's own buttons bring it back, not a strip.
@@ -85,6 +87,12 @@ pub fn dock_area(
         area
     });
     (area, skin.expect("the dock area constructor ran"))
+}
+
+/// Whether `area` is the Binary view's dock, whose chrome differs from the
+/// Code view's where its frames do (its empty centre, its bottom tabs).
+pub(crate) fn is_binary(area: &WeakEntity<DockArea>, cx: &App) -> bool {
+    area.upgrade().is_some_and(|area| area.read(cx).id() == crate::views::ViewKind::Binary.dock_id())
 }
 
 /// Text on a blue fill (the size tooltip, the drop zone's label): white in
@@ -128,6 +136,9 @@ struct DoveDock {
     area: WeakEntity<DockArea>,
     workspace: WeakEntity<Workspace>,
     edges: Rc<edges::Edges>,
+    /// The Binary view's dock: known when it is made, as the dock can't
+    /// be read while it draws.
+    binary: bool,
 }
 
 impl DockAreaRenderer for DoveDock {
@@ -161,6 +172,10 @@ impl DockAreaRenderer for DoveDock {
 
     /// The centre with nothing open: recent files and the main shortcuts.
     fn render_empty_center(&self, root: NodeId, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        // The Binary view with nothing open: state 1.
+        if self.binary {
+            return Some(crate::pages::binary::home::render(self.workspace.clone(), window, cx));
+        }
         Some(empty::render(root, self.area.clone(), self.workspace.clone(), window, cx))
     }
 

@@ -21,6 +21,7 @@
 
 pub(crate) mod ai;
 pub mod auto_fetch;
+mod binary;
 mod branchwork;
 mod comments;
 mod commit;
@@ -34,7 +35,7 @@ pub(crate) mod model;
 mod opened;
 mod pull;
 mod repo;
-mod review;
+pub(crate) mod review;
 mod side;
 mod states;
 mod steps;
@@ -377,7 +378,8 @@ impl ChangesPage {
             let set = sessions::of_session(&task.session, cx);
             self.observe_set(&set, cx);
             let files = task_files(&task.session, &set, cx);
-            if files.is_empty() {
+            // A task that changed only binaries' analysis is listed too.
+            if files.is_empty() && self.task_binaries(&task.session, cx).is_empty() {
                 continue;
             }
             let role = editor_role(&task.session, &files, cx);
@@ -514,6 +516,10 @@ impl ChangesPage {
 
     /// Keep everything `group` changed: its files join Your changes.
     fn keep_group(&mut self, group: &Group, cx: &mut Context<Self>) {
+        if let Some(learn) = self.learn(cx) {
+            let task = group.task.session.entity_id();
+            learn.update(cx, |learn, cx| learn.keep_task(task, cx));
+        }
         let mark = group.set.read(cx).keep_mark();
         self.note_kept(group, &group.files, cx);
         let keep = group.set.update(cx, |set, cx| set.keep(None, cx));
@@ -607,7 +613,8 @@ impl ChangesPage {
             // The change set derives its files again on its own turn.
             cx.background_executor().timer(Duration::from_millis(50)).await;
             let _ = this.update(cx, |this, cx| {
-                let empty = sessions::existing(&session, cx).is_none_or(|set| set.read(cx).files().is_empty());
+                let empty = sessions::existing(&session, cx).is_none_or(|set| set.read(cx).files().is_empty())
+                    && this.task_binaries(&session, cx).is_empty();
                 if empty && this.reviewed.insert(session.entity_id()) {
                     tasks::mark_reviewed(&session, cx);
                     if let Mode::Review(review) = &this.mode

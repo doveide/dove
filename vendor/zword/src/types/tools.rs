@@ -480,12 +480,43 @@ fn row(
 
 /// List, search and read types, signatures and applied types.
 pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
+    list_with(root, binary_id, listing, || None)
+}
+
+/// dove patch: [`list`] for the binary of `session`. Before a type is
+/// stored there is no ABI in the annotations, and `builtin` listed the
+/// POSIX library for every binary (28 types for a Windows program); it
+/// lists the binary's own platform's, as the tool says.
+pub fn list_in(session: &Session<'_>, listing: &Listing) -> Result<Value> {
+    list_with(session.root, session.binary_id, listing, || {
+        target(session)
+            .ok()
+            .and_then(Result::ok)
+            .map(|target| (target.abi, target.platform))
+    })
+}
+
+fn list_with(
+    root: &Path,
+    binary_id: &str,
+    listing: &Listing,
+    binary_abi: impl FnOnce() -> Option<(Abi, Platform)>,
+) -> Result<Value> {
     ensure!(
         (1..=MAX_LIST).contains(&listing.limit),
         "limit must be between 1 and {MAX_LIST}"
     );
     let set = load(root, binary_id)?;
-    let (abi, platform) = store::config_of(&set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
+    let (abi, platform) = match store::config_of(&set) {
+        Some(config) => config,
+        // dove patch: the binary's own, only for the built-in library (the
+        // stored types are laid out by the ABI stored with them).
+        None => listing
+            .builtin
+            .then(binary_abi)
+            .flatten()
+            .unwrap_or((Abi::SYSV_X86_64, Platform::Posix)),
+    };
     let resolvers = Resolvers::new(&set, &abi, platform);
     let query = listing.query.as_ref().map(|query| query.to_lowercase());
     let kinds: Vec<&str> = match &listing.kind {

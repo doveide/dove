@@ -171,6 +171,10 @@ impl Workspace {
     /// Show the Code view's agents panel (made and placed if there is none,
     /// shown if hidden) and give it back.
     pub(crate) fn reveal_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<AgentsPanel>> {
+        // The Binary view has its own.
+        if self.views.current() == ViewKind::Binary {
+            return self.reveal_binary_agents_panel(window, cx);
+        }
         self.enter_code(window, cx);
         if !self.code_layout.agents_panel {
             self.toggle_agents_panel(window, cx);
@@ -583,6 +587,9 @@ impl Workspace {
 
     /// Ctrl B. Hidden, the sidebar leaves a strip of its tabs.
     pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.current() == ViewKind::Binary {
+            return self.binary_toggle(DockPlacement::Left, window, cx);
+        }
         self.enter_code(window, cx);
         // A narrow window: Ctrl B opens and closes the sidebar over the
         // editor, or sends a pinned one back to its rail.
@@ -608,6 +615,9 @@ impl Workspace {
 
     /// Ctrl L.
     pub(super) fn toggle_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.current() == ViewKind::Binary {
+            return self.binary_toggle(DockPlacement::Right, window, cx);
+        }
         self.enter_code(window, cx);
         // A narrow window: Ctrl L slides the panel over the editor and back,
         // or sends a pinned one back to its rail.
@@ -864,8 +874,10 @@ impl Workspace {
     /// panel docked on the right. What floats over the editor (the "needs
     /// you" notice) keeps clear of it.
     pub(crate) fn agents_right_extent(&self, cx: &App) -> Pixels {
-        if self.views.current() != ViewKind::Code {
-            return px(0.);
+        match self.views.current() {
+            ViewKind::Code => {}
+            ViewKind::Binary => return self.binary_agents_extent(cx),
+            _ => return px(0.),
         }
         if !self.code_layout.agents_panel {
             return if self.blank || self.code_layout.agents_left { px(0.) } else { narrow::RAIL_WIDTH + px(1.) };
@@ -951,6 +963,9 @@ impl Workspace {
     /// Ctrl J. Shown again with nothing in it, it opens a terminal,
     /// Problems and Output.
     pub(super) fn toggle_bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.current() == ViewKind::Binary {
+            return self.binary_toggle(DockPlacement::Bottom, window, cx);
+        }
         self.enter_code(window, cx);
         let mut layout = self.code_layout;
         layout.bottom_panel = !self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
@@ -1120,6 +1135,9 @@ impl Workspace {
     /// Whether Split can act on editor tab `panel`: a file opens again
     /// beside its group, another pane with others in its group splits off.
     pub(super) fn can_split(&self, panel: PanelId, cx: &App) -> bool {
+        if let Some(splits) = self.binary_can_split(panel, cx) {
+            return splits;
+        }
         self.file_tab(panel, cx).is_some() || self.splits_off(panel, cx)
     }
 
@@ -1133,6 +1151,10 @@ impl Workspace {
             return;
         };
         let target = InsertTarget::Split { node, placement: side, size: None };
+        // A binary document opens a second view of itself beside its group.
+        if self.binary_split(panel, side, None, window, cx) {
+            return;
+        }
         if let Some(source) = self.file_tab(panel, cx) {
             let view = cx.new(|cx| FilePanel::new_view_of(&source, window, cx));
             self.add_panel(panel_handle(view), DockPlacement::Center, Some(target), window, cx);

@@ -142,6 +142,11 @@ pub(crate) enum Source {
     Symbol(String),
     /// The language server's declaration of what an editor Ask was about.
     Declaration,
+    /// A place in a binary the Binary view asks about: what it is called
+    /// ("detect_encoding", "0x14000ca62") and where in it ("line 10",
+    /// "cmp"); the excerpt's path is the binary's, its code the place's C
+    /// or instructions.
+    Binary { name: String, detail: String },
 }
 
 /// Lines picked in a diff to ask an agent about: lines of a file as a change
@@ -215,6 +220,9 @@ impl Quote {
             }
             Source::File => vec![Part::Lines(self.excerpt.clone())],
             Source::Declaration => vec![Part::Declaration { language: language.clone(), code: code.clone() }],
+            Source::Binary { name, detail } => {
+                vec![Part::Text(format!("\n`{name}` ({detail}) in the binary `{path}`:\n\n")), block(language)]
+            }
         }
     }
 }
@@ -235,6 +243,7 @@ enum Lead {
     Output(String),
     Problems,
     Symbol { name: String, path: String, first: usize, last: usize },
+    Binary { name: String, detail: String, path: String },
     Before,
 }
 
@@ -252,6 +261,10 @@ fn lead_in(text: &str) -> Option<(&str, Lead)> {
     } else if let Some(file) = line.strip_prefix("Before the change, `").and_then(|rest| rest.strip_suffix("`:")) {
         file_ref(file)?;
         Lead::Before
+    } else if let Some((name, rest)) = line.strip_prefix('`').and_then(|rest| rest.split_once("` ("))
+        && let Some((detail, path)) = rest.strip_suffix("`:").and_then(|rest| rest.rsplit_once(") in the binary `"))
+    {
+        Lead::Binary { name: name.to_owned(), detail: detail.to_owned(), path: path.to_owned() }
     } else {
         let (name, rest) = line.strip_prefix('`')?.split_once("`, lines ")?;
         let (range, path) = rest.strip_suffix("`:")?.split_once(" of `")?;
@@ -301,6 +314,23 @@ pub(crate) fn sent(text: &str) -> (String, Vec<Quote>) {
                     before: false,
                     source: Source::Symbol(name),
                 }),
+                Some(Lead::Binary { name, detail, path }) => {
+                    let first = detail.strip_prefix("line ").and_then(|line| line.parse().ok()).unwrap_or(1);
+                    let last = first + code.lines().count().max(1) - 1;
+                    quotes.push(Quote {
+                        excerpt: Excerpt {
+                            path,
+                            first,
+                            last,
+                            language: language.clone(),
+                            code: code.clone(),
+                            marked: None,
+                            labelled: false,
+                        },
+                        before: false,
+                        source: Source::Binary { name, detail },
+                    })
+                }
                 Some(Lead::Before) | None => part.write(&mut said),
             },
         }
