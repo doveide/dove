@@ -1080,7 +1080,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   offered, popular providers as tiles (or **Subscriptions**, or those on this computer, or all of them, searchable),
   Anthropic, OpenAI, Google, xAI and Z.AI also offer "Have …? Sign in with it instead", and every sign-in provider is under Subscriptions and All;
   each key checked as it is typed (hidden, it shows its start and end, "sk-proj-•••7HcB", so a
-  wrong paste can be told apart) and saved in the system's keychain (Windows Credential Manager, the macOS Keychain; on Linux an encrypted file in `~/.config/dove`); Ollama and LM Studio
+  wrong paste can be told apart) and saved in the system's keychain (Windows Credential Manager, the macOS Keychain for Developer ID–signed builds; on Linux and local or self-signed macOS builds an encrypted file in dove's settings folder); Ollama and LM Studio
   found installed or running (Get Ollama, Check again); offline, keys are saved and checked once
   back. **Who does what**: a model for Ask AI, Lead, Worker, Reviewer, Tester, small jobs and
   suggestions, leaning toward best results, a balance or the lowest cost, with what each costs a

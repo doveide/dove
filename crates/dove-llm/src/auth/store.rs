@@ -1,9 +1,11 @@
 //! `auth.db` in the agent directory, in an `auth_credentials` table, with
 //! each row's `data` sealed by ChaCha20-Poly1305 under a 32-byte master key.
-//! On Windows and macOS that key lives in the OS keyring (Credential Manager,
-//! the Keychain); on Linux it lives in a private `auth.key` beside `auth.db`,
-//! to survive reboots without requiring a desktop service. Backups containing
-//! both files must be treated as credentials.
+//! On Windows and Developer ID–signed macOS builds that key lives in the OS
+//! keyring (Credential Manager, the Keychain); on Linux and non-Developer-ID
+//! macOS builds (self-signed releases, `make install`, `cargo run`) it lives
+//! in a private `auth.key` beside `auth.db`, avoiding Linux's volatile
+//! keyutils and macOS Keychain prompts after every rebuild or update. Backups
+//! containing both files must be treated as credentials.
 //!
 //! Only the key lives in the keyring: Credential Manager caps a secret at
 //! 2 560 bytes, too small for ChatGPT's JWT bundles (checked by
@@ -118,9 +120,12 @@ struct RawRow {
 
 impl AuthStore {
     pub fn open(agent_dir: &Path) -> anyhow::Result<Self> {
-        if dove_os::secrets::KEYRING_KEEPS {
-            let key = master_key(KEYRING_SERVICE, KEYRING_USER)?;
-            Self::open_with_key(agent_dir, &key)
+        if dove_os::secrets::keyring_keeps() {
+            Self::open_with_keyring(
+                agent_dir,
+                || read_keyring_key(KEYRING_SERVICE, KEYRING_USER),
+                |key| write_keyring_key(KEYRING_SERVICE, KEYRING_USER, key),
+            )
         } else {
             Self::open_with_key_file(agent_dir, || legacy_master_key(KEYRING_SERVICE, KEYRING_USER))
         }
@@ -138,8 +143,22 @@ impl AuthStore {
         self.recovery_notice
     }
 
+    /// [`Self::open`] where the OS keyring keeps the key
+    /// ([`dove_os::secrets::keyring_keeps`]). If a previous non-Developer-ID
+    /// build left `auth.key` beside `auth.db`, migrate that key into the OS
+    /// keyring before removing the file so saved sign-ins survive the upgrade.
+    fn open_with_keyring(
+        agent_dir: &Path,
+        read_keyring: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>,
+        write_keyring: impl FnOnce(&[u8; 32]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let mut db = open_database(agent_dir)?;
+        let key = keyring_master_key(agent_dir, &mut db, read_keyring, write_keyring)?;
+        Self::from_db(agent_dir, db, &key, None)
+    }
+
     /// [`Self::open`] where the OS keyring doesn't keep the key
-    /// ([`dove_os::secrets::KEYRING_KEEPS`]): it is in `auth.key`.
+    /// ([`dove_os::secrets::keyring_keeps`]): it is in `auth.key`.
     fn open_with_key_file(agent_dir: &Path, legacy_key: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>) -> anyhow::Result<Self> {
         let mut db = open_database(agent_dir)?;
         let (key, notice) = key_file_master_key(agent_dir, &mut db, legacy_key)?;
@@ -841,32 +860,110 @@ fn random_key() -> [u8; 32] {
     key
 }
 
-/// The key older builds kept in the keyring where it doesn't last (Linux's
-/// keyutils), when it is still there.
+/// The key older builds kept in the OS keyring (Linux's keyutils, or the
+/// macOS Keychain before non-Developer-ID builds moved to `auth.key`), when
+/// it is still there.
 fn legacy_master_key(service: &str, user: &str) -> anyhow::Result<Option<[u8; 32]>> {
-    let entry = keyring::Entry::new(service, user).context("opening the legacy keyutils entry")?;
+    let entry = keyring::Entry::new(service, user).context("opening the legacy OS keyring entry")?;
     match entry.get_secret() {
         Ok(secret) => <[u8; 32]>::try_from(secret.as_slice()).map(Some).map_err(|_| anyhow!("the legacy auth master key is not 32 bytes")),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(err) => Err(err).context("reading the legacy keyutils entry"),
+        Err(err) => Err(err).context("reading the legacy OS keyring entry"),
     }
 }
 
-fn master_key(service: &str, user: &str) -> anyhow::Result<[u8; 32]> {
+fn read_keyring_key(service: &str, user: &str) -> anyhow::Result<Option<[u8; 32]>> {
     let entry = keyring::Entry::new(service, user).context("opening the OS keyring")?;
     match entry.get_secret() {
         Ok(secret) => <[u8; 32]>::try_from(secret.as_slice())
+            .map(Some)
             .map_err(|_| anyhow!("the auth master key in the OS keyring ({service}/{user}) is not 32 bytes")),
-        Err(keyring::Error::NoEntry) => {
-            let key = random_key();
-            entry.set_secret(&key).context("storing the auth master key in the OS keyring")?;
-            Ok(key)
-        }
+        Err(keyring::Error::NoEntry) => Ok(None),
         Err(err) => Err(err).context("reading the auth master key from the OS keyring"),
     }
 }
 
-/// Only consult keyutils when a legacy database contains saved credentials.
+fn write_keyring_key(service: &str, user: &str, key: &[u8; 32]) -> anyhow::Result<()> {
+    let entry = keyring::Entry::new(service, user).context("opening the OS keyring")?;
+    entry.set_secret(key).context("storing the auth master key in the OS keyring")
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+fn master_key(service: &str, user: &str) -> anyhow::Result<[u8; 32]> {
+    match read_keyring_key(service, user)? {
+        Some(key) => Ok(key),
+        None => {
+            let key = random_key();
+            write_keyring_key(service, user, &key)?;
+            Ok(key)
+        }
+    }
+}
+
+/// Read or create the master key in the OS keyring, migrating `auth.key` into
+/// the keyring first when present (e.g., upgrading from a self-signed macOS
+/// build to a Developer ID–signed release).
+fn keyring_master_key(
+    agent_dir: &Path,
+    db: &mut Connection,
+    read_keyring: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>,
+    write_keyring: impl FnOnce(&[u8; 32]) -> anyhow::Result<()>,
+) -> anyhow::Result<[u8; 32]> {
+    if read_key_file(agent_dir)?.is_none() {
+        return match read_keyring()? {
+            Some(key) => Ok(key),
+            None => {
+                let key = random_key();
+                write_keyring(&key)?;
+                Ok(key)
+            }
+        };
+    }
+
+    // Serialize key-file-to-keyring migration with concurrent launches.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(file_key) = read_key_file(agent_dir)? else {
+        drop(tx);
+        return match read_keyring()? {
+            Some(key) => Ok(key),
+            None => {
+                let key = random_key();
+                write_keyring(&key)?;
+                Ok(key)
+            }
+        };
+    };
+
+    let has_rows = database_has_credentials(&tx)?;
+    let existing = read_keyring()?;
+    let chosen = if existing == Some(file_key) {
+        file_key
+    } else if has_rows && unlocks_database(&tx, &file_key)? {
+        write_keyring(&file_key)?;
+        file_key
+    } else if let Some(keyring_key) = existing {
+        keyring_key
+    } else {
+        write_keyring(&file_key)?;
+        file_key
+    };
+
+    remove_key_file(agent_dir);
+    tx.commit()?;
+    Ok(chosen)
+}
+
+fn remove_key_file(agent_dir: &Path) {
+    let path = key_file(agent_dir);
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("auth.db: removing migrated {}: {err}", path.display());
+    }
+}
+
+/// Only consult the legacy keyring when an existing database contains saved
+/// credentials.
 fn key_file_master_key(
     agent_dir: &Path,
     db: &mut Connection,
@@ -1516,6 +1613,107 @@ mod tests {
 
         let store = AuthStore::open_with_key_file(&dir.0, || panic!("a fresh profile has no older key to look for")).unwrap();
         assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-headless");
+    }
+
+    #[test]
+    fn a_keyring_store_migrates_an_existing_key_file() {
+        let dir = TempDir::new("file-to-keyring");
+        let file_store = AuthStore::open_with_key_file(&dir.0, || panic!("fresh key file")).unwrap();
+        file_store.set_api_key("dove-test-provider", "sk-from-self-signed").unwrap();
+        drop(file_store);
+        let original_key = read_key_file(&dir.0).unwrap().unwrap();
+
+        let stored = Mutex::new(None::<[u8; 32]>);
+        let migrated = AuthStore::open_with_keyring(
+            &dir.0,
+            || Ok(*stored.lock().unwrap()),
+            |key| {
+                *stored.lock().unwrap() = Some(*key);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(migrated.resolve("dove-test-provider").unwrap().unwrap().token, "sk-from-self-signed");
+        assert_eq!(*stored.lock().unwrap(), Some(original_key));
+        assert!(read_key_file(&dir.0).unwrap().is_none(), "migrated auth.key is removed");
+        drop(migrated);
+
+        let reopened = AuthStore::open_with_keyring(&dir.0, || Ok(*stored.lock().unwrap()), |_| panic!("key already in keyring")).unwrap();
+        assert_eq!(reopened.resolve("dove-test-provider").unwrap().unwrap().token, "sk-from-self-signed");
+    }
+
+    #[test]
+    fn a_keyring_store_replaces_stale_keyring_entry_when_key_file_unlocks_db() {
+        let dir = TempDir::new("file-beats-stale-keyring");
+        let file_store = AuthStore::open_with_key_file(&dir.0, || panic!("fresh key file")).unwrap();
+        file_store.set_api_key("dove-test-provider", "sk-active-file").unwrap();
+        drop(file_store);
+        let file_key = read_key_file(&dir.0).unwrap().unwrap();
+
+        let stored = Mutex::new(Some(random_key()));
+        let migrated = AuthStore::open_with_keyring(
+            &dir.0,
+            || Ok(*stored.lock().unwrap()),
+            |key| {
+                *stored.lock().unwrap() = Some(*key);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(migrated.resolve("dove-test-provider").unwrap().unwrap().token, "sk-active-file");
+        assert_eq!(*stored.lock().unwrap(), Some(file_key));
+        assert!(read_key_file(&dir.0).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_keyring_store_keeps_active_keyring_key_over_stale_key_file() {
+        let dir = TempDir::new("keyring-beats-stale-file");
+        let keyring_key = random_key();
+        let store = AuthStore::open_with_key(&dir.0, &keyring_key).unwrap();
+        store.set_api_key("dove-test-provider", "sk-active-keyring").unwrap();
+        drop(store);
+        write_key_file(&dir.0, &random_key()).unwrap();
+
+        let opened =
+            AuthStore::open_with_keyring(&dir.0, || Ok(Some(keyring_key)), |_| panic!("active keyring key must not be overwritten"))
+                .unwrap();
+        assert_eq!(opened.resolve("dove-test-provider").unwrap().unwrap().token, "sk-active-keyring");
+        assert!(read_key_file(&dir.0).unwrap().is_none(), "stale auth.key is removed");
+    }
+
+    #[test]
+    fn a_keyring_store_preserves_key_file_when_keyring_write_fails() {
+        let dir = TempDir::new("keyring-write-fail");
+        let file_store = AuthStore::open_with_key_file(&dir.0, || panic!("fresh key file")).unwrap();
+        file_store.set_api_key("dove-test-provider", "sk-must-survive").unwrap();
+        drop(file_store);
+        let original_key = read_key_file(&dir.0).unwrap().unwrap();
+
+        let err = AuthStore::open_with_keyring(&dir.0, || Ok(None), |_| Err(anyhow!("keychain locked"))).err().unwrap();
+        assert!(err.to_string().contains("keychain locked"));
+        assert_eq!(read_key_file(&dir.0).unwrap(), Some(original_key), "auth.key stays intact on write failure");
+    }
+
+    #[test]
+    fn a_keyring_store_without_key_file_creates_and_reuses_keyring_key() {
+        let dir = TempDir::new("fresh-keyring");
+        let stored = Mutex::new(None::<[u8; 32]>);
+        let first = AuthStore::open_with_keyring(
+            &dir.0,
+            || Ok(*stored.lock().unwrap()),
+            |key| {
+                *stored.lock().unwrap() = Some(*key);
+                Ok(())
+            },
+        )
+        .unwrap();
+        first.set_api_key("dove-test-provider", "sk-fresh-keyring").unwrap();
+        drop(first);
+        assert!(stored.lock().unwrap().is_some());
+        assert!(read_key_file(&dir.0).unwrap().is_none());
+
+        let second = AuthStore::open_with_keyring(&dir.0, || Ok(*stored.lock().unwrap()), |_| panic!("key already exists")).unwrap();
+        assert_eq!(second.resolve("dove-test-provider").unwrap().unwrap().token, "sk-fresh-keyring");
     }
 
     /// The file beside `auth.db` is owner-only.
