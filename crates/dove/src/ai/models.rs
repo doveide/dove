@@ -16,10 +16,7 @@ use serde_json::{Map, Value, json};
 
 use super::ids;
 use crate::{
-    settings::{
-        Settings,
-        store::{self, Scope},
-    },
+    settings::store::{self, Scope},
     tasks::{self, ModelChoice},
 };
 
@@ -92,11 +89,11 @@ fn push_recent(recent: &mut Vec<String>, previous: Option<&str>, picked: &str) {
 /// Remember `picked` as picked last (settings' `recent_models`), keeping the
 /// `previous` model behind it so switching back takes one click.
 pub fn note_recent(previous: Option<&str>, picked: &str) {
-    let mut settings = Settings::load();
-    push_recent(&mut settings.recent_models, previous, picked);
-    if let Err(error) = settings.save() {
-        log::warn!("saving the recent models: {error:#}");
-    }
+    let previous = previous.map(str::to_owned);
+    let picked = picked.to_owned();
+    crate::settings::state::update(|stored| {
+        push_recent(&mut stored.recent_models, previous.as_deref(), &picked);
+    });
 }
 
 /// The model `id` (`provider/id`) as pickers know it.

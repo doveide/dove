@@ -159,7 +159,7 @@ impl Workspace {
         if self.views.current() != ViewKind::Code {
             return vec![Area::Editor, Area::TopBar];
         }
-        let layout = self.settings.code_layout;
+        let layout = self.code_layout;
         let mut areas = Vec::new();
         if layout.sidebar {
             areas.push(Area::Files);

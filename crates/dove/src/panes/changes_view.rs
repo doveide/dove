@@ -37,7 +37,6 @@ use crate::{
     agents::AgentSession,
     changes::{Actions, ChangeSet, ChangeSetEvent, GitCompare, Span, Who},
     project::{NoticeLevel, ProjectEvent},
-    settings::Settings,
     theme::tokens,
 };
 
@@ -185,7 +184,7 @@ impl ChangesView {
 
     /// The pane on any change set.
     pub fn new(deps: PaneDeps, set: Entity<ChangeSet>, source: Option<OpenChanges>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let split = Settings::load().changes_split;
+        let split = crate::settings::state::read(|stored| stored.changes_split);
         let surface = Self::surface(&deps, &set, split, None, cx);
         let subscriptions = Self::follow(&deps, &set, &surface, window, cx);
         let (review, review_subscriptions) = Self::review_for(&deps, &set, source.as_ref(), &surface, window, cx);
@@ -331,11 +330,7 @@ impl ChangesView {
             return;
         }
         self.split = split;
-        let mut stored = Settings::load();
-        stored.changes_split = split;
-        if let Err(err) = stored.save() {
-            log::warn!("could not save the diff layout: {err:#}");
-        }
+        crate::settings::state::update(|stored| stored.changes_split = split);
     }
 
     /// The session whose change this pane was opened on handed work to a

@@ -8,10 +8,7 @@ use gpui_kit::App;
 use serde_json::{Map, Value, json};
 
 use super::{Kind, ids};
-use crate::settings::{
-    Settings,
-    store::{self, Scope},
-};
+use crate::settings::store::{self, Scope};
 
 /// The older dove's settings, and the kinds they told.
 const OLDER: [(&str, Kind); 2] = [("agents.tell.needs_you", Kind::NeedsYou), ("agents.tell.ready", Kind::Ready)];
@@ -53,7 +50,7 @@ pub fn carried(user: &Map<String, Value>) -> Vec<(String, Value)> {
 
 /// Carry the older settings over, the first time this dove starts on them.
 pub fn carry_over(cx: &mut App) {
-    for (id, value) in carried(&Settings::load().values) {
+    for (id, value) in carried(&store::user_raw_values()) {
         store::set(&id, &Scope::User, Some(value), cx);
     }
 }
@@ -85,24 +82,23 @@ mod tests {
     #[test]
     fn a_settings_file_from_before_keeps_working() {
         let old: Value = serde_json::from_str(BEFORE).unwrap();
-        let mut file = Settings::from_json(old.clone());
-        let carried = carried(&file.values);
-        file.values.extend(carried);
-        let user = &file.values;
+        let mut user = old.as_object().cloned().unwrap();
+        let carried = carried(&user);
+        user.extend(carried);
 
         // "When a task needs you: Sound only" and "ready to review: Nothing".
-        assert_eq!(resolved(&Kind::NeedsYou.setting("windows"), user), json!(false));
-        assert_eq!(resolved(&Kind::NeedsYou.setting("sound"), user), json!(true));
-        assert_eq!(resolved(&Kind::Ready.setting("windows"), user), json!(false));
-        assert_eq!(resolved(&Kind::Ready.setting("sound"), user), json!(false));
+        assert_eq!(resolved(&Kind::NeedsYou.setting("windows"), &user), json!(false));
+        assert_eq!(resolved(&Kind::NeedsYou.setting("sound"), &user), json!(true));
+        assert_eq!(resolved(&Kind::Ready.setting("windows"), &user), json!(false));
+        assert_eq!(resolved(&Kind::Ready.setting("sound"), &user), json!(false));
         // The bell's list isn't an interruption: it keeps its default.
-        assert_eq!(resolved(&Kind::Ready.setting("dove"), user), json!(true));
+        assert_eq!(resolved(&Kind::Ready.setting("dove"), &user), json!(true));
         // Kinds the older dove didn't have start at their defaults.
-        assert_eq!(resolved(&Kind::Failed.setting("windows"), user), json!(true));
+        assert_eq!(resolved(&Kind::Failed.setting("windows"), &user), json!(true));
 
         // The monthly budget's "When it's reached" is the limits' now.
-        assert_eq!(resolved(crate::spending::ids::REACHED, user), json!("tell"));
-        assert_eq!(resolved(crate::ai::ids::PROVIDER_BUDGETS, user), json!({"anthropic": 20.0}));
+        assert_eq!(resolved(crate::spending::ids::REACHED, &user), json!("tell"));
+        assert_eq!(resolved(crate::ai::ids::PROVIDER_BUDGETS, &user), json!({"anthropic": 20.0}));
 
         // Once: a table changed afterwards isn't overwritten again.
         let mut changed = user.clone();
@@ -111,7 +107,7 @@ mod tests {
 
         // Saved, the file keeps what an older dove reads, the unused
         // monthly budget too.
-        let saved = serde_json::to_value(&file).unwrap();
+        let saved = Value::Object(user);
         for key in ["theme", "agents.tell.needs_you", "agents.tell.ready", "ai.budget", "ai.budget_reached"] {
             assert_eq!(saved[key], old[key], "the file lost {key}");
         }
@@ -119,10 +115,10 @@ mod tests {
 
     #[test]
     fn a_profile_without_the_older_settings_carries_nothing() {
-        let fresh = Settings::from_json(serde_json::from_str(r#"{"theme": "Dark", "notify.ready.windows": false}"#).unwrap());
-        assert!(carried(&fresh.values).is_empty());
+        let fresh: Map<String, Value> = serde_json::from_str(r#"{"theme": "Dark", "notify.ready.windows": false}"#).unwrap();
+        assert!(carried(&fresh).is_empty());
         // The table's own value wins over the older one.
-        let both = Settings::from_json(serde_json::from_str(r#"{"agents.tell.ready": "notice", "notify.ready.windows": false}"#).unwrap());
-        assert_eq!(carried(&both.values), vec![(Kind::Ready.setting("sound"), json!(false)), (ids::CARRIED.to_owned(), json!(true))]);
+        let both: Map<String, Value> = serde_json::from_str(r#"{"agents.tell.ready": "notice", "notify.ready.windows": false}"#).unwrap();
+        assert_eq!(carried(&both), vec![(Kind::Ready.setting("sound"), json!(false)), (ids::CARRIED.to_owned(), json!(true))]);
     }
 }

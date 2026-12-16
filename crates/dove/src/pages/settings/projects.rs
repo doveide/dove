@@ -17,7 +17,6 @@ use crate::{
     panes::PaneDeps,
     projects::model::ago,
     settings::{
-        Settings,
         registry::{Choice, Control, Def, Page, PageDef, Setting},
         store::{self, RowCx, Scope},
     },
@@ -83,7 +82,7 @@ fn shown_root(cx: &App) -> Option<PathBuf> {
 /// The projects to list: the shown one first, then the open and recent
 /// ones, newest first, each once.
 fn listed(shown: Option<&Path>) -> Vec<(PathBuf, Option<i64>)> {
-    let stored = Settings::load().projects;
+    let stored = crate::settings::state::read(|stored| stored.projects.clone());
     let mut out: Vec<(PathBuf, Option<i64>)> = Vec::new();
     if let Some(shown) = shown {
         out.push((shown.to_path_buf(), None));

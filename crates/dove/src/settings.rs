@@ -1,36 +1,41 @@
-//! Where dove keeps its state on disk, and the small settings file.
+//! Where dove keeps its user preferences (`settings.json`) and ephemeral state
+//! (`state.json`) on disk.
 //!
-//! Everything lives under the platform config directory
+//! User preferences live under the platform config directory
 //! (`%APPDATA%\dove` on Windows, `~/.config/dove` on Linux,
 //! `~/Library/Application Support/dove` on macOS; under `DOVE_HOME` in a
 //! test instance, see `dove_home::config_dir`):
 //!
-//! - `settings.json`: theme, last folder, motion pace and smoothing, the
-//!   lean look's switch, navigation preferences, the recently
-//!   picked agent models, each project's run configuration and the test
-//!   commands set up for projects no test runner serves, and the desktop
-//!   dock's settings with where it was left on each monitor, the open and
-//!   recent projects, and each language's server switch, own program and
-//!   arguments, and whether to offer installing it, whether saving formats
-//!   a file, and Live Share's name and network (`live_share`).
+//! - `settings.json`: sparse, user-owned preferences stored as flat dotted ids
+//!   (`editor.tab_size`, `appearance.theme`, `appearance.code_layout`, …) via
+//!   [`store`] and [`registry`].
 //! - `layouts/<hash>.json`: the dock layout of each workspace folder.
-//! - the Settings page's values, as flat dotted ids (`editor.tab_size`),
-//!   next to the fields above: see [`registry`] and [`store`].
+//!
+//! Ephemeral UI and session state lives under the platform data directory
+//! (`dove_home::data_dir`):
+//!
+//! - `state.json`: open/recent projects, last folder, recent agent models,
+//!   per-project run/test selections, Changes pane split/width, floating
+//!   browser geometry, desktop dock monitor positions, `first_run_done`, and
+//!   `last_seen_build` (managed via [`state`]).
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 pub mod registry;
+pub mod state;
 pub mod store;
-
-pub use crate::motion::Pace;
 
 /// How the nest (project overview) opens from its key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -110,167 +115,7 @@ pub struct TerminalShell {
     pub args: Vec<String>,
 }
 
-/// Deserialize a field, falling back to its default when the stored value is
-/// missing, of the wrong type or an unknown variant, so old or hand-edited
-/// settings never fail to load.
-fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned + Default,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(T::deserialize(value).unwrap_or_default())
-}
-
-fn lenient_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value.as_bool().unwrap_or(true))
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    #[serde(deserialize_with = "lenient")]
-    pub theme: Option<String>,
-    #[serde(deserialize_with = "lenient")]
-    pub last_folder: Option<PathBuf>,
-    #[serde(deserialize_with = "lenient")]
-    pub pace: Pace,
-    /// Whether dove takes the lean look by itself where no graphics card
-    /// draws it (`crate::lean`): no motion and a steady caret, whatever the
-    /// motion settings say.
-    #[serde(deserialize_with = "lenient_true")]
-    pub lean_look: bool,
-    /// Whether the nest overview is available.
-    #[serde(deserialize_with = "lenient_true")]
-    pub nest_enabled: bool,
-    #[serde(deserialize_with = "lenient")]
-    pub nest_opens_as: NestMode,
-    /// Whether the text caret glides between positions instead of jumping.
-    #[serde(deserialize_with = "lenient_true")]
-    pub smooth_caret: bool,
-    /// Whether wheel and keyboard scrolling ease to their target.
-    #[serde(deserialize_with = "lenient_true")]
-    pub smooth_scroll: bool,
-    /// Whether newly typed text fades in.
-    #[serde(deserialize_with = "lenient_true")]
-    pub typing_animation: bool,
-    /// Model ids last picked in the agent composer's model picker, newest
-    /// first, at most five.
-    #[serde(deserialize_with = "lenient")]
-    pub recent_models: Vec<String>,
-    /// Whether a build, check or test that fails with problems opens the
-    /// problems block (keeping focus where it was).
-    #[serde(deserialize_with = "lenient_true")]
-    pub open_problems_on_failure: bool,
-    /// Whether saving a file first formats it with its language server.
-    #[serde(deserialize_with = "lenient")]
-    pub format_on_save: bool,
-    /// Whether agents that were working when dove closed (or crashed) go on
-    /// by themselves when it reopens their chat. Off: they show as
-    /// interrupted and wait for Resume.
-    #[serde(deserialize_with = "lenient")]
-    pub resume_interrupted_agents: bool,
-    /// The run target and configuration picked for each project, by
-    /// [`project_key`].
-    #[serde(deserialize_with = "lenient")]
-    pub run_configs: BTreeMap<String, dove_build::Selection>,
-    /// The test command set up for each project no test runner serves, by
-    /// [`project_key`] (the test explorer's "Add a test command").
-    #[serde(deserialize_with = "lenient")]
-    pub test_commands: BTreeMap<String, dove_tests::CustomConfig>,
-    /// Whether the first run (the welcome) was finished or skipped. Missing
-    /// from settings written before it existed: see [`Settings::load`].
-    #[serde(deserialize_with = "lenient")]
-    pub first_run_done: bool,
-    /// The shortcut preset over dove's own keys.
-    #[serde(deserialize_with = "lenient")]
-    pub keymap: crate::first_run::keymap::Keymap,
-    /// The desktop dock: when it shows, how it looks and where it was left.
-    #[serde(deserialize_with = "lenient")]
-    pub desktop_dock: crate::desktop_dock::DockSettings,
-    /// The projects open in the main window, the shown one, the recent ones
-    /// and the All projects layout. Settings from before it get it from
-    /// `last_folder` (see `projects::model::migrate`).
-    #[serde(deserialize_with = "lenient")]
-    pub projects: crate::projects::ProjectsSettings,
-    /// Whether the Changes pane shows the two sides of a diff side by side
-    /// (the layout last picked there with L).
-    #[serde(deserialize_with = "lenient")]
-    pub changes_split: bool,
-    /// How wide the Changes pane's files panel was dragged; `None` until it
-    /// is.
-    #[serde(deserialize_with = "lenient")]
-    pub changes_tree_width: Option<f32>,
-    /// Whether the Changes pane's files panel is hidden.
-    #[serde(deserialize_with = "lenient")]
-    pub changes_tree_hidden: bool,
-    /// Where the browser live view was last dragged or resized to; `None`
-    /// until it is.
-    #[serde(deserialize_with = "lenient")]
-    pub browser_view: Option<crate::browser_live::Place>,
-    /// Per language (by the server registry's language id: `json`,
-    /// `python`): its server switched off, run from a path of the user's,
-    /// or not offered for install.
-    #[serde(deserialize_with = "lenient")]
-    pub language_servers: BTreeMap<String, LanguageServerSettings>,
-    /// Live Share's name and network.
-    #[serde(deserialize_with = "lenient")]
-    pub live_share: LiveShareSettings,
-    /// The Code view's layout preferences.
-    #[serde(deserialize_with = "lenient")]
-    pub code_layout: CodeLayout,
-    /// The shell new terminals run; `None`: the system's default.
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
-    pub terminal_shell: Option<TerminalShell>,
-    /// The Dove build (`version+commit`) last launched, so the next start
-    /// knows when Dove was updated or rebuilt.
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
-    pub last_seen_build: Option<String>,
-    /// The Settings page's values by their dotted ids (`editor.tab_size`):
-    /// read and written through [`store`], kept here so saving these typed
-    /// settings keeps them.
-    #[serde(flatten)]
-    pub values: serde_json::Map<String, serde_json::Value>,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            theme: None,
-            last_folder: None,
-            pace: Pace::default(),
-            lean_look: true,
-            nest_enabled: true,
-            nest_opens_as: NestMode::default(),
-            smooth_caret: true,
-            smooth_scroll: true,
-            typing_animation: true,
-            recent_models: Vec::new(),
-            open_problems_on_failure: true,
-            format_on_save: false,
-            resume_interrupted_agents: false,
-            run_configs: BTreeMap::new(),
-            test_commands: BTreeMap::new(),
-            first_run_done: false,
-            keymap: Default::default(),
-            desktop_dock: Default::default(),
-            projects: Default::default(),
-            changes_split: false,
-            changes_tree_width: None,
-            changes_tree_hidden: false,
-            browser_view: None,
-            language_servers: BTreeMap::new(),
-            live_share: LiveShareSettings::default(),
-            code_layout: CodeLayout::default(),
-            terminal_shell: None,
-            last_seen_build: None,
-            values: serde_json::Map::new(),
-        }
-    }
-}
-
-/// What the user set for one language's server (Settings › Toolchains).
+/// What the user set for one language's server (Settings › Editor › Languages).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LanguageServerSettings {
@@ -301,50 +146,46 @@ impl LanguageServerSettings {
     }
 }
 
+/// Deserialize a field, falling back to its default when the stored value is
+/// missing, of the wrong type or an unknown variant, so old or hand-edited
+/// settings never fail to load.
+pub(crate) fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).unwrap_or_default())
+}
+
+pub(crate) fn lenient_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(true))
+}
+
+/// The platform configuration directory (`<config>/dove`).
 pub fn config_dir() -> PathBuf {
     dove_home::config_dir().unwrap_or_else(std::env::temp_dir).join("dove")
 }
 
-fn settings_path() -> PathBuf {
+/// The platform data directory (`<data>/dove`), where ephemeral state such as
+/// `state.json` lives.
+pub fn data_dir() -> PathBuf {
+    dove_home::data_dir().unwrap_or_else(std::env::temp_dir).join("dove")
+}
+
+pub(crate) fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
-impl Settings {
-    /// What settings.json holds. While it can't be read (a typo made in the
-    /// editor), what it held when last read; read first like that, the
-    /// defaults, with the first launch done: whoever has a settings file
-    /// has used dove.
-    pub fn load() -> Self {
-        match read_user_file() {
-            Ok(Some(raw)) => Self::from_json(raw),
-            Ok(None) => Self::default(),
-            Err(_) => match last_good() {
-                Some(raw) => Self::from_json(raw),
-                None => Self { first_run_done: true, ..Self::default() },
-            },
-        }
-    }
+/// The Code view's layout preferences from the unified settings store.
+pub fn code_layout() -> CodeLayout {
+    store::get(crate::pages::settings::appearance::CODE_LAYOUT_ID, None)
+}
 
-    /// The settings in `raw` (a settings.json's JSON). Keys this dove has no
-    /// field for (the page's dotted ids, an older or newer dove's fields)
-    /// stay in `values`, so saving writes them back untouched.
-    pub fn from_json(raw: serde_json::Value) -> Self {
-        // Someone who used dove before the first run existed is done with it.
-        let first_run_done = crate::first_run::first_run_done(&raw);
-        let mut settings: Self = serde_json::from_value(raw).unwrap_or_default();
-        settings.first_run_done = first_run_done;
-        settings
-    }
-
-    /// Write settings.json. While the file there isn't a JSON object (a
-    /// typo made in the editor), nothing is written: saving would replace
-    /// everything in it with defaults.
-    pub fn save(&self) -> Result<()> {
-        read_user_file()?;
-        let saved = write_json(&settings_path(), self);
-        store::forget_user();
-        saved
-    }
+/// Per-language LSP overrides from the unified settings store.
+pub fn language_servers() -> BTreeMap<String, LanguageServerSettings> {
+    store::get(crate::pages::settings::editor::LANGUAGE_SERVERS_ID, None)
 }
 
 /// What settings.json held when dove last read it, and why it can't be
@@ -358,7 +199,7 @@ static USER_FILE: Mutex<UserFile> = Mutex::new(UserFile { good: None, error: Non
 
 /// settings.json's JSON: None when there is none yet (or it is blank), an
 /// error when it can't be read or isn't a JSON object.
-fn read_user_file() -> Result<Option<serde_json::Value>> {
+pub(crate) fn read_user_file() -> Result<Option<serde_json::Value>> {
     let path = settings_path();
     let read = read_settings_file(&path);
     let mut last = USER_FILE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -377,9 +218,17 @@ fn last_good() -> Option<serde_json::Value> {
     USER_FILE.lock().unwrap_or_else(PoisonError::into_inner).good.clone()
 }
 
+/// Record a newly persisted `settings.json` value as the latest good snapshot
+/// so fallback reads never drop recent UI edits if the file later breaks.
+pub(crate) fn record_user_file_good(value: serde_json::Value) {
+    let mut last = USER_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    last.good = Some(value);
+    last.error = None;
+}
+
 /// The keys settings.json holds; while it can't be read, the ones it held
 /// when it last could.
-fn user_values() -> serde_json::Map<String, serde_json::Value> {
+pub(crate) fn user_values() -> serde_json::Map<String, serde_json::Value> {
     let raw = match read_user_file() {
         Ok(raw) => raw,
         Err(_) => last_good(),
@@ -396,10 +245,10 @@ pub fn user_file_error() -> Option<String> {
     USER_FILE.lock().unwrap_or_else(PoisonError::into_inner).error.clone()
 }
 
-/// A settings file's JSON object (the user's, a project's): None when there
-/// is none (or it is blank), why not when it can't be read or isn't a JSON
-/// object. A byte order mark before it is fine.
-fn read_settings_file(path: &Path) -> std::result::Result<Option<serde_json::Value>, String> {
+/// A settings file's JSON object (the user's, a project's, or state.json): None
+/// when there is none (or it is blank), why not when it can't be read or isn't
+/// a JSON object. A byte order mark before it is fine.
+pub(crate) fn read_settings_file(path: &Path) -> std::result::Result<Option<serde_json::Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -431,15 +280,49 @@ pub fn layout_path(root: &Path) -> PathBuf {
     config_dir().join("layouts").join(format!("{safe}-{:016x}.json", hasher.finish()))
 }
 
-/// Write `value` as pretty JSON, atomically (write a sibling then rename).
+static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Resolve the write destination for `path`: if `path` is a symlink (including
+/// a dangling symlink whose target does not exist yet), follow it to its target
+/// so atomic renames update the target file rather than replacing the user's
+/// dotfiles symlink with a regular file.
+fn resolve_write_target(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..32 {
+        if !std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&current) else {
+            break;
+        };
+        current =
+            if target.is_absolute() { target } else { current.parent().map_or_else(|| target.clone(), |parent| parent.join(&target)) };
+    }
+    current
+}
+
+/// Write `value` as pretty JSON, atomically (write a sibling then rename),
+/// preserving symlinks (such as git-tracked dotfiles).
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    if let Some(dir) = path.parent() {
+    let json = serde_json::to_string_pretty(value)?;
+    write_text_atomic(path, &json)
+}
+
+/// Write UTF-8 `text` atomically to `path`, preserving symlinks.
+pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
+    let target = resolve_write_target(path);
+    if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let json = serde_json::to_string_pretty(value)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    let seq = WRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = target.file_name().map(OsString::from).unwrap_or_else(|| OsString::from("settings"));
+    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = target.with_file_name(tmp_name);
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", target.display()));
+    }
     Ok(())
 }
 
@@ -454,25 +337,49 @@ mod tests {
     }
 
     #[test]
-    fn settings_written_with_the_old_chrome_still_load() {
-        let old = r#"{"theme": "Light", "material": "Glass", "dock_labels": "All", "folder_popovers": false,
-            "files_drawer_pinned": false, "format_on_save": true}"#;
-        let settings: Settings = serde_json::from_str(old).unwrap();
-        assert_eq!(settings.theme.as_deref(), Some("Light"));
-        assert!(settings.format_on_save, "what is still a setting keeps its value");
+    fn the_default_shell_survives_a_round_trip() {
+        let chosen = TerminalShell { program: r"C:\Windows\System32\wsl.exe".into(), args: vec!["-d".into(), "Ubuntu".into()] };
+        let saved = serde_json::to_string(&chosen).unwrap();
+        let loaded: TerminalShell = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded, chosen);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn the_default_shell_survives_a_save_and_a_broken_one_falls_back_to_the_system_s() {
-        let chosen = TerminalShell { program: r"C:\Windows\System32\wsl.exe".into(), args: vec!["-d".into(), "Ubuntu".into()] };
-        let settings = Settings { terminal_shell: Some(chosen.clone()), ..Settings::default() };
-        let saved = serde_json::to_string(&settings).unwrap();
-        let loaded: Settings = serde_json::from_str(&saved).unwrap();
-        assert_eq!(loaded.terminal_shell, Some(chosen));
-        let broken: Settings = serde_json::from_str(r#"{"terminal_shell": "pwsh"}"#).unwrap();
-        assert_eq!(broken.terminal_shell, None);
-        let unset = serde_json::to_string(&Settings::default()).unwrap();
-        assert!(!unset.contains("terminal_shell"), "no choice writes nothing");
+    fn write_json_preserves_symlinks() {
+        let dir = std::env::temp_dir().join(format!("dove-symlink-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("dotfiles-settings.json");
+        let link = dir.join("settings.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_json(&link, &serde_json::json!({"editor.tab_size": 2})).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "symlink must stay a symlink");
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"editor.tab_size": 2}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_json_preserves_dangling_and_relative_symlinks() {
+        let dir = std::env::temp_dir().join(format!("dove-dangling-symlink-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let link_dir = dir.join("config");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("settings.json");
+        std::os::unix::fs::symlink("../dotfiles/settings.json", &link).unwrap();
+
+        write_json(&link, &serde_json::json!({"editor.tab_size": 2})).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "dangling symlink must stay a symlink");
+        let target = dir.join("dotfiles").join("settings.json");
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"editor.tab_size": 2}));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The variable a test's child process finds its scratch `DOVE_HOME` in.
@@ -481,8 +388,6 @@ mod tests {
     #[test]
     fn a_settings_file_that_doesnt_parse_keeps_what_it_held_and_is_never_written_over() {
         const NAME: &str = "settings::tests::a_settings_file_that_doesnt_parse_keeps_what_it_held_and_is_never_written_over";
-        // dove's settings are read once per process: the test runs again in
-        // a process of its own, with a home folder of its own.
         let Some(home) = std::env::var_os(SCRATCH_HOME).map(PathBuf::from) else {
             let home = std::env::temp_dir().join(format!("dove-settings-unreadable-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&home);
@@ -499,11 +404,9 @@ mod tests {
         };
         assert!(settings_path().starts_with(&home), "{} is not under {}", settings_path().display(), home.display());
         std::fs::create_dir_all(config_dir()).unwrap();
-        // dove 0.1.2's settings, then a value of the Settings page.
-        let good = r#"{"theme": "Light", "last_folder": "/code/shop", "pace": "Calm", "first_run_done": true,
-            "projects": {"open": ["/code/shop"], "active": "/code/shop", "seeded": true}, "editor.tab_size": 2}"#;
+        let good = r#"{"theme": "Light", "pace": "Calm", "editor.tab_size": 2}"#;
         std::fs::write(settings_path(), good).unwrap();
-        assert_eq!(Settings::load().pace, Pace::Calm);
+        assert_eq!(store::value("appearance.pace", None), serde_json::json!("Calm"));
         assert_eq!(store::value("editor.tab_size", None), serde_json::json!(2));
         assert_eq!(user_file_error(), None);
 
@@ -511,22 +414,16 @@ mod tests {
         let broken = good.replace("\"editor.tab_size\": 2}", "\"editor.tab_size\": 2,}");
         std::fs::write(settings_path(), &broken).unwrap();
         store::forget_user();
-        let kept = Settings::load();
-        assert_eq!((kept.theme.as_deref(), kept.pace, kept.first_run_done), (Some("Light"), Pace::Calm, true));
-        assert_eq!(store::value("editor.tab_size", None), serde_json::json!(2), "the page keeps the value too");
+        assert_eq!(store::value("appearance.pace", None), serde_json::json!("Calm"));
+        assert_eq!(store::value("editor.tab_size", None), serde_json::json!(2));
         assert!(user_file_error().is_some_and(|why| why.contains("trailing comma")), "{:?}", user_file_error());
-        assert!(kept.save().is_err());
+        assert!(store::write_user_sync("editor.tab_size", Some(serde_json::json!(4))).is_err());
         assert_eq!(std::fs::read_to_string(settings_path()).unwrap(), broken, "never written over");
-
-        // dove starts with it broken: the defaults, but not the first launch.
-        *USER_FILE.lock().unwrap() = UserFile { good: None, error: None };
-        let started = Settings::load();
-        assert!(started.first_run_done && started.projects.open.is_empty());
-        assert!(user_file_error().is_some());
 
         // Fixed (saved with a byte order mark, as PowerShell does): read again.
         std::fs::write(settings_path(), format!("\u{feff}{good}")).unwrap();
-        assert_eq!(Settings::load().pace, Pace::Calm);
+        store::forget_user();
+        assert_eq!(store::value("appearance.pace", None), serde_json::json!("Calm"));
         assert_eq!(user_file_error(), None);
     }
 }

@@ -20,10 +20,7 @@ use dove_tests::{
 use gpui_kit::*;
 
 use super::format;
-use crate::{
-    panes::problems,
-    settings::{self, Settings},
-};
+use crate::{panes::problems, settings};
 
 /// Where test failures and test build errors are filed in the problem store.
 pub const TESTS_ORIGIN: &str = "tests";
@@ -902,19 +899,15 @@ impl TestStore {
         let Some(root) = self.root.clone() else {
             return;
         };
-        let mut settings = Settings::load();
         let key = settings::project_key(&root);
-        match config {
+        settings::state::update(|stored| match config {
             Some(config) => {
-                settings.test_commands.insert(key, config);
+                stored.test_commands.insert(key, config);
             }
             None => {
-                settings.test_commands.remove(&key);
+                stored.test_commands.remove(&key);
             }
-        }
-        if let Err(err) = settings.save() {
-            log::warn!("saving the test command: {err:#}");
-        }
+        });
         self.projects.clear();
         self.refresh(cx);
     }
@@ -922,7 +915,7 @@ impl TestStore {
 
 /// The custom test command saved for the folder `root`.
 pub fn custom_config(root: &Path) -> Option<CustomConfig> {
-    Settings::load().test_commands.get(&settings::project_key(root)).cloned()
+    settings::state::read(|stored| stored.test_commands.get(&settings::project_key(root)).cloned())
 }
 
 /// A failed test as a problem at its failure's location: the file pane

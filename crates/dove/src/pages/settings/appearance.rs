@@ -50,6 +50,13 @@ fn software_adapter(cx: &App) -> bool {
     crate::lean::graphics(cx).is_some_and(|graphics| graphics.software)
 }
 
+/// Registry id for the Code view's layout preferences (`CodeLayout`).
+pub const CODE_LAYOUT_ID: &str = "appearance.code_layout";
+
+fn never_shown(_: &gpui_kit::App) -> bool {
+    false
+}
+
 pub const SETTINGS: &[Setting] = &[
     Setting::new("appearance.theme", Page::Appearance, "Theme", "Theme", Def::Str("dark"), Control::Block(controls::themes))
         .words("dark light system auto match windows mode")
@@ -190,4 +197,7 @@ pub const SETTINGS: &[Setting] = &[
         .legacy("/lean_look")
         .restart()
         .when(software_adapter),
+    Setting::new(CODE_LAYOUT_ID, Page::Appearance, "Layout", "Code layout", Def::Null, Control::Note(""))
+        .legacy("/code_layout")
+        .when(never_shown),
 ];

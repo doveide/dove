@@ -72,7 +72,7 @@ use crate::{
     chrome::confirm::Confirm,
     panes::{PaneDeps, build, file::FilePanel, tests as test_panes},
     project::{NoticeLevel, Project, ProjectEvent},
-    settings::Settings,
+    settings::state::{self, AppState},
     tasks,
     theme::{self, ThemeId},
     workspace::{self, Workspace, notify},
@@ -428,7 +428,7 @@ pub fn restore_windows(window_size: Size<Pixels>, cx: &mut App) {
     if cx.has_global::<Isolated>() {
         return;
     }
-    let mut stored = Settings::load().projects;
+    let mut stored = state::read(|stored| stored.projects.clone());
     model::canonicalize(&mut stored, project_root);
     let mut taken = open_roots(cx);
     for kept in &stored.windows {
@@ -478,13 +478,13 @@ pub fn open_project(path: PathBuf, window: &mut Window, cx: &mut App) {
 /// projects existed migrated (once, the recent projects are seeded from the
 /// layout files of the folders opened before). The very first launch opens
 /// no project (the first launch picks one) unless one is given.
-pub fn launch_set(settings: &mut Settings, explicit: Option<PathBuf>, fallback: PathBuf) -> OpenSet {
-    if !settings.first_run_done && explicit.is_none() {
+pub fn launch_set(state: &mut AppState, explicit: Option<PathBuf>, fallback: PathBuf) -> OpenSet {
+    if !state.first_run_done && explicit.is_none() {
         return OpenSet::empty();
     }
     let now = status::now_secs();
-    let last = settings.last_folder.as_deref().map(project_root);
-    model::migrate(&mut settings.projects, last.as_deref(), now, || {
+    let last = state.last_folder.as_deref().map(project_root);
+    model::migrate(&mut state.projects, last.as_deref(), now, || {
         let aliases = dove_remote::ssh_config::SshConfig::load_default().aliases();
         model::seed_from_layouts(&crate::settings::config_dir().join("layouts"), crate::settings::layout_path, |root| {
             reachable(root, &aliases)
@@ -492,14 +492,14 @@ pub fn launch_set(settings: &mut Settings, explicit: Option<PathBuf>, fallback: 
     });
     // Settings may name a folder through a symlink (written by hand, seeded
     // from a layout, kept by an older dove).
-    model::canonicalize(&mut settings.projects, project_root);
-    let set = OpenSet::restore(&on_open(&settings.projects, last.as_deref()), last.as_deref(), explicit, fallback, |root| {
+    model::canonicalize(&mut state.projects, project_root);
+    let set = OpenSet::restore(&on_open(&state.projects, last.as_deref()), last.as_deref(), explicit, fallback, |root| {
         root.is_dir() || crate::remote::is_remote(root)
     });
-    set.store(&mut settings.projects);
+    set.store(&mut state.projects);
     if let Some(root) = set.active_root() {
-        model::touch_recent(&mut settings.projects.recent, root, now);
-        settings.last_folder = Some(root.to_path_buf());
+        model::touch_recent(&mut state.projects.recent, root, now);
+        state.last_folder = Some(root.to_path_buf());
     }
     set
 }
@@ -626,7 +626,7 @@ pub struct ProjectShell {
 impl ProjectShell {
     fn new(set: OpenSet, persist: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
-        let mut stored = Settings::load().projects;
+        let mut stored = state::read(|stored| stored.projects.clone());
         model::canonicalize(&mut stored, project_root);
         // Build only the active project synchronously so the first window frame
         // paints immediately; inactive saved projects hydrate right after first
@@ -754,7 +754,7 @@ impl ProjectShell {
         this.refresh(cx);
         this.refresh_start(cx);
         // The very first launch opens on the welcome.
-        if first_window && !Settings::load().first_run_done {
+        if first_window && !state::read(|stored| stored.first_run_done) {
             this.show_first_run(window, cx);
             if let Some(root) = this.set.active_root().map(Path::to_path_buf) {
                 this.open(root, window, cx);
@@ -915,30 +915,32 @@ impl ProjectShell {
         for (ix, root) in &self.pending_hydration {
             let _ = effective.insert_inactive(*ix, root.clone());
         }
-        let mut stored = Settings::load();
-        if self.persist {
-            effective.store(&mut stored.projects);
-            if let Some(root) = effective.active_root() {
-                stored.last_folder = Some(root.to_path_buf());
-            }
-        }
         let me = self.weak.entity_id();
         let windows = cx.default_global::<WindowSets>();
         match windows.0.iter_mut().find(|(id, ..)| *id == me) {
             Some(kept) => *kept = (me, self.persist, effective.window()),
             None => windows.0.push((me, self.persist, effective.window())),
         }
-        stored.projects.windows = windows_to_keep(&windows.0);
-        stored.projects.pinned = self.pinned.clone();
+        let kept_windows = windows_to_keep(&windows.0);
+        let persist = self.persist;
+        let pinned = self.pinned.clone();
         // Its open projects are open until now: left open at a quit, the
         // next launch's picker reads "closed" from then.
         let mut recent = self.recent.clone();
         model::mark_open(&mut recent, effective.roots(), status::now_secs());
-        stored.projects.recent = merge_recent(&stored.projects.recent, &recent);
-        stored.projects.view = self.view;
-        if let Err(err) = stored.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        let view = self.view;
+        state::update(|stored| {
+            if persist {
+                effective.store(&mut stored.projects);
+                if let Some(root) = effective.active_root() {
+                    stored.last_folder = Some(root.to_path_buf());
+                }
+            }
+            stored.projects.windows = kept_windows;
+            stored.projects.pinned = pinned;
+            stored.projects.recent = merge_recent(&stored.projects.recent, &recent);
+            stored.projects.view = view;
+        });
     }
 
     /// The window closes (dove goes on): keep the other windows as they are
@@ -949,13 +951,11 @@ impl ProjectShell {
         if cx.has_global::<Isolated>() {
             return;
         }
-        let mut stored = Settings::load();
-        if stored.projects.windows != kept {
-            stored.projects.windows = kept;
-            if let Err(err) = stored.save() {
-                log::warn!("could not save settings: {err:#}");
+        state::update_and_flush(|stored| {
+            if stored.projects.windows != kept {
+                stored.projects.windows = kept;
             }
-        }
+        });
     }
 
     fn touch(&mut self, root: &Path) {
@@ -1587,11 +1587,7 @@ impl ProjectShell {
     /// (with its README), or opens when its clone is done.
     fn finish_first_run(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((first_run, _)) = self.first_run.take() else { return };
-        let mut settings = Settings::load();
-        settings.first_run_done = true;
-        if let Err(err) = settings.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        state::update(|stored| stored.first_run_done = true);
         let pending = first_run.read(cx).pending().cloned().filter(|_| open);
         if let Some(pending) = pending {
             // Its Agents panel greets with what was set up.
@@ -1685,11 +1681,9 @@ impl ProjectShell {
         (self.recent, self.pinned) = (ours.recent, ours.pinned);
         // Settings keep every window's recent projects: take it out there
         // too, or the next save brings it back.
-        let mut stored = Settings::load();
-        model::remove_recent(&mut stored.projects, path);
-        if let Err(err) = stored.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        state::update(|stored| {
+            model::remove_recent(&mut stored.projects, path);
+        });
         self.notice = Some(Notice::Removed { removed, born: Instant::now() });
         self.refresh_start(cx);
         self.refresh(cx);
@@ -1729,11 +1723,9 @@ impl ProjectShell {
                 if let Some(pin) = this.pinned.iter_mut().find(|pin| dove_os::paths::same_path(pin, &old)) {
                     *pin = new;
                 }
-                let mut stored = Settings::load();
-                model::remove_recent(&mut stored.projects, &old);
-                if let Err(err) = stored.save() {
-                    log::warn!("could not save settings: {err:#}");
-                }
+                state::update(|stored| {
+                    model::remove_recent(&mut stored.projects, &old);
+                });
                 this.save(cx);
                 this.refresh_start(cx);
                 this.refresh(cx);

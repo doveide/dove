@@ -31,7 +31,7 @@ use dove_lsp::{
 use gpui_kit::*;
 
 use super::store;
-use crate::{settings::Settings, toolchains};
+use crate::toolchains;
 
 /// How long a stopped server's process may take to end before its files
 /// are replaced or removed anyway.
@@ -84,7 +84,7 @@ pub fn installs(cx: &mut App) -> Entity<Installs> {
         return global.0.clone();
     }
     let dont_ask =
-        Settings::load().language_servers.into_iter().filter(|(_, settings)| settings.dont_ask).map(|(language, _)| language).collect();
+        crate::settings::language_servers().into_iter().filter(|(_, settings)| settings.dont_ask).map(|(language, _)| language).collect();
     let installs = cx.new(|_| Installs { jobs: HashMap::new(), dismissed: HashSet::new(), dont_ask });
     cx.set_global(InstallsGlobal(installs.clone()));
     installs
@@ -132,15 +132,14 @@ impl Installs {
             self.dont_ask.remove(language);
             self.dismissed.remove(language);
         }
-        let mut settings = Settings::load();
-        let entry = settings.language_servers.entry(language.to_owned()).or_default();
+        let mut servers = crate::settings::language_servers();
+        let entry = servers.entry(language.to_owned()).or_default();
         entry.dont_ask = dont_ask;
         if entry.is_default() {
-            settings.language_servers.remove(language);
+            servers.remove(language);
         }
-        if let Err(err) = settings.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        let value = (!servers.is_empty()).then(|| serde_json::to_value(&servers).ok()).flatten();
+        crate::settings::store::set(crate::pages::settings::editor::LANGUAGE_SERVERS_ID, &crate::settings::store::Scope::User, value, cx);
         cx.notify();
     }
 
@@ -338,7 +337,7 @@ pub struct NodeRow {
 pub fn survey() -> (Vec<LanguageRow>, NodeRow) {
     let which = dove_os::paths::find_program;
     let machine = Machine::current(&which);
-    let settings = Settings::load().language_servers;
+    let settings = crate::settings::language_servers();
     let rows = registry()
         .languages
         .iter()

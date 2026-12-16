@@ -38,7 +38,8 @@ pub fn init(open: &[PathBuf], cx: &mut App) {
     crate::ai::queue::load(cx);
     let mut roots = super::open_roots(cx);
     roots.extend(open.iter().cloned());
-    roots.extend(crate::settings::Settings::load().projects.recent.into_iter().map(|recent| recent.path));
+    roots
+        .extend(crate::settings::state::read(|stored| stored.projects.recent.iter().map(|recent| recent.path.clone()).collect::<Vec<_>>()));
     let read = cx.background_spawn(async move {
         let found = crate::pages::agents::cut_off_chats(&*dove_agents::native::sessions()?)?;
         anyhow::Ok(by_project(&roots, found))

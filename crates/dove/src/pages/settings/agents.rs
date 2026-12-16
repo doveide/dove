@@ -97,6 +97,13 @@ fn dock_supported(_: &gpui_kit::App) -> bool {
     crate::desktop_dock::platform::supported()
 }
 
+/// Registry id for the desktop dock's user preferences (without monitor geometry).
+pub const DOCK_SETTINGS_ID: &str = "desktop_dock.settings";
+
+fn never_shown(_: &gpui_kit::App) -> bool {
+    false
+}
+
 pub const SETTINGS: &[Setting] = &[
     Setting::new("agents.allow.header", Page::Agents, SECTION, "New tasks start in", Def::Null, Control::Header(ui::permissions_header))
         .words("always allow ask new tasks permission"),
@@ -223,6 +230,9 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("agents.dock", Page::Agents, "", "Desktop dock", Def::Null, Control::Block(embedded::dock))
         .words("desktop dock notifications toasts")
         .when(dock_supported),
+    Setting::new(DOCK_SETTINGS_ID, Page::Agents, "", "Desktop dock preferences", Def::Null, Control::Note(""))
+        .legacy("/desktop_dock")
+        .when(never_shown),
 ];
 
 /// Flock's `isolation.merge` setting, kept in the agents' `config.json`.

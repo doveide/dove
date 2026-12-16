@@ -364,16 +364,15 @@ pub fn apply(found: &Found, source: Source, picks: Picks, cx: &mut App) -> Strin
         parts.push("the theme".to_string());
     }
     if picks.extensions && !found.built_in.is_empty() {
-        let mut stored = crate::settings::Settings::load();
+        let mut servers = crate::settings::language_servers();
         for language in found.built_in.iter().filter_map(|(_, server)| *server) {
-            let server = stored.language_servers.entry(language.to_string()).or_default();
+            let server = servers.entry(language.to_string()).or_default();
             server.enabled = true;
             server.dont_ask = false;
         }
-        stored.language_servers.retain(|_, server| !server.is_default());
-        if let Err(err) = stored.save() {
-            log::warn!("could not save the language servers: {err:#}");
-        }
+        servers.retain(|_, server| !server.is_default());
+        let value = (!servers.is_empty()).then(|| serde_json::to_value(&servers).ok()).flatten();
+        store::set(crate::pages::settings::editor::LANGUAGE_SERVERS_ID, &Scope::User, value, cx);
         parts.push(format!("{} extensions", found.built_in.len()));
     }
     let from = match source {

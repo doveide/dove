@@ -76,8 +76,6 @@ use std::time::Instant;
 
 use gpui_kit::*;
 
-use crate::settings::Settings;
-
 /// Lightweight milestone timer gated on `DOVE_STARTUP_TIMINGS=1` (#498).
 #[derive(Clone, Copy)]
 struct StartupTimer {
@@ -175,8 +173,6 @@ fn main() {
     // With Settings › General › Run Dove as administrator on (Windows; off by
     // default), a launch without the rights relaunches through UAC and exits.
     elevate::ensure(&args, &fallback, automation);
-    let mut settings = Settings::load();
-    startup.mark("settings_load");
     // One dove per user: a launch while dove runs hands its folder over and
     // exits. Otherwise the projects open last time (or the last folder of
     // settings from before projects), with the argument's folder shown; the
@@ -196,24 +192,31 @@ fn main() {
             if !automation && cli::detach(&args, &fallback) {
                 return;
             }
-            let just_updated = shell::updates::detect_update(&mut settings);
-            let set = projects::launch_set(&mut settings, folder, fallback.clone());
-            if let Err(err) = settings.save() {
-                log::warn!("could not save settings: {err:#}");
-            }
+            // Warm up user settings and ephemeral state once we know this process will run.
+            let _ = settings::store::user_raw_values();
+            let (set, just_updated) = settings::state::update(|state| {
+                let just_updated = shell::updates::detect_update(state);
+                let set = projects::launch_set(state, folder, fallback.clone());
+                (set, just_updated)
+            });
+            startup.mark("settings_load");
             (set, true, just_updated)
         }
         projects::instance::Launch::Isolated { folder } => {
             if !automation && cli::detach(&args, &fallback) {
                 return;
             }
-            let mut probe = settings.clone();
+            // Warm up user settings and read ephemeral state without auto-persisting migrations.
+            let _ = settings::store::user_raw_values();
+            let initial_state = settings::state::read_without_persist(|state| state.clone());
+            startup.mark("settings_load");
+            let mut probe = initial_state.clone();
             let just_updated = shell::updates::detect_update(&mut probe);
             // The very first launch with no folder given opens none: the
             // first launch picks one.
             let set = match folder {
                 Some(folder) => projects::model::OpenSet::new(folder),
-                None if !settings.first_run_done => projects::model::OpenSet::empty(),
+                None if !initial_state.first_run_done => projects::model::OpenSet::empty(),
                 None => projects::model::OpenSet::new(fallback.clone()),
             };
             (set, false, just_updated)
@@ -315,6 +318,11 @@ fn main() {
         // then). This handler decides alone: GPUI's own quit on the
         // last window closing would leave the tray dead.
         cx.set_quit_mode(QuitMode::Explicit);
+        cx.on_app_quit(|_| async {
+            settings::store::flush();
+            settings::state::flush();
+        })
+        .detach();
         cx.on_window_closed(move |cx, _| {
             if !cx.windows().is_empty() {
                 return;
@@ -393,11 +401,7 @@ fn has_project_window(cx: &App) -> bool {
 /// (macOS keeps dove running then): on the projects open last time, with
 /// `folder` among them, as a launch does.
 fn reopen(folder: Option<PathBuf>, fallback: PathBuf, cx: &mut App) {
-    let mut settings = Settings::load();
-    let set = projects::launch_set(&mut settings, folder, fallback);
-    if let Err(err) = settings.save() {
-        log::warn!("could not save settings: {err:#}");
-    }
+    let set = settings::state::update(|state| projects::launch_set(state, folder, fallback));
     let opened = projects::open_window(set, true, window_size(cx), cx, lean::detect, |window, _, cx| {
         desktop_dock::DesktopDock::attach_main(window, cx)
     });

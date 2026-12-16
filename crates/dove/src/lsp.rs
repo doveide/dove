@@ -71,7 +71,6 @@ use gpui_kit::*;
 
 use crate::{
     panes::{language_for, problems},
-    settings::Settings,
     shell::indent::Indent,
     toolchains,
     workspace::Workspace,
@@ -269,7 +268,7 @@ pub fn written(path: &Path, cx: &App) {
 
 /// What the user set for `language` in Settings.
 fn language_settings(language: &str) -> crate::settings::LanguageServerSettings {
-    Settings::load().language_servers.get(language).cloned().unwrap_or_default()
+    crate::settings::language_servers().get(language).cloned().unwrap_or_default()
 }
 
 /// The folder `language`'s server works in for `path`: the project's for a

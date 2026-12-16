@@ -44,7 +44,7 @@ use crate::{
         PaneDeps, SELECT_EASE, ease, ease_id, mix,
         problems::{self, BUILD_ORIGIN, tile},
     },
-    settings::{self, Settings},
+    settings,
     theme::{Tokens, tokens},
 };
 
@@ -1010,7 +1010,8 @@ impl Builds {
 
     fn load_targets(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if self.targets.as_ref().is_none_or(|targets| targets.root != root) {
-            let selection = Settings::load().run_configs.remove(&settings::project_key(&root)).unwrap_or_default();
+            let selection =
+                settings::state::read(|stored| stored.run_configs.get(&settings::project_key(&root)).cloned()).unwrap_or_default();
             self.targets = Some(Targets { root: root.clone(), project: None, options: None, selection, labels: None });
             self.run_generation += 1;
             cx.notify();
@@ -1043,16 +1044,15 @@ impl Builds {
         targets.relabel();
         self.run_generation += 1;
         cx.notify();
-        let mut stored = Settings::load();
         let key = settings::project_key(&targets.root);
-        if targets.selection == Selection::default() {
-            stored.run_configs.remove(&key);
-        } else {
-            stored.run_configs.insert(key, targets.selection.clone());
-        }
-        if let Err(err) = stored.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        let selection = targets.selection.clone();
+        settings::state::update(|stored| {
+            if selection == Selection::default() {
+                stored.run_configs.remove(&key);
+            } else {
+                stored.run_configs.insert(key, selection);
+            }
+        });
     }
 
     /// Work out (in the background) what `root` builds with, for the empty
