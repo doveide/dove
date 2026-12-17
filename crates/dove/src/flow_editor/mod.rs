@@ -316,6 +316,7 @@ impl FlowEditor {
                 InspectorEvent::AddAsk { node, at } => this.ask_menu(node.clone(), *at, window, cx),
                 InspectorEvent::AddTalk { node, at } => this.talk_menu(node.clone(), *at, window, cx),
                 InspectorEvent::EditWire { wire, at } => this.open_wire(wire.clone(), *at, window, cx),
+                InspectorEvent::OpenMcpSettings => cx.emit(FlowEditorEvent::OpenMcpSettings),
                 InspectorEvent::Notice(text) => this.show_notice(text.clone(), cx),
             }),
             cx.subscribe(&ai, |this, _, event: &AiEvent, cx| match event {
@@ -2312,7 +2313,8 @@ fn set_model(doc: &mut FlowDoc, node: &NodeId, selector: &str, cx: &mut Context<
         None,
         |kind| match kind {
             NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => agent.model = selector,
-            NodeKind::Branch { condition: dove_flow::model::Condition::Judge { model, .. } } => *model = selector,
+            NodeKind::Branch { condition: dove_flow::model::Condition::Judge { model, .. } }
+            | NodeKind::LoopUntil { condition: dove_flow::model::Condition::Judge { model, .. }, .. } => *model = selector,
             _ => {}
         },
         cx,

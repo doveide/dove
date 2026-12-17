@@ -12,7 +12,8 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use dove_flow::model::{
-    AgentNode, Condition, NodeColor, NodeKind, PinType, PortRef, PrCommentFilter, ReportNode, Returns, Schedule, Swarm, SwarmId,
+    AgentNode, CommitMessage, Condition, NodeColor, NodeKind, PinType, PortRef, PrCommentFilter, ReportNode, Returns, Schedule, Swarm,
+    SwarmId,
 };
 use dove_flow::ports::{self, Port, PortDir, PortType};
 use gpui_kit::assets::IconName;
@@ -23,6 +24,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use serde_json::Map;
 
 use super::node_card::hue;
 use crate::{
@@ -64,15 +66,24 @@ const fn item(
 pub const ITEMS: &[Item] = &[
     item("onTask", "On task", "", "START", IconName::Play, NodeColor::Green, "trigger prompt start"),
     item("onPrComment", "On PR comment", "", "START", IconName::GitPullRequest, NodeColor::Green, "trigger review github"),
+    item("onPullRequest", "On PR", "", "START", IconName::GitPullRequest, NodeColor::Green, "trigger pull request open github"),
+    item("onMerge", "On merge", "", "START", IconName::GitMerge, NodeColor::Green, "trigger merge branch git"),
+    item("onIssue", "On issue", "", "START", IconName::CircleDot, NodeColor::Green, "trigger issue github"),
     item("onFileSave", "On file save", "", "START", IconName::FileText, NodeColor::Green, "trigger save watch"),
     item("onSchedule", "On schedule", "", "START", IconName::Clock, NodeColor::Green, "trigger time daily cron"),
     item("agent", "Agent", "one model, one job", "AGENTS", IconName::Sparkles, NodeColor::Indigo, "model llm worker"),
+    item("teamLead", "Team lead", "delegates to agents", "AGENTS", IconName::Bot, NodeColor::Blue, "orchestrator lead flock"),
     item("team", "Team", "a lead and members", "AGENTS", IconName::Bot, NodeColor::Blue, "lead members swarm group"),
     item("check", "Check", "yes or no", "DECIDE", IconName::GitFork, NodeColor::Orange, "branch if condition judge"),
+    item("parallel", "At the same time", "fan out lanes", "DECIDE", IconName::Columns2, NodeColor::Grey, "parallel lanes both"),
+    item("waitForAll", "Wait for all", "join inputs", "DECIDE", IconName::GitMerge, NodeColor::Grey, "wait join merge"),
+    item("loopUntil", "Loop until", "repeat rounds", "DECIDE", IconName::Repeat, NodeColor::Orange, "loop repeat rounds retry"),
     item("askMe", "Ask me", "wait for you", "DECIDE", IconName::Eye, NodeColor::Yellow, "approve approval human"),
     item("command", "Command", "", "DO", IconName::SquareTerminal, NodeColor::Grey, "shell run bash script"),
     item("runTests", "Run tests", "", "DO", IconName::FlaskConical, NodeColor::Grey, "test cargo"),
     item("build", "Build", "", "DO", IconName::Package, NodeColor::Grey, "compile check"),
+    item("commit", "Commit", "", "DO", IconName::GitCommitHorizontal, NodeColor::Grey, "git commit push"),
+    item("mcpTool", "MCP tool", "", "DO", IconName::LayoutGrid, NodeColor::Grey, "mcp server call slack linear"),
     item("report", "Report to you", "", "FINISH", IconName::Send, NodeColor::Yellow, "output summary chat"),
     item("pullRequest", "Open a pull request", "", "FINISH", IconName::GitPullRequest, NodeColor::Yellow, "pr github push"),
 ];
@@ -87,13 +98,22 @@ pub fn new_kind(id: &str) -> Option<NodeKind> {
     };
     Some(match id {
         "agent" => NodeKind::Agent(agent("Agent", "answer")),
+        "teamLead" => NodeKind::TeamLead(agent("Team lead", "answer")),
         "check" => NodeKind::Branch { condition: Condition::Judge { question: String::new(), model: String::new() } },
+        "parallel" => NodeKind::Parallel { lanes: 2 },
+        "waitForAll" => NodeKind::WaitForAll { inputs: 2 },
+        "loopUntil" => NodeKind::LoopUntil { condition: Condition::Passed, max_rounds: 5 },
         "askMe" => NodeKind::ask_me_first("Go on?"),
         "command" => NodeKind::RunCommand { title: "Command".to_owned(), command: String::new(), timeout_secs: None },
         "runTests" => NodeKind::RunTests { title: "Run tests".to_owned(), filter: None, command: None },
         "build" => NodeKind::Build { title: "Build".to_owned(), check_only: false },
+        "commit" => NodeKind::Commit { message: CommitMessage::Written, push: false },
+        "mcpTool" => NodeKind::McpTool { title: "MCP tool".to_owned(), server: String::new(), tool: String::new(), args: Map::new() },
         "onTask" => NodeKind::OnPrompt,
         "onPrComment" => NodeKind::OnPrComment { filter: PrCommentFilter::Mentions },
+        "onPullRequest" => NodeKind::OnPullRequest { branch: None },
+        "onMerge" => NodeKind::OnMerge { branch: None },
+        "onIssue" => NodeKind::OnIssue { label: None },
         "onFileSave" => NodeKind::OnFileSave { pattern: "src/**".to_owned(), debounce_ms: 1000 },
         "onSchedule" => NodeKind::OnSchedule { schedule: Schedule::Daily { at: "09:00".to_owned() } },
         "report" => NodeKind::ReportToYou(ReportNode { chat: true, destinations: Vec::new(), when: Default::default() }),
@@ -123,8 +143,10 @@ fn offered(item: &Item, from: &Port, swarms: &BTreeMap<SwarmId, Swarm>) -> bool 
 /// What a new node of `id` does with a pin of type `ty` ("gets it as input").
 fn takes_words(id: &str, ty: Option<PinType>) -> &'static str {
     match (id, ty) {
-        ("agent", Some(_)) => "gets it as input",
+        ("agent" | "teamLead", Some(_)) => "gets it as input",
         ("check", Some(_)) => "ask yes or no about it",
+        ("waitForAll", Some(_)) => "join with other results",
+        ("loopUntil", Some(_)) => "check each round",
         ("askMe", Some(_)) => "show it to you",
         ("report", Some(_)) => "as part of the summary",
         ("pullRequest", Some(_)) => "as the changes",

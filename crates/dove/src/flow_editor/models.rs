@@ -170,7 +170,8 @@ fn logo(id: &str, provider: &str) -> Option<&'static str> {
 pub fn node_model(kind: &NodeKind) -> Option<String> {
     match kind {
         NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => Some(agent.model.clone()),
-        NodeKind::Branch { condition: Condition::Judge { model, .. } } => {
+        NodeKind::Branch { condition: Condition::Judge { model, .. } }
+        | NodeKind::LoopUntil { condition: Condition::Judge { model, .. }, .. } => {
             Some(if model.trim().is_empty() { "@runner".to_owned() } else { model.clone() })
         }
         _ => None,
