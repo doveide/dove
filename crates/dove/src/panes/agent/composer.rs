@@ -160,10 +160,6 @@ pub struct ContextView {
 pub struct PinnedChip {
     pub path: PathBuf,
     pub lines: Option<(u32, u32)>,
-    /// A place in the binary at `path` (the Binary view's in front): its
-    /// name and where in it ("detect_encoding", "line 10"). The binary
-    /// itself is no attachment: the agent reads it with its tools.
-    pub place: Option<(SharedString, SharedString)>,
 }
 
 #[derive(Clone, Debug)]
@@ -778,14 +774,6 @@ impl Composer {
         }
         let mut mentions = Vec::new();
         for chip in self.pinned.iter().filter(|chip| !self.dismissed.contains(chip)) {
-            if let Some((name, detail)) = &chip.place {
-                let path = relative(&self.deps.cwd, &chip.path);
-                mentions.push(match detail.is_empty() {
-                    true => format!("`{name}` in the binary `{path}`"),
-                    false => format!("`{name}` ({detail}) in the binary `{path}`"),
-                });
-                continue;
-            }
             if !attachments.iter().any(|attachment| attachment.path == chip.path) {
                 attachments.push(Attachment::from_path(&chip.path));
             }
@@ -1185,32 +1173,13 @@ impl Composer {
             .iter()
             .enumerate()
             .filter(|(_, chip)| !self.dismissed.contains(chip))
-            .map(|(ix, chip)| (ChipSource::Pinned(ix), &chip.path, chip.lines, false, chip.place.as_ref()));
+            .map(|(ix, chip)| (ChipSource::Pinned(ix), &chip.path, chip.lines, false));
         let attached = self
             .attachments
             .iter()
             .enumerate()
-            .map(|(ix, attachment)| (ChipSource::Attached(ix), &attachment.path, None, attachment.is_image(), None));
-        for (n, (source, path, lines, image, place)) in pinned.chain(attached).enumerate() {
-            let group = SharedString::from(format!("composer-chip-{n}"));
-            // The Binary view's place in front: a chip like a file's.
-            if let Some((name, detail)) = place {
-                let tooltip = match detail.is_empty() {
-                    true => format!("{name}, in {}", relative(cwd, path)),
-                    false => format!("{name}, {detail}, in {}", relative(cwd, path)),
-                };
-                chips.push(Chip {
-                    source,
-                    name: name.clone(),
-                    lines: (!detail.is_empty()).then(|| detail.clone()),
-                    icon: Some(IconName::FileText),
-                    image: None,
-                    path: path.clone(),
-                    tooltip: tooltip.into(),
-                    group,
-                });
-                continue;
-            }
+            .map(|(ix, attachment)| (ChipSource::Attached(ix), &attachment.path, None, attachment.is_image()));
+        for (n, (source, path, lines, image)) in pinned.chain(attached).enumerate() {
             let name = path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy()).into_owned();
             chips.push(Chip {
                 source,
@@ -1220,7 +1189,7 @@ impl Composer {
                 image: image.then(|| path.clone()),
                 path: path.clone(),
                 tooltip: relative(cwd, path).into(),
-                group,
+                group: format!("composer-chip-{n}").into(),
             });
         }
         for (ix, quote) in self.quotes.iter().enumerate() {
@@ -1528,9 +1497,6 @@ pub(crate) fn quote_chip(quote: &Quote) -> (String, String, Option<IconName>, St
         }
         code_context::Source::Declaration => {
             (excerpt.path.clone(), String::new(), Some(IconName::Braces), "The language server's declaration".to_string())
-        }
-        code_context::Source::Binary { name, detail } => {
-            (name.clone(), detail.clone(), Some(IconName::SquareFunction), format!("{name}, {detail}, in {}", excerpt.path))
         }
         code_context::Source::File => {
             let name =

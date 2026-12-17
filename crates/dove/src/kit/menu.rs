@@ -100,8 +100,6 @@ struct Row {
     logo: Option<&'static str>,
     detail: Option<SharedString>,
     kbd: Option<SharedString>,
-    /// A faint count at the right end ("Diagnostics  2").
-    count: Option<SharedString>,
     tone: Tone,
     disabled: bool,
     check: Check,
@@ -172,18 +170,6 @@ impl MenuItem {
     pub fn kbd(self, keys: impl Into<SharedString>) -> Self {
         let keys = keys.into();
         self.row(|row| row.kbd = Some(keys))
-    }
-
-    /// The icon at `size` instead of its usual one (state 22 draws its
-    /// lucide icons at 14, the copy icon at 12.13).
-    pub fn icon_size(self, size: f32) -> Self {
-        self.row(|row| row.icon = row.icon.map(|(icon, _)| (icon, size)))
-    }
-
-    /// A count at the row's right end, faint (state 22's "Diagnostics 2").
-    pub fn count(self, count: impl Into<SharedString>) -> Self {
-        let count = count.into();
-        self.row(|row| row.count = Some(count))
     }
 
     /// A red row ("Stop"): label and icon in red.
@@ -606,7 +592,7 @@ impl Menu {
         let disabled = row.disabled;
         // A hint with nothing after it runs into the row's right padding, to
         // the card's edge (15832's "keeps this chat" would be cut otherwise).
-        let open_end = row.detail.is_some() && row.check == Check::None && row.kbd.is_none() && row.count.is_none() && !has_submenu;
+        let open_end = row.detail.is_some() && row.check == Check::None && row.kbd.is_none() && !has_submenu;
         // A screen reader hears the row and what is muted after it.
         let spoken: SharedString = match &row.detail {
             Some(detail) => format!("{}, {detail}", row.label).into(),
@@ -643,9 +629,6 @@ impl Menu {
                 this.child(Icon::new(IconName::Check).flex_none().size(px(14.)).text_color(t.text_secondary))
             })
             .when_some(row.kbd.clone(), |this, kbd| this.child(super::keys(kbd, None, t)))
-            .when_some(row.count.clone(), |this, count| {
-                this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child(count))
-            })
             .when(has_submenu, |this| this.child(Icon::new(IconName::ChevronRight).flex_none().size(px(12.)).text_color(t.text_muted)))
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if !*hovered {

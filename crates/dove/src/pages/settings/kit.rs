@@ -111,7 +111,6 @@ pub fn hue(hue: Hue, t: &Tokens) -> Hsla {
         Hue::Green => t.green,
         Hue::Yellow => t.yellow,
         Hue::Red => t.red,
-        Hue::Muted => t.text_secondary,
     }
 }
 

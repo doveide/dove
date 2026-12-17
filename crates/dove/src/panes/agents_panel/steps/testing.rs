@@ -3,8 +3,7 @@
 //! with "1 failed · 11 passed", the failing tests first, each with its
 //! file and line and what it got (a click opens it there), then how many
 //! passed; Rerun failed runs them again in the test explorer, "Open in
-//! Tests →" shows it. A build or check is a step: "Built --release" (E3),
-//! what it was asked beyond its tool's own words.
+//! Tests →" shows it. A build or check keeps the core's line.
 
 use dove_agents::{BuildCard, BuildJob, BuildState, TestFailure, ToolCall, ToolCard};
 use gpui_kit::assets::IconName;
@@ -12,7 +11,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Body, Kind, Object, Step, Tone, card, log::pill};
+use super::{Body, Kind, Tone, card, log::pill};
 use crate::{kit::Control as _, panes::agents_panel::task_view::TaskView, theme::Tokens};
 
 /// The failing tests a card lists; the rest are counted.
@@ -33,29 +32,6 @@ impl Kind for Testing {
 
     fn is_card(&self, call: &ToolCall) -> bool {
         matches!(&call.card, Some(ToolCard::Build(card)) if card.job == BuildJob::Test)
-    }
-
-    fn step(&self, call: &ToolCall, mut step: Step) -> Step {
-        let Some(ToolCard::Build(run)) = &call.card else { return step };
-        let check = match run.job {
-            BuildJob::Test => return step,
-            BuildJob::Check => true,
-            BuildJob::Build => false,
-        };
-        step.verb = match (run.state, check) {
-            (BuildState::Running, false) => "Building",
-            (BuildState::Running, true) => "Checking",
-            (BuildState::Passed, false) => "Built",
-            (BuildState::Passed, true) => "Checked",
-            // Its end says how it stopped.
-            (_, false) => "Build",
-            (_, true) => "Check",
-        }
-        .into();
-        // `cargo build --release`: its flags; none, nothing more.
-        let flags: Vec<&str> = run.command.split_whitespace().skip_while(|word| !word.starts_with('-')).collect();
-        step.object = if flags.is_empty() { Object::Nothing } else { Object::Code(flags.join(" ").into()) };
-        step
     }
 
     fn card(&self, call: &ToolCall, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
@@ -283,48 +259,6 @@ mod tests {
             // Forward slashes split a path on every platform.
             tests: Some("Cargo:/code/dove/crates/dove-git".into()),
         }
-    }
-
-    /// E3's "Built --release": a build or check by its verb and its flags;
-    /// a test run stays a card.
-    #[test]
-    fn a_build_reads_as_built_and_its_flags() {
-        let line = |command: &str, job: BuildJob, state: BuildState| {
-            let call = ToolCall {
-                id: "b".into(),
-                kind: dove_agents::ToolKind::Other,
-                title: format!("build {command}"),
-                status: dove_agents::ToolStatus::Done,
-                output: String::new(),
-                locations: Vec::new(),
-                diff: None,
-                duration: None,
-                card: Some(ToolCard::Build(BuildCard { job, ..run(command, state, 0, 0) })),
-                input: None,
-                exit: None,
-            };
-            let blank = Step {
-                item: 0,
-                kind: "tests",
-                icon: IconName::Hammer,
-                verb: "Used".into(),
-                object: Object::Note("build".into()),
-                detail: None,
-                counts: None,
-                badge: None,
-                end: super::super::End::Running,
-                opens: false,
-                shows_body: false,
-                opened: None,
-                time: None,
-            };
-            let step = Testing.step(&call, blank);
-            (step.verb.to_string(), step.object)
-        };
-        assert_eq!(line("cargo build --release", BuildJob::Build, BuildState::Passed), ("Built".into(), Object::Code("--release".into())));
-        assert_eq!(line("cargo check", BuildJob::Check, BuildState::Running), ("Checking".into(), Object::Nothing));
-        assert_eq!(line("cargo build", BuildJob::Build, BuildState::Failed).0, "Build", "its end says it failed");
-        assert_eq!(line("cargo test", BuildJob::Test, BuildState::Passed).0, "Used", "a test run is a card");
     }
 
     #[test]

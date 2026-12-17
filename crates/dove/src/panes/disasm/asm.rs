@@ -1,14 +1,11 @@
-//! The machine code pane (E3, "your own build's machine code beside the
-//! source"): the function's instructions with their source lines' colours
-//! (the same colour behind the source line in the editor, and its bar in
-//! the gutter), the profiler's hot instructions, and tooltips for
-//! instructions and registers; or its LLVM IR, or the compiler's
-//! optimisation remarks (from the ⋯ menu). Open in Binary reads the same
-//! build in the Binary view.
+//! The assembly pane: the function's instructions with their source lines'
+//! colour bands, jump arrows, the profiler's hot instructions, and tooltips
+//! for instructions and registers; or its LLVM IR, or the compiler's
+//! optimisation remarks.
 
 use std::{rc::Rc, time::Duration};
 
-use dove_disasm::{analysis::InsightKind, binary::DebugInfo, compile::RemarkKind, isa, tools};
+use dove_disasm::{analysis::InsightKind, compile::RemarkKind, isa, tools};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
@@ -25,24 +22,21 @@ use gpui_kit::*;
 use super::{
     DisasmState, PANEL_NAME,
     picker::{self, FunctionPicker, PickerEvent},
-    session::{self, Disasm, Lazy, Status, View, band_color, band_emphasis, band_solid, last_name, short_name},
+    session::{self, ArrowRow, Disasm, Lazy, RowKind, Status, View, band_color, band_emphasis},
 };
 use crate::{
-    binary::ShowInBinary,
     motion,
-    panes::{PaneDeps, Tool, Tools, mix, panel_state},
+    panes::{PaneDeps, SELECT_EASE, Tool, Tools, ease, ease_id, mix, panel_state, problems::tile},
     theme::{Tokens, tokens},
 };
 
-const ROW_HEIGHT: f32 = 20.;
-/// Room above the first instruction.
-const LIST_TOP: f32 = 6.;
+/// Jump arrow lanes in the gutter.
+pub const MAX_LANES: usize = 4;
+const ROW_HEIGHT: f32 = 21.;
 const PAD_X: f32 = 12.;
-/// The address column (3px bar, 10px in), the mnemonic's, and the source
-/// line's at the right (242887).
-const ADDRESS_WIDTH: f32 = 84.;
-const MNEMONIC_WIDTH: f32 = 58.;
-const LINE_WIDTH: f32 = 52.;
+/// The gutter between the padding and the mnemonic, where arrows run.
+const GUTTER: f32 = 34.;
+const LANE_STEP: f32 = 6.;
 const CODE_SIZE: f32 = 12.5;
 const TIP_WIDTH: f32 = 420.;
 const TIP_DELAY: Duration = Duration::from_millis(350);
@@ -114,14 +108,6 @@ impl AsmPanel {
 
     pub(crate) fn tools(&self) -> &Tools {
         &self.tools
-    }
-
-    /// "schedule · machine code"; "Machine code" before a function shows.
-    fn tab_label(&self, cx: &App) -> SharedString {
-        match &self.session.read(cx).listing {
-            Some(listing) => format!("{} · machine code", last_name(&listing.function.name)).into(),
-            None => "Machine code".into(),
-        }
     }
 
     fn open_picker(&mut self, anchor: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,31 +215,22 @@ impl AsmPanel {
         let session = self.session.read(cx);
         let mut text = String::new();
         for row in &session.rows {
-            text.push_str(&row.address);
-            text.push_str("  ");
-            text.push_str(&format!("{:<8}", row.mnemonic));
-            text.push_str(&row.operand_text());
+            match row.kind {
+                RowKind::Insn { .. } => {
+                    text.push_str("    ");
+                    text.push_str(&row.mnemonic);
+                    text.push_str(&row.operands);
+                }
+                _ => text.push_str(&row.mnemonic),
+            }
             text.push('\n');
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    /// Open in Binary: the build in the Binary view, at the function.
-    fn open_in_binary(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let (Some(binary), Some(listing)) = (session.binary.as_ref(), session.listing.as_ref()) else {
-            return;
-        };
-        let show =
-            ShowInBinary { binary: binary.path.to_string_lossy().into_owned(), function: None, address: Some(listing.function.addr) };
-        window.dispatch_action(Box::new(show), cx);
-    }
-
-    /// One instruction (242887): its band's bar, address, mnemonic,
-    /// operands and source line.
+    /// One listing row.
     fn render_row(&self, ix: usize, session: &Disasm, t: &Tokens, cx: &Context<Self>) -> AnyElement {
         let row = &session.rows[ix];
-        let insn = row.insn;
         let selected = session.selected == Some(ix);
         let focus_line = session
             .hovered
@@ -261,139 +238,154 @@ impl AsmPanel {
             .and_then(|focus| session.rows.get(focus))
             .and_then(|focus| focus.line)
             .or_else(|| Some((session.main_file?, session.editor_line?)));
-        let fill =
+        let band =
             row.band.map(|band| if row.line.is_some() && row.line == focus_line { band_emphasis(band, t) } else { band_color(band, t) });
-        let heat = session.hot.get(insn).copied().filter(|share| *share > 0.);
-        let max_heat = session.hot.iter().copied().fold(0f32, f32::max);
-        let heat_color = heat.map(|share| {
-            let level = if max_heat > 0. { share / max_heat } else { 0. };
-            (share, mix(t.warning, t.danger, level).opacity(0.35 + 0.65 * level))
+        let arrows = arrows_through(&session.arrows, ix);
+        let active = session.hovered.or(session.selected);
+        let arrows_canvas = (!arrows.is_empty()).then(|| {
+            let accent = t.accent;
+            let muted = t.line_number;
+            let strong = t.text_secondary;
+            canvas(|_, _, _| {}, move |bounds, _, window, _| paint_arrows(&arrows, active, bounds, accent, muted, strong, window))
+                .absolute()
+                .left(px(PAD_X))
+                .top_0()
+                .w(px(GUTTER))
+                .h(px(ROW_HEIGHT))
         });
-        // The profiler's heat takes the bar's place on a hot instruction.
-        let bar = heat_color.map(|(_, color)| color).or_else(|| row.band.map(|band| band_solid(band, t)));
-        h_flex()
+        let base = h_flex()
             .id(("disasm-row", ix))
             .relative()
             .w_full()
             .h(px(ROW_HEIGHT))
+            .px(px(PAD_X))
             .flex_none()
-            .items_center()
             .font_family(t.mono_font.clone())
-            .whitespace_nowrap()
-            .when_some(fill, |this, fill| this.bg(fill))
+            .text_size(px(CODE_SIZE))
+            .when_some(band, |this, band| this.bg(band))
             .when(selected, |this| this.border_1().border_color(t.accent))
-            .child(div().flex_none().w(px(3.)).h(px(ROW_HEIGHT)).when_some(bar, |this, bar| this.bg(bar)))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(ADDRESS_WIDTH))
-                    .pl(px(10.))
-                    .text_size(px(11.))
-                    .line_height(px(15.))
-                    .text_color(t.syntax.address)
-                    .child(row.address.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(MNEMONIC_WIDTH))
-                    .text_size(px(CODE_SIZE))
-                    .line_height(px(17.))
-                    .text_color(if row.branch { t.syntax.branch } else { t.syntax.keyword })
-                    .child(row.mnemonic.clone()),
-            )
-            .child(self.render_operands(ix, session, t, cx))
-            .child(div().flex_1().min_w(px(8.)))
-            .when_some(heat_color, |this, (share, color)| {
-                this.child(
-                    div().flex_none().mr(px(8.)).text_size(px(11.)).text_color(color.opacity(1.)).child(format!("{:.1}%", share * 100.)),
+            .children(arrows_canvas);
+        match &row.kind {
+            RowKind::Function => base
+                .child(
+                    div()
+                        .id("disasm-function")
+                        .cursor_pointer()
+                        .text_color(t.syntax.function)
+                        .hover(|style| style.text_color(t.text))
+                        .child(row.mnemonic.clone())
+                        .managed_tooltip(|window, cx| Tooltip::new("Go to function…").build(window, cx))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_picker(event.position, window, cx)
+                            }),
+                        ),
                 )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_end()
-                    .min_w(px(LINE_WIDTH))
-                    .pl(px(4.))
-                    .pr(px(12.))
-                    .font_family(t.ui_font.clone())
-                    .text_size(px(11.))
-                    .line_height(px(13.))
-                    .text_color(t.line_number)
-                    .children(row.line_label.clone()),
-            )
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                this.pointer_at(ix, event.position, cx);
-            }))
-            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                if !*hovering && this.tip.as_ref().is_some_and(|tip| tip.row == ix) {
-                    this.hide_tip_later(cx);
-                }
-            }))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.click_count() >= 2 {
-                    this.session.update(cx, |session, cx| session.reveal_source(ix, window, cx));
-                } else {
-                    let next = (this.session.read(cx).selected != Some(ix)).then_some(ix);
-                    this.session.update(cx, |session, cx| session.select(next, cx));
-                }
-            }))
-            .into_any_element()
+                .into_any_element(),
+            RowKind::Label { block, .. } => {
+                let tooltip = label_tooltip(session, *block);
+                base.child(
+                    div()
+                        .id(("disasm-label", ix))
+                        .text_color(t.syntax.function)
+                        .child(row.mnemonic.clone())
+                        .when_some(tooltip, |this, text| {
+                            this.managed_tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                        }),
+                )
+                .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                    this.session.update(cx, |session, cx| session.hover(Some(ix), cx));
+                }))
+                .into_any_element()
+            }
+            RowKind::Insn { insn } => {
+                let insn = *insn;
+                let heat = session.hot.get(insn).copied().filter(|share| *share > 0.);
+                let max_heat = session.hot.iter().copied().fold(0f32, f32::max);
+                base.child(div().w(px(GUTTER)).flex_none())
+                    .child(div().flex_none().whitespace_nowrap().text_color(t.syntax.keyword).child(row.mnemonic.clone()))
+                    .child(self.render_operands(ix, insn, session, t, cx))
+                    .child(div().flex_1().min_w(px(8.)))
+                    .when_some(heat, |this, share| {
+                        let level = if max_heat > 0. { share / max_heat } else { 0. };
+                        let color = mix(t.warning, t.danger, level);
+                        this.child(div().absolute().left_0().top_0().w(px(3.)).h(px(ROW_HEIGHT)).bg(color.opacity(0.35 + 0.65 * level)))
+                            .child(
+                                div().flex_none().mr(px(10.)).text_size(px(11.)).text_color(color).child(format!("{:.1}%", share * 100.)),
+                            )
+                    })
+                    .when_some(row.line_label.clone(), |this, label| {
+                        this.child(div().flex_none().text_size(px(11.)).text_color(t.line_number).child(label))
+                    })
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                        this.pointer_at(ix, event.position, cx);
+                    }))
+                    .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                        if !*hovering && this.tip.as_ref().is_some_and(|tip| tip.row == ix) {
+                            this.hide_tip_later(cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            this.session.update(cx, |session, cx| session.reveal_source(ix, window, cx));
+                        } else {
+                            let next = (this.session.read(cx).selected != Some(ix)).then_some(ix);
+                            this.session.update(cx, |session, cx| session.select(next, cx));
+                        }
+                    }))
+                    .into_any_element()
+            }
+        }
     }
 
-    /// The operands in the design's colours (registers, numbers, the rest),
-    /// each register its own hoverable token; then the target, a function
-    /// in the function colour.
-    fn render_operands(&self, row: usize, session: &Disasm, t: &Tokens, cx: &Context<Self>) -> Div {
-        let shown = &session.rows[row];
-        let insn = shown.insn;
-        let text = shown.operands.to_string();
-        let arch = session.listing.as_ref().map_or(dove_disasm::Arch::Other, |listing| listing.arch);
+    /// The operands, each register its own hoverable token.
+    fn render_operands(&self, row: usize, insn: usize, session: &Disasm, t: &Tokens, cx: &Context<Self>) -> Div {
+        let text = session.rows[row].operands.to_string();
+        let Some(listing) = session.listing.as_ref() else {
+            return div().child(text);
+        };
+        let arch = listing.arch;
         let windows = session.binary.as_ref().is_some_and(|binary| binary.windows);
-        let spans = operand_spans(&text, &isa::register_spans(arch, &text));
-        let mut parts: Vec<AnyElement> = Vec::with_capacity(spans.len() + 2);
-        for (index, (range, kind)) in spans.into_iter().enumerate() {
-            let piece = text[range].to_owned();
-            match kind {
-                Piece::Plain => parts.push(div().text_color(t.syntax.punctuation).child(piece).into_any_element()),
-                Piece::Number => parts.push(div().text_color(t.syntax.immediate).child(piece).into_any_element()),
-                Piece::Register(family) => {
-                    let hovered = session.hovered_register.as_deref() == Some(family.as_str());
-                    let description = isa::describe_register(arch, &piece, windows)
-                        .map(|description| SharedString::from(format!("{piece} · {description}")))
-                        .unwrap_or_else(|| piece.clone().into());
-                    parts.push(
+        let spans = isa::register_spans(arch, &text);
+        let mut parts: Vec<AnyElement> = Vec::with_capacity(spans.len() * 2 + 1);
+        let mut at = 0;
+        for (index, (range, family)) in spans.into_iter().enumerate() {
+            if range.start > at {
+                parts.push(text[at..range.start].to_owned().into_any_element());
+            }
+            let name = text[range.clone()].to_owned();
+            let hovered = session.hovered_register.as_deref() == Some(family.as_str());
+            let description = isa::describe_register(arch, &name, windows)
+                .map(|description| SharedString::from(format!("{name} · {description}")))
+                .unwrap_or_else(|| name.clone().into());
+            let family_for_hover = family.clone();
+            parts.push(
+                div()
+                    .id(("disasm-reg", insn * 16 + index))
+                    .rounded(px(3.))
+                    .when(hovered, |this| this.bg(t.accent_tint).text_color(t.text))
+                    // An element takes one hover handler: the tooltip lives
+                    // on the inner span, the register highlight on this one.
+                    .child(
                         div()
-                            .id(("disasm-reg", insn * 16 + index))
-                            .rounded(px(3.))
-                            .text_color(t.syntax.register)
-                            .when(hovered, |this| this.bg(t.accent_tint))
-                            // An element takes one hover handler: the tooltip lives
-                            // on the inner span, the register highlight on this one.
-                            .child(
-                                div()
-                                    .id(("disasm-reg-tip", insn * 16 + index))
-                                    .child(piece)
-                                    .managed_tooltip(move |window, cx| Tooltip::new(description.clone()).build(window, cx)),
-                            )
-                            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                                let family = hovering.then(|| family.clone());
-                                this.session.update(cx, |session, cx| session.hover_register(family, cx));
-                            }))
-                            .into_any_element(),
-                    );
-                }
-            }
+                            .id(("disasm-reg-tip", insn * 16 + index))
+                            .child(name)
+                            .managed_tooltip(move |window, cx| Tooltip::new(description.clone()).build(window, cx)),
+                    )
+                    .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                        let family = hovering.then(|| family_for_hover.clone());
+                        this.session.update(cx, |session, cx| session.hover_register(family, cx));
+                    }))
+                    .into_any_element(),
+            );
+            at = range.end;
         }
-        if let Some((target, named)) = &shown.target {
-            if !text.is_empty() {
-                parts.push(div().text_color(t.syntax.punctuation).child(", ").into_any_element());
-            }
-            let color = if *named { t.syntax.function } else { t.syntax.immediate };
-            parts.push(div().text_color(color).child(target.clone()).into_any_element());
+        if at < text.len() {
+            parts.push(text[at..].to_owned().into_any_element());
         }
-        h_flex().flex_none().text_size(px(CODE_SIZE)).line_height(px(17.)).children(parts)
+        h_flex().flex_none().whitespace_nowrap().text_color(t.text).children(parts)
     }
 
     /// The instruction tooltip: what it does, its timing on the modelled
@@ -529,13 +521,9 @@ impl AsmPanel {
         Some(deferred(anchored().position(position).snap_to_window_with_margin(px(8.)).child(popover)).with_priority(1))
     }
 
-    /// The function's header (242876), its instructions and the footnote.
     fn render_asm(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = tokens(cx);
-        let session = self.session.read(cx);
-        let count = session.rows.len();
-        let header = self.render_header(session, &t, cx);
-        let list = uniform_list(
+        let count = self.session.read(cx).rows.len();
+        uniform_list(
             "disasm-rows",
             count,
             cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
@@ -545,105 +533,10 @@ impl AsmPanel {
                 range.map(|ix| this.render_row(ix, session, &t, cx)).collect::<Vec<_>>()
             }),
         )
-        .w_full()
-        // As tall as its rows, and shorter (scrolling) when the pane is: the
-        // footnote follows the last instruction.
-        .h(px(ROW_HEIGHT * count as f32 + LIST_TOP))
-        .flex_shrink(1.)
-        .min_h_0()
-        .pt(px(LIST_TOP))
-        .track_scroll(&self.scroll);
-        v_flex()
-            .size_full()
-            .child(header)
-            .child(list)
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_none()
-                    .gap(px(6.))
-                    .pt(px(12.))
-                    .px(px(14.))
-                    .child(Icon::new(IconName::Info).size(px(12.)).flex_none().text_color(t.text_faint))
-                    .child(
-                        div().flex_1().min_w_0().text_size(px(11.)).line_height(px(16.)).text_color(t.text_faint).child(session.footnote()),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// The demangled name; the build's profile, the binary and where its
-    /// names and lines come from; Open in Binary (242876).
-    fn render_header(&self, session: &Disasm, t: &Tokens, cx: &Context<Self>) -> AnyElement {
-        let (Some(binary), Some(listing)) = (session.binary.as_ref(), session.listing.as_ref()) else {
-            return div().into_any_element();
-        };
-        let profile = session.profile();
-        h_flex()
-            .w_full()
-            .h(px(52.))
-            .flex_none()
-            .gap(px(8.))
-            .pl(px(14.))
-            .pr(px(12.))
-            .border_b_1()
-            .border_color(t.veil(0x0f))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(12.5))
-                            .line_height(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .truncate()
-                            .child(short_name(&listing.function.name)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .when_some(profile, |this, profile| {
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(5.))
-                                        .rounded(px(4.))
-                                        .bg(t.veil(0x12))
-                                        .text_size(px(10.5))
-                                        .line_height(px(13.))
-                                        .text_color(t.text_muted)
-                                        .child(profile),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .line_height(px(13.))
-                                    .text_color(t.text_muted)
-                                    .child(provenance(binary)),
-                            ),
-                    ),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("disasm-open-in-binary")
-                    .flex_none()
-                    .text_size(px(12.))
-                    .line_height(px(15.))
-                    .text_color(t.link)
-                    .cursor_pointer()
-                    .hover(|style| style.underline())
-                    .child("Open in Binary")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_in_binary(window, cx))),
-            )
-            .into_any_element()
+        .size_full()
+        .py(px(10.))
+        .track_scroll(&self.scroll)
+        .into_any_element()
     }
 
     fn render_ir(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -781,7 +674,7 @@ impl AsmPanel {
         Some(match &session.status {
             Status::Ready => return None,
             Status::Empty => {
-                message_view(IconName::Cpu, "Put the cursor in a function and choose Show machine code (or ⋯ → Choose binary)".into(), &t)
+                message_view(IconName::Binary, "Put the cursor in a function and choose Show disassembly (or ⋯ → Choose binary)".into(), &t)
             }
             Status::Loading(message) => loading(message.clone(), &t),
             Status::Error(message) => {
@@ -822,6 +715,96 @@ fn session_timing(session: &Entity<Disasm>, insn: usize, cx: &mut App) -> Option
 fn trim_float(value: f32) -> String {
     let text = format!("{value:.2}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// What a loop header label's tooltip says: depth, size and trip hint.
+fn label_tooltip(session: &Disasm, block: usize) -> Option<SharedString> {
+    let listing = session.listing.as_ref()?;
+    let (index, lp) = listing.cfg.loops.iter().enumerate().find(|(_, lp)| lp.header == block)?;
+    let mut text = format!("Loop header · depth {} · {} blocks", lp.depth, lp.blocks.len());
+    if let Some(analysis) = session.analyses.get(&index).and_then(Lazy::ready)
+        && let Some(trip) = &analysis.facts.trip
+    {
+        text.push_str(" · ");
+        text.push_str(&trip.describe());
+    }
+    Some(text.into())
+}
+
+/// An arrow's part in one row.
+#[derive(Clone, Copy)]
+struct ArrowPart {
+    lane: usize,
+    starts: bool,
+    ends: bool,
+    /// The row is the arrow's top or bottom end.
+    top: bool,
+    bottom: bool,
+    backward: bool,
+    from: usize,
+    to: usize,
+}
+
+fn arrows_through(arrows: &[ArrowRow], row: usize) -> Vec<ArrowPart> {
+    arrows
+        .iter()
+        .filter(|arrow| arrow.from.min(arrow.to) <= row && row <= arrow.from.max(arrow.to))
+        .map(|arrow| ArrowPart {
+            lane: arrow.lane,
+            starts: arrow.from == row,
+            ends: arrow.to == row,
+            top: arrow.from.min(arrow.to) == row,
+            bottom: arrow.from.max(arrow.to) == row,
+            backward: arrow.backward,
+            from: arrow.from,
+            to: arrow.to,
+        })
+        .collect()
+}
+
+/// Draw the arrows' segments in one row's gutter: the lane's vertical, the
+/// stub at each end, and the head where it lands.
+fn paint_arrows(
+    parts: &[ArrowPart],
+    active: Option<usize>,
+    bounds: Bounds<Pixels>,
+    accent: Hsla,
+    muted: Hsla,
+    strong: Hsla,
+    window: &mut Window,
+) {
+    let mid = bounds.origin.y + bounds.size.height / 2.;
+    let end_x = bounds.origin.x + px(GUTTER - 3.);
+    for part in parts {
+        let lit = active.is_some_and(|row| row == part.from || row == part.to);
+        let color = match (part.backward, lit) {
+            (true, true) => accent,
+            (true, false) => accent.opacity(0.6),
+            (false, true) => strong,
+            (false, false) => muted,
+        };
+        let width = if lit { px(1.5) } else { px(1.) };
+        let x = bounds.origin.x + px(GUTTER - 6. - LANE_STEP * part.lane as f32);
+        let top = if part.top { mid } else { bounds.origin.y };
+        let bottom = if part.bottom { mid } else { bounds.origin.y + bounds.size.height };
+        if bottom > top {
+            window.paint_quad(fill(Bounds::new(point(x, top), size(width, bottom - top)), color));
+        }
+        if part.starts || part.ends {
+            let stub_end = if part.ends { end_x - px(4.) } else { end_x };
+            window.paint_quad(fill(Bounds::new(point(x, mid - width / 2.), size(stub_end - x, width)), color));
+        }
+        if part.ends {
+            let mut head = PathBuilder::fill();
+            head.move_to(point(end_x - px(4.5), mid - px(3.)));
+            head.line_to(point(end_x, mid));
+            head.line_to(point(end_x - px(4.5), mid + px(3.)));
+            head.close();
+            if let Ok(path) = head.build() {
+                window.paint_path(path, color);
+            }
+        }
+    }
 }
 
 /// LLVM IR tokens coloured like the design's code: keywords, values,
@@ -902,84 +885,6 @@ fn ir_tokens(text: &str, t: &Tokens) -> Vec<AnyElement> {
     }
     flush(&mut word, &mut parts);
     parts
-}
-
-/// "dove.exe · names and lines from dove.pdb": the binary, and where its
-/// names and source lines come from.
-fn provenance(binary: &dove_disasm::Binary) -> String {
-    let file_name = |path: &std::path::Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let name = file_name(&binary.path);
-    match &binary.debug {
-        DebugInfo::Pdb(pdb) => format!("{name} · names and lines from {}", file_name(pdb)),
-        DebugInfo::Dwarf(path) if session::same_path(path, &binary.path) => format!("{name} · names and lines from its DWARF"),
-        DebugInfo::Dwarf(path) => {
-            // A .dSYM bundle's DWARF is deep inside it: name the bundle.
-            let bundle = path.ancestors().find(|dir| dir.extension().is_some_and(|extension| extension == "dSYM")).unwrap_or(path);
-            format!("{name} · names and lines from {}", file_name(bundle))
-        }
-        DebugInfo::None => format!("{name} · names from its symbols, no lines"),
-    }
-}
-
-/// What a part of the operands is, for its colour.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Piece {
-    /// A register, with its family ("rax" is in "rax").
-    Register(String),
-    Number,
-    /// Brackets, signs, commas, sizes.
-    Plain,
-}
-
-/// The operands cut into registers (from `registers`), numbers and the
-/// rest, covering the whole text in order.
-fn operand_spans(text: &str, registers: &[(std::ops::Range<usize>, String)]) -> Vec<(std::ops::Range<usize>, Piece)> {
-    let mut spans: Vec<(std::ops::Range<usize>, Piece)> = Vec::new();
-    let push_plain = |spans: &mut Vec<(std::ops::Range<usize>, Piece)>, range: std::ops::Range<usize>| {
-        // Numbers inside the plain text: "0x48", "8", "-0x10" (the sign
-        // stays plain).
-        let bytes = text.as_bytes();
-        let mut at = range.start;
-        let mut plain_from = range.start;
-        while at < range.end {
-            let starts_word = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-            if starts_word && bytes[at].is_ascii_digit() {
-                let mut end = at + 1;
-                if bytes[at] == b'0' && end < range.end && bytes[end] == b'x' {
-                    end += 1;
-                }
-                while end < range.end && bytes[end].is_ascii_hexdigit() {
-                    end += 1;
-                }
-                let whole_word = end >= range.end || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-                if whole_word {
-                    if plain_from < at {
-                        spans.push((plain_from..at, Piece::Plain));
-                    }
-                    spans.push((at..end, Piece::Number));
-                    plain_from = end;
-                }
-                at = end;
-                continue;
-            }
-            at += 1;
-        }
-        if plain_from < range.end {
-            spans.push((plain_from..range.end, Piece::Plain));
-        }
-    };
-    let mut at = 0;
-    for (range, family) in registers {
-        if range.start > at {
-            push_plain(&mut spans, at..range.start);
-        }
-        spans.push((range.clone(), Piece::Register(family.clone())));
-        at = range.end;
-    }
-    if at < text.len() {
-        push_plain(&mut spans, at..text.len());
-    }
-    spans
 }
 
 fn loading(message: impl Into<SharedString>, t: &Tokens) -> AnyElement {
@@ -1134,71 +1039,98 @@ impl BasePanel for AsmPanel {
 }
 
 impl Panel for AsmPanel {
-    fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        Some(self.tab_label(cx))
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("Assembly".into())
     }
 
-    /// The chip, then "schedule · machine code" (242872).
+    /// The tile, "Assembly" and "18 lines · 64 bytes".
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        h_flex()
-            .gap(px(7.))
-            .child(Icon::new(IconName::Cpu).size(px(14.)).flex_none().text_color(t.text_secondary))
-            .child(div().min_w_0().truncate().child(self.tab_label(cx)))
+        let meta = self.session.read(cx).meta.clone();
+        h_flex().gap(px(8.)).child(tile(IconName::Binary, t.accent)).child("Assembly").when(!meta.is_empty(), |this| {
+            this.child(div().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(meta))
+        })
     }
 
-    /// Machine code, LLVM IR or remarks; go to function, choose binary,
-    /// reload, copy.
-    fn dropdown_menu(&mut self, menu: PopupMenu, window: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
-        let session_state = self.session.read(cx);
-        let has_binary = session_state.binary.is_some();
-        let has_listing = session_state.listing.is_some();
-        let view = session_state.view;
-        let ir_reason: Option<&'static str> = match &session_state.source {
-            Some(source) => source.no_ir_reason(),
-            None => Some("No compile command found for the source"),
+    /// Asm | LLVM IR | Opt remarks.
+    fn title_suffix(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let t = tokens(cx);
+        let session = self.session.read(cx);
+        session.listing.as_ref()?;
+        let view = session.view;
+        let ir_reason: Option<SharedString> = match &session.source {
+            Some(source) => source.no_ir_reason().map(Into::into),
+            None => Some("No compile command found for the source".into()),
         };
-        let remarks_off = !matches!(&session_state.source, Some(source) if source.has_remarks());
+        let remarks_reason: Option<SharedString> = match &session.source {
+            Some(source) if source.has_remarks() => None,
+            Some(_) => Some("This compiler writes no remarks dove can read".into()),
+            None => Some("No compile command found for the source".into()),
+        };
+        let selected_ix = match view {
+            View::Asm => 0.,
+            View::Ir => 1.,
+            View::Remarks => 2.,
+        };
+        let shown = ease(ease_id("disasm-view", cx.entity_id().as_u64()), selected_ix, SELECT_EASE, window, cx);
+        let segment = |id: &'static str, label: &'static str, ix: f32, value: View, reason: Option<SharedString>| {
+            let on = (1. - (shown - ix).abs()).clamp(0., 1.);
+            let session = self.session.clone();
+            let disabled = reason.is_some();
+            div()
+                .id(id)
+                .py(px(3.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .bg(t.hover_bg.opacity(on))
+                .text_color(if disabled { t.line_number } else { mix(t.text_muted, t.text, on) })
+                .when(!disabled, |this| {
+                    this.cursor_pointer()
+                        .hover(|style| style.text_color(t.text))
+                        .on_click(move |_, _, cx| session.update(cx, |session, cx| session.set_view(value, cx)))
+                })
+                .when_some(reason, |this, reason| this.managed_tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx)))
+                .child(label)
+        };
+        Some(
+            h_flex()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(8.))
+                .bg(t.well_bg)
+                .child(segment("disasm-seg-asm", "Asm", 0., View::Asm, None))
+                .child(segment("disasm-seg-ir", "LLVM IR", 1., View::Ir, ir_reason))
+                .child(segment("disasm-seg-remarks", "Opt remarks", 2., View::Remarks, remarks_reason)),
+        )
+    }
+
+    /// Go to function, choose binary, reload, copy.
+    fn dropdown_menu(&mut self, menu: PopupMenu, window: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
+        let has_binary = self.session.read(cx).binary.is_some();
         let this = cx.weak_entity();
         let anchor = window.mouse_position();
         let picker = this.clone();
         let chooser = this.clone();
         let copier = this.clone();
         let session = self.session.clone();
-        let view_item = |label: &'static str, value: View, disabled: bool| {
-            let session = self.session.clone();
-            PopupMenuItem::new(label)
-                .checked(view == value)
-                .disabled(!has_listing || disabled)
-                .on_click(move |_, _, cx| session.update(cx, |session, cx| session.set_view(value, cx)))
-        };
-        menu.item(view_item("Machine code", View::Asm, false))
-            .item(view_item("LLVM IR", View::Ir, ir_reason.is_some()))
-            .item(view_item("Optimisation remarks", View::Remarks, remarks_off))
-            .separator()
-            .item(PopupMenuItem::new("Go to function…").icon(IconName::SquareFunction).disabled(!has_binary).on_click(
-                move |_, window, cx| {
-                    let _ = picker.update(cx, |this, cx| this.open_picker(anchor, window, cx));
-                },
-            ))
-            .item(PopupMenuItem::new("Choose binary…").icon(IconName::FolderOpen).on_click(move |_, window, cx| {
-                let _ = chooser.update(cx, |this, cx| this.choose_binary(window, cx));
-            }))
-            .item(
-                PopupMenuItem::new("Reload")
-                    .icon(IconName::RefreshCw)
-                    .disabled(!has_binary)
-                    .on_click(move |_, _, cx| session.update(cx, |session, cx| session.reload(cx))),
-            )
-            .item(PopupMenuItem::new("Loop analysis").icon(IconName::Gauge).disabled(!has_listing).on_click({
-                let workspace = self.deps.workspace.clone();
-                move |_, window, cx| {
-                    let _ = workspace.update(cx, |workspace, cx| super::open_loops(workspace, window, cx));
-                }
-            }))
-            .item(PopupMenuItem::new("Copy machine code").icon(IconName::Copy).disabled(!has_binary).on_click(move |_, _, cx| {
-                let _ = copier.update(cx, |this, cx| this.copy_assembly(cx));
-            }))
+        menu.item(PopupMenuItem::new("Go to function…").icon(IconName::SquareFunction).disabled(!has_binary).on_click(
+            move |_, window, cx| {
+                let _ = picker.update(cx, |this, cx| this.open_picker(anchor, window, cx));
+            },
+        ))
+        .item(PopupMenuItem::new("Choose binary…").icon(IconName::FolderOpen).on_click(move |_, window, cx| {
+            let _ = chooser.update(cx, |this, cx| this.choose_binary(window, cx));
+        }))
+        .item(
+            PopupMenuItem::new("Reload")
+                .icon(IconName::RefreshCw)
+                .disabled(!has_binary)
+                .on_click(move |_, _, cx| session.update(cx, |session, cx| session.reload(cx))),
+        )
+        .item(PopupMenuItem::new("Copy assembly").icon(IconName::Copy).disabled(!has_binary).on_click(move |_, _, cx| {
+            let _ = copier.update(cx, |this, cx| this.copy_assembly(cx));
+        }))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {

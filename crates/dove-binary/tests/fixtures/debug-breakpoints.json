@@ -1,1 +1,0 @@
-{"action":"breakpoints","binary_id":"77e28c7fb317aa5c31f0c3350230c256bdfdb34187317b397c93317a5b938551","breakpoints":[{"address":"0x7ff704aa1440","function":null,"kind":"software","static_address":"0x140001440"}],"connection":{"state":"stopped"},"pending":[],"status":"complete","watchpoints":[]}

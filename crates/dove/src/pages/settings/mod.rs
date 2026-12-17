@@ -12,7 +12,6 @@ pub mod about;
 pub mod agents;
 pub mod ai;
 pub mod appearance;
-pub mod binary;
 pub mod editor;
 pub mod general;
 pub mod git;
@@ -73,7 +72,6 @@ pub const PAGES: &[&PageDef] = &[
     &agents::PAGE,
     &spending::PAGE,
     &tools::PAGE,
-    &binary::PAGE,
     &git::PAGE,
     &keys::PAGE,
     &projects::PAGE,
@@ -970,7 +968,7 @@ fn nav_icon_size(page: Page) -> f32 {
     match page {
         Page::General | Page::Agents | Page::Tools => 19.,
         Page::Notifications | Page::Permissions => 16.,
-        Page::Appearance | Page::Keys | Page::Spending | Page::Binary => 15.,
+        Page::Appearance | Page::Keys | Page::Spending => 15.,
         Page::Git | Page::Projects | Page::About => 14.,
         Page::Terminal | Page::Ai => 13.,
         Page::Editor => 12.,

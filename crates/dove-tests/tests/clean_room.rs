@@ -1,8 +1,6 @@
 //! The clean-room gate: no tracked file matches [`PATTERN`], the names of an
-//! upstream project, its authors and its packages. The exceptions are the
-//! license notice it requires, `crates/dove-llm/THIRD_PARTY.md`, and two
-//! files of Zword (`vendor/zword`), third-party code that merely shares words
-//! with the pattern.
+//! upstream project, its authors and its packages. The one exception is the
+//! license notice it requires, `crates/dove-llm/THIRD_PARTY.md`.
 
 use core::prelude::v1::test;
 use std::{path::Path, process::Command};
@@ -11,16 +9,8 @@ use regex::Regex;
 
 const PATTERN: &str = r"(?i:oh-my-pi|can1357|(?:^|[^a-z0-9])omp(?:[^a-z0-9]|$)|pi-edit|pi_diff|pi-natives|\bttsr\b|zechner|bölük|stencil)|\bPI_[A-Z]|\bTern\b";
 
-/// The license notice, this file, which spells the pattern out, and Zword's
-/// `zword-mcp setup` (it configures a coding agent of that name as one of
-/// its MCP clients; dove never runs it) and Windows prototype table (OpenGL's
-/// `glStencil*` functions).
-const EXEMPT: &[&str] = &[
-    "crates/dove-llm/THIRD_PARTY.md",
-    "crates/dove-tests/tests/clean_room.rs",
-    "vendor/zword/src/bin/zword_mcp/setup.rs",
-    "vendor/zword/src/decompile/protos/win32.rs",
-];
+/// The license notice, and this file, which spells the pattern out.
+const EXEMPT: &[&str] = &["crates/dove-llm/THIRD_PARTY.md", "crates/dove-tests/tests/clean_room.rs"];
 
 /// The tracked files (`git ls-files`).
 fn tracked_files(root: &Path) -> Vec<String> {

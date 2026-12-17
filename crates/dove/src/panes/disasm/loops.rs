@@ -444,8 +444,8 @@ impl Render for LoopPanel {
                         .into_any_element()
                 }
             },
-            (Status::Loading(_), _) => Self::message(IconName::Binary, "Reading the machine code…", &t),
-            _ => Self::message(IconName::Gauge, "Show a function's machine code to analyse its loops", &t),
+            (Status::Loading(_), _) => Self::message(IconName::Binary, "Disassembling…", &t),
+            _ => Self::message(IconName::Gauge, "Show a function's disassembly to analyse its loops", &t),
         };
         v_flex()
             .id("dove-disasm-loops")

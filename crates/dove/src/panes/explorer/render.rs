@@ -77,12 +77,7 @@ impl FileTree {
         let dimmed = cut || self.dragging.iter().any(|path| row.path.starts_with(path));
         let target = row.is_dir && self.drop_target.as_ref() == Some(&row.path);
         let project = self.deps.project.read(cx);
-        let ignored = is_ignored(project, &row.path, row.is_dir);
-        let muted = row.name.starts_with('.') || ignored;
-        // A program or library: its format and size at the right ("PE ·
-        // 360 KB"); a build's own output (ignored) and debug info, the size.
-        let binary =
-            (!row.is_dir && row.kind == RowKind::Entry).then(|| crate::panes::binary_meta::row_label(&row.path, ignored, cx)).flatten();
+        let muted = row.name.starts_with('.') || is_ignored(project, &row.path, row.is_dir);
         let status = (!row.is_dir).then(|| self.statuses.get(&row.path).copied()).flatten();
         let changed = (row.is_dir && !row.expanded).then(|| self.changed_in.get(&row.path).copied()).flatten();
         // Settings › Appearance › Show which agent touched a file.
@@ -139,9 +134,6 @@ impl FileTree {
                 this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("{changed} changed")))
             })
             .child(div().flex_1())
-            .when_some(binary, |this, label| {
-                this.child(div().flex_none().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_faint).child(label))
-            })
             .when_some(mark, |this, mark| this.child(self.render_mark(ix, mark.role, mark.mark, &t, cx)))
             .when_some(status, |this, kind| {
                 this.child(

@@ -32,9 +32,6 @@ pub(crate) enum Shape {
     Covered,
     Plan,
     Notice,
-    /// The record of a binary action you allowed ("You let AI run tar
-    /// once"): shown before the work it allowed, which goes on in one log.
-    Allowed,
     Image,
 }
 
@@ -51,11 +48,9 @@ pub(crate) fn shape(item: &Item) -> Shape {
         Item::Assistant { text, .. } if text.trim().is_empty() => Shape::Blank,
         Item::Assistant { .. } => Shape::Assistant,
         Item::Thinking { .. } => Shape::Thinking,
-        // An agent showing you a place in a binary: its excerpt is a card.
-        Item::Tool(call) if call.card.is_some() || crate::ai::binary::shows_a_place(call) => Shape::Card,
+        Item::Tool(call) if call.card.is_some() => Shape::Card,
         Item::Tool(call) => Shape::Tool(call.kind),
         Item::Plan { .. } => Shape::Plan,
-        Item::Notice { text, .. } if dove_agent::permissions::binary::allowed(text).is_some() => Shape::Allowed,
         Item::Notice { .. } => Shape::Notice,
         Item::Image { .. } => Shape::Image,
     }
@@ -133,14 +128,6 @@ pub(crate) fn turns(shapes: &[Shape]) -> Vec<Turn> {
             Shape::Image => Part::Image(ix),
             Shape::Plan => Part::Plan(ix),
             Shape::Notice => Part::Notice(ix),
-            Shape::Allowed => {
-                // Before the work log it was asked in (its calls, and the
-                // cards of calls the log joins, an engine call's among
-                // them); the log goes on.
-                let tail = turn.parts.iter().rev().take_while(|part| matches!(part, Part::Work(_) | Part::Card(_))).count();
-                turn.parts.insert(turn.parts.len() - tail, Part::Notice(ix));
-                continue;
-            }
             Shape::Card => Part::Card(ix),
         };
         turn.parts.push(part);
@@ -154,19 +141,6 @@ mod tests {
     use std::prelude::rust_2024::test;
 
     use Shape::*;
-
-    #[test]
-    fn a_binary_record_goes_before_its_work_which_goes_on() {
-        let shapes = [User, Tool(ToolKind::Read), Allowed, Tool(ToolKind::Read), Allowed, Tool(ToolKind::Read), Assistant];
-        assert_eq!(turns(&shapes)[0].parts, vec![Part::User(0), Part::Notice(2), Part::Notice(4), Part::Work(1..6), Part::Prose(6)]);
-        // C3: the engine's calls are cards the log joins; the record goes
-        // above all of them, so one log follows it.
-        let shapes = [User, Blank, Card, Card, Card, Allowed, Blank, Card, Assistant];
-        assert_eq!(
-            turns(&shapes)[0].parts,
-            vec![Part::User(0), Part::Notice(5), Part::Card(2), Part::Card(3), Part::Card(4), Part::Card(7), Part::Prose(8)]
-        );
-    }
 
     #[test]
     fn items_split_into_turns_and_parts() {

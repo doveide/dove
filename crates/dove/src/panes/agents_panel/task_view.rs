@@ -176,9 +176,6 @@ pub struct TaskView {
     worker_subscriptions: Vec<Subscription>,
     /// The editor in front, watched for its selection.
     observed_file: Option<(EntityId, Subscription)>,
-    /// The Binary view's session, watched so the composer's chip follows
-    /// the place in front.
-    observed_binary: Option<(EntityId, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -261,7 +258,6 @@ impl TaskView {
             session_subscriptions: Vec::new(),
             worker_subscriptions: Vec::new(),
             observed_file: None,
-            observed_binary: None,
             _subscriptions: subscriptions,
         };
         // What is typed and not sent stays with the task when the view goes.
@@ -649,28 +645,9 @@ impl TaskView {
         if self.observed_file.as_ref().map(|(id, _)| *id) != file.as_ref().map(|file| file.entity_id()) {
             self.observed_file = file.as_ref().map(|file| (file.entity_id(), cx.observe(file, |this, _, cx| this.sync_selection(cx))));
         }
-        let session = workspace.read(cx).binary_session().clone();
-        if self.observed_binary.as_ref().map(|(id, _)| *id) != Some(session.entity_id()) {
-            self.observed_binary = Some((session.entity_id(), cx.observe(&session, |this, _, cx| this.sync_selection(cx))));
-        }
-        // The Binary view in front offers its place ("detect_encoding line
-        // 10"); else the editor's file and selection.
-        let place = workspace.read(cx).binary_front_place(cx).map(|place| {
-            let detail = match (place.line, place.detail) {
-                (Some(line), _) => SharedString::from(format!("line {line}")),
-                (None, Some(detail)) => detail,
-                (None, None) => SharedString::from("the function"),
-            };
-            crate::panes::agent::composer::PinnedChip { path: place.path, lines: None, place: Some((place.name, detail)) }
-        });
-        let pinned: Vec<crate::panes::agent::composer::PinnedChip> = place
-            .or_else(|| {
-                file.and_then(|file| file.read(cx).selection_ref(cx)).map(|code| crate::panes::agent::composer::PinnedChip {
-                    path: code.path,
-                    lines: code.lines,
-                    place: None,
-                })
-            })
+        let pinned: Vec<crate::panes::agent::composer::PinnedChip> = file
+            .and_then(|file| file.read(cx).selection_ref(cx))
+            .map(|code| crate::panes::agent::composer::PinnedChip { path: code.path, lines: code.lines })
             .into_iter()
             .collect();
         self.composer.update(cx, |composer, cx| composer.set_pinned(pinned, cx));

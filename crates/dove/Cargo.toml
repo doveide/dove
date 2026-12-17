@@ -36,9 +36,6 @@ dove-tests.workspace = true
 dove-profile.workspace = true
 # Disassembly and loop analysis: llvm-objdump, DWARF/PDB lines, loops, llvm-mca.
 dove-disasm.workspace = true
-# Binary analysis (the Zword engine): the Binary view, the agents' binary
-# tools, and `dove --binary-worker`, the analysis worker processes.
-dove-binary.workspace = true
 dove-lsp.workspace = true
 # Push-to-talk in the agent composer: microphone and local transcribe.cpp.
 dove-voice = { workspace = true, optional = true }
