@@ -38,7 +38,7 @@ fn flow(nodes: Vec<Node>, wires: Vec<Wire>) -> Flow {
 
 fn laid(flow: &Flow, id: &str, reveal: bool) -> Card {
     let node = flow.graph.node(&NodeId::new(id)).unwrap();
-    card(&CardCx { flow, graph: &flow.graph, in_team: false, reveal, connecting: false, lifted: None }, node)
+    card(&CardCx { flow, graph: &flow.graph, in_team: false, reveal, connecting: false, talking: false, lifted: None }, node)
 }
 
 /// The design's first row: On task → Analyst (IDA · 3) → Reverser, which
@@ -91,7 +91,10 @@ fn a_data_input_takes_a_row_per_wire_named_after_what_it_carries() {
     assert_eq!(labels, ["", "pseudocode"]);
     // A wire being dragged: the request is offered too.
     let node = flow.graph.node(&NodeId::new("reverser")).unwrap();
-    let dragging = card(&CardCx { flow: &flow, graph: &flow.graph, in_team: false, reveal: true, connecting: true, lifted: None }, node);
+    let dragging = card(
+        &CardCx { flow: &flow, graph: &flow.graph, in_team: false, reveal: true, connecting: true, talking: false, lifted: None },
+        node,
+    );
     let labels: Vec<&str> = dragging.ports.iter().filter(|slot| slot.side == Side::Left).map(|slot| slot.label.as_str()).collect();
     assert_eq!(labels, ["", "request", "pseudocode", "+ input"]);
     // The wire into it meets its own row, not the port's first.
@@ -243,4 +246,64 @@ fn a_node_whose_server_isnt_installed_says_so_and_offers_one_that_is() {
     // (+1, as `card` sizes every card.)
     assert_eq!(card.size[1], card.body_top() + BODY_TOP + line.height(inner) + BODY_BOTTOM + 1.);
     assert_eq!(card.lines, vec![line]);
+}
+
+#[test]
+fn can_talk_diamonds_and_can_ask_footer_work_for_agents_and_teams() {
+    let mut f = reverse();
+    // Resting analyst with incoming ask: "can be asked", no talk diamonds yet.
+    let resting = laid(&f, "analyst", false);
+    assert_eq!(resting.helper.as_ref().map(|h| h.label.as_str()), Some("can be asked"));
+    assert!(resting.ports.iter().all(|slot| slot.side != Side::Talk));
+
+    // Resting analyst during a normal (non-talk) wire drag must NOT expose unwired talk diamonds;
+    // a talk drag (`talking: true`) does.
+    let analyst_node = f.graph.node(&NodeId::new("analyst")).unwrap();
+    let normal_drag = card(
+        &CardCx { flow: &f, graph: &f.graph, in_team: false, reveal: false, connecting: true, talking: false, lifted: None },
+        analyst_node,
+    );
+    assert!(normal_drag.ports.iter().all(|slot| slot.side != Side::Talk));
+    let talk_drag = card(
+        &CardCx { flow: &f, graph: &f.graph, in_team: false, reveal: false, connecting: true, talking: true, lifted: None },
+        analyst_node,
+    );
+    assert_eq!(talk_drag.ports.iter().filter(|slot| slot.side == Side::Talk).count(), 2);
+
+    // Revealed analyst: switches footer to outgoing "can ask" and exposes top/bottom talk diamonds.
+    let revealed = laid(&f, "analyst", true);
+    assert_eq!(revealed.helper.as_ref().map(|h| h.label.as_str()), Some("can ask"));
+    let helper_slot = revealed.ports.iter().find(|slot| slot.side == Side::Helper).unwrap();
+    assert_eq!(helper_slot.port.id.as_str(), "hands");
+    assert_eq!(helper_slot.port.dir, PortDir::Out);
+    let talks: Vec<&PortSlot> = revealed.ports.iter().filter(|slot| slot.side == Side::Talk).collect();
+    assert_eq!(talks.len(), 2);
+    assert_eq!(talks[0].at[1], 0.);
+    assert_eq!(talks[1].at[1], revealed.size[1]);
+
+    // Wiring CanTalk keeps talk diamonds visible even when resting, and talk_anchor picks the facing diamond.
+    let talk_wire = wire("wt", WireKind::CanTalk, ("analyst", "talk"), ("reverser", "talk"));
+    f.graph.wires.push(talk_wire.clone());
+    assert!(is_talk(&talk_wire) && !is_ask(&talk_wire));
+    assert_eq!(wire_look(&f.graph, &f.swarms, &talk_wire), WireLook::Talk);
+    let wired_rest = laid(&f, "analyst", false);
+    assert_eq!(wired_rest.ports.iter().filter(|slot| slot.side == Side::Talk).count(), 2);
+    assert!(wired_rest.talk_anchor([0., 0.], [100., -50.]).unwrap().1);
+    assert!(!wired_rest.talk_anchor([0., 0.], [100., 500.]).unwrap().1);
+
+    // A Team (Swarm) node revealed gets talk diamonds (and no broken "can ask" footer without a `hands` port),
+    // and shows "can be asked" when another agent asks it.
+    let swarm_id = SwarmId::new("team");
+    f.swarms.insert(swarm_id.clone(), Swarm { name: "Build".into(), ..Swarm::default() });
+    f.graph.nodes.push(node("team_node", [0., 300.], NodeKind::Swarm { swarm: swarm_id }));
+    let team_card = laid(&f, "team_node", true);
+    assert!(team_card.helper.is_none());
+    assert_eq!(team_card.ports.iter().filter(|slot| slot.side == Side::Talk).count(), 2);
+    f.graph.wires.push(Wire {
+        ask: Some(Default::default()),
+        ..wire("w_team_ask", WireKind::HandsWorkTo, ("reverser", "hands"), ("team_node", "task"))
+    });
+    let asked_team = laid(&f, "team_node", true);
+    assert_eq!(asked_team.helper.as_ref().map(|h| h.label.as_str()), Some("can be asked"));
+    assert!(asked_team.ports.iter().any(|slot| slot.side == Side::Helper && slot.port.id.as_str() == "task"));
 }

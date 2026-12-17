@@ -40,8 +40,9 @@ pub const BODY_X: f32 = 8.;
 pub const BODY_BOTTOM: f32 = 8.;
 pub const BODY_GAP: f32 = 5.;
 pub const RADIUS: f32 = 9.;
-/// A data dot's and a ring's diameter; the exec triangle's size.
+/// A data dot's and a ring's diameter; the exec triangle's size; the talk diamond's half-diagonal.
 pub const DOT: f32 = 9.;
+pub const DIAMOND: f32 = 6.5;
 pub const EXEC_W: f32 = 10.;
 pub const EXEC_H: f32 = 14.;
 pub const GRID: f32 = 40.;
@@ -493,16 +494,18 @@ pub enum WireLook {
     Data(PinType),
     /// "Can ask": dashed grey between the footers.
     Ask,
+    /// "Can talk": dashed violet between the top/bottom diamonds.
+    Talk,
 }
 
-/// Whether a wire is a "can ask" one: an agent's `hands` into another's
-/// `task`, or can talk.
+/// Whether a wire is a "can talk" peer wire.
+pub fn is_talk(wire: &Wire) -> bool {
+    wire.kind == WireKind::CanTalk
+}
+
+/// Whether a wire is a "can ask" delegation wire (an agent's `hands` into another's `task`).
 pub fn is_ask(wire: &Wire) -> bool {
-    match wire.kind {
-        WireKind::HandsWorkTo => wire.from.port.as_str() == "hands",
-        WireKind::CanTalk => true,
-        _ => false,
-    }
+    wire.kind == WireKind::HandsWorkTo && wire.from.port.as_str() == "hands"
 }
 
 /// Inside a team, a "can ask" between two members (not the Lead's): drawn
@@ -517,6 +520,9 @@ pub fn member_ask(graph: &Graph, wire: &Wire) -> bool {
 
 /// What `wire` in `graph` looks like.
 pub fn wire_look(graph: &Graph, swarms: &BTreeMap<SwarmId, Swarm>, wire: &Wire) -> WireLook {
+    if is_talk(wire) {
+        return WireLook::Talk;
+    }
     if is_ask(wire) {
         return WireLook::Ask;
     }
@@ -553,6 +559,8 @@ pub enum Pin {
     Ring(PinType),
     /// The reply arrow of "can ask" / "can be asked".
     Ask,
+    /// The diamond of "can talk" on top and bottom of an agent or team card.
+    Talk,
 }
 
 /// Which side of a card a pin sits on.
@@ -562,6 +570,8 @@ pub enum Side {
     Right,
     /// The "can ask" footer (or, inside a team, the header's "the Lead can ask").
     Helper,
+    /// A "can talk" diamond on the top or bottom border of the card.
+    Talk,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -692,9 +702,15 @@ impl Card {
     }
 
     /// The slot a wire's end meets: a data input's own row for `wire`, the
-    /// footer for "can ask" wires, else the port's row.
+    /// footer for "can ask" wires, a talk diamond for "can talk" wires, else
+    /// the port's row.
     pub fn slot_for(&self, end: &PortId, wire: Option<&Wire>) -> Option<&PortSlot> {
         if let Some(wire) = wire {
+            if is_talk(wire)
+                && let Some(slot) = self.ports.iter().find(|slot| slot.side == Side::Talk)
+            {
+                return Some(slot);
+            }
             if is_ask(wire)
                 && let Some(slot) = self.ports.iter().find(|slot| slot.side == Side::Helper)
             {
@@ -706,7 +722,7 @@ impl Card {
         }
         self.ports
             .iter()
-            .find(|slot| &slot.port.id == end && slot.wire.is_none() && slot.side != Side::Helper)
+            .find(|slot| &slot.port.id == end && slot.wire.is_none() && !matches!(slot.side, Side::Helper | Side::Talk))
             .or_else(|| self.ports.iter().find(|slot| &slot.port.id == end))
     }
 
@@ -714,6 +730,19 @@ impl Card {
     pub fn anchor(&self, origin: Pos, end: &PortId, wire: Option<&Wire>) -> Option<Pos> {
         let slot = self.slot_for(end, wire)?;
         Some([origin[0] + slot.at[0], origin[1] + slot.at[1]])
+    }
+
+    /// Where a "can talk" wire meets the card: top or bottom diamond, whichever
+    /// faces `toward` (and whether that's the top diamond).
+    pub fn talk_anchor(&self, origin: Pos, toward: Pos) -> Option<(Pos, bool)> {
+        let mut slots = self.ports.iter().filter(|slot| slot.side == Side::Talk);
+        let first = slots.next()?;
+        let second = slots.next();
+        let chosen = match second {
+            Some(bottom) if toward[1] > origin[1] + self.size[1] / 2. => (bottom, false),
+            _ => (first, first.at[1] <= self.size[1] / 2.),
+        };
+        Some(([origin[0] + chosen.0.at[0], origin[1] + chosen.0.at[1]], chosen.1))
     }
 }
 
@@ -728,6 +757,8 @@ pub struct CardCx<'a> {
     pub reveal: bool,
     /// A wire is being dragged: an agent's unwired request is offered too.
     pub connecting: bool,
+    /// A "can talk" wire is being dragged: unwired talk diamonds show as targets.
+    pub talking: bool,
     /// A wire lifted off by a drag: left out.
     pub lifted: Option<&'a WireId>,
 }
@@ -793,7 +824,8 @@ fn pin_of(port: &Port) -> Pin {
     match port.ty {
         PortType::Exec => Pin::Exec,
         PortType::Work | PortType::Task => Pin::Dot(PinType::Text),
-        PortType::Delegate | PortType::Talk => Pin::Ask,
+        PortType::Delegate => Pin::Ask,
+        PortType::Talk => Pin::Talk,
         PortType::Data => Pin::Dot(port.pin.unwrap_or(PinType::Text)),
     }
 }
@@ -879,8 +911,9 @@ pub fn card(cx: &CardCx, node: &Node) -> Card {
         }
     }
 
-    // The footer: who may ask whom.
-    let is_agent = kind.agent().is_some() || matches!(kind, NodeKind::Swarm { .. });
+    // The footer: who may ask whom (only agents/leads have an outgoing `hands` port;
+    // Teams can be asked via `task` and peer-chat via `talk` diamonds).
+    let can_ask_out = kind.agent().is_some();
     // A member's asks of another member show as chips, not the footer.
     let wire_ask = |wire: &Wire| is_ask(wire) && !(cx.in_team && member_ask(graph, wire));
     let asks = wires_out.iter().any(|wire| wire_ask(wire));
@@ -894,8 +927,10 @@ pub fn card(cx: &CardCx, node: &Node) -> Card {
     } else if asks {
         Some(Helper { label: "can ask".to_owned(), top: false })
     } else if asked {
-        Some(Helper { label: "can be asked".to_owned(), top: false })
-    } else if is_agent && cx.reveal {
+        // When hovered or selected, agents also offer outgoing "can ask" from the footer.
+        let label = if can_ask_out && cx.reveal { "can ask" } else { "can be asked" };
+        Some(Helper { label: label.to_owned(), top: false })
+    } else if can_ask_out && cx.reveal {
         Some(Helper { label: "can ask".to_owned(), top: false })
     } else {
         None
@@ -951,6 +986,22 @@ pub fn card(cx: &CardCx, node: &Node) -> Card {
         }
     }
     card.size = [width, (height + 1.).max(HEAD_H + 2.)];
+    // "Can talk" diamonds sit on the top and bottom borders of agents and teams.
+    let has_talk = wires_in.iter().any(|wire| is_talk(wire)) || wires_out.iter().any(|wire| is_talk(wire));
+    if (has_talk || cx.reveal || cx.talking)
+        && let Some(port) = ports::find(kind, &flow.swarms, &PortId::new("talk"))
+    {
+        let h = card.size[1];
+        card.ports.push(PortSlot {
+            port: port.clone(),
+            side: Side::Talk,
+            at: [width / 2., 0.],
+            wire: None,
+            label: "can talk".to_owned(),
+            pin: Pin::Talk,
+        });
+        card.ports.push(PortSlot { port, side: Side::Talk, at: [width / 2., h], wire: None, label: "can talk".to_owned(), pin: Pin::Talk });
+    }
     fit_title(&mut card);
     card
 }
@@ -1125,7 +1176,7 @@ pub fn fit_title(card: &mut Card) {
     for slot in &mut card.ports {
         match slot.side {
             Side::Right => slot.at[0] = width - PIN_INSET,
-            Side::Helper => slot.at[0] += grow / 2.,
+            Side::Helper | Side::Talk => slot.at[0] += grow / 2.,
             Side::Left => {}
         }
     }
@@ -1147,7 +1198,9 @@ pub fn add_problem(card: &mut Card, problem: String) {
 fn grow_body(card: &mut Card, grow: f32) {
     card.size[1] += grow;
     for slot in &mut card.ports {
-        if slot.side == Side::Helper && !card.helper.as_ref().is_some_and(|helper| helper.top) {
+        let bottom_helper = slot.side == Side::Helper && !card.helper.as_ref().is_some_and(|helper| helper.top);
+        let bottom_talk = slot.side == Side::Talk && slot.at[1] > 1.;
+        if bottom_helper || bottom_talk {
             slot.at[1] += grow;
         }
     }
@@ -1257,7 +1310,7 @@ pub fn cards(flow: &Flow, graph: &Graph, in_team: bool) -> Vec<(Node, Card)> {
         .nodes
         .iter()
         .map(|node| {
-            let cx = CardCx { flow, graph, in_team, reveal: false, connecting: false, lifted: None };
+            let cx = CardCx { flow, graph, in_team, reveal: false, connecting: false, talking: false, lifted: None };
             (node.clone(), card(&cx, node))
         })
         .collect()
@@ -1271,7 +1324,7 @@ pub fn card_size(flow: &Flow, node: &Node) -> [f32; 2] {
         .chain(flow.swarms.values().map(|swarm| &swarm.graph))
         .find(|graph| graph.node(&node.id).is_some_and(|found| found == node));
     match graph {
-        Some(graph) => card(&CardCx { flow, graph, in_team, reveal: false, connecting: false, lifted: None }, node).size,
+        Some(graph) => card(&CardCx { flow, graph, in_team, reveal: false, connecting: false, talking: false, lifted: None }, node).size,
         None => [node_width(&node.kind, in_team), HEAD_H + PINS_TOP + PINS_BOTTOM + 2. * ROW_H],
     }
 }
@@ -1395,6 +1448,29 @@ pub fn ask_path(from: Pos, to: Pos, to_top: bool) -> WirePath {
         let low = from[1].max(to[1]) + sag;
         [from, [from[0], low], [to[0], low], to]
     };
+    WirePath { label_at: eval(&curve, 0.5), segments: vec![curve] }
+}
+
+/// A "can talk" wire between two top/bottom diamonds.
+pub fn talk_path(from: Pos, to: Pos, from_top: bool, to_top: bool) -> WirePath {
+    let dir_a = if from_top { -1. } else { 1. };
+    let dir_b = if to_top { -1. } else { 1. };
+    let curve = if from_top == to_top {
+        let lift = 34. + (from[0] - to[0]).abs() * 0.1;
+        let edge = if from_top { from[1].min(to[1]) - lift } else { from[1].max(to[1]) + lift };
+        [from, [from[0], edge], [to[0], edge], to]
+    } else {
+        let bend = ((to[1] - from[1]).abs() / 2.).clamp(28., 110.);
+        [from, [from[0], from[1] + dir_a * bend], [to[0], to[1] + dir_b * bend], to]
+    };
+    WirePath { label_at: eval(&curve, 0.5), segments: vec![curve] }
+}
+
+/// A "can talk" self-loop above a card's top diamond (copies of one agent talking to each other).
+pub fn talk_self_path(top: Pos) -> WirePath {
+    let left = [top[0] - 46., top[1] - 46.];
+    let right = [top[0] + 46., top[1] - 46.];
+    let curve = [top, left, right, top];
     WirePath { label_at: eval(&curve, 0.5), segments: vec![curve] }
 }
 

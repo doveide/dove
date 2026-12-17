@@ -37,7 +37,7 @@ mod ui;
 use std::{collections::BTreeSet, path::PathBuf, rc::Rc, sync::Arc};
 
 use dove_flow::{
-    model::{AfterLimit, Flow, FlowId, NodeId, NodeKind, PortRef, Wire, WireId},
+    model::{AfterLimit, Flow, FlowId, NodeId, NodeKind, PortRef, Wire, WireId, WireKind},
     store::FlowStore,
 };
 use gpui_kit::assets::IconName;
@@ -313,6 +313,9 @@ impl FlowEditor {
                 InspectorEvent::PickModel { node, anchor } => this.pick_model(node.clone(), format!("{MODEL_KEY}-{}", node.as_str()), Some(*anchor), window, cx),
                 InspectorEvent::Tools { node, at } => this.tools_menu(node.clone(), *at, window, cx),
                 InspectorEvent::AddInput { node, at } => this.inputs_menu(node.clone(), *at, window, cx),
+                InspectorEvent::AddAsk { node, at } => this.ask_menu(node.clone(), *at, window, cx),
+                InspectorEvent::AddTalk { node, at } => this.talk_menu(node.clone(), *at, window, cx),
+                InspectorEvent::EditWire { wire, at } => this.open_wire(wire.clone(), *at, window, cx),
                 InspectorEvent::Notice(text) => this.show_notice(text.clone(), cx),
             }),
             cx.subscribe(&ai, |this, _, event: &AiEvent, cx| match event {
@@ -1350,6 +1353,106 @@ impl FlowEditor {
         self.show_menu(items, at, 260., window, cx);
     }
 
+    /// "Add an agent it can ask": other agents/teams in the current graph.
+    fn ask_menu(&mut self, node: NodeId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let doc = session.doc.clone();
+        let read = doc.read(cx);
+        let swarms = read.flow().swarms.clone();
+        let taken: BTreeSet<NodeId> = read
+            .graph()
+            .wires
+            .iter()
+            .filter(|wire| geometry::is_ask(wire) && wire.from.node == node)
+            .map(|wire| wire.to.node.clone())
+            .collect();
+        let this = cx.entity().downgrade();
+        let mut items = Vec::new();
+        for other in read.graph().nodes.iter().filter(|other| {
+            other.id != node && (other.kind.agent().is_some() || matches!(other.kind, NodeKind::Swarm { .. })) && !taken.contains(&other.id)
+        }) {
+            let doc = doc.clone();
+            let this = this.clone();
+            let from = node.clone();
+            let to = other.id.clone();
+            let label = geometry::node_title(&swarms, other);
+            items.push(MenuItem::new(label).on_select(move |window, cx| {
+                let mut wire = Wire::new(
+                    WireId::new(""),
+                    WireKind::HandsWorkTo,
+                    PortRef { node: from.clone(), port: dove_flow::model::PortId::new("hands") },
+                    PortRef { node: to.clone(), port: dove_flow::model::PortId::new("task") },
+                );
+                wire.ask = Some(Default::default());
+                let id = doc.update(cx, |doc, cx| {
+                    doc.connect(wire, None, cx);
+                    doc.graph().wires.last().map(|wire| wire.id.clone())
+                });
+                if let Some(id) = id {
+                    let _ = this.update(cx, |editor, cx| editor.open_wire(id, at, window, cx));
+                }
+            }));
+        }
+        if items.is_empty() {
+            self.show_notice("No other agent or team left to ask.".into(), cx);
+            return;
+        }
+        self.show_menu(items, at, 240., window, cx);
+    }
+
+    /// "Add a peer it can talk to": other agents/teams in the graph plus own copies.
+    fn talk_menu(&mut self, node: NodeId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let doc = session.doc.clone();
+        let read = doc.read(cx);
+        let swarms = read.flow().swarms.clone();
+        let has_peer = |peer: &NodeId| {
+            read.graph().wires.iter().any(|wire| {
+                geometry::is_talk(wire)
+                    && ((wire.from.node == node && &wire.to.node == peer) || (&wire.from.node == peer && wire.to.node == node))
+            })
+        };
+        let mut items = Vec::new();
+        for other in read.graph().nodes.iter().filter(|other| {
+            other.id != node && (other.kind.agent().is_some() || matches!(other.kind, NodeKind::Swarm { .. })) && !has_peer(&other.id)
+        }) {
+            let doc = doc.clone();
+            let from = node.clone();
+            let to = other.id.clone();
+            let label = geometry::node_title(&swarms, other);
+            items.push(MenuItem::new(label).on_select(move |_, cx| {
+                let wire = Wire::new(
+                    WireId::new(""),
+                    WireKind::CanTalk,
+                    PortRef { node: from.clone(), port: dove_flow::model::PortId::new("talk") },
+                    PortRef { node: to.clone(), port: dove_flow::model::PortId::new("talk") },
+                );
+                doc.update(cx, |doc, cx| doc.connect(wire, None, cx));
+            }));
+        }
+        if !has_peer(&node) {
+            if !items.is_empty() {
+                items.push(MenuItem::separator());
+            }
+            let doc = doc.clone();
+            let self_node = node.clone();
+            items.push(MenuItem::new("Own copies (this agent)").detail("copies talk to each other").on_select(move |_, cx| {
+                let wire = Wire::new(
+                    WireId::new(""),
+                    WireKind::CanTalk,
+                    PortRef { node: self_node.clone(), port: dove_flow::model::PortId::new("talk") },
+                    PortRef { node: self_node.clone(), port: dove_flow::model::PortId::new("talk") },
+                );
+                doc.update(cx, |doc, cx| doc.connect(wire, None, cx));
+            }));
+        }
+        if items.is_empty() {
+            self.show_notice("It can already talk to every agent here.".into(), cx);
+            return;
+        }
+        self.show_menu(items, at, 260., window, cx);
+    }
+
     fn open_wire(&mut self, wire: WireId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let doc = session.doc.clone();
@@ -1859,7 +1962,66 @@ impl FlowEditor {
                 let swarms = &doc.flow().swarms;
                 let name = |id: &NodeId| graph.node(id).map(|node| geometry::node_title(swarms, node)).unwrap_or_default();
                 let doc_entity = session.doc.clone();
-                if geometry::is_ask(&wire) {
+                if geometry::is_talk(&wire) {
+                    let self_loop = wire.from.node == wire.to.node;
+                    let (a, b) = (name(&wire.from.node), name(&wire.to.node));
+                    let dot = |id: &NodeId| graph.node(id).map_or(t.text_muted, |node| node_card::hue(geometry::node_color(node), t));
+                    let remove = {
+                        let doc = doc_entity.clone();
+                        let id = wire.id.clone();
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            doc.update(cx, |doc, cx| {
+                                if let Some(edit) =
+                                    edit::Edit::remove(doc.flow(), doc.scope(), &BTreeSet::new(), &BTreeSet::from([id.clone()]))
+                                {
+                                    doc.apply(edit, cx);
+                                }
+                            });
+                            this.popover = None;
+                            cx.notify();
+                        })
+                    };
+                    let head = if self_loop {
+                        h_flex()
+                            .gap(px(6.))
+                            .child(ui::dot(dot(&wire.from.node)))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(a.clone()))
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child("copies can talk"))
+                    } else {
+                        h_flex()
+                            .gap(px(6.))
+                            .child(ui::dot(dot(&wire.from.node)))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(a.clone()))
+                            .child(Icon::new(IconName::MessageCircle).size(px(13.)).text_color(t.flow.talk))
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child("can talk"))
+                            .child(ui::dot(dot(&wire.to.node)))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(b.clone()))
+                    };
+                    let desc = if self_loop {
+                        format!("Copies of {a} can message each other directly on the bus while running.")
+                    } else {
+                        format!("{a} and {b} can message each other directly on the bus while running.")
+                    };
+                    let card = ui::floating("flow-talk", 300., t).p(px(14.)).child(
+                        v_flex()
+                            .gap(px(10.))
+                            .child(head)
+                            .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(desc))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .child(div().flex_1())
+                                    .child(ui::outline("flow-talk-remove", "Remove", None, t).on_click(remove))
+                                    .child(ui::white("flow-talk-done", "Done", None, t).on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| {
+                                            this.popover = None;
+                                            cx.notify();
+                                        },
+                                    ))),
+                            ),
+                    );
+                    (card, point(at.x - px(8.), at.y + px(18.)))
+                } else if geometry::is_ask(&wire) {
                     let ask = wire.ask.clone().unwrap_or_default();
                     let (asker, asked) = (name(&wire.from.node), name(&wire.to.node));
                     let put = {
