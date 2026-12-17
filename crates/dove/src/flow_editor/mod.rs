@@ -1232,11 +1232,41 @@ impl FlowEditor {
 
     /// "+ Tool": what an agent may use, ticked.
     fn tools_menu(&mut self, node: NodeId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        use dove_flow::model::{Builtin, McpGrant, McpGrants};
+        use dove_flow::model::{Builtin, McpGrants};
         let Some(session) = &self.session else { return };
         let doc = session.doc.clone();
         let Some(agent) = doc.read(cx).node(&node).and_then(|found| found.kind.agent()).cloned() else { return };
-        let mut items = vec![MenuItem::section("Built in")];
+        let servers: Vec<String> = AgentStore::read_global(cx).mcp_servers().iter().map(|server| server.name.to_string()).collect();
+        let state = tools_menu_state(&agent.tools, &servers);
+        let apply = |action: ToolsMenuAction| {
+            let (doc, node) = (doc.clone(), node.clone());
+            move |_: &mut Window, cx: &mut App| {
+                doc.update(cx, |doc, cx| {
+                    doc.update_node(
+                        &node,
+                        None,
+                        |kind| {
+                            if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
+                                apply_tools_menu_action(&mut agent.tools, &action);
+                            }
+                        },
+                        cx,
+                    )
+                })
+            }
+        };
+        let mut items = Vec::new();
+        if !state.all_selected {
+            items.push(MenuItem::new("Select all").on_select(apply(ToolsMenuAction::SelectAll { has_mcp_servers: !servers.is_empty() })));
+        }
+        if state.any_selected {
+            items.push(MenuItem::new("Clear all").on_select(apply(ToolsMenuAction::ClearAll)));
+        }
+        items.push(MenuItem::separator());
+        items.push(MenuItem::section("Built in"));
+        if state.show_all_builtins_row {
+            items.push(MenuItem::new("All built-in").checked(state.all_builtins).on_select(apply(ToolsMenuAction::ToggleAllBuiltins)));
+        }
         for (builtin, label) in [
             (Builtin::EditFiles, "Edit files"),
             (Builtin::Terminal, "Terminal"),
@@ -1246,77 +1276,36 @@ impl FlowEditor {
             (Builtin::Web, "Web search"),
         ] {
             let on = agent.tools.builtin.contains(&builtin);
-            let (doc, node) = (doc.clone(), node.clone());
-            items.push(MenuItem::new(label).checked(on).on_select(move |_, cx| {
-                doc.update(cx, |doc, cx| {
-                    doc.update_node(
-                        &node,
-                        None,
-                        |kind| {
-                            if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
-                                if on {
-                                    agent.tools.builtin.remove(&builtin);
-                                } else {
-                                    agent.tools.builtin.insert(builtin);
-                                }
-                            }
-                        },
-                        cx,
-                    )
-                })
-            }));
+            items.push(MenuItem::new(label).checked(on).on_select(apply(ToolsMenuAction::ToggleBuiltin(builtin))));
         }
-        let servers: Vec<String> = AgentStore::read_global(cx).mcp_servers().iter().map(|server| server.name.to_string()).collect();
-        if !servers.is_empty() {
+        if state.show_mcp_section {
             items.push(MenuItem::section("MCP servers"));
-            // Every server, also the ones set up later: a server unticked
-            // below turns it into a list of today's servers.
-            let all = matches!(agent.tools.mcp, McpGrants::All);
-            let (doc, node) = (doc.clone(), node.clone());
-            items.push(MenuItem::new("All, and ones added later").checked(all).on_select(move |_, cx| {
-                doc.update(cx, |doc, cx| {
-                    doc.update_node(
-                        &node,
-                        None,
-                        |kind| {
-                            if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
-                                agent.tools.mcp = if all { McpGrants::Some(Default::default()) } else { McpGrants::All };
-                            }
-                        },
-                        cx,
-                    )
-                })
-            }));
-        }
-        for server in servers.clone() {
-            let on = match &agent.tools.mcp {
-                McpGrants::All => true,
-                McpGrants::Some(grants) => grants.contains_key(&server),
-            };
-            let (doc, node, all) = (doc.clone(), node.clone(), servers.clone());
-            items.push(MenuItem::new(geometry::title_case(&server)).checked(on).on_select(move |_, cx| {
-                doc.update(cx, |doc, cx| {
-                    doc.update_node(
-                        &node,
-                        None,
-                        |kind| {
-                            if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
-                                let mut grants = match &agent.tools.mcp {
-                                    McpGrants::All => all.iter().map(|name| (name.clone(), McpGrant::All)).collect(),
-                                    McpGrants::Some(grants) => grants.clone(),
-                                };
-                                if on {
-                                    grants.remove(&server);
-                                } else {
-                                    grants.insert(server.clone(), McpGrant::All);
-                                }
-                                agent.tools.mcp = McpGrants::Some(grants);
-                            }
-                        },
-                        cx,
-                    )
-                })
-            }));
+            if state.show_all_mcp_row {
+                // Every server, also the ones set up later: a server unticked
+                // below turns it into a list of today's servers.
+                items.push(
+                    MenuItem::new("All, and ones added later").checked(state.all_mcp).on_select(apply(ToolsMenuAction::ToggleAllMcp)),
+                );
+            }
+            for server in &servers {
+                let on = match &agent.tools.mcp {
+                    McpGrants::All => true,
+                    McpGrants::Some(grants) => grants.contains_key(server),
+                };
+                items.push(
+                    MenuItem::new(geometry::title_case(server))
+                        .checked(on)
+                        .on_select(apply(ToolsMenuAction::ToggleMcpServer { server: server.clone(), installed: servers.clone() })),
+                );
+            }
+            for server in &state.extra_granted_servers {
+                items.push(
+                    MenuItem::new(geometry::title_case(server))
+                        .detail("not installed")
+                        .checked(true)
+                        .on_select(apply(ToolsMenuAction::ToggleMcpServer { server: server.clone(), installed: servers.clone() })),
+                );
+            }
         }
         let this = cx.entity().downgrade();
         items.push(MenuItem::separator());
@@ -2339,6 +2328,101 @@ impl Render for FlowEditor {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolsMenuAction {
+    SelectAll { has_mcp_servers: bool },
+    ClearAll,
+    ToggleAllBuiltins,
+    ToggleBuiltin(dove_flow::model::Builtin),
+    ToggleAllMcp,
+    ToggleMcpServer { server: String, installed: Vec<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolsMenuState {
+    all_builtins: bool,
+    all_mcp: bool,
+    all_selected: bool,
+    any_selected: bool,
+    show_mcp_section: bool,
+    show_all_mcp_row: bool,
+    show_all_builtins_row: bool,
+    extra_granted_servers: Vec<String>,
+}
+
+fn tools_menu_state(tools: &dove_flow::model::ToolGrants, installed_servers: &[String]) -> ToolsMenuState {
+    use dove_flow::model::{Builtin, McpGrants};
+    let all_builtins = Builtin::ALL.iter().all(|builtin| tools.builtin.contains(builtin));
+    let all_mcp = matches!(tools.mcp, McpGrants::All);
+    let extra_granted_servers: Vec<String> = match &tools.mcp {
+        McpGrants::All => Vec::new(),
+        McpGrants::Some(grants) => {
+            grants.keys().filter(|name| !installed_servers.iter().any(|installed| installed == *name)).cloned().collect()
+        }
+    };
+    let any_mcp = match &tools.mcp {
+        McpGrants::All => true,
+        McpGrants::Some(grants) => !grants.is_empty(),
+    };
+    let any_selected = !tools.builtin.is_empty() || any_mcp;
+    let has_installed_mcp = !installed_servers.is_empty();
+    let all_selected = all_builtins && (!has_installed_mcp || all_mcp);
+    let show_mcp_section = has_installed_mcp || any_mcp;
+    let show_all_mcp_row = has_installed_mcp || all_mcp;
+    ToolsMenuState {
+        all_builtins,
+        all_mcp,
+        all_selected,
+        any_selected,
+        show_mcp_section,
+        show_all_mcp_row,
+        show_all_builtins_row: show_mcp_section,
+        extra_granted_servers,
+    }
+}
+
+fn apply_tools_menu_action(tools: &mut dove_flow::model::ToolGrants, action: &ToolsMenuAction) {
+    use dove_flow::model::{Builtin, McpGrant, McpGrants};
+    match action {
+        ToolsMenuAction::SelectAll { has_mcp_servers } => {
+            tools.builtin = Builtin::ALL.into_iter().collect();
+            if *has_mcp_servers {
+                tools.mcp = McpGrants::All;
+            }
+        }
+        ToolsMenuAction::ClearAll => {
+            tools.builtin.clear();
+            tools.mcp = McpGrants::default();
+        }
+        ToolsMenuAction::ToggleAllBuiltins => {
+            let all_builtins = Builtin::ALL.iter().all(|builtin| tools.builtin.contains(builtin));
+            if all_builtins {
+                tools.builtin.clear();
+            } else {
+                tools.builtin = Builtin::ALL.into_iter().collect();
+            }
+        }
+        ToolsMenuAction::ToggleBuiltin(builtin) => {
+            if !tools.builtin.remove(builtin) {
+                tools.builtin.insert(*builtin);
+            }
+        }
+        ToolsMenuAction::ToggleAllMcp => {
+            tools.mcp = if matches!(tools.mcp, McpGrants::All) { McpGrants::default() } else { McpGrants::All };
+        }
+        ToolsMenuAction::ToggleMcpServer { server, installed } => {
+            let mut grants = match &tools.mcp {
+                McpGrants::All => installed.iter().map(|name| (name.clone(), McpGrant::All)).collect(),
+                McpGrants::Some(grants) => grants.clone(),
+            };
+            if grants.remove(server).is_none() {
+                grants.insert(server.clone(), McpGrant::All);
+            }
+            tools.mcp = McpGrants::Some(grants);
+        }
+    }
+}
+
 /// Derive a clean initial flow name from a Describe-a-flow prompt: up to five
 /// words, capitalized, with trailing punctuation removed.
 fn flow_name_from_prompt(prompt: &str) -> String {
@@ -2355,7 +2439,9 @@ fn flow_name_from_prompt(prompt: &str) -> String {
 mod tests {
     use core::prelude::v1::test;
 
-    use super::flow_name_from_prompt;
+    use dove_flow::model::{Builtin, McpGrant, McpGrants, ToolGrants};
+
+    use super::{ToolsMenuAction, apply_tools_menu_action, flow_name_from_prompt, tools_menu_state};
 
     #[test]
     fn flow_name_from_prompt_strips_trailing_punctuation_and_capitalizes() {
@@ -2364,5 +2450,72 @@ mod tests {
             "Plan, two workers in parallel"
         );
         assert_eq!(flow_name_from_prompt("   "), "New flow");
+    }
+
+    #[test]
+    fn tools_menu_select_all_clear_all_and_all_builtins() {
+        let installed = vec!["atuin".to_owned(), "windbg".to_owned()];
+        let mut tools = ToolGrants::default();
+
+        let state = tools_menu_state(&tools, &installed);
+        assert!(!state.all_selected);
+        assert!(!state.any_selected);
+        assert!(state.show_mcp_section);
+        assert!(state.show_all_builtins_row);
+
+        apply_tools_menu_action(&mut tools, &ToolsMenuAction::SelectAll { has_mcp_servers: true });
+        assert_eq!(tools.builtin, Builtin::ALL.into_iter().collect());
+        assert_eq!(tools.mcp, McpGrants::All);
+
+        let state = tools_menu_state(&tools, &installed);
+        assert!(state.all_selected);
+        assert!(state.any_selected);
+        assert!(state.all_builtins);
+        assert!(state.all_mcp);
+
+        // ToggleAllBuiltins clears only built-ins, leaving MCP intact.
+        apply_tools_menu_action(&mut tools, &ToolsMenuAction::ToggleAllBuiltins);
+        assert!(tools.builtin.is_empty());
+        assert_eq!(tools.mcp, McpGrants::All);
+
+        // ToggleAllBuiltins again restores all built-ins.
+        apply_tools_menu_action(&mut tools, &ToolsMenuAction::ToggleAllBuiltins);
+        assert_eq!(tools.builtin, Builtin::ALL.into_iter().collect());
+
+        // ClearAll wipes both built-ins and MCP grants.
+        apply_tools_menu_action(&mut tools, &ToolsMenuAction::ClearAll);
+        assert!(tools.builtin.is_empty());
+        assert_eq!(tools.mcp, McpGrants::default());
+    }
+
+    #[test]
+    fn tools_menu_without_mcp_servers_hides_redundant_all_builtins_and_keeps_mcp_empty() {
+        let mut tools = ToolGrants::default();
+        let state = tools_menu_state(&tools, &[]);
+        assert!(!state.show_mcp_section);
+        assert!(!state.show_all_builtins_row);
+
+        apply_tools_menu_action(&mut tools, &ToolsMenuAction::SelectAll { has_mcp_servers: false });
+        assert_eq!(tools.builtin, Builtin::ALL.into_iter().collect());
+        assert_eq!(tools.mcp, McpGrants::default());
+
+        let state = tools_menu_state(&tools, &[]);
+        assert!(state.all_selected);
+        assert!(state.any_selected);
+    }
+
+    #[test]
+    fn tools_menu_exposes_and_removes_uninstalled_granted_mcp_servers() {
+        let installed = vec!["atuin".to_owned(), "windbg".to_owned()];
+        let mut tools =
+            ToolGrants { builtin: Builtin::ALL.into_iter().collect(), mcp: McpGrants::Some([("ida".to_owned(), McpGrant::All)].into()) };
+
+        let state = tools_menu_state(&tools, &installed);
+        assert_eq!(state.extra_granted_servers, vec!["ida".to_owned()]);
+        assert!(!state.all_selected);
+        assert!(state.any_selected);
+
+        apply_tools_menu_action(&mut tools, &ToolsMenuAction::ToggleMcpServer { server: "ida".to_owned(), installed: installed.clone() });
+        assert_eq!(tools.mcp, McpGrants::default());
     }
 }
