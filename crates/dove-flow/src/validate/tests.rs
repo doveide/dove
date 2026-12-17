@@ -226,7 +226,7 @@ fn f05_wires_fit_their_ports() {
         &problem,
         Severity::Error,
         &[node_at("b"), wire_at("w5"), wire_at("w6")],
-        "‘value’ of ‘Branch’ takes one wire; remove the others.",
+        "‘value’ of ‘Check’ takes one wire; remove the others.",
     );
 
     // Its own results.

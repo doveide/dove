@@ -1012,7 +1012,7 @@ fn solo_reviewer_branches_on_the_verdict_and_retries_the_entry_agent() {
     // The chat's agent took a second turn with the review as its instruction.
     let solo: Vec<Context> = h.requests().into_iter().filter(|ctx| !has_tool(ctx, "yield") && !is_summary(ctx)).collect();
     let retry = solo.last().and_then(|ctx| user_texts(ctx).last().cloned()).unwrap();
-    assert!(retry.contains("‘Branch’ said no after your change") && retry.contains("reviewed: changes"), "{retry}");
+    assert!(retry.contains("‘Check’ said no after your change") && retry.contains("reviewed: changes"), "{retry}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
