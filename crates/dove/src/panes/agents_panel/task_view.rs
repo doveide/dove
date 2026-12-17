@@ -134,6 +134,15 @@ pub struct TaskView {
     /// Mermaid blocks showing their source instead of the diagram, by reply
     /// item and segment.
     pub(super) diagram_source: HashSet<(usize, usize)>,
+    /// Whether long user messages start collapsed (mirrors
+    /// `appearance.collapse_long_messages`).
+    pub(super) collapse_user_messages: bool,
+    /// Per-message expand/collapse overrides for `Row::User` (by item index):
+    /// `true` = expanded, `false` = collapsed.
+    pub(super) user_expanded: HashMap<usize, bool>,
+    /// Per-message expand/collapse overrides for `Row::Said` (by source item
+    /// index and ordinal within that item): `true` = expanded, `false` = collapsed.
+    pub(super) said_expanded: HashMap<(usize, usize), bool>,
     pub(super) hovered: Option<usize>,
     pub(super) editing: Option<Editing>,
     pub(super) rewind: Option<RewindDraft>,
@@ -236,6 +245,9 @@ impl TaskView {
             show_inherited: false,
             placeholder: "Ask AI, or describe a task".into(),
             diagram_source: HashSet::new(),
+            collapse_user_messages: chat::collapse_long_messages_setting(),
+            user_expanded: HashMap::new(),
+            said_expanded: HashMap::new(),
             hovered: None,
             editing: None,
             rewind: None,
@@ -331,14 +343,24 @@ impl TaskView {
         let set = tasks::change_set(&session, cx);
         self.session_subscriptions.push(cx.observe(&set, |_, _, cx| cx.notify()));
         // "Warn me when context reaches" decides whether the chat ends on
-        // the compact card: follow it as it changes.
+        // the compact card, and "Collapse long messages you send" decides
+        // whether long user bubbles start collapsed: follow both as they change.
         self.session_subscriptions.push(cx.observe_global::<crate::settings::store::Changed>(|this, cx| {
+            let collapse = chat::collapse_long_messages_setting();
+            if collapse != this.collapse_user_messages {
+                this.collapse_user_messages = collapse;
+                this.user_expanded.clear();
+                this.said_expanded.clear();
+                this.list.remeasure();
+            }
             this.rebuild(cx);
             cx.notify();
         }));
         self.replies.clear();
         self.forget_logs();
         self.diagram_source.clear();
+        self.user_expanded.clear();
+        self.said_expanded.clear();
         self.feedback.clear();
         self.show_inherited = false;
         self.rebuild(cx);
@@ -375,6 +397,8 @@ impl TaskView {
         self.replies.clear();
         self.forget_logs();
         self.diagram_source.clear();
+        self.user_expanded.clear();
+        self.said_expanded.clear();
         self.feedback.clear();
         self.hovered = None;
         self.rebuild(cx);
@@ -803,7 +827,39 @@ impl TaskView {
         self.all_steps.retain(|(from, item)| kept(from, *item));
         self.thought_texts.retain(|(from, item), _| kept(from, *item));
         self.diagram_source.retain(|(item, _)| *item < start);
+        self.user_expanded.retain(|item, _| *item < start);
+        self.said_expanded.retain(|(item, _), _| *item < start);
         self.feedback.retain(|item, _| *item < start);
+    }
+
+    /// Whether a collapsible user message (`item`) is currently collapsed.
+    pub(super) fn user_message_collapsed(&self, item: usize) -> bool {
+        chat::user_message_is_collapsed(self.collapse_user_messages, self.user_expanded.get(&item).copied())
+    }
+
+    /// Expand or collapse a long user message in place and remeasure its row.
+    pub(super) fn toggle_user_message(&mut self, row: usize, item: usize, cx: &mut Context<Self>) {
+        let collapsed = self.user_message_collapsed(item);
+        self.user_expanded.insert(item, collapsed);
+        if row < self.rows.len() {
+            self.list.remeasure_items(row..row + 1);
+        }
+        cx.notify();
+    }
+
+    /// Whether a collapsible `Row::Said` bubble (`(item, ordinal)`) is currently collapsed.
+    pub(super) fn said_message_collapsed(&self, key: (usize, usize)) -> bool {
+        said_is_collapsed(self.collapse_user_messages, &self.said_expanded, key)
+    }
+
+    /// Expand or collapse a long `Row::Said` bubble in place and remeasure its row.
+    pub(super) fn toggle_said_message(&mut self, row: usize, key: (usize, usize), cx: &mut Context<Self>) {
+        toggle_said_override(self.collapse_user_messages, &mut self.said_expanded, key);
+        let row = self.rows.iter().position(|r| matches!(r, Row::Said { item, ordinal, .. } if (*item, *ordinal) == key)).unwrap_or(row);
+        if row < self.rows.len() {
+            self.list.remeasure_items(row..row + 1);
+        }
+        cx.notify();
     }
 
     /// Show a mermaid block's source, or its diagram again.
@@ -2318,13 +2374,34 @@ fn pending_rewind_valid(items: &[Item], rewind: &PendingRewind) -> bool {
         && items.iter().filter(|item| matches!(item, Item::User { .. })).count() > rewind.user
 }
 
+/// Whether a collapsible `Row::Said` bubble keyed by `(source_item, ordinal)`
+/// is collapsed given the global default and per-bubble overrides.
+fn said_is_collapsed(default_collapse: bool, overrides: &HashMap<(usize, usize), bool>, key: (usize, usize)) -> bool {
+    chat::user_message_is_collapsed(default_collapse, overrides.get(&key).copied())
+}
+
+/// Toggle the expand/collapse override for a `Row::Said` bubble keyed by
+/// `(source_item, ordinal)`.
+fn toggle_said_override(default_collapse: bool, overrides: &mut HashMap<(usize, usize), bool>, key: (usize, usize)) {
+    let collapsed = said_is_collapsed(default_collapse, overrides, key);
+    overrides.insert(key, collapsed);
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        time::{Duration, SystemTime},
+    };
+
     use core::prelude::v1::test;
     use dove_agents::{Attachment, Item};
     use gpui_kit::*;
 
-    use super::{context_after, draft_of, edited_since, join_and, pending_rewind_valid, pretty_model, replying, stop_question, undo_files};
+    use super::{
+        chat, context_after, draft_of, edited_since, join_and, pending_rewind_valid, pretty_model, replying, said_is_collapsed,
+        stop_question, toggle_said_override, undo_files,
+    };
     use crate::{agents::PendingRewind, changes::edits::FileChanges};
 
     #[test]
@@ -2435,5 +2512,100 @@ mod tests {
         assert!(pending_rewind_valid(&[user("u1"), reply("a1"), user("u2"), reply("a2")], &rewind));
         // After Retry rewinds turn 1, only one user turn remains.
         assert!(!pending_rewind_valid(&[user("u1"), reply("a1")], &rewind));
+    }
+
+    #[test]
+    fn said_expanded_stays_attached_when_earlier_rows_shift_across_rebuilds() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let user = |id: &str, text: String| Item::User { id: id.into(), text, attachments: Vec::new() };
+        let say = |id: &str, text: &str| Item::Assistant { id: id.into(), text: text.into() };
+        let briefing =
+            "<flock-briefing>\n- Message #1 from @Flock: first message\n- Message #2 from @Flock: second message\n</flock-briefing>";
+        let followup = format!("{}third message", dove_agent::subagent::registry::USER_WROTE);
+        let said_list = vec!["first message".to_string(), "second message".to_string()];
+
+        // Initial build: item 1 is empty thinking, so no Row::Log appears before item 2.
+        let before_items = [
+            user("u0", "assignment".into()),
+            Item::Thinking { id: "t1".into(), text: String::new() },
+            user("u2", briefing.into()),
+            say("a3", "Got it"),
+            user("u4", followup.clone()),
+        ];
+        let times = [at(0), at(1), at(2), at(3), at(4)];
+        let before_rows = chat::build(&chat::Inputs {
+            items: &before_items,
+            times: &times,
+            working: false,
+            task: false,
+            agents: Vec::new(),
+            context: 0.1,
+            rewound_from: None,
+            brief: Some("From the plan: x".into()),
+            said: &said_list,
+            now: at(20),
+        });
+        let find_said = |rows: &[chat::Row], needle: &str| {
+            rows.iter()
+                .enumerate()
+                .find_map(|(ix, row)| match row {
+                    chat::Row::Said { item, ordinal, text } if text.as_ref() == needle => Some((ix, (*item, *ordinal))),
+                    _ => None,
+                })
+                .expect("expected Row::Said")
+        };
+        let (first_ix_before, first_key) = find_said(&before_rows, "first message");
+        let (second_ix_before, second_key) = find_said(&before_rows, "second message");
+        let (third_ix_before, third_key) = find_said(&before_rows, "third message");
+        assert_eq!(first_key, (2, 0));
+        assert_eq!(second_key, (2, 1));
+        assert_eq!(third_key, (4, 0));
+
+        // Expand only the second message ("second message").
+        let mut overrides = HashMap::new();
+        toggle_said_override(true, &mut overrides, second_key);
+        assert!(said_is_collapsed(true, &overrides, first_key));
+        assert!(!said_is_collapsed(true, &overrides, second_key));
+        assert!(said_is_collapsed(true, &overrides, third_key));
+
+        // Rebuild after thinking text arrives and a time gap adds a Row::Day before item 4:
+        // earlier Row::Log and Row::Day shift every Row::Said's ListState row index.
+        let after_items = [
+            user("u0", "assignment".into()),
+            Item::Thinking { id: "t1".into(), text: "checking files".into() },
+            user("u2", briefing.into()),
+            say("a3", "Got it"),
+            user("u4", followup),
+        ];
+        let after_times = [at(0), at(1), at(2), at(3), at(4000)];
+        let after_rows = chat::build(&chat::Inputs {
+            items: &after_items,
+            times: &after_times,
+            working: false,
+            task: false,
+            agents: Vec::new(),
+            context: 0.1,
+            rewound_from: None,
+            brief: Some("From the plan: x".into()),
+            said: &said_list,
+            now: at(4020),
+        });
+        let (first_ix_after, first_key_after) = find_said(&after_rows, "first message");
+        let (second_ix_after, second_key_after) = find_said(&after_rows, "second message");
+        let (third_ix_after, third_key_after) = find_said(&after_rows, "third message");
+
+        // Row indices shifted (in fact, "first message" moved into "second message"'s old row!).
+        assert_eq!(first_ix_after, second_ix_before);
+        assert!(first_ix_after > first_ix_before);
+        assert!(second_ix_after > second_ix_before);
+        assert!(third_ix_after > third_ix_before + 1);
+
+        // Stable keys are unchanged, so expand/collapse state stays attached to "second message".
+        assert_eq!(first_key_after, first_key);
+        assert_eq!(second_key_after, second_key);
+        assert_eq!(third_key_after, third_key);
+        assert!(said_is_collapsed(true, &overrides, first_key_after));
+        assert!(!said_is_collapsed(true, &overrides, second_key_after));
+        assert!(said_is_collapsed(true, &overrides, third_key_after));
     }
 }

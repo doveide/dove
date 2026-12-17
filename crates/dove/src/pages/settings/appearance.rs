@@ -53,6 +53,9 @@ fn software_adapter(cx: &App) -> bool {
 /// Registry id for the Code view's layout preferences (`CodeLayout`).
 pub const CODE_LAYOUT_ID: &str = "appearance.code_layout";
 
+/// Registry id for collapsing long user messages in agent chat.
+pub const COLLAPSE_LONG_MESSAGES: &str = "appearance.collapse_long_messages";
+
 fn never_shown(_: &gpui_kit::App) -> bool {
     false
 }
@@ -134,6 +137,10 @@ pub const SETTINGS: &[Setting] = &[
     .desc("Hold: while Ctrl is down, let go to jump. Toggle: until you pick a pane or press Esc.")
     .words("nest overview hold toggle navigation")
     .legacy("/nest_opens_as"),
+    Setting::new(COLLAPSE_LONG_MESSAGES, Page::Appearance, "Chat", "Collapse long messages you send", Def::Bool(true), Control::Toggle)
+        .desc("Long messages start collapsed to a few lines. Click Show more to open one, or turn off to show in full.")
+        .words("chat message bubble collapse fold expand long paste prompt show more")
+        .on_change(|cx| cx.refresh_windows()),
     Setting::new("appearance.smooth_caret", Page::Appearance, "Motion", "Smooth caret", Def::Bool(true), Control::Toggle)
         .desc("The caret glides to where it moves instead of jumping.")
         .words("animation cursor")

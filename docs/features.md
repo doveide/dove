@@ -784,6 +784,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   diff or details; clicking elsewhere on the row still toggles it. Attached file and code-quote
   chips in sent messages open their file on click, and attached folder chips reveal the folder in
   the Files sidebar.
+- **Collapsible long messages you send** — long messages sent in chat (past six visual lines) start
+  collapsed to a five-line preview with a **Show more** toggle (and line count for multi-line
+  pastes) to expand the full message and **Show less** to collapse it again; Copy and Edit still
+  operate on the full message. **Settings › Appearance › Chat › Collapse long messages you send**
+  (`appearance.collapse_long_messages`, on by default) controls whether long messages start
+  collapsed or open in full while keeping the per-message toggle.
 - **Slash commands, skills, and MCP prompts** — typing `/` in the agent composer opens a grouped,
   fuzzy-matched, keyboard-navigable popup (`↑`/`↓` or `Ctrl+P`/`Ctrl+N` to move, `Tab` to complete,
   `Enter` to pick, `Esc` to close) with source badges (`built-in`, `project`, `global`, or MCP

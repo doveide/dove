@@ -76,8 +76,13 @@ pub(super) enum Row {
         user: usize,
     },
     /// What you wrote to an agent, where it read it: a line of the briefing
-    /// the runtime handed it over in.
-    Said(SharedString),
+    /// the runtime handed it over in. `item` is the source session item index
+    /// and `ordinal` disambiguates multiple messages within one briefing item.
+    Said {
+        item: usize,
+        ordinal: usize,
+        text: SharedString,
+    },
     Reply {
         item: usize,
     },
@@ -186,7 +191,7 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                     if let Some(Item::User { text, .. }) = items.get(*ix)
                         && let Some(said) = text.strip_prefix(dove_agent::subagent::registry::USER_WROTE)
                     {
-                        rows.push((time(*ix), Row::Said(SharedString::from(said.trim().to_string()))));
+                        rows.push((time(*ix), Row::Said { item: *ix, ordinal: 0, text: SharedString::from(said.trim().to_string()) }));
                         continue;
                     }
                     rows.push((time(*ix), Row::User { item: *ix, user }));
@@ -224,7 +229,12 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                     }
                     for ix in range.clone() {
                         if let Item::User { text, .. } = &items[ix] {
-                            found.extend(said_in(text, inputs.said).into_iter().map(|said| (ix, Row::Said(said))));
+                            found.extend(
+                                said_in(text, inputs.said)
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(ordinal, text)| (ix, Row::Said { item: ix, ordinal, text })),
+                            );
                         }
                     }
                     for ix in range.clone() {
@@ -380,6 +390,7 @@ pub(super) fn build_with_fork(inputs: &Inputs, forked: Option<(usize, usize)>, s
     };
     let row_item = |row: &Row| match row {
         Row::User { item, .. }
+        | Row::Said { item, .. }
         | Row::Reply { item }
         | Row::Notice(item)
         | Row::Retrying(item)
@@ -487,6 +498,442 @@ fn said_in(text: &str, said: &[String]) -> Vec<SharedString> {
             Some(SharedString::from(said[ix].trim().to_string()))
         })
         .collect()
+}
+
+/// Approximate characters per visual line inside a 240–250 px user bubble
+/// (`12.5 px` text, `11 px` horizontal padding each side).
+const USER_CHARS_PER_LINE: usize = 32;
+/// User messages estimated to wrap past this many visual lines offer a
+/// collapse/expand toggle (and start collapsed when the setting is on).
+const USER_COLLAPSE_AFTER_LINES: usize = 6;
+/// How many visual lines a collapsed user message shows before the toggle.
+const USER_COLLAPSED_LINES: usize = 5;
+
+/// User preference (`Settings › Appearance › Chat`): whether long messages you
+/// send start collapsed.
+pub(super) fn collapse_long_messages_setting() -> bool {
+    crate::settings::store::get(crate::pages::settings::appearance::COLLAPSE_LONG_MESSAGES, None)
+}
+
+/// Estimated visual line count of `text` inside a chat user bubble,
+/// accounting for markdown syntax that `TextView::markdown` hides when
+/// rendering (link destinations, reference definitions, inline formatting
+/// markers, and code fence delimiters).
+pub(super) fn estimated_visual_lines(text: &str) -> usize {
+    let trimmed = text.trim_end();
+    if trimmed.trim().is_empty() {
+        return 0;
+    }
+    let mut total = 0;
+    let mut in_fence: Option<(char, usize)> = None;
+    for line in trimmed.lines() {
+        if let Some((fence_ch, fence_len)) = in_fence {
+            if is_closing_fence(line, fence_ch, fence_len) {
+                in_fence = None;
+                continue;
+            }
+            let chars = line.chars().count();
+            total += if chars == 0 { 1 } else { chars.div_ceil(USER_CHARS_PER_LINE) };
+            continue;
+        }
+        if let Some(fence) = opening_fence(line) {
+            in_fence = Some(fence);
+            continue;
+        }
+        if is_link_ref_definition(line) {
+            continue;
+        }
+        let body = strip_block_prefix(line);
+        let chars = visible_markdown_inline_chars(body, 0);
+        total += if chars == 0 { 1 } else { chars.div_ceil(USER_CHARS_PER_LINE) };
+    }
+    total
+}
+
+/// Opening fenced code block delimiter (```` ``` ```` or `~~~`, up to 3 leading spaces).
+fn opening_fence(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|c| *c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &trimmed[count..];
+    // Backtick fence info strings cannot contain backticks (else it's an inline code span).
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+/// Closing fenced code block delimiter matching `fence_ch` with at least `fence_len` chars.
+fn is_closing_fence(line: &str, fence_ch: char, fence_len: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let count = trimmed.chars().take_while(|c| *c == fence_ch).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+/// CommonMark link reference definition (`[label]: https://...`), which renders
+/// no visible text.
+fn is_link_ref_definition(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 || !trimmed.starts_with('[') {
+        return false;
+    }
+    let Some(close) = trimmed[1..].find("]:") else {
+        return false;
+    };
+    let label = &trimmed[1..1 + close];
+    if label.trim().is_empty() || label.contains('[') || label.contains(']') {
+        return false;
+    }
+    let rest = &trimmed[1 + close + 2..];
+    !rest.trim().is_empty() && rest.starts_with(char::is_whitespace)
+}
+
+/// Strip leading blockquote (`> `) and ATX heading (`### `) syntax markers.
+fn strip_block_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 {
+            break;
+        }
+        if let Some(after) = trimmed.strip_prefix('>') {
+            line = after.strip_prefix(' ').unwrap_or(after);
+        } else {
+            break;
+        }
+    }
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() <= 3 && trimmed.starts_with('#') {
+        let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+        if hashes <= 6 {
+            let rest = &trimmed[hashes..];
+            if rest.is_empty() || rest.starts_with([' ', '\t']) {
+                let heading = rest.trim_start_matches([' ', '\t']);
+                let no_trailing = heading.trim_end_matches([' ', '\t']);
+                let without_hashes = no_trailing.trim_end_matches('#');
+                if without_hashes.is_empty() || without_hashes.ends_with([' ', '\t']) {
+                    return without_hashes.trim_end_matches([' ', '\t']);
+                }
+                return heading;
+            }
+        }
+    }
+    line
+}
+
+/// Count visible characters in an inline markdown line after collapsing
+/// `[label](url)` / `[label][ref]` / `![alt](url)` to their labels and
+/// stripping balanced inline formatting delimiters (`**`, `*`, `__`, `_`, `~~`,
+/// `` ` ``, `\`, and `<url>`).
+fn visible_markdown_inline_chars(text: &str, depth: usize) -> usize {
+    const MAX_DEPTH: usize = 8;
+    if depth >= MAX_DEPTH {
+        return text.chars().count();
+    }
+    let bytes = text.as_bytes();
+    let has_links = text.contains("](") || text.contains("][");
+    let mut count = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Backslash-escaped ASCII punctuation renders as the punctuation character.
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            count += 1;
+            i += 2;
+            continue;
+        }
+        // Inline code spans render their contents literally, hiding only the backtick fences.
+        if b == b'`' {
+            let ticks = bytes[i..].iter().take_while(|c| **c == b'`').count();
+            if let Some(close) = find_closing_backticks(bytes, i + ticks, ticks) {
+                let mut inner = &text[i + ticks..close];
+                if inner.len() >= 2 && inner.starts_with(' ') && inner.ends_with(' ') && inner.bytes().any(|c| c != b' ') {
+                    inner = &inner[1..inner.len() - 1];
+                }
+                count += inner.chars().count();
+                i = close + ticks;
+                continue;
+            }
+            count += ticks;
+            i += ticks;
+            continue;
+        }
+        // Inline/reference links and images: `[label](dest)`, `[label][ref]`, `![alt](dest)`.
+        if has_links && (b == b'[' || (b == b'!' && bytes.get(i + 1) == Some(&b'['))) {
+            let bracket_start = if b == b'!' { i + 1 } else { i };
+            if let Some((label, next_i)) = parse_markdown_link(text, bracket_start) {
+                count += visible_markdown_inline_chars(label, depth + 1);
+                i = next_i;
+                continue;
+            }
+        }
+        // Autolinks (`<https://...>`, `<mailto:...>`): hides only `<` and `>`.
+        if b == b'<'
+            && let Some(rel_close) = text[i + 1..].find('>')
+        {
+            let inner = &text[i + 1..i + 1 + rel_close];
+            if (inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:"))
+                && !inner.contains(char::is_whitespace)
+                && !inner.contains('<')
+            {
+                count += inner.chars().count();
+                i += rel_close + 2;
+                continue;
+            }
+        }
+        // Balanced emphasis / strikethrough delimiters (`*`, `**`, `***`, `_`, `__`, `___`, `~~`).
+        if matches!(b, b'*' | b'_' | b'~') {
+            let run = bytes[i..].iter().take_while(|c| **c == b).count();
+            let valid_run = if b == b'~' { run == 2 } else { run <= 3 };
+            let intraword_underscore = b == b'_' && text[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+            let opens_non_space = text[i + run..].chars().next().is_some_and(|c| !c.is_whitespace());
+            if valid_run
+                && !intraword_underscore
+                && opens_non_space
+                && let Some(close) = find_closing_delim(text, i + run, b, run)
+            {
+                count += visible_markdown_inline_chars(&text[i + run..close], depth + 1);
+                i = close + run;
+                continue;
+            }
+            count += run;
+            i += run;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        count += 1;
+        i += ch.len_utf8();
+    }
+    count
+}
+
+/// Find the byte index of a closing run of *exact* length `ticks` backticks.
+fn find_closing_backticks(bytes: &[u8], mut i: usize, ticks: usize) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|c| **c == b'`').count();
+            if run == ticks {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Parse `[label](dest)` or `[label][ref]` starting at `open_bracket` (`[`),
+/// returning `(label, byte_index_after_link)`.
+fn parse_markdown_link(text: &str, open_bracket: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = open_bracket + 1;
+    let mut bracket_depth = 0usize;
+    let mut close_bracket = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
+            b'`' => {
+                let ticks = bytes[i..].iter().take_while(|c| **c == b'`').count();
+                if let Some(close) = find_closing_backticks(bytes, i + ticks, ticks) {
+                    i = close + ticks;
+                } else {
+                    i += ticks;
+                }
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                if bracket_depth == 0 {
+                    close_bracket = Some(i);
+                    break;
+                }
+                bracket_depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let close_bracket = close_bracket?;
+    let label = &text[open_bracket + 1..close_bracket];
+    match bytes.get(close_bracket + 1) {
+        Some(&b'(') => {
+            let mut j = close_bracket + 2;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            // Optional angle-bracketed destination: `(<https://...>)`.
+            if j < bytes.len() && bytes[j] == b'<' {
+                j += 1;
+                while j < bytes.len() && bytes[j] != b'>' {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_punctuation() {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                j += 1;
+            }
+            let mut paren_depth = 0usize;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' if j + 1 < bytes.len() && bytes[j + 1].is_ascii_punctuation() => j += 2,
+                    b'(' => {
+                        paren_depth += 1;
+                        j += 1;
+                    }
+                    b')' => {
+                        if paren_depth == 0 {
+                            return Some((label, j + 1));
+                        }
+                        paren_depth -= 1;
+                        j += 1;
+                    }
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+        Some(&b'[') => {
+            let mut j = close_bracket + 2;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' if j + 1 < bytes.len() && bytes[j + 1].is_ascii_punctuation() => j += 2,
+                    b'[' => return None,
+                    b']' => return Some((label, j + 1)),
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Find the byte index of a closing delimiter run matching `delim` of exact
+/// length `run`, skipping inline code spans and escaped punctuation.
+fn find_closing_delim(text: &str, start: usize, delim: u8, run: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            i += 2;
+            continue;
+        }
+        if b == b'`' {
+            let ticks = bytes[i..].iter().take_while(|c| **c == b'`').count();
+            if let Some(close) = find_closing_backticks(bytes, i + ticks, ticks) {
+                i = close + ticks;
+            } else {
+                i += ticks;
+            }
+            continue;
+        }
+        if b == delim {
+            let found = bytes[i..].iter().take_while(|c| **c == delim).count();
+            if found == run && i > start {
+                let prev_non_space = text[..i].chars().next_back().is_some_and(|c| !c.is_whitespace());
+                let intraword_underscore = delim == b'_' && text[i + run..].chars().next().is_some_and(char::is_alphanumeric);
+                if prev_non_space && !intraword_underscore {
+                    return Some(i);
+                }
+            }
+            i += found;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Whether `text` is tall enough to collapse in a user chat bubble.
+pub(super) fn user_message_collapsible(text: &str) -> bool {
+    estimated_visual_lines(text) > USER_COLLAPSE_AFTER_LINES
+}
+
+/// Whether a collapsible user message renders collapsed, given the global
+/// preference (`default_collapse`) and any per-message toggle
+/// (`override_expanded`: `Some(true)` = expanded, `Some(false)` = collapsed).
+pub(super) fn user_message_is_collapsed(default_collapse: bool, override_expanded: Option<bool>) -> bool {
+    match override_expanded {
+        Some(expanded) => !expanded,
+        None => default_collapse,
+    }
+}
+
+/// Subtle line-count hint shown next to "Show more" when a collapsed message
+/// spans many source lines (omitted for single-paragraph messages).
+fn user_collapse_hint(text: &str, collapsed: bool) -> Option<SharedString> {
+    if !collapsed {
+        return None;
+    }
+    let lines = text.trim_end().lines().count();
+    (lines > USER_COLLAPSE_AFTER_LINES).then(|| SharedString::from(format!("{lines} lines")))
+}
+
+/// The toggle bar at the bottom of a collapsible user bubble: "Show more"
+/// (with optional line count) when collapsed, "Show less" when expanded.
+fn user_collapse_toggle(
+    id: ElementId,
+    collapsed: bool,
+    hint: Option<SharedString>,
+    t: &Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = if collapsed { "Show more" } else { "Show less" };
+    let aria = if collapsed { "Expand message" } else { "Collapse message" };
+    let icon = if collapsed { IconName::ChevronDown } else { IconName::ChevronUp };
+    let hover = with_alpha(t.blue, 0x24);
+    div()
+        .w_full()
+        .mt(px(2.))
+        .pt(px(4.))
+        .border_t_1()
+        .border_color(with_alpha(t.blue, 0x29))
+        .child(
+            h_flex()
+                .id(id)
+                .control(accesskit::Role::Button, aria, t)
+                .aria_expanded(!collapsed)
+                .w_full()
+                .py(px(2.))
+                .px(px(4.))
+                .rounded(px(5.))
+                .gap(px(4.))
+                .items_center()
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover))
+                .text_size(px(11.5))
+                .line_height(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.blue)
+                .child(Icon::new(icon).size(px(12.)).text_color(t.blue))
+                .child(label)
+                .when_some(hint, |this, hint| {
+                    this.child(div().flex_1())
+                        .child(div().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(hint))
+                })
+                .on_click(on_click),
+        )
+        .into_any_element()
 }
 
 /// What you wrote to an agent, in its chat: your message's blue bubble at
@@ -956,7 +1403,7 @@ impl TaskView {
         let element = match row {
             Row::Day(label) => day_divider(label, &t),
             Row::User { item, user } => self.render_user(ix, item, user, &t, window, cx),
-            Row::Said(text) => said_bubble(text, self.shown(), &t),
+            Row::Said { item, ordinal, text } => self.render_said(ix, item, ordinal, text, &t, cx),
             Row::Reply { item } => self.render_reply(ix, item, &t, cx),
             Row::Log { from, range, live } => self.render_log(from, range, live, &t, cx),
             Row::Plan => {
@@ -1024,6 +1471,9 @@ impl TaskView {
         // The quotes it carried show as chips, not as their code.
         let (said, quotes) = code_context::sent(said);
         let said = SharedString::from(without_selection(&said).to_string());
+        let collapsible = user_message_collapsible(&said);
+        let collapsed = collapsible && self.user_message_collapsed(item);
+        let collapse_hint = user_collapse_hint(&said, collapsed);
         let hovered = self.hovered == Some(ix);
         let confirming = self.rewind.as_ref().is_some_and(|rewind| rewind.item == item);
         let failed = self.unsent == Some(item);
@@ -1050,10 +1500,23 @@ impl TaskView {
                 })
                 // Selectable, to copy a part of it; markdown, as the agent's prose is.
                 .when(!said.is_empty(), |this| {
-                    let text = TextView::markdown(ElementId::NamedInteger("chat-user-text".into(), item as u64), typed_lines(&said));
+                    let text = TextView::markdown(ElementId::NamedInteger("chat-user-text".into(), item as u64), typed_lines(&said))
+                        .when(collapsed, |text| text.max_lines(USER_COLLAPSED_LINES));
                     let base = Some(self.shown().read(cx).cwd().to_path_buf());
                     let text = crate::markdown_links::wire(text.selectable(true), base, None);
                     this.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text))
+                })
+                .when(collapsible, |this| {
+                    this.child(user_collapse_toggle(
+                        ElementId::NamedInteger("chat-user-collapse".into(), item as u64),
+                        collapsed,
+                        collapse_hint,
+                        t,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_user_message(ix, item, cx);
+                        }),
+                    ))
                 })
                 .when(!quotes.is_empty(), |this| {
                     let session = self.shown().clone();
@@ -1078,6 +1541,55 @@ impl TaskView {
             column = column.child(self.user_actions(item, user, &copied_text(&text), show_actions, t, cx));
         }
         self.hover_wrapper(ix, column, cx)
+    }
+
+    /// What you wrote to an agent in its own chat (`Row::Said`), collapsible
+    /// when long just like [`Self::render_user`].
+    fn render_said(&self, ix: usize, item: usize, ordinal: usize, text: SharedString, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let key = (item, ordinal);
+        let (said, quotes) = code_context::sent(&text);
+        let said = SharedString::from(without_selection(&said).to_string());
+        let collapsible = user_message_collapsible(&said);
+        let collapsed = collapsible && self.said_message_collapsed(key);
+        let collapse_hint = user_collapse_hint(&said, collapsed);
+        let session = self.shown().clone();
+        v_flex()
+            .w_full()
+            .items_end()
+            .child(
+                v_flex()
+                    .w(px(240.))
+                    .gap(px(4.))
+                    .py(px(8.))
+                    .px(px(11.))
+                    .rounded(px(10.))
+                    .bg(with_alpha(t.blue, 0x29))
+                    .when(!said.is_empty(), |this| {
+                        let text = TextView::markdown(SharedString::from(format!("chat-said-text-{item}-{ordinal}")), typed_lines(&said))
+                            .when(collapsed, |text| text.max_lines(USER_COLLAPSED_LINES));
+                        let base = Some(session.read(cx).cwd().to_path_buf());
+                        let text = crate::markdown_links::wire(text.selectable(true), base, None);
+                        this.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text))
+                    })
+                    .when(collapsible, |this| {
+                        this.child(user_collapse_toggle(
+                            SharedString::from(format!("chat-said-collapse-{item}-{ordinal}")).into(),
+                            collapsed,
+                            collapse_hint,
+                            t,
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_said_message(ix, key, cx);
+                            }),
+                        ))
+                    })
+                    .when(!quotes.is_empty(), |this| {
+                        this.child(h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().enumerate().map(|(qix, quote)| {
+                            sent_chip(SharedString::from(format!("chat-said-quote-{item}-{ordinal}-{qix}")), quote, session.clone(), t)
+                        })))
+                    }),
+            )
+            .into_any_element()
     }
 
     /// The non-image files and folders attached to message `item`, as chips
@@ -2853,9 +3365,9 @@ mod tests {
         });
         // The lead's own mail stays out; yours is between the read and the answer.
         let at_row = |wanted: fn(&Row) -> bool| rows.iter().position(wanted).unwrap();
-        let said_row = at_row(|row| matches!(row, Row::Said(_)));
-        assert_eq!(rows[said_row], Row::Said("for 0 ms, treat it\nas off".into()));
-        assert_eq!(rows.iter().filter(|row| matches!(row, Row::Said(_))).count(), 1);
+        let said_row = at_row(|row| matches!(row, Row::Said { .. }));
+        assert_eq!(rows[said_row], Row::Said { item: 2, ordinal: 0, text: "for 0 ms, treat it\nas off".into() });
+        assert_eq!(rows.iter().filter(|row| matches!(row, Row::Said { .. })).count(), 1);
         assert!(at_row(|row| matches!(row, Row::Log { .. })) < said_row);
         assert!(said_row < at_row(|row| matches!(row, Row::Reply { .. })));
     }
@@ -3073,5 +3585,95 @@ mod tests {
 
         let declaration = Quote::text("declaration", "fn foo()", Source::Declaration);
         assert_eq!(super::quote_target(&declaration), None);
+    }
+
+    #[test]
+    fn short_user_messages_do_not_collapse_but_long_ones_do() {
+        assert_eq!(super::estimated_visual_lines(""), 0);
+        assert_eq!(super::estimated_visual_lines("   \n  "), 0);
+        assert!(!super::user_message_collapsible(""));
+        assert!(!super::user_message_collapsible("fix the crash in settings"));
+        assert!(!super::user_message_collapsible("a\nb\nc\nd\ne\nf"));
+
+        // 7 lines exceeds the 6-line threshold.
+        assert!(super::user_message_collapsible("a\nb\nc\nd\ne\nf\ng"));
+
+        // A single long paragraph that wraps past 6 visual lines is also collapsible.
+        let long_paragraph = "word ".repeat(50);
+        assert!(super::user_message_collapsible(&long_paragraph));
+    }
+
+    #[test]
+    fn markdown_links_and_inline_syntax_count_rendered_text_not_raw_urls() {
+        // A short 1-line message with a very long URL (> 200 raw chars) renders
+        // as 1 visual line and must not trigger a spurious Show more toggle.
+        let long_url = format!("https://example.com/path/{}", "segment/".repeat(30));
+        let short_with_link = format!("Check [the docs]({long_url}) please.");
+        assert!(short_with_link.len() > 200);
+        assert_eq!(super::estimated_visual_lines(&short_with_link), 1);
+        assert!(!super::user_message_collapsible(&short_with_link));
+
+        // Multiple long links across two lines (including parentheses in the URL
+        // and nested markdown in the label) still estimate as 2 visual lines.
+        let two_lines = format!(
+            "Compare [**Rust (lang)**](https://en.wikipedia.org/wiki/Rust_(programming_language)?q={0})\nand [`chat.rs`]({long_url}).",
+            "x".repeat(120),
+        );
+        assert!(two_lines.len() > 350);
+        assert_eq!(super::estimated_visual_lines(&two_lines), 2);
+        assert!(!super::user_message_collapsible(&two_lines));
+
+        // Reference-style link + definition: the definition renders nothing.
+        let ref_link = format!("See [the spec][s] for details.\n[s]: {long_url}");
+        assert!(ref_link.len() > 200);
+        assert_eq!(super::estimated_visual_lines(&ref_link), 1);
+        assert!(!super::user_message_collapsible(&ref_link));
+
+        // Heavy inline formatting markers don't inflate a 1-line message.
+        let formatted = "**one** *two* ~~three~~ `four` **five**";
+        assert_eq!(super::estimated_visual_lines(formatted), 1);
+
+        // Intraword underscores and unmatched delimiters stay literal.
+        assert_eq!(super::visible_markdown_inline_chars("my_long_snake_case_id", 0), 21);
+        assert_eq!(super::visible_markdown_inline_chars("2 * 3 + 4", 0), 9);
+
+        // A link inside inline code renders literally (so a long URL there DOES wrap).
+        let literal_code_link = format!("`[the docs]({long_url})`");
+        assert!(super::user_message_collapsible(&literal_code_link));
+
+        // A genuinely long bare URL or long link label still collapses.
+        assert!(super::user_message_collapsible(&long_url));
+        let long_label = format!("[{}](https://x.co)", "word ".repeat(50));
+        assert!(super::user_message_collapsible(&long_label));
+    }
+
+    #[test]
+    fn user_message_collapse_state_respects_setting_and_per_message_toggle() {
+        // Auto-collapse enabled (default): starts collapsed, opens and closes on demand.
+        assert!(super::user_message_is_collapsed(true, None));
+        assert!(!super::user_message_is_collapsed(true, Some(true)));
+        assert!(super::user_message_is_collapsed(true, Some(false)));
+
+        // Auto-collapse disabled: starts expanded, still allows manual collapse/expand.
+        assert!(!super::user_message_is_collapsed(false, None));
+        assert!(super::user_message_is_collapsed(false, Some(false)));
+        assert!(!super::user_message_is_collapsed(false, Some(true)));
+    }
+
+    #[test]
+    fn user_collapse_hint_shows_line_count_only_for_collapsed_multiline_messages() {
+        let multiline = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10";
+        assert_eq!(super::user_collapse_hint(multiline, true).as_deref(), Some("10 lines"));
+        assert_eq!(super::user_collapse_hint(multiline, false), None);
+
+        let single_paragraph = "word ".repeat(60);
+        assert_eq!(super::user_collapse_hint(&single_paragraph, true), None);
+    }
+
+    #[test]
+    fn collapse_long_messages_setting_defaults_to_enabled() {
+        let setting = crate::settings::registry::find(crate::pages::settings::appearance::COLLAPSE_LONG_MESSAGES)
+            .expect("appearance.collapse_long_messages setting registered");
+        assert_eq!(setting.default.value(), serde_json::Value::Bool(true));
     }
 }
