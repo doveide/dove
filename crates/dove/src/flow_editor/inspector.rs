@@ -15,12 +15,18 @@
 //! field is one undo step); fields follow the doc when it changes under
 //! them (undo, Build with AI) unless they have the keys.
 
-use std::{cell::Cell, collections::HashMap, rc::Rc};
-
-use dove_flow::model::{
-    AgentNode, Builtin, Condition, Effort, McpGrant, McpGrants, Node, NodeColor, NodeId, NodeKind, PinType, PrCommentFilter, ReportWhen,
-    Returns, Schedule, Swarm, SwarmId, TalkMode, ToolGrants, WireId, WireKind,
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
 };
+
+use dove_agents::native::{self, McpServerTools, McpToolInfo};
+use dove_flow::model::{
+    AgentNode, Builtin, CommitMessage, Condition, Effort, Flow, McpGrant, McpGrants, Node, NodeColor, NodeId, NodeKind, PinType, PortId,
+    PrCommentFilter, ReportWhen, Returns, Schedule, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId, WireKind,
+};
+use dove_flow::ports;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
@@ -29,6 +35,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use serde_json::{Map, Value as Json};
 
 use crate::kit::Control as _;
 
@@ -77,7 +84,168 @@ pub enum InspectorEvent {
         wire: WireId,
         at: Point<Pixels>,
     },
+    /// "Add MCP server…": Settings › Tools and MCP servers.
+    OpenMcpSettings,
     Notice(SharedString),
+}
+
+/// The project's MCP servers and their tools, loaded once when first needed.
+pub(super) enum Mcp {
+    Idle,
+    Loading,
+    Ready(Vec<McpServerTools>),
+    Failed(SharedString),
+}
+
+impl Mcp {
+    pub(super) fn servers(&self) -> &[McpServerTools] {
+        match self {
+            Mcp::Ready(servers) => servers,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn tools(&self, server: &str) -> &[McpToolInfo] {
+        self.servers().iter().find(|known| known.server == server).map_or(&[][..], |known| known.tools.as_slice())
+    }
+
+    pub(super) fn tool(&self, server: &str, tool: &str) -> Option<&McpToolInfo> {
+        self.tools(server).iter().find(|known| known.name == tool)
+    }
+}
+
+const CONDITIONS: [&str; 4] = ["Passed", "Contains text", "Field equals", "AI question"];
+
+fn condition_index(condition: &Condition) -> usize {
+    match condition {
+        Condition::Passed => 0,
+        Condition::Contains { .. } => 1,
+        Condition::Field { .. } => 2,
+        Condition::Judge { .. } => 3,
+    }
+}
+
+fn new_condition(ix: usize) -> Condition {
+    match ix {
+        0 => Condition::Passed,
+        1 => Condition::Contains { text: String::new() },
+        2 => Condition::Field { path: String::new(), equals: Json::Bool(true) },
+        _ => Condition::Judge { question: String::new(), model: String::new() },
+    }
+}
+
+pub(super) fn json_text(value: &Json) -> String {
+    match value {
+        Json::String(text) => text.clone(),
+        Json::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+pub(super) fn condition_field_text(value: &Json) -> String {
+    match value {
+        Json::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+pub(super) fn json_value(text: &str, ty: Option<&str>) -> Json {
+    if ty == Some("string") {
+        return Json::String(text.to_owned());
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Json::String(String::new());
+    }
+    serde_json::from_str(trimmed).unwrap_or_else(|_| Json::String(text.to_owned()))
+}
+
+pub(super) fn schema_props(tool: Option<&McpToolInfo>) -> Vec<(String, Option<String>)> {
+    let Some(props) = tool.and_then(|tool| tool.schema.as_ref()).and_then(|schema| schema.get("properties")).and_then(Json::as_object)
+    else {
+        return Vec::new();
+    };
+    props.iter().map(|(key, value)| (key.clone(), value.get("type").and_then(Json::as_str).map(str::to_owned))).collect()
+}
+
+fn arg_keys(tool: Option<&McpToolInfo>, args: &Map<String, Json>) -> Vec<String> {
+    let mut keys: Vec<String> = schema_props(tool).into_iter().map(|(key, _)| key).collect();
+    for key in args.keys() {
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+    keys
+}
+
+pub(super) fn put_arg(args: &mut Map<String, Json>, key: &str, text: &str, ty: Option<&str>, keep_empty: bool) {
+    let empty = if ty == Some("string") { text.is_empty() } else { text.trim().is_empty() };
+    if empty {
+        if keep_empty {
+            args.insert(key.to_owned(), Json::String(String::new()));
+        } else {
+            args.remove(key);
+        }
+    } else {
+        args.insert(key.to_owned(), json_value(text, ty));
+    }
+}
+
+/// Set a Parallel's lanes or a Wait for all's inputs to `count` as one undoable edit,
+/// moving/removing wires on removed lanes so the graph stays valid.
+pub(super) fn port_count_edit(flow: &Flow, scope: &[NodeId], id: &NodeId, count: u8) -> Option<Edit> {
+    let graph = edit::graph(flow, scope)?;
+    let node = graph.node(id)?;
+    let mut after = node.kind.clone();
+    let (was, outputs) = match &mut after {
+        NodeKind::Parallel { lanes } => (std::mem::replace(lanes, count), true),
+        NodeKind::WaitForAll { inputs } => (std::mem::replace(inputs, count), false),
+        _ => return None,
+    };
+    if count == was {
+        return None;
+    }
+    let set = Edit::SetNode { scope: scope.to_vec(), node: id.clone(), before: node.kind.clone(), after };
+    if count > was {
+        return Some(set);
+    }
+    let gone: Vec<PortId> = (count..was).map(|ix| PortId::new(ports::lane(ix))).collect();
+    fn end(wire: &Wire, outputs: bool) -> &dove_flow::model::PortRef {
+        if outputs { &wire.from } else { &wire.to }
+    }
+    let mut kept_taken: Vec<PortId> = graph
+        .wires
+        .iter()
+        .filter(|wire| &end(wire, outputs).node == id && !gone.contains(&end(wire, outputs).port))
+        .map(|wire| end(wire, outputs).port.clone())
+        .collect();
+    let mut edits = vec![set];
+    let mut removed = std::collections::BTreeSet::new();
+    for wire in &graph.wires {
+        if &end(wire, outputs).node != id || !gone.contains(&end(wire, outputs).port) {
+            continue;
+        }
+        let free = (0..count).rev().map(|ix| PortId::new(ports::lane(ix))).find(|port| !kept_taken.contains(port));
+        match free {
+            Some(port) => {
+                kept_taken.push(port.clone());
+                let mut moved = wire.clone();
+                if outputs {
+                    moved.from.port = port;
+                } else {
+                    moved.to.port = port;
+                }
+                edits.push(Edit::SetWire { scope: scope.to_vec(), before: wire.clone(), after: moved });
+            }
+            None => {
+                removed.insert(wire.id.clone());
+            }
+        }
+    }
+    if let Some(rm) = Edit::remove(flow, scope, &Default::default(), &removed) {
+        edits.push(rm);
+    }
+    Some(if edits.len() == 1 { edits.pop().unwrap() } else { Edit::Batch(edits) })
 }
 
 type Write = Rc<dyn Fn(String, &mut App)>;
@@ -86,18 +254,20 @@ type Write = Rc<dyn Fn(String, &mut App)>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
     owner: String,
-    field: &'static str,
+    field: String,
 }
 
 pub struct Inspector {
     doc: Entity<FlowDoc>,
-    lines: HashMap<Key, (Entity<InputState>, Subscription)>,
+    lines: HashMap<Key, (Entity<InputState>, Rc<RefCell<Write>>, Subscription)>,
     areas: HashMap<Key, (Entity<TextareaState>, Subscription)>,
     /// The model select's bounds, for the picker.
     model_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Focus the name once it's shown: Rename asked for it with the node
     /// just selected, before its fields were made.
     name_wanted: bool,
+    pub(super) mcp: Mcp,
+    mcp_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -150,6 +320,9 @@ impl Inspector {
                 // Fields of what's no longer shown go; they're made again on the way back.
                 this.lines.retain(|key, _| key.owner == "flow");
                 this.areas.retain(|key, _| key.owner == "flow");
+                if matches!(this.mcp, Mcp::Failed(_)) {
+                    this.mcp = Mcp::Idle;
+                }
             }
             cx.notify();
         })];
@@ -159,23 +332,64 @@ impl Inspector {
             areas: HashMap::new(),
             model_bounds: Rc::default(),
             name_wanted: false,
+            mcp: Mcp::Idle,
+            mcp_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Load the project's MCP servers and their tools in the background,
+    /// reloading if `AgentStore` now knows a server absent from the cached snapshot.
+    pub(super) fn ensure_mcp(&mut self, cx: &mut Context<Self>) {
+        match &self.mcp {
+            Mcp::Loading => return,
+            Mcp::Failed(_) => return,
+            Mcp::Ready(servers) => {
+                let missing = crate::agents::AgentStore::read_global(cx)
+                    .mcp_servers()
+                    .iter()
+                    .any(|known| !servers.iter().any(|server| server.server == known.name.as_ref()));
+                if !missing {
+                    return;
+                }
+            }
+            Mcp::Idle => {}
+        }
+        self.mcp = Mcp::Loading;
+        let cwd = crate::ai::sheet::project_root(cx).or_else(|| std::env::current_dir().ok());
+        self.mcp_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(cwd) = cwd else { return Ok(Vec::new()) };
+                    native::mcp_tools(&cwd).map_err(|err| SharedString::from(format!("MCP servers couldn't be read: {err:#}")))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp = match result {
+                    Ok(servers) => Mcp::Ready(servers),
+                    Err(err) => Mcp::Failed(err),
+                };
+                this.mcp_task = None;
+                cx.notify();
+            });
+        }));
     }
 
     /// A one-line field for `key`, holding `value` unless it has the keys.
     fn line(
         &mut self,
         owner: &str,
-        field: &'static str,
+        field: impl Into<String>,
         value: &str,
         placeholder: &'static str,
         write: Write,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let key = Key { owner: owner.to_owned(), field };
-        if let Some((state, _)) = self.lines.get(&key) {
+        let key = Key { owner: owner.to_owned(), field: field.into() };
+        if let Some((state, writer, _)) = self.lines.get(&key) {
+            *writer.borrow_mut() = write;
             let state = state.clone();
             let focused = Focusable::focus_handle(state.read(cx), cx).is_focused(window);
             if !focused && state.read(cx).value().as_ref() != value {
@@ -184,13 +398,16 @@ impl Inspector {
             return state;
         }
         let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value.to_owned()));
+        let writer = Rc::new(RefCell::new(write));
+        let writer_cb = writer.clone();
         let subscription = cx.subscribe(&state, move |_, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let text = state.read(cx).value().to_string();
+                let write = writer_cb.borrow().clone();
                 write(text, cx);
             }
         });
-        self.lines.insert(key, (state.clone(), subscription));
+        self.lines.insert(key, (state.clone(), writer, subscription));
         state
     }
 
@@ -198,14 +415,14 @@ impl Inspector {
     fn area(
         &mut self,
         owner: &str,
-        field: &'static str,
+        field: impl Into<String>,
         value: &str,
         placeholder: &'static str,
         write: Write,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
-        let key = Key { owner: owner.to_owned(), field };
+        let key = Key { owner: owner.to_owned(), field: field.into() };
         if let Some((state, _)) = self.areas.get(&key) {
             let state = state.clone();
             let focused = Focusable::focus_handle(state.read(cx), cx).is_focused(window);
@@ -229,7 +446,7 @@ impl Inspector {
     /// problem's Fix › Rename), now or when it's next drawn.
     pub fn focus_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.lines.iter().find(|(key, _)| key.field == "name" && key.owner != "flow").map(|(_, field)| field) {
-            Some((state, _)) => state.update(cx, |state, cx| state.focus(window, cx)),
+            Some((state, _, _)) => state.update(cx, |state, cx| state.focus(window, cx)),
             None if self.doc.read(cx).selection().single_node().is_some() => {
                 self.name_wanted = true;
                 cx.notify();
@@ -343,6 +560,63 @@ impl Inspector {
                 body = body.children(self.render_agent(&node, agent, &owner, window, cx));
             }
             NodeKind::Branch { condition } => body = body.children(self.render_check(&node, condition, &owner, window, cx)),
+            NodeKind::Parallel { lanes } => {
+                let lanes = *lanes;
+                let doc = doc.clone();
+                let id = id.clone();
+                body = body.child(
+                    ui::section("Parallel lanes", None, &t)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .child(div().text_size(px(12.5)).text_color(t.text).child("Lanes"))
+                                .child(div().flex_1())
+                                .child(ui::stepper("flow-parallel-lanes", lanes.to_string(), "at once", &t, move |up, _, cx| {
+                                    let next = if up { lanes.saturating_add(1).min(8) } else { lanes.saturating_sub(1).max(2) };
+                                    let _ = doc.update(cx, |doc, cx| {
+                                        if let Some(edit) = port_count_edit(doc.flow(), doc.scope(), &id, next) {
+                                            doc.apply(edit, cx);
+                                        }
+                                    });
+                                })),
+                        )
+                        .child(note("Hands the work to every lane at once.", &t)),
+                );
+            }
+            NodeKind::WaitForAll { inputs } => {
+                let inputs = *inputs;
+                let doc = doc.clone();
+                let id = id.clone();
+                body = body.child(
+                    ui::section("Wait for all", None, &t)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .child(div().text_size(px(12.5)).text_color(t.text).child("Inputs"))
+                                .child(div().flex_1())
+                                .child(ui::stepper("flow-wait-inputs", inputs.to_string(), "results", &t, move |up, _, cx| {
+                                    let next = if up { inputs.saturating_add(1).min(8) } else { inputs.saturating_sub(1).max(2) };
+                                    let _ = doc.update(cx, |doc, cx| {
+                                        if let Some(edit) = port_count_edit(doc.flow(), doc.scope(), &id, next) {
+                                            doc.apply(edit, cx);
+                                        }
+                                    });
+                                })),
+                        )
+                        .child(note("Goes on once every input has a result.", &t)),
+                );
+            }
+            NodeKind::LoopUntil { condition, max_rounds } => {
+                body = body.children(self.render_loop_until(&node, condition, *max_rounds, &owner, window, cx));
+            }
+            NodeKind::Commit { message, push } => {
+                body = body.children(self.render_commit(&node, message, *push, &owner, window, cx));
+            }
+            NodeKind::McpTool { server, tool, args, .. } => {
+                body = body.children(self.render_mcp_tool(&node, server, tool, args, &owner, window, cx));
+            }
             NodeKind::AskMeFirst { question, .. } => {
                 let write = self.kind_writer(&id, "question", |kind, text| {
                     if let NodeKind::AskMeFirst { question, .. } = kind {
@@ -891,6 +1165,429 @@ impl Inspector {
                 ui::field_box(&t).w(px(120.)).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))),
             ),
         ));
+        out
+    }
+
+    fn render_loop_until(
+        &mut self,
+        node: &Node,
+        condition: &Condition,
+        max_rounds: u8,
+        owner: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let t = tokens(cx);
+        let doc = self.doc.downgrade();
+        let id = node.id.clone();
+        let mut out = Vec::new();
+        let selected = condition_index(condition);
+        let cond_select = {
+            let doc = doc.clone();
+            let id = id.clone();
+            ui::select("flow-loop-cond", CONDITIONS[selected], None, &t).on_click(move |event, window, cx| {
+                let items = CONDITIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, label)| {
+                        let doc = doc.clone();
+                        let id = id.clone();
+                        crate::kit::MenuItem::new(*label).checked(ix == selected).on_select(move |_, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let NodeKind::LoopUntil { condition, .. } = kind
+                                            && condition_index(condition) != ix
+                                        {
+                                            *condition = new_condition(ix);
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                    })
+                    .collect();
+                super::open_menu(items, event.position(), 180., window, cx);
+            })
+        };
+        let mut section = ui::section("Stop when", None, &t).child(cond_select);
+        match condition {
+            Condition::Passed => {
+                section = section.child(note("Stops when the round passed.", &t));
+            }
+            Condition::Contains { text } => {
+                let write = self.kind_writer(&id, "loop-contains", |kind, value| {
+                    if let NodeKind::LoopUntil { condition: Condition::Contains { text }, .. } = kind {
+                        *text = value;
+                    }
+                });
+                let state = self.line(owner, "loop-contains", text, "the words to look for", write, window, cx);
+                section = section
+                    .child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))));
+            }
+            Condition::Field { path, equals } => {
+                let write_path = self.kind_writer(&id, "loop-field-path", |kind, value| {
+                    if let NodeKind::LoopUntil { condition: Condition::Field { path, .. }, .. } = kind {
+                        *path = value;
+                    }
+                });
+                let path_state = self.line(owner, "loop-field-path", path, "passed", write_path, window, cx);
+                let write_eq = self.kind_writer(&id, "loop-field-equals", |kind, value| {
+                    if let NodeKind::LoopUntil { condition: Condition::Field { equals, .. }, .. } = kind {
+                        *equals = json_value(&value, None);
+                    }
+                });
+                let eq_state = self.line(owner, "loop-field-equals", &condition_field_text(equals), "true", write_eq, window, cx);
+                section = section
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Field path"))
+                    .child(mono_box(&path_state, &t))
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Equals"))
+                    .child(mono_box(&eq_state, &t));
+            }
+            Condition::Judge { question, model } => {
+                let shown = if model.trim().is_empty() { "@runner".to_owned() } else { model.clone() };
+                let (name, logo) = models::label(&shown);
+                let bounds = self.model_bounds.clone();
+                let select = {
+                    let anchor = bounds.clone();
+                    let id = id.clone();
+                    ui::select("flow-loop-model", name, Some(node_card::model_glyph(logo, 13., t.text)), &t)
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(InspectorEvent::PickModel { node: id.clone(), anchor: anchor.get() })
+                        }))
+                        .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+                        .relative()
+                };
+                let write = self.kind_writer(&id, "loop-question", |kind, text| {
+                    if let NodeKind::LoopUntil { condition: Condition::Judge { question, .. }, .. } = kind {
+                        *question = text;
+                    }
+                });
+                let state = self.area(owner, "loop-question", question, "Good enough to stop?", write, window, cx);
+                section = section.child(select).child(area_box(&state, &t));
+            }
+        }
+        out.push(section);
+        out.push(
+            ui::section("Limit", None, &t).child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.5)).text_color(t.text).child("Max rounds"))
+                    .child(div().flex_1())
+                    .child(ui::stepper("flow-loop-rounds", max_rounds.to_string(), "rounds", &t, move |up, _, cx| {
+                        let next = if up { max_rounds.saturating_add(1).min(20) } else { max_rounds.saturating_sub(1).max(1) };
+                        let _ = doc.update(cx, |doc, cx| {
+                            doc.update_node(
+                                &id,
+                                None,
+                                |kind| {
+                                    if let NodeKind::LoopUntil { max_rounds, .. } = kind {
+                                        *max_rounds = next;
+                                    }
+                                },
+                                cx,
+                            )
+                        });
+                    })),
+            ),
+        );
+        out
+    }
+
+    fn render_commit(
+        &mut self,
+        node: &Node,
+        message: &CommitMessage,
+        push: bool,
+        owner: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let t = tokens(cx);
+        let doc = self.doc.downgrade();
+        let id = node.id.clone();
+        let is_template = matches!(message, CommitMessage::Template { .. });
+        let mut msg = ui::section("Message", None, &t).child({
+            let doc = doc.clone();
+            let id = id.clone();
+            ui::options("flow-commit-msg", &["Written from changes", "Template"], usize::from(is_template), &t, move |ix, _, cx| {
+                let _ = doc.update(cx, |doc, cx| {
+                    doc.update_node(
+                        &id,
+                        None,
+                        |kind| {
+                            if let NodeKind::Commit { message, .. } = kind {
+                                match (ix, &*message) {
+                                    (0, _) => *message = CommitMessage::Written,
+                                    (_, CommitMessage::Written) => *message = CommitMessage::Template { text: String::new() },
+                                    _ => {}
+                                }
+                            }
+                        },
+                        cx,
+                    )
+                });
+            })
+        });
+        if let CommitMessage::Template { text } = message {
+            let write = self.kind_writer(&id, "commit-template", |kind, value| {
+                if let NodeKind::Commit { message: CommitMessage::Template { text }, .. } = kind {
+                    *text = value;
+                }
+            });
+            let state = self.area(owner, "commit-template", text, "{summary}", write, window, cx);
+            msg = msg.child(area_box(&state, &t));
+        }
+        let push_section =
+            ui::section("Remote", None, &t).child(switch_row("flow-commit-push", "Push after committing", push, &t, move |on, _, cx| {
+                let _ = doc.update(cx, |doc, cx| {
+                    doc.update_node(
+                        &id,
+                        None,
+                        |kind| {
+                            if let NodeKind::Commit { push, .. } = kind {
+                                *push = on;
+                            }
+                        },
+                        cx,
+                    )
+                });
+            }));
+        vec![msg, push_section]
+    }
+
+    fn render_mcp_tool(
+        &mut self,
+        node: &Node,
+        server: &str,
+        tool: &str,
+        args: &Map<String, Json>,
+        owner: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let t = tokens(cx);
+        let doc = self.doc.downgrade();
+        let id = node.id.clone();
+        let this = cx.entity().downgrade();
+
+        let mut server_names: Vec<String> = self.mcp.servers().iter().map(|known| known.server.clone()).collect();
+        for known in crate::agents::AgentStore::read_global(cx).mcp_servers() {
+            let name = known.name.to_string();
+            if !server_names.contains(&name) {
+                server_names.push(name);
+            }
+        }
+        if !server.is_empty() && !server_names.iter().any(|name| name == server) {
+            server_names.push(server.to_owned());
+        }
+        let server_label = if server.is_empty() { "Pick a server".to_owned() } else { geometry::title_case(server) };
+        let server_select = {
+            let doc = doc.clone();
+            let id = id.clone();
+            let current = server.to_owned();
+            let this = this.clone();
+            ui::select("flow-mcp-server", server_label, None, &t).on_click(move |event, window, cx| {
+                let mut items: Vec<crate::kit::MenuItem> = server_names
+                    .iter()
+                    .map(|name| {
+                        let doc = doc.clone();
+                        let id = id.clone();
+                        let picked = name.clone();
+                        crate::kit::MenuItem::new(geometry::title_case(name)).checked(name == &current).on_select(move |_, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let NodeKind::McpTool { server, tool, .. } = kind
+                                            && *server != picked
+                                        {
+                                            *server = picked.clone();
+                                            tool.clear();
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                    })
+                    .collect();
+                if items.is_empty() {
+                    items.push(crate::kit::MenuItem::new("No MCP servers configured").disabled(true));
+                }
+                items.push(crate::kit::MenuItem::separator());
+                let this = this.clone();
+                items.push(crate::kit::MenuItem::new("Add MCP server…").icon(IconName::Plus).on_select(move |_, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.mcp = Mcp::Idle;
+                        cx.emit(InspectorEvent::OpenMcpSettings);
+                    });
+                }));
+                super::open_menu(items, event.position(), 230., window, cx);
+            })
+        };
+
+        let mut tool_names: Vec<String> = self.mcp.tools(server).iter().map(|known| known.name.clone()).collect();
+        if !tool.is_empty() && !tool_names.iter().any(|name| name == tool) {
+            tool_names.push(tool.to_owned());
+        }
+        let tool_label = if tool.is_empty() {
+            match &self.mcp {
+                Mcp::Idle | Mcp::Loading if !server.is_empty() => "Loading tools…".to_owned(),
+                _ => "Pick a tool".to_owned(),
+            }
+        } else {
+            tool.to_owned()
+        };
+        let tool_select = {
+            let doc = doc.clone();
+            let id = id.clone();
+            let current = tool.to_owned();
+            ui::select("flow-mcp-tool", tool_label, None, &t).on_click(move |event, window, cx| {
+                let mut items: Vec<crate::kit::MenuItem> = tool_names
+                    .iter()
+                    .map(|name| {
+                        let doc = doc.clone();
+                        let id = id.clone();
+                        let picked = name.clone();
+                        crate::kit::MenuItem::new(name.clone()).checked(name == &current).on_select(move |_, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let NodeKind::McpTool { tool, .. } = kind {
+                                            *tool = picked.clone();
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                    })
+                    .collect();
+                if items.is_empty() {
+                    items.push(crate::kit::MenuItem::new("No tools available for this server").disabled(true));
+                }
+                super::open_menu(items, event.position(), 240., window, cx);
+            })
+        };
+
+        let tool_info = self.mcp.tool(server, tool).cloned();
+        let props = schema_props(tool_info.as_ref());
+        let keys = arg_keys(tool_info.as_ref(), args);
+        let mut args_sec = ui::section("Arguments", None, &t).child(note("String values can use {summary}.", &t));
+        for (ix, key) in keys.iter().enumerate() {
+            let schema_ty = props.iter().find(|(k, _)| k == key).and_then(|(_, ty)| ty.clone());
+            let extra = !props.iter().any(|(k, _)| k == key);
+            let value = args.get(key).map(json_text).unwrap_or_default();
+            let k_write = key.clone();
+            let ty_write = schema_ty.clone();
+            let doc_write = doc.clone();
+            let id_write = id.clone();
+            let write: Write = Rc::new(move |text, cx| {
+                let k = k_write.clone();
+                let ty = ty_write.clone();
+                let _ = doc_write.update(cx, |doc, cx| {
+                    doc.update_node(
+                        &id_write,
+                        Some("mcp-arg"),
+                        |kind| {
+                            if let NodeKind::McpTool { args, .. } = kind {
+                                put_arg(args, &k, &text, ty.as_deref(), extra);
+                            }
+                        },
+                        cx,
+                    )
+                });
+            });
+            let state = self.line(owner, format!("mcp-arg:{key}"), &value, "value", write, window, cx);
+            let doc_rm = doc.clone();
+            let id_rm = id.clone();
+            let k_rm = key.clone();
+            args_sec = args_sec.child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(86.))
+                            .truncate()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .child(key.clone()),
+                    )
+                    .child(div().flex_1().min_w_0().child(mono_box(&state, &t)))
+                    .when(extra, |row| {
+                        row.child(
+                            div()
+                                .id(("flow-mcp-arg-rm", ix))
+                                .cursor_pointer()
+                                .child(Icon::new(IconName::X).size(px(15.)).text_color(t.text_muted))
+                                .on_click(move |_, _, cx| {
+                                    let _ = doc_rm.update(cx, |doc, cx| {
+                                        doc.update_node(
+                                            &id_rm,
+                                            None,
+                                            |kind| {
+                                                if let NodeKind::McpTool { args, .. } = kind {
+                                                    args.remove(&k_rm);
+                                                }
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                    }),
+            );
+        }
+        // "+ Add argument" input: press Enter to add a new key to `args`.
+        let new_arg_key = Key { owner: owner.to_owned(), field: "mcp-new-arg".to_owned() };
+        let new_arg = if let Some((state, _, _)) = self.lines.get(&new_arg_key) {
+            state.clone()
+        } else {
+            let state = cx.new(|cx| InputState::new(window, cx).placeholder("+ add argument name, Enter"));
+            let doc_add = doc.clone();
+            let id_add = id.clone();
+            let sub = cx.subscribe_in(&state, window, move |_, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let key = state.read(cx).value().trim().to_owned();
+                    if !key.is_empty() {
+                        state.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                        let _ = doc_add.update(cx, |doc, cx| {
+                            doc.update_node(
+                                &id_add,
+                                None,
+                                |kind| {
+                                    if let NodeKind::McpTool { args, .. } = kind {
+                                        args.entry(key).or_insert_with(|| Json::String(String::new()));
+                                    }
+                                },
+                                cx,
+                            )
+                        });
+                    }
+                }
+            });
+            let noop: Write = Rc::new(|_, _| {});
+            self.lines.insert(new_arg_key, (state.clone(), Rc::new(RefCell::new(noop)), sub));
+            state
+        };
+        args_sec = args_sec.child(mono_box(&new_arg, &t));
+
+        let mut out = vec![ui::section("MCP server", None, &t).child(server_select), ui::section("Tool", None, &t).child(tool_select)];
+        if let Mcp::Failed(err) = &self.mcp {
+            out[0] = std::mem::replace(&mut out[0], div()).child(note(err.clone(), &t));
+        }
+        out.push(args_sec);
         out
     }
 
@@ -1560,6 +2257,9 @@ impl Render for Inspector {
         let doc = self.doc.read(cx);
         let selected = doc.selection().single_node().and_then(|id| doc.node(id)).cloned();
         let scope_swarm = doc.scope_swarm();
+        if selected.as_ref().is_some_and(|node| matches!(node.kind, NodeKind::McpTool { .. } | NodeKind::ReportToYou(_))) {
+            self.ensure_mcp(cx);
+        }
         let body = match (selected, scope_swarm) {
             (Some(node), _) => self.render_node(node, window, cx),
             (None, Some(swarm)) => self.render_team(swarm, None, window, cx),
@@ -1622,5 +2322,44 @@ mod tests {
         assert_eq!(grant_chips(&tools)[0].label(), "All MCP");
         remove_tool_grant(&mut tools, &ToolGrantChip::AllMcp);
         assert_eq!(tools.mcp, McpGrants::default());
+    }
+
+    #[test]
+    fn json_fields_store_numbers_and_strings() {
+        assert_eq!(json_value("3", None), Json::from(3));
+        assert_eq!(json_value("3", Some("string")), Json::String("3".into()));
+        assert_eq!(json_value("{summary}", None), Json::String("{summary}".into()));
+        assert_eq!(json_text(&Json::String("#eng".into())), "#eng");
+        assert_eq!(condition_field_text(&Json::Null), "null");
+        let mut args = Map::new();
+        // Optional non-string MCP arg removes whitespace-only input; custom (keep_empty) preserves the key.
+        put_arg(&mut args, "limit", "   ", Some("integer"), false);
+        assert!(!args.contains_key("limit"));
+        put_arg(&mut args, "custom", "", None, true);
+        assert_eq!(args.get("custom"), Some(&Json::String(String::new())));
+    }
+
+    #[test]
+    fn shrinking_parallel_lanes_moves_or_removes_wires_in_one_undoable_edit() {
+        let mut flow = dove_flow::default_flow(&[], false);
+        let end = |(node, port): (&str, &str)| dove_flow::model::PortRef { node: NodeId::new(node), port: PortId::new(port) };
+        let w = |id: &str, from: (&str, &str), to: (&str, &str)| Wire::new(WireId::new(id), WireKind::HandsWorkTo, end(from), end(to));
+        flow.graph = dove_flow::model::Graph {
+            nodes: vec![
+                Node::new(NodeId::new("p"), [0., 0.], NodeKind::Parallel { lanes: 3 }),
+                Node::new(NodeId::new("x"), [100., 0.], NodeKind::Agent(AgentNode::default())),
+                Node::new(NodeId::new("z"), [100., 200.], NodeKind::Agent(AgentNode::default())),
+            ],
+            wires: vec![w("w1", ("p", "a"), ("x", "task")), w("w3", ("p", "c"), ("z", "task"))],
+            comments: Vec::new(),
+        };
+        let edit = port_count_edit(&flow, &[], &NodeId::new("p"), 2).unwrap();
+        let mut after = flow.clone();
+        edit.apply(&mut after);
+        assert_eq!(after.graph.node(&NodeId::new("p")).unwrap().kind, NodeKind::Parallel { lanes: 2 });
+        assert_eq!(after.graph.wire(&WireId::new("w3")).unwrap().from.port.as_str(), "b");
+        let mut undone = after.clone();
+        edit.inverse().apply(&mut undone);
+        assert_eq!(undone, flow);
     }
 }
