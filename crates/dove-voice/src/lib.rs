@@ -1,53 +1,67 @@
 //! Voice input for dove: the default microphone (cpal), transcribed locally by
-//! whisper.cpp (whisper-rs), on the GPU on Apple Silicon (Metal), else on the
-//! CPU.
+//! `transcribe.cpp` (GGUF/ggml), on the GPU on Apple Silicon (Metal), else on
+//! the CPU.
 //!
 //! [`Voice::start`] begins a [`VoiceStream`]: recording starts at once, the
-//! models (ggml `base.en` and the Silero VAD) are downloaded into the models
-//! directory on first use and verified by SHA-256. The recording is cut into
-//! chunks at pauses in the speech: each chunk is decoded once when it ends
-//! and its text kept, and about every 700 ms the open chunk is decoded again
-//! for a [`VoiceEvent::Partial`]. [`VoiceStream::stop`] ends the recording
-//! and decodes the open chunk once more, in full ([`VoiceEvent::Final`]), so
-//! the wait after stopping doesn't grow with the recording.
-//! [`VoiceStream::cancel`] throws everything away. Without the VAD (it
-//! couldn't be downloaded or failed), the whole recording is decoded on each
-//! pass instead. After the first download it works offline.
+//! selected speech model from [`catalog`] and the Silero VAD v6.2 model are
+//! downloaded into the models directory on first use and verified by SHA-256.
+//! The recording is cut into chunks at pauses in the speech: each chunk is
+//! decoded once when it ends and its text kept, and about every 700 ms the
+//! open chunk is decoded again for a [`VoiceEvent::Partial`].
+//! [`VoiceStream::stop`] ends the recording and decodes the open chunk once
+//! more, in full ([`VoiceEvent::Final`]), so the wait after stopping doesn't
+//! grow with the recording. [`VoiceStream::cancel`] throws everything away.
+//! Without the VAD (it couldn't be downloaded or failed), the whole recording
+//! is decoded on each pass instead. After the first download it works offline.
 //!
 //! The model stays loaded between recordings and is unloaded after
 //! [`IDLE_UNLOAD`] unused; [`Voice::warm_up`] loads it ahead of a recording.
 
 mod capture;
+pub mod catalog;
 mod level;
 mod model;
 mod resample;
 mod transcribe;
 mod vad;
 
-use model::{BASE_EN, DownloadError, SILERO_VAD};
+pub use catalog::CatalogModel;
+
+use catalog::SILERO_VAD;
+use model::DownloadError;
 use smol::channel::{Receiver, Sender};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use transcribe::{Pass, Transcriber};
+use transcribe_cpp::{Backend, CancelToken, Error as TranscribeError, Model, ModelOptions};
 use vad::Vad;
-use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperError};
 
-/// whisper's input rate: everything is resampled to 16 kHz mono.
+/// Speech engine's input rate: everything is resampled to 16 kHz mono.
 pub(crate) const SAMPLE_RATE: u32 = 16_000;
 /// How often the open chunk is decoded again.
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(700);
 /// No partial until there's this much audio (0.3 s).
 const MIN_PARTIAL_SAMPLES: usize = SAMPLE_RATE as usize * 3 / 10;
-/// How long the model stays loaded unused (`base.en` holds about 150 MB).
+/// How long the model stays loaded unused.
 pub const IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
-/// whisper.cpp on the GPU where it is built with one (Metal on Apple
-/// Silicon), with flash attention: faster on the GPU, but slower than plain
-/// attention on the CPU over the full window (`examples/bench.rs`).
+/// Whether to ask `transcribe.cpp` for a GPU backend (Metal on Apple Silicon;
+/// Vulkan on Windows x64 / Linux is tracked in #602).
 const GPU: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+static ENGINE_INIT: Once = Once::new();
+
+fn init_engine() {
+    ENGINE_INIT.call_once(|| {
+        transcribe_cpp::init_logging();
+        if let Err(e) = transcribe_cpp::init_backends_default() {
+            log::warn!("voice: transcribe.cpp backend init failed: {e}");
+        }
+    });
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum VoiceEvent {
@@ -73,6 +87,7 @@ pub struct Voice {
 
 struct Inner {
     models_dir: PathBuf,
+    catalog_model: &'static CatalogModel,
     loaded: Mutex<Loaded>,
     /// A [`Voice::warm_up`] is loading the model.
     warming: AtomicBool,
@@ -83,7 +98,7 @@ struct Inner {
 /// What stays loaded between recordings.
 struct Loaded {
     /// Loaded on first use (or by [`Voice::warm_up`]), unloaded when idle.
-    model: Option<Arc<WhisperContext>>,
+    model: Option<Arc<Model>>,
     /// The VAD, while no recording holds it.
     vad: Option<Vad>,
     /// When a recording last let go of the model, or it was loaded.
@@ -93,14 +108,27 @@ struct Loaded {
 }
 
 impl Voice {
-    /// Voice input keeping its speech models in `models_dir`.
+    /// Voice input keeping its speech models in `models_dir`, using the
+    /// catalog's default model.
     pub fn new(models_dir: PathBuf) -> Self {
-        Self::with_idle_unload(models_dir, IDLE_UNLOAD)
+        Self::with_model(models_dir, catalog::default_model())
     }
 
-    fn with_idle_unload(models_dir: PathBuf, idle_unload: Duration) -> Self {
+    /// Voice input configured to use a specific [`CatalogModel`].
+    pub fn with_model(models_dir: PathBuf, catalog_model: &'static CatalogModel) -> Self {
+        Self::with_idle_unload(models_dir, catalog_model, IDLE_UNLOAD)
+    }
+
+    /// The catalog model this [`Voice`] instance uses.
+    pub fn model_info(&self) -> &'static CatalogModel {
+        self.inner.catalog_model
+    }
+
+    fn with_idle_unload(models_dir: PathBuf, catalog_model: &'static CatalogModel, idle_unload: Duration) -> Self {
         let loaded = Loaded { model: None, vad: None, last_used: Instant::now(), watched: false };
-        Self { inner: Arc::new(Inner { models_dir, loaded: Mutex::new(loaded), warming: AtomicBool::new(false), idle_unload }) }
+        Self {
+            inner: Arc::new(Inner { models_dir, catalog_model, loaded: Mutex::new(loaded), warming: AtomicBool::new(false), idle_unload }),
+        }
     }
 
     /// Start recording from the default microphone. Failures from then on
@@ -126,7 +154,7 @@ impl Voice {
     ///
     /// [`start`]: Voice::start
     pub fn warm_up(&self) {
-        if self.loaded().model.is_some() || model::present(&BASE_EN, &self.inner.models_dir).is_none() {
+        if self.loaded().model.is_some() || model::present(&self.inner.catalog_model.spec, &self.inner.models_dir).is_none() {
             return;
         }
         if self.inner.warming.swap(true, Ordering::SeqCst) {
@@ -135,13 +163,14 @@ impl Voice {
         let voice = self.clone();
         let spawned = thread::Builder::new().name("dove-voice-warm-up".into()).spawn(move || {
             let (events, _) = smol::channel::unbounded();
-            match voice.model(&Control::default(), &events) {
+            let control = Control::default();
+            match voice.model(&control, &events) {
                 Ok(model) => {
                     // The first pass sets up the GPU's kernels: get it done on
                     // a second of silence.
                     let warmed = Transcriber::new(&model).and_then(|mut transcriber| {
                         let silence = [0.0; SAMPLE_RATE as usize];
-                        transcriber.transcribe(&silence, &Pass { partial: true, prompt: "" }, &|| false)
+                        transcriber.transcribe(&silence, &Pass::default(), &control.end_cancel)
                     });
                     if let Err(e) = warmed {
                         log::warn!("voice: warming up the speech model failed: {e}");
@@ -163,28 +192,38 @@ impl Voice {
     }
 
     /// The loaded model, downloading and loading it first if needed.
-    fn model(&self, control: &Control, events: &Sender<VoiceEvent>) -> Result<Arc<WhisperContext>, DownloadError> {
+    fn model(&self, control: &Control, events: &Sender<VoiceEvent>) -> Result<Arc<Model>, DownloadError> {
         let mut loaded = self.loaded();
         if let Some(model) = loaded.model.as_ref() {
             return Ok(model.clone());
         }
         let path = model::ensure(
-            &BASE_EN,
+            &self.inner.catalog_model.spec,
             &self.inner.models_dir,
             &mut |done, total| {
                 let _ = events.try_send(VoiceEvent::Downloading { done, total });
             },
             &|| control.state() == ENDED,
         )?;
-        whisper_rs::install_logging_hooks();
-        let params = WhisperContextParameters { use_gpu: GPU, flash_attn: GPU, ..Default::default() };
+        init_engine();
+        let options = ModelOptions { backend: if GPU { Backend::Auto } else { Backend::Cpu }, ..Default::default() };
         let started = Instant::now();
-        let context = WhisperContext::new_with_params(&path, params).map_err(|e| {
-            // Right size but unreadable: download it afresh next time.
-            let _ = std::fs::remove_file(&path);
-            DownloadError::Failed(format!("The speech model couldn't be loaded ({e}). It will be downloaded again next time."))
+        let context = Model::load_with(&path, &options).map_err(|e| {
+            if matches!(e, transcribe_cpp::Error::ModelLoad(_)) {
+                // Right size but unreadable: download it afresh next time.
+                let _ = std::fs::remove_file(&path);
+                DownloadError::Failed(format!("The speech model couldn't be loaded ({e}). It will be downloaded again next time."))
+            } else {
+                DownloadError::Failed(format!("The speech model couldn't be loaded ({e})."))
+            }
         })?;
-        log::info!("voice: loaded the speech model in {:?}", started.elapsed());
+        log::info!(
+            "voice: loaded {} ({} on {}) in {:?}",
+            self.inner.catalog_model.id,
+            context.arch(),
+            context.backend(),
+            started.elapsed()
+        );
         let model = Arc::new(context);
         loaded.model = Some(model.clone());
         loaded.last_used = Instant::now();
@@ -198,7 +237,7 @@ impl Voice {
         Ok(model)
     }
 
-    /// The VAD, downloading its model (under 1 MB) on first use; `None` if it
+    /// The VAD, downloading its model (~1.2 MB) on first use; `None` if it
     /// can't be had, and recordings are then decoded whole.
     fn vad(&self, control: &Control) -> Option<Vad> {
         if let Some(vad) = self.loaded().vad.take() {
@@ -212,6 +251,7 @@ impl Voice {
                 return None;
             }
         };
+        init_engine();
         Vad::new(&path)
             .inspect_err(|e| {
                 log::warn!("voice: the VAD couldn't be loaded, decoding whole recordings: {e}");
@@ -305,10 +345,14 @@ const STOPPING: u8 = 1;
 const ENDED: u8 = 2;
 
 /// The session's state, shared by the stream handle, the session thread, the
-/// audio callback and whisper's abort callback.
+/// audio callback and `transcribe.cpp`'s cancellation tokens.
 #[derive(Default)]
 pub(crate) struct Control {
     state: AtomicU8,
+    /// Triggered as soon as recording stops or is cancelled (cuts partials short).
+    stop_cancel: CancelToken,
+    /// Triggered only when cancelled or failed (cuts commits and final pass short).
+    end_cancel: CancelToken,
     /// Why the capture failed, for the session thread to report.
     failure: Mutex<Option<String>>,
     wake: Condvar,
@@ -322,6 +366,12 @@ impl Control {
     /// Move forward to `state` (never back), waking the session thread.
     fn request(&self, state: u8) {
         self.state.fetch_max(state, Ordering::SeqCst);
+        if state >= STOPPING {
+            self.stop_cancel.cancel();
+        }
+        if state >= ENDED {
+            self.end_cancel.cancel();
+        }
         let _guard = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         self.wake.notify_all();
     }
@@ -333,6 +383,8 @@ impl Control {
             failure.get_or_insert(message);
         }
         self.state.store(ENDED, Ordering::SeqCst);
+        self.stop_cancel.cancel();
+        self.end_cancel.cancel();
         self.wake.notify_all();
     }
 
@@ -390,7 +442,7 @@ fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
 
 /// Partials every [`PARTIAL_INTERVAL`] while recording, then the final text of
 /// the whole recording once stopped (after `stop_recording`); `None` if the
-/// session ended (cancelled or failed) or whisper failed (already reported).
+/// session ended (cancelled or failed) or transcription failed (already reported).
 ///
 /// With a `vad` the recording is decoded in [`Chunks`]; without one, or if
 /// that fails, the whole recording on each pass.
@@ -413,7 +465,7 @@ fn transcribe_stream(
         if heard >= MIN_PARTIAL_SAMPLES && heard > transcribed {
             let partial = match chunks.as_mut() {
                 Some(chunks) => chunks.partial(transcriber, &open, control),
-                None => transcribe_whole(transcriber, &open, true, &|| control.state() != RUNNING),
+                None => transcribe_whole(transcriber, &open, &control.stop_cancel),
             };
             match partial {
                 Ok(Some(text)) => {
@@ -442,15 +494,14 @@ fn transcribe_stream(
     }
     stop_recording();
     let buffer = std::mem::take(&mut *audio.lock().unwrap_or_else(|e| e.into_inner()));
-    let ended = || control.state() == ENDED;
     if let Some(chunks) = chunks.as_mut() {
         let open = &buffer[chunks.start.min(buffer.len())..];
-        match chunks.finish(transcriber, open, &ended) {
+        match chunks.finish(transcriber, open, &control.end_cancel) {
             Ok(text) => return text,
             Err(e) => log::warn!("voice: decoding in chunks failed, decoding the whole recording instead: {e}"),
         }
     }
-    match transcribe_whole(transcriber, &buffer, false, &ended) {
+    match transcribe_whole(transcriber, &buffer, &control.end_cancel) {
         Ok(text) => text,
         Err(e) => {
             let _ = events.try_send(VoiceEvent::Error(format!("Speech recognition failed: {e}.")));
@@ -467,16 +518,11 @@ fn snapshot(audio: &Mutex<Vec<f32>>, from: usize) -> Vec<f32> {
 
 /// One pass over all of `audio`, for when there's no VAD: the loudness gate
 /// stands in for it.
-fn transcribe_whole(
-    transcriber: &mut Transcriber,
-    audio: &[f32],
-    partial: bool,
-    abort: &dyn Fn() -> bool,
-) -> Result<Option<String>, WhisperError> {
+fn transcribe_whole(transcriber: &mut Transcriber, audio: &[f32], cancel: &CancelToken) -> Result<Option<String>, TranscribeError> {
     if transcribe::silent(audio) {
         return Ok(Some(String::new()));
     }
-    transcriber.transcribe(audio, &Pass { partial, prompt: "" }, abort)
+    transcriber.transcribe(audio, &Pass::default(), cancel)
 }
 
 /// A recording cut into chunks at pauses ([`vad::cut`]): each chunk is decoded
@@ -502,20 +548,20 @@ impl<'v> Chunks<'v> {
     }
 
     /// The open chunk's text so far: chunks that ended since the last pass are
-    /// decoded and kept, then what's left is decoded quickly ([`Pass::partial`]).
+    /// decoded and kept, then what's left is decoded.
     /// `open` is the recording from [`start`](Self::start) on.
-    fn partial(&mut self, transcriber: &mut Transcriber, open: &[f32], control: &Control) -> Result<Option<String>, WhisperError> {
+    fn partial(&mut self, transcriber: &mut Transcriber, open: &[f32], control: &Control) -> Result<Option<String>, TranscribeError> {
         // Ended chunks are needed for the final too: only a cancel stops them.
-        let Some((taken, speech)) = self.commit(transcriber, open, 0, &|| control.state() == ENDED)? else { return Ok(None) };
-        let text = self.decode(transcriber, &open[taken..], &speech, true, &|| control.state() != RUNNING)?;
+        let Some((taken, speech)) = self.commit(transcriber, open, 0, &control.end_cancel)? else { return Ok(None) };
+        let text = self.decode(transcriber, &open[taken..], &speech, &control.stop_cancel)?;
         Ok(text.map(|text| self.text(&text)))
     }
 
     /// The whole text once the recording is over: what's left of it decoded
     /// in full, in one pass unless it's longer than a chunk.
-    fn finish(&mut self, transcriber: &mut Transcriber, open: &[f32], abort: &dyn Fn() -> bool) -> Result<Option<String>, WhisperError> {
-        let Some((taken, speech)) = self.commit(transcriber, open, vad::MAX_CHUNK, abort)? else { return Ok(None) };
-        let text = self.decode(transcriber, &open[taken..], &speech, false, abort)?;
+    fn finish(&mut self, transcriber: &mut Transcriber, open: &[f32], cancel: &CancelToken) -> Result<Option<String>, TranscribeError> {
+        let Some((taken, speech)) = self.commit(transcriber, open, vad::MAX_CHUNK, cancel)? else { return Ok(None) };
+        let text = self.decode(transcriber, &open[taken..], &speech, cancel)?;
         Ok(text.map(|text| self.text(&text)))
     }
 
@@ -528,8 +574,8 @@ impl<'v> Chunks<'v> {
         transcriber: &mut Transcriber,
         open: &[f32],
         keep_open: usize,
-        abort: &dyn Fn() -> bool,
-    ) -> Result<Option<(usize, Vec<Range<usize>>)>, WhisperError> {
+        cancel: &CancelToken,
+    ) -> Result<Option<(usize, Vec<Range<usize>>)>, TranscribeError> {
         let mut taken = 0;
         loop {
             let rest = &open[taken..];
@@ -538,7 +584,7 @@ impl<'v> Chunks<'v> {
                 Some(end) if rest.len() > keep_open => end,
                 _ => return Ok(Some((taken, speech))),
             };
-            let Some(text) = self.decode(transcriber, &rest[..end], &speech, false, abort)? else { return Ok(None) };
+            let Some(text) = self.decode(transcriber, &rest[..end], &speech, cancel)? else { return Ok(None) };
             if !text.is_empty() {
                 self.kept.push(text);
             }
@@ -554,12 +600,11 @@ impl<'v> Chunks<'v> {
         transcriber: &mut Transcriber,
         audio: &[f32],
         speech: &[Range<usize>],
-        partial: bool,
-        abort: &dyn Fn() -> bool,
-    ) -> Result<Option<String>, WhisperError> {
+        cancel: &CancelToken,
+    ) -> Result<Option<String>, TranscribeError> {
         let Some(span) = vad::span(speech, audio.len()) else { return Ok(Some(String::new())) };
         let prompt = self.kept.last().map_or("", String::as_str);
-        transcriber.transcribe(&audio[span], &Pass { partial, prompt }, abort)
+        transcriber.transcribe(&audio[span], &Pass { prompt }, cancel)
     }
 }
 
@@ -587,6 +632,8 @@ mod tests {
         tx.try_send(VoiceEvent::Level(0.5)).unwrap();
         stream.cancel();
         assert_eq!(stream.control.state(), ENDED);
+        assert!(stream.control.stop_cancel.is_cancelled());
+        assert!(stream.control.end_cancel.is_cancelled());
         assert_eq!(stream.recv(), None);
         assert!(tx.try_send(VoiceEvent::Final("late".into())).is_err());
     }
@@ -596,6 +643,8 @@ mod tests {
         let (stream, tx) = stream();
         stream.stop();
         assert_eq!(stream.control.state(), STOPPING);
+        assert!(stream.control.stop_cancel.is_cancelled());
+        assert!(!stream.control.end_cancel.is_cancelled());
         // Dropping a stopped stream keeps it running to the final.
         let control = stream.control.clone();
         let events = stream.events();
@@ -607,6 +656,7 @@ mod tests {
         control.request(ENDED);
         control.request(STOPPING);
         assert_eq!(control.state(), ENDED);
+        assert!(control.end_cancel.is_cancelled());
     }
 
     #[test]
@@ -639,14 +689,20 @@ mod tests {
         assert_eq!(cancelled.take_failure(), None);
     }
 
+    #[test]
+    fn with_model_selects_catalog_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let voice = Voice::with_model(dir.path().to_path_buf(), &catalog::PARAKEET_UNIFIED_EN);
+        assert_eq!(voice.model_info().id, "parakeet-unified-en-0.6b");
+    }
+
     /// Where the transcription tests keep the downloaded model (shared with
     /// the `listen` example): `DOVE_VOICE_MODELS`, else the temp directory.
     fn models_dir() -> PathBuf {
         std::env::var_os("DOVE_VOICE_MODELS").map_or_else(|| std::env::temp_dir().join("dove-voice-models"), PathBuf::from)
     }
 
-    /// whisper.cpp's `samples/jfk.wav`: 11 s of JFK's 1961 inaugural address
-    /// (public domain), 16 kHz mono.
+    /// 11 s of JFK's 1961 inaugural address (public domain), 16 kHz mono.
     fn fixture() -> Vec<f32> {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/jfk.wav");
         let mut reader = hound::WavReader::open(path).unwrap();
@@ -683,7 +739,7 @@ mod tests {
         row[b.len()] as f32 / b.len() as f32
     }
 
-    fn load_model(events: &Sender<VoiceEvent>) -> Arc<WhisperContext> {
+    fn load_model(events: &Sender<VoiceEvent>) -> Arc<Model> {
         let voice = Voice::new(models_dir());
         voice.model(&Control::default(), events).expect("the model downloads and loads")
     }
@@ -741,15 +797,41 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    #[ignore = "downloads the speech model on first run; run with --ignored"]
     fn transcribes_the_fixture() {
         let (tx, _rx) = smol::channel::unbounded();
         let model = load_model(&tx);
         let mut transcriber = Transcriber::new(&model).unwrap();
         let started = Instant::now();
-        let text = transcriber.transcribe(&fixture(), &Pass::default(), &|| false).unwrap().unwrap();
+        let text = transcriber.transcribe(&fixture(), &Pass::default(), &CancelToken::new()).unwrap().unwrap();
         eprintln!("transcribed 11 s in {:?}: {text}", started.elapsed());
         assert_eq!(words(&text), JFK);
+    }
+
+    #[test]
+    #[ignore = "downloads Moonshine Streaming Small (~189 MB) on first run; run with --ignored"]
+    fn transcribes_the_fixture_with_moonshine() {
+        let (tx, _rx) = smol::channel::unbounded();
+        let voice = Voice::with_model(models_dir(), &catalog::MOONSHINE_STREAMING_SMALL);
+        let model = voice.model(&Control::default(), &tx).expect("Moonshine downloads and loads");
+        let mut transcriber = Transcriber::new(&model).unwrap();
+        let started = Instant::now();
+        let text = transcriber.transcribe(&fixture(), &Pass::default(), &CancelToken::new()).unwrap().unwrap();
+        eprintln!("moonshine-streaming-small transcribed 11 s in {:?}: {text}", started.elapsed());
+        assert!(recall(&text, JFK) >= 0.9, "unexpected transcript: {text}");
+    }
+
+    #[test]
+    #[ignore = "downloads Parakeet Unified EN 0.6B (~698 MB) on first run; run with --ignored"]
+    fn transcribes_the_fixture_with_parakeet() {
+        let (tx, _rx) = smol::channel::unbounded();
+        let voice = Voice::with_model(models_dir(), &catalog::PARAKEET_UNIFIED_EN);
+        let model = voice.model(&Control::default(), &tx).expect("Parakeet downloads and loads");
+        let mut transcriber = Transcriber::new(&model).unwrap();
+        let started = Instant::now();
+        let text = transcriber.transcribe(&fixture(), &Pass::default(), &CancelToken::new()).unwrap().unwrap();
+        eprintln!("parakeet-unified-en-0.6b transcribed 11 s in {:?}: {text}", started.elapsed());
+        assert!(recall(&text, JFK) >= 0.95, "unexpected transcript: {text}");
     }
 
     #[test]
@@ -765,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    #[ignore = "downloads the speech model on first run; run with --ignored"]
     fn streams_partials_then_the_final() {
         let mut vad = load_vad();
         let dictated = dictate(fixture(), 2., Some(&mut vad));
@@ -777,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    #[ignore = "downloads the speech model on first run; run with --ignored"]
     fn without_a_vad_decodes_the_whole_recording() {
         let dictated = dictate(fixture(), 4., None);
         assert!(!dictated.partials.is_empty());
@@ -814,14 +896,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    #[ignore = "downloads the speech model on first run; run with --ignored"]
     fn cancelling_aborts_a_running_transcription() {
         let (tx, _rx) = smol::channel::unbounded();
         let model = load_model(&tx);
         let mut transcriber = Transcriber::new(&model).unwrap();
         let control = Control::default();
         control.request(ENDED);
-        let result = transcriber.transcribe(&fixture(), &Pass::default(), &|| control.state() == ENDED).unwrap();
+        let result = transcriber.transcribe(&fixture(), &Pass::default(), &control.end_cancel).unwrap();
         assert_eq!(result, None);
     }
 
@@ -836,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    #[ignore = "downloads the speech model on first run; run with --ignored"]
     fn warms_up_a_downloaded_model() {
         let (tx, _rx) = smol::channel::unbounded();
         drop(load_model(&tx));
@@ -850,10 +932,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    #[ignore = "downloads the speech model on first run; run with --ignored"]
     fn unloads_the_model_once_idle() {
         let (tx, _rx) = smol::channel::unbounded();
-        let voice = Voice::with_idle_unload(models_dir(), Duration::from_millis(200));
+        let voice = Voice::with_idle_unload(models_dir(), catalog::default_model(), Duration::from_millis(200));
         let model = voice.model(&Control::default(), &tx).unwrap();
         thread::sleep(Duration::from_millis(500));
         assert!(voice.loaded().model.is_some(), "kept while a recording holds it");

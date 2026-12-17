@@ -564,7 +564,7 @@ impl Composer {
         });
         let right: SharedString = match dictation.download {
             Some((done, total)) => voice::download_label(done, total),
-            None => SharedString::new_static("local Whisper · offline"),
+            None => SharedString::new_static("local · offline"),
         };
         h_flex()
             .w_full()

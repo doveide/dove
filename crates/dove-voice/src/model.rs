@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// A model file and where to get it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ModelSpec<'a> {
     pub(crate) file_name: &'a str,
     pub(crate) url: &'a str,
@@ -16,24 +17,6 @@ pub(crate) struct ModelSpec<'a> {
     /// Lowercase hex SHA-256 of the whole file.
     pub(crate) sha256: &'a str,
 }
-
-/// whisper.cpp's English-only base model (ggml), from the ggerganov/whisper.cpp
-/// Hugging Face repository.
-pub(crate) const BASE_EN: ModelSpec<'static> = ModelSpec {
-    file_name: "ggml-base.en.bin",
-    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
-    size: 147_964_211,
-    sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
-};
-
-/// whisper.cpp's Silero voice activity detector (ggml), from the
-/// ggml-org/whisper-vad Hugging Face repository.
-pub(crate) const SILERO_VAD: ModelSpec<'static> = ModelSpec {
-    file_name: "ggml-silero-v5.1.2.bin",
-    url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
-    size: 885_098,
-    sha256: "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
-};
 
 /// How often download progress is reported.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);

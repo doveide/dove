@@ -75,7 +75,7 @@ Options:
                      else ~/Applications)
   --binary <path>    Install an already-built dove binary without rebuilding
   --debug            Build the debug profile instead of --release
-  --native           Build whisper.cpp with GGML_NATIVE=ON for this CPU
+  --native           Build transcribe.cpp with GGML_NATIVE=ON for this CPU
   --with-cli         Also build and install dove-ctl and flock
   --dry-run          Print what would happen without modifying files
 
@@ -468,6 +468,7 @@ fn build_artifacts(root: &Path, opts: &Options) -> Result<BuiltArtifacts, String
     }
     if opts.native {
         cmd.env("GGML_NATIVE", "ON");
+        cmd.env("TRANSCRIBE_CMAKE_ARGS", "-DGGML_NATIVE=ON");
     }
     #[cfg(target_os = "macos")]
     {

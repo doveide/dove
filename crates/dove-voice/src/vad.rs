@@ -1,16 +1,16 @@
-//! Where the speech is: whisper.cpp's Silero VAD finds it, [`cut`] decides
-//! where a chunk of the recording ends (at a pause), and [`span`] trims the
-//! silence off what gets decoded.
+//! Where the speech is: Silero VAD (via `transcribe.cpp`) finds it, [`cut`]
+//! decides where a chunk of the recording ends (at a pause), and [`span`]
+//! trims the silence off what gets decoded.
 
 use crate::SAMPLE_RATE;
 use std::ops::Range;
 use std::path::Path;
-use whisper_rs::{WhisperError, WhisperVadContext, WhisperVadContextParams, WhisperVadParams};
+use transcribe_cpp::{Backend, Error, Model, ModelOptions, VadOptions, VadSession, VadSessionOptions};
 
 const SECOND: usize = SAMPLE_RATE as usize;
 /// A chunk ends at its last pause once it holds this much audio…
 pub(crate) const MIN_CHUNK: usize = 10 * SECOND;
-/// …or anywhere once it is this long without one, inside whisper's 30 s window.
+/// …or anywhere once it is this long without one, inside a 30 s window.
 pub(crate) const MAX_CHUNK: usize = 25 * SECOND;
 /// The shortest gap between two stretches of speech that is a pause.
 const MIN_PAUSE: usize = 4 * SECOND / 10;
@@ -21,33 +21,41 @@ const TRAILING_KEEP: usize = SECOND / 2;
 /// Audio kept either side of the speech when silence is trimmed off.
 const PAD: usize = SECOND / 5;
 
-/// whisper.cpp's Silero voice activity detector.
+/// Silero voice activity detector running through `transcribe_cpp::VadSession`.
 pub(crate) struct Vad {
-    context: WhisperVadContext,
+    session: VadSession,
 }
 
 impl Vad {
-    pub(crate) fn new(model: &Path) -> Result<Self, WhisperError> {
-        let mut params = WhisperVadContextParams::new();
+    pub(crate) fn new(model_path: &Path) -> Result<Self, Error> {
+        let model = Model::load_with(model_path, &ModelOptions { backend: Backend::Cpu, ..Default::default() })?;
         // Silero runs a tiny graph per 32 ms window: more threads only add
-        // overhead (about 3x slower with 7, see `examples/bench.rs`).
-        params.set_n_threads(1);
-        Ok(Self { context: WhisperVadContext::new(&model.to_string_lossy(), params)? })
+        // overhead.
+        let session = model.vad_session_with(&VadSessionOptions { n_threads: 1 })?;
+        Ok(Self { session })
     }
 
     /// The stretches of speech in `audio` (16 kHz mono), in order, as
     /// sample ranges. Speech still going at the end runs to `audio.len()`.
-    pub(crate) fn speech(&mut self, audio: &[f32]) -> Result<Vec<Range<usize>>, WhisperError> {
+    pub(crate) fn speech(&mut self, audio: &[f32]) -> Result<Vec<Range<usize>>, Error> {
         if audio.is_empty() {
             return Ok(Vec::new());
         }
-        let mut params = WhisperVadParams::new();
-        // Breaths between words stay inside one stretch.
-        params.set_min_silence_duration(300);
-        let segments = self.context.segments_from_samples(params, audio)?;
-        // Segment times are in centiseconds.
-        let at = |cs: f32| ((cs * (SAMPLE_RATE / 100) as f32).round().max(0.) as usize).min(audio.len());
-        Ok(segments.map(|s| at(s.start)..at(s.end)).filter(|r| !r.is_empty()).collect())
+        let options = VadOptions {
+            // Breaths between words stay inside one stretch.
+            min_silence_ms: 300,
+            ..Default::default()
+        };
+        let result = self.session.run(audio, &options)?;
+        Ok(result
+            .segments
+            .into_iter()
+            .filter_map(|seg| {
+                let start = usize::try_from(seg.start_sample.max(0)).ok()?.min(audio.len());
+                let end = usize::try_from(seg.end_sample.max(0)).ok()?.min(audio.len());
+                (start < end).then_some(start..end)
+            })
+            .collect())
     }
 }
 

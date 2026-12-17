@@ -17,7 +17,8 @@ $buildEnv = @{
     DOVE_COMMIT = $commit[0]
     DOVE_COMMIT_SUBJECT = $commit[1]
     DOVE_COMMIT_DATE = $commit[2]
-    GGML_NATIVE = 'OFF' # whisper.cpp for any x64 CPU (#59)
+    GGML_NATIVE = 'OFF' # transcribe.cpp (ggml) for any x64 CPU (#59)
+    TRANSCRIBE_CMAKE_ARGS = '-DGGML_NATIVE=OFF'
 }
 $previous = @{}
 try {

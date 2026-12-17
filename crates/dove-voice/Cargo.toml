@@ -1,6 +1,6 @@
 [package]
 name = "dove-voice"
-description = "Voice input for dove: microphone capture (cpal) and local, streaming speech-to-text (whisper.cpp via whisper-rs)"
+description = "Voice input for dove: microphone capture (cpal) and local speech-to-text (transcribe.cpp)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,15 +14,16 @@ smol.workspace = true
 ureq.workspace = true
 sha2.workspace = true
 cpal = "0.18"
-# whisper.cpp's logs go to the `log` crate.
-whisper-rs = { version = "0.16", features = ["log_backend"] }
+# Local GGML speech-to-text and Silero VAD runtime (MIT).
+# Static CPU-only by default; Apple Silicon enables Metal below.
+# Vulkan + dynamic-backends on Windows x64 and Linux is tracked in #602.
+transcribe-cpp = { version = "0.6.0", default-features = false }
 
-# Apple Silicon: whisper.cpp on the GPU through Metal. whisper-rs-sys embeds
-# the Metal shader source in the binary (GGML_METAL_EMBED_LIBRARY), so there
-# is no shader file to ship. Elsewhere it runs on the CPU (Vulkan on Windows
-# and Linux is undecided: it needs the Vulkan SDK to build).
+# Apple Silicon: transcribe.cpp on the GPU through Metal. transcribe-cpp-sys
+# embeds the Metal shader library (GGML_METAL_EMBED_LIBRARY=ON), so there is
+# no shader file to ship.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-whisper-rs = { version = "0.16", features = ["log_backend", "metal"] }
+transcribe-cpp = { version = "0.6.0", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
 hound = "3"
