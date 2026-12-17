@@ -231,7 +231,7 @@ pub fn resume(query: Option<String>, pick: bool, window: &mut Window, cx: &mut A
     });
 }
 
-/// Fork `source` into a read-only `/btw` side thread, optionally sending `text`
+/// Fork `source` into a `/btw` side thread, optionally sending `text`
 /// and `attachments`, and switch the Agents panel to it.
 pub fn fork_btw(source: Entity<AgentSession>, text: String, attachments: Vec<dove_agents::Attachment>, window: &mut Window, cx: &mut App) {
     with_panel(window, cx, move |panel, window, cx| {
@@ -247,7 +247,7 @@ pub fn jump_to_parent(root_id: Arc<str>, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// Graduate an unpromoted `/btw` side thread into a full writable task.
+/// Graduate an unpromoted `/btw` side thread into a standalone task.
 pub fn promote_session(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) -> Option<Entity<AgentSession>> {
     let store = AgentStore::global(cx);
     match store.update(cx, |store, cx| store.promote_side_thread(session, cx)) {
@@ -501,7 +501,7 @@ impl AgentsPanel {
         cx.notify();
     }
 
-    /// Fork `source` into a read-only `/btw` side thread (off the UI thread)
+    /// Fork `source` into a `/btw` side thread (off the UI thread)
     /// and switch the panel to it without touching the running main task.
     fn fork_btw(
         &mut self,
@@ -525,6 +525,7 @@ impl AgentsPanel {
             notify(window, cx, NoticeLevel::Error, "Agents can't start here yet, so /btw can't fork this chat.");
             return;
         };
+        let source_permission = tasks::permission(&source, cx);
         let initial_prompt = (!text.trim().is_empty() || !attachments.is_empty()).then_some((text, attachments));
         let this = cx.weak_entity();
         let fork_job = cx.background_executor().spawn(async move { dove_agents::native::fork_side_thread(&parent_id) });
@@ -538,10 +539,14 @@ impl AgentsPanel {
                             root_session_id: root_id,
                             forked_items: 0,
                             forked_messages: record.forked_messages,
-                            read_only: record.read_only,
+                            promoted: record.promoted_at.is_some(),
                         };
                         let session = AgentStore::global(cx)
                             .update(cx, |store, cx| store.start_side_thread(&info, cwd, forked_info.id, initial_side, initial_prompt, cx));
+                        if let Some(other) = tasks::other_at_work_in(&session, cx) {
+                            notify(window, cx, NoticeLevel::Info, tasks::shared_folder_note(&other));
+                        }
+                        tasks::seed_permission(&session, source_permission, cx);
                         let _ = this.update(cx, |panel, cx| {
                             panel.open(session, window, cx);
                         });
@@ -572,7 +577,7 @@ impl AgentsPanel {
         self.open(resumed, window, cx);
     }
 
-    /// Graduate the current `/btw` side thread into a normal writable task.
+    /// Graduate the current `/btw` side thread into a standalone task.
     fn promote_side_thread(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         self.btw_menu = false;
         if let Some(promoted) = promote_session(&session, window, cx) {
@@ -862,7 +867,7 @@ impl AgentsPanel {
         let open_session = view.read(cx).session().clone();
         if view.read(cx).agent().is_none()
             && let Some(side) = open_session.read(cx).side_thread().cloned()
-            && side.read_only
+            && !side.promoted
         {
             let root_id = side.root_session_id.clone();
             let (parent_title, dot_color, pill_bg, pill_border, pill_text) = parent_tether_style(&root_id, &t, cx);
@@ -1113,7 +1118,7 @@ impl AgentsPanel {
                     "Answered"
                 };
                 let age = tasks::age(s.last_activity().elapsed(), false);
-                let meta = SharedString::from(format!("{state} · Read-only · {age}"));
+                let meta = SharedString::from(format!("{state} · {age}"));
                 let open_t = thread.clone();
                 let split_t = thread.clone();
                 let close_t = thread.clone();

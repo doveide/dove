@@ -207,8 +207,8 @@ pub fn limit() -> usize {
     store::get::<u32>(ids::TASKS_AT_ONCE, None).max(1) as usize
 }
 
-/// Tasks working now, every project's (unpromoted read-only `/btw` side
-/// threads don't occupy `Tasks at once` slots).
+/// Tasks working now, every project's (unpromoted `/btw` side threads don't
+/// occupy `Tasks at once` slots).
 fn working(cx: &App) -> usize {
     AgentStore::read_global(cx)
         .sessions()
@@ -232,8 +232,8 @@ fn slots_waited_for(cx: &App) -> usize {
 }
 
 /// Whether `session` may take its next prompt now: it is at work already
-/// (it adds no task), an unpromoted read-only `/btw` side thread (never
-/// deadlocks behind its running parent), or [`may_start`].
+/// (it adds no task), an unpromoted `/btw` side thread (never deadlocks
+/// behind its running parent), or [`may_start`].
 fn room_for(session: &Entity<AgentSession>, cx: &App) -> bool {
     let s = session.read(cx);
     s.is_unpromoted_side_thread() || s.is_working() || s.is_busy() || may_start(working(cx), limit(), slots_waited_for(cx))
