@@ -2,7 +2,7 @@
 //! flow's name, its limit per run (with what runs typically cost), what
 //! happens when a run reaches it, what starts it, and where it's saved.
 
-use dove_flow::model::OnBudget;
+use dove_flow::model::{OnBudget, TalkMode};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, h_flex,
@@ -85,6 +85,7 @@ impl Render for FlowTab {
         let flow = doc.flow();
         let budget = flow.limits.budget;
         let on_budget = flow.limits.on_budget;
+        let talk = flow.talk;
         let start = flow.graph.nodes.iter().find_map(|node| start_index(&node.kind)).unwrap_or(0);
         let saved_in = match doc.place() {
             Some(Place::Project(path)) => {
@@ -120,6 +121,17 @@ impl Render for FlowTab {
                     super::open_menu(items, event.position(), 200., window, cx);
                 },
             )
+        };
+        let talk_mode = {
+            let doc = self.doc.clone();
+            ui::options("flow-talk-mode", &["Wired", "Open"], usize::from(talk == TalkMode::Open), &t, move |ix, _, cx| {
+                let next = if ix == 1 { TalkMode::Open } else { TalkMode::Wired };
+                doc.update(cx, |doc, cx| doc.update_meta(None, |meta| meta.talk = next, cx));
+            })
+        };
+        let talk_note = match talk {
+            TalkMode::Wired => "Only parent/child and Can talk wires can message each other.",
+            TalkMode::Open => "Every agent in the run can message every other.",
         };
         let starts = ui::select("flow-tab-starts", STARTS[start].2, None, &t).on_click(move |event, window, cx| {
             let items = STARTS
@@ -158,6 +170,13 @@ impl Render for FlowTab {
             )
             .child(v_flex().gap(px(6.)).child(label("When it's reached")).child(h_flex().child(reached)))
             .child(v_flex().gap(px(6.)).child(label("Starts from")).child(h_flex().child(starts)))
+            .child(
+                v_flex()
+                    .gap(px(6.))
+                    .child(label("Who can talk"))
+                    .child(h_flex().child(talk_mode))
+                    .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(talk_note)),
+            )
             .child(
                 v_flex().gap(px(6.)).child(label("Saved in")).child(
                     h_flex()

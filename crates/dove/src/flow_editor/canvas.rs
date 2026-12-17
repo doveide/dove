@@ -276,12 +276,20 @@ impl Layout {
 
     /// The pin under `world`, within `reach` world units.
     fn pin_at(&self, world: Pos, reach: f32) -> Option<Hit> {
+        self.pin_at_matching(world, reach, |_| true)
+    }
+
+    /// The pin under `world` matching `pred`, within `reach` world units.
+    fn pin_at_matching(&self, world: Pos, reach: f32, mut pred: impl FnMut(&geometry::PortSlot) -> bool) -> Option<Hit> {
         let mut best: Option<(f32, Hit)> = None;
         for (node, card) in self.cards.iter().rev() {
             for slot in &card.ports {
+                if !pred(slot) {
+                    continue;
+                }
                 let at = [node.at[0] + slot.at[0], node.at[1] + slot.at[1]];
                 let d = ((at[0] - world[0]).powi(2) + (at[1] - world[1]).powi(2)).sqrt();
-                let reach = if slot.side == Side::Helper { reach * 1.6 } else { reach };
+                let reach = if matches!(slot.side, Side::Helper | Side::Talk) { reach * 1.6 } else { reach };
                 if d <= reach && best.as_ref().is_none_or(|(best, _)| d < *best) {
                     let hit = Hit {
                         port: slot.port_ref(&node.id),
@@ -818,9 +826,11 @@ impl FlowCanvas {
         let doc = self.doc.read(cx);
         let flow = doc.flow();
         let graph = doc.graph();
-        let (connecting, source, lifted) = match &self.gesture {
-            Gesture::Connecting { from, replacing, .. } => (true, Some(&from.hit.port.node), replacing.clone()),
-            _ => (false, None, None),
+        let (connecting, talking, source, lifted) = match &self.gesture {
+            Gesture::Connecting { from, replacing, .. } => {
+                (true, from.hit.side == Side::Talk, Some(&from.hit.port.node), replacing.clone())
+            }
+            _ => (false, false, None, None),
         };
         let in_team = !doc.scope().is_empty();
         let problem = |node: &Node| -> Option<String> {
@@ -840,12 +850,12 @@ impl FlowCanvas {
         let mut cards = Vec::with_capacity(graph.nodes.len());
         let mut stable: Option<Rect> = None;
         for node in &graph.nodes {
-            // A hovered card (and the one a wire is dragged from) shows its
-            // optional outputs; a selected one rests as it is (the design's
-            // selected cards add no rows).
-            let reveal = self.editable && (self.hover_node.as_ref() == Some(&node.id) || source == Some(&node.id));
+            // Hovered, selected, or drag-source cards show their optional
+            // outputs, "can ask" footer, and "can talk" diamonds.
+            let selected = doc.selection().nodes.contains(&node.id);
+            let reveal = self.editable && (self.hover_node.as_ref() == Some(&node.id) || selected || source == Some(&node.id));
             let lay = |reveal: bool| {
-                let mut card = geometry::card(&CardCx { flow, graph, in_team, reveal, connecting, lifted: lifted.as_ref() }, node);
+                let mut card = geometry::card(&CardCx { flow, graph, in_team, reveal, connecting, talking, lifted: lifted.as_ref() }, node);
                 if node.off
                     && let Some(installed) = &installed
                     && let Some(server) = geometry::missing_server(&node.kind, installed)
@@ -876,15 +886,36 @@ impl FlowCanvas {
             if Some(&wire.id) == lifted.as_ref() || (in_team && geometry::member_ask(graph, wire)) {
                 continue;
             }
-            let (Some(from), Some(to)) = (layout.anchor(&wire.from, Some(wire)), layout.anchor(&wire.to, Some(wire))) else { continue };
             let (Some(from_rect), Some(to_rect)) = (layout.rect(&wire.from.node), layout.rect(&wire.to.node)) else { continue };
-            let path = if geometry::is_ask(wire) {
-                let top = layout.card(&wire.to.node).and_then(|(_, card)| card.helper.as_ref()).is_some_and(|helper| helper.top);
-                geometry::ask_path(from, to, top)
-            } else if !wire.via.is_empty() {
-                geometry::through(from, &wire.via, to)
+            let path = if geometry::is_talk(wire) {
+                if wire.from.node == wire.to.node {
+                    let top = [from_rect.x + from_rect.w / 2., from_rect.y];
+                    geometry::talk_self_path(top)
+                } else {
+                    let (Some((from_node, from_card)), Some((to_node, to_card))) =
+                        (layout.card(&wire.from.node), layout.card(&wire.to.node))
+                    else {
+                        continue;
+                    };
+                    let (Some((from_pos, from_top)), Some((to_pos, to_top))) =
+                        (from_card.talk_anchor(from_node.at, to_rect.center()), to_card.talk_anchor(to_node.at, from_rect.center()))
+                    else {
+                        continue;
+                    };
+                    geometry::talk_path(from_pos, to_pos, from_top, to_top)
+                }
             } else {
-                geometry::route(from, to, from_rect, to_rect, wire.retry.is_some())
+                let (Some(from), Some(to)) = (layout.anchor(&wire.from, Some(wire)), layout.anchor(&wire.to, Some(wire))) else {
+                    continue;
+                };
+                if geometry::is_ask(wire) {
+                    let top = layout.card(&wire.to.node).and_then(|(_, card)| card.helper.as_ref()).is_some_and(|helper| helper.top);
+                    geometry::ask_path(from, to, top)
+                } else if !wire.via.is_empty() {
+                    geometry::through(from, &wire.via, to)
+                } else {
+                    geometry::route(from, to, from_rect, to_rect, wire.retry.is_some())
+                }
             };
             layout.wires.push((wire.clone(), path));
         }
@@ -989,7 +1020,7 @@ impl FlowCanvas {
         if let Some(id) = self.layout.wire_at(world, geometry::WIRE_HIT / self.view.zoom, &preferred) {
             let wire = self.layout.wires.iter().find(|(wire, _)| wire.id == id).map(|(wire, _)| wire.clone());
             if event.click_count >= 2
-                && let Some(wire) = wire.filter(|wire| !geometry::is_ask(wire))
+                && let Some(wire) = wire.filter(|wire| !geometry::is_ask(wire) && !geometry::is_talk(wire))
             {
                 let mut after = wire.clone();
                 let index = dot_index(&self.layout, &wire, world);
@@ -1003,7 +1034,7 @@ impl FlowCanvas {
             }
             self.doc.update(cx, |doc, cx| doc.select(next, cx));
             if let Some(wire) = self.layout.wires.iter().find(|(wire, _)| wire.id == id).map(|(wire, _)| wire)
-                && (wire.retry.is_some() || geometry::is_ask(wire))
+                && (wire.retry.is_some() || geometry::is_ask(wire) || geometry::is_talk(wire))
             {
                 cx.emit(CanvasEvent::Wire { wire: id, screen: event.position });
             }
@@ -1062,7 +1093,7 @@ impl FlowCanvas {
 
     fn start_connect(&mut self, hit: Hit, world: Pos, cx: &mut Context<Self>) {
         // Dragging from a plugged input lifts its wire off.
-        if hit.dir == PortDir::In && hit.side != Side::Helper {
+        if hit.dir == PortDir::In && !matches!(hit.side, Side::Helper | Side::Talk) {
             let graph = self.doc.read(cx).graph().clone();
             let lifted = match &hit.wire {
                 Some(id) => graph.wire(id).cloned(),
@@ -1100,6 +1131,22 @@ impl FlowCanvas {
         let mut graph = doc.graph().clone();
         if let Some(lifted) = replacing {
             graph.wires.retain(|wire| &wire.id != lifted);
+        }
+        // "Can talk": undirected diamond-to-diamond (including self-loop for copies).
+        if from.hit.side == Side::Talk || to.side == Side::Talk {
+            if from.hit.side != Side::Talk || to.side != Side::Talk {
+                return Err(["Can't connect".to_owned(), "Connect “can talk” to another agent's “can talk” diamond.".to_owned()]);
+            }
+            let (a, b) = (&from.hit.port.node, &to.port.node);
+            if graph.wires.iter().any(|wire| {
+                geometry::is_talk(wire) && ((&wire.from.node == a && &wire.to.node == b) || (&wire.from.node == b && &wire.to.node == a))
+            }) {
+                return Err(["Already connected".to_owned(), "These two can talk already.".to_owned()]);
+            }
+            let kind = ports::connect(&graph, &flow.swarms, &from.hit.port, &to.port)
+                .map_err(|refusal| ["Can't connect".to_owned(), refusal.to_string()])?;
+            let wire = Wire::new(WireId::new(""), kind, from.hit.port.clone(), to.port.clone());
+            return Ok((wire, replacing.cloned().into_iter().collect()));
         }
         let (out, into) = if from.hit.dir == PortDir::In { (to, &from.hit) } else { (&from.hit, to) };
         if out.dir != PortDir::Out || into.dir != PortDir::In {
@@ -1156,6 +1203,30 @@ impl FlowCanvas {
     }
 
     fn drag_target(&self, from: &DragEnd, world: Pos, replacing: Option<&WireId>, cx: &App) -> Option<Target> {
+        // "Can talk": onto another agent/team's talk diamond or card (or self for copies).
+        if from.hit.side == Side::Talk {
+            let reach = geometry::PORT_HIT * 2.0 / self.view.zoom;
+            if let Some(hit) = self.layout.pin_at_matching(world, reach, |slot| slot.side == Side::Talk).filter(|hit| hit.at != from.hit.at)
+            {
+                return Some(match self.candidate(from, &hit, replacing, cx) {
+                    Ok(_) => Target::Fits(hit),
+                    Err(why) => Target::Refused(hit, why),
+                });
+            }
+            let node = self.layout.node_at(world)?;
+            let agent = node.kind.agent().is_some() || matches!(node.kind, NodeKind::Swarm { .. });
+            if !agent {
+                return None;
+            }
+            // Only snap to self if the pointer moved away from the starting diamond onto the card body.
+            if node.id == from.hit.port.node {
+                let dist = ((world[0] - from.hit.at[0]).powi(2) + (world[1] - from.hit.at[1]).powi(2)).sqrt();
+                if dist < 24. / self.view.zoom {
+                    return None;
+                }
+            }
+            return Some(Target::Card(node.id.clone()));
+        }
         // "Can ask": onto an agent or a team.
         if from.hit.side == Side::Helper {
             let node = self.layout.node_at(world)?;
@@ -1163,7 +1234,11 @@ impl FlowCanvas {
             return (agent && node.id != from.hit.port.node).then(|| Target::Card(node.id.clone()));
         }
         let reach = geometry::PORT_HIT * 1.6 / self.view.zoom;
-        if let Some(hit) = self.layout.pin_at(world, reach).filter(|hit| hit.port.node != from.hit.port.node || hit.port != from.hit.port) {
+        if let Some(hit) = self
+            .layout
+            .pin_at_matching(world, reach, |slot| !matches!(slot.side, Side::Talk | Side::Helper))
+            .filter(|hit| hit.port.node != from.hit.port.node || hit.port != from.hit.port)
+        {
             return Some(match self.candidate(from, &hit, replacing, cx) {
                 Ok(_) => Target::Fits(hit),
                 Err(why) => Target::Refused(hit, why),
@@ -1352,6 +1427,30 @@ impl FlowCanvas {
                 // Said on the canvas while dragging; let go, nothing changes
                 // (a lifted wire goes back).
             }
+            Some(Target::Card(node)) if from.hit.side == Side::Talk => {
+                let a = from.hit.port.node.clone();
+                let b = node;
+                let exists = self.doc.read(cx).graph().wires.iter().any(|wire| {
+                    geometry::is_talk(wire) && ((wire.from.node == a && wire.to.node == b) || (wire.from.node == b && wire.to.node == a))
+                });
+                if exists {
+                    cx.emit(CanvasEvent::Notice("These two can talk already.".into()));
+                    return;
+                }
+                let wire = Wire::new(
+                    WireId::new(""),
+                    WireKind::CanTalk,
+                    PortRef { node: a, port: PortId::new("talk") },
+                    PortRef { node: b, port: PortId::new("talk") },
+                );
+                let id = self.doc.update(cx, |doc, cx| {
+                    doc.connect(wire, None, cx);
+                    doc.graph().wires.last().map(|wire| wire.id.clone())
+                });
+                if let Some(id) = id {
+                    cx.emit(CanvasEvent::Wire { wire: id, screen: position });
+                }
+            }
             Some(Target::Card(node)) => {
                 // "Can ask": the asker's hands into the other's task.
                 let (asker, asked) = if from.hit.port.port.as_str() == "hands" {
@@ -1396,7 +1495,7 @@ impl FlowCanvas {
                     });
                 } else if self.layout.node_at(self.world(position)).is_some() {
                     cx.emit(CanvasEvent::Notice("Nothing on that node takes this.".into()));
-                } else if from.hit.side != Side::Helper {
+                } else if !matches!(from.hit.side, Side::Helper | Side::Talk) {
                     let world = self.world(position);
                     cx.emit(CanvasEvent::QuickAdd { screen: position, world, from: Some(from.hit.port), connect: false });
                 }
@@ -1931,8 +2030,12 @@ impl Render for FlowCanvas {
                     Some((from, _, target, _)) => {
                         let is_from = from.hit.at == at;
                         let target_here = matches!(target, Some(Target::Fits(hit)) if hit.at == at);
-                        let fits = slot.side == Side::Left && from.hit.dir == PortDir::Out && from.hit.side != Side::Helper;
-                        (is_from || target_here, !is_from && !target_here && !fits && slot.side != Side::Helper)
+                        let fits = match from.hit.side {
+                            Side::Talk => slot.side == Side::Talk && at != from.hit.at,
+                            Side::Helper => false,
+                            _ => slot.side == Side::Left && from.hit.dir == PortDir::Out,
+                        };
+                        (is_from || target_here, !is_from && !target_here && !fits && !matches!(slot.side, Side::Helper | Side::Talk))
                     }
                     None => {
                         let hovered = self.hover_pin.as_ref().is_some_and(|hit| hit.at == at);
@@ -1957,11 +2060,38 @@ impl Render for FlowCanvas {
                     _ => (*cursor, false),
                 };
                 let look = match (from.hit.side, from.hit.pin) {
+                    (Side::Talk, _) => WireLook::Talk,
                     (Side::Helper, _) => WireLook::Ask,
                     (_, Pin::Dot(ty) | Pin::Ring(ty)) => WireLook::Data(ty),
                     _ => WireLook::Then,
                 };
-                let path = if from.hit.side == Side::Helper {
+                let path = if from.hit.side == Side::Talk {
+                    let from_top =
+                        self.layout.card(&from.hit.port.node).is_some_and(|(node, card)| from.hit.at[1] <= node.at[1] + card.size[1] / 2.);
+                    let snapped_node = match target {
+                        Some(Target::Card(id)) => Some(id),
+                        Some(Target::Fits(hit) | Target::Refused(hit, _)) => Some(&hit.port.node),
+                        None => None,
+                    };
+                    if snapped_node == Some(&from.hit.port.node)
+                        && let Some((node, card)) = self.layout.card(&from.hit.port.node)
+                    {
+                        geometry::talk_self_path([node.at[0] + card.size[0] / 2., node.at[1]])
+                    } else if let Some(Target::Card(id)) = target
+                        && let Some((node, card)) = self.layout.card(id)
+                    {
+                        let to_top = fixed[1] <= node.at[1] + card.size[1] / 2.;
+                        let to = [node.at[0] + card.size[0] / 2., if to_top { node.at[1] } else { node.at[1] + card.size[1] }];
+                        geometry::talk_path(fixed, to, from_top, to_top)
+                    } else if let Some(Target::Fits(hit) | Target::Refused(hit, _)) = target
+                        && let Some((node, card)) = self.layout.card(&hit.port.node)
+                    {
+                        let to_top = hit.at[1] <= node.at[1] + card.size[1] / 2.;
+                        geometry::talk_path(fixed, loose, from_top, to_top)
+                    } else {
+                        geometry::talk_path(fixed, loose, from_top, loose[1] > fixed[1])
+                    }
+                } else if from.hit.side == Side::Helper {
                     geometry::ask_path(fixed, loose, false)
                 } else {
                     geometry::ghost(fixed, loose, from.hit.dir == PortDir::In)
@@ -2004,6 +2134,7 @@ impl Render for FlowCanvas {
                 .iter()
                 .filter(|(wire, _)| {
                     !geometry::is_ask(wire)
+                        && !geometry::is_talk(wire)
                         && running.contains(&wire.to.node)
                         && state_of(&wire.from.node).is_some_and(|state| !matches!(state, NodeState::Idle | NodeState::Queued))
                 })
@@ -2044,7 +2175,13 @@ impl Render for FlowCanvas {
             let color = paint::look_color(look, &f);
             // A "then" carries nothing to name: no pill, its usual label stays.
             if let Some(label) = lit.get(&path_of(wire.id.as_str())).filter(|label| !label.is_empty()) {
-                let icon = geometry::is_ask(wire).then_some(IconName::Reply);
+                let icon = if geometry::is_talk(wire) {
+                    Some(IconName::MessageCircle)
+                } else if geometry::is_ask(wire) {
+                    Some(IconName::Reply)
+                } else {
+                    None
+                };
                 labels.push(
                     centred_at(spot(path, label, icon.is_some()), pill(icon, label.clone().into(), with_alpha(color, 0x80), &t))
                         .into_any_element(),
@@ -2064,6 +2201,10 @@ impl Render for FlowCanvas {
                 .map_or_else(|| wire.from.port.to_string(), |port| port.label);
                 let text = format!("{port} · at most {retry}×");
                 labels.push(centred_at(spot(path, &text, false), pill(None, text.into(), with_alpha(color, 0x80), &t)).into_any_element());
+            } else if geometry::is_talk(wire) && self.editable {
+                let word = if wire.from.node == wire.to.node { "copies can talk" } else { "can talk" };
+                labels
+                    .push(centred_at(at, pill(Some(IconName::MessageCircle), word.into(), with_alpha(color, 0x80), &t)).into_any_element());
             } else if geometry::is_ask(wire)
                 && self.editable
                 // A Lead's asks: the member's "the Lead can ask" says it.
@@ -2451,6 +2592,10 @@ fn pin_tip(hit: &Hit, doc: &FlowDoc, carried: &HashMap<WireId, String>) -> Optio
     let flow = doc.flow();
     let name = |id: &NodeId| graph.node(id).map(|node| geometry::node_title(&flow.swarms, node)).unwrap_or_default();
     match (hit.side, hit.pin) {
+        (Side::Talk, _) => Some(vec![
+            "Can talk".to_owned(),
+            "Drag to another agent to let them message each other, or onto this card so its copies can talk.".to_owned(),
+        ]),
         (Side::Helper, _) => Some(vec![hit.label.clone(), "Drag onto an agent to let it ask that one.".to_owned()]),
         (Side::Left, Pin::Dot(ty)) => {
             let wire = match &hit.wire {
@@ -2513,6 +2658,12 @@ impl FlowCanvas {
                     .gap(px(5.))
                     .child(h_flex().gap(px(5.)).children((0..3).map(|_| div().w(px(4.)).h(px(2.)).bg(f.ask))))
                     .child("can ask"),
+            )
+            .child(
+                h_flex()
+                    .gap(px(5.))
+                    .child(h_flex().gap(px(5.)).children((0..3).map(|_| div().w(px(4.)).h(px(2.)).bg(f.talk))))
+                    .child("can talk"),
             )
     }
 

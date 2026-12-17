@@ -48,9 +48,9 @@ fn added_removed_and_changed_in_order() {
     // Reviewer may ask Solo; the branch goes, with its wires.
     new.graph.wires.push(Wire {
         id: WireId::new("w99"),
-        kind: WireKind::CanTalk,
-        from: PortRef { node: NodeId::new("n3"), port: PortId::new("talk") },
-        to: PortRef { node: NodeId::new("n2"), port: PortId::new("talk") },
+        kind: WireKind::HandsWorkTo,
+        from: PortRef { node: NodeId::new("n3"), port: PortId::new("hands") },
+        to: PortRef { node: NodeId::new("n2"), port: PortId::new("task") },
         ..old.graph.wires[0].clone()
     });
     new.graph.nodes.retain(|node| node.id.as_str() != "n4");
@@ -150,19 +150,31 @@ fn wires_are_marked_by_their_ends() {
     let was = new.graph.wires.remove(gone);
     let asks = Wire {
         id: WireId::new("w4"),
-        kind: WireKind::CanTalk,
-        from: PortRef { node: NodeId::new("n3"), port: PortId::new("talk") },
-        to: PortRef { node: NodeId::new("n2"), port: PortId::new("talk") },
+        kind: WireKind::HandsWorkTo,
+        from: PortRef { node: NodeId::new("n3"), port: PortId::new("hands") },
+        to: PortRef { node: NodeId::new("n2"), port: PortId::new("task") },
         retry: None,
         ask: Some(crate::model::Ask { purpose: "decompile more".into(), ..Default::default() }),
         ..was.clone()
     };
+    let talk = Wire {
+        id: WireId::new("w5"),
+        kind: WireKind::CanTalk,
+        from: PortRef { node: NodeId::new("n3"), port: PortId::new("talk") },
+        to: PortRef { node: NodeId::new("n2"), port: PortId::new("talk") },
+        retry: None,
+        ask: None,
+        ..was.clone()
+    };
+    let self_talk = Wire { to: PortRef { node: NodeId::new("n3"), port: PortId::new("talk") }, ..talk.clone() };
     new.graph.wires.push(asks.clone());
     let got = diff(&old, &new, &model_label);
     assert_eq!(got.wire(&asks), Some(Mark::Added));
     assert_eq!(got.wire(&was), Some(Mark::Removed));
     assert_eq!(got.wire(&old.graph.wires[0]), None);
     assert_eq!(wire_label(Mark::Added, &asks), "added: can ask for more");
+    assert_eq!(wire_label(Mark::Added, &talk), "added: can talk");
+    assert_eq!(wire_label(Mark::Added, &self_talk), "added: copies can talk");
     assert_eq!(wire_label(Mark::Removed, &was), "removed: result");
     assert!(got.nodes.is_empty(), "a node isn't changed by its wires: {:?}", got.nodes);
     assert!(got.touches(&NodeId::new("n2")) && got.touches(&NodeId::new("n3")));

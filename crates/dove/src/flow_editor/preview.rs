@@ -48,14 +48,33 @@ pub fn preview(flow: &Flow, w: f32, h: f32, changes: &FlowDiff, cx: &App) -> Any
     let mut labels: Vec<AnyElement> = Vec::new();
     let mut wires: Vec<(WireShape, Hsla)> = Vec::new();
     for wire in &flow.graph.wires {
-        let (Some(from), Some(to)) = (anchor(&wire.from, wire), anchor(&wire.to, wire)) else { continue };
-        let path = if geometry::is_ask(wire) {
-            geometry::ask_path(from, to, false)
-        } else if !wire.via.is_empty() {
-            geometry::through(from, &wire.via, to)
-        } else {
+        let path = if geometry::is_talk(wire) {
             let (Some(a), Some(b)) = (rect_of(&wire.from.node), rect_of(&wire.to.node)) else { continue };
-            geometry::route(from, to, a, b, wire.retry.is_some())
+            if wire.from.node == wire.to.node {
+                geometry::talk_self_path([a.x + a.w / 2., a.y])
+            } else {
+                let (Some((from_node, from_card)), Some((to_node, to_card))) =
+                    (cards.iter().find(|(node, _)| node.id == wire.from.node), cards.iter().find(|(node, _)| node.id == wire.to.node))
+                else {
+                    continue;
+                };
+                let (Some((from_pos, from_top)), Some((to_pos, to_top))) =
+                    (from_card.talk_anchor(from_node.at, b.center()), to_card.talk_anchor(to_node.at, a.center()))
+                else {
+                    continue;
+                };
+                geometry::talk_path(from_pos, to_pos, from_top, to_top)
+            }
+        } else {
+            let (Some(from), Some(to)) = (anchor(&wire.from, wire), anchor(&wire.to, wire)) else { continue };
+            if geometry::is_ask(wire) {
+                geometry::ask_path(from, to, false)
+            } else if !wire.via.is_empty() {
+                geometry::through(from, &wire.via, to)
+            } else {
+                let (Some(a), Some(b)) = (rect_of(&wire.from.node), rect_of(&wire.to.node)) else { continue };
+                geometry::route(from, to, a, b, wire.retry.is_some())
+            }
         };
         let look = geometry::wire_look(&flow.graph, &flow.swarms, wire);
         let mark = changes.wire(wire);
@@ -66,7 +85,14 @@ pub fn preview(flow: &Flow, w: f32, h: f32, changes: &FlowDiff, cx: &App) -> Any
                     .iter()
                     .all(|id| !matches!(changes.nodes.get(*id), Some(Mark::Added | Mark::Removed))) =>
             {
-                Some((geometry::is_ask(wire).then_some(IconName::Reply), diff::wire_label(mark, wire), with_alpha(mark_color(mark), 0x80)))
+                let icon = if geometry::is_talk(wire) {
+                    Some(IconName::MessageCircle)
+                } else if geometry::is_ask(wire) {
+                    Some(IconName::Reply)
+                } else {
+                    None
+                };
+                Some((icon, diff::wire_label(mark, wire), with_alpha(mark_color(mark), 0x80)))
             }
             Some(_) => None,
             None => wire.retry.map(|retry| {

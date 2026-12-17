@@ -19,7 +19,7 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use dove_flow::model::{
     AgentNode, Builtin, Condition, Effort, McpGrant, McpGrants, Node, NodeColor, NodeId, NodeKind, PinType, PrCommentFilter, ReportWhen,
-    Returns, Schedule, Swarm, SwarmId, ToolGrants, WireKind,
+    Returns, Schedule, Swarm, SwarmId, TalkMode, ToolGrants, WireId, WireKind,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -60,6 +60,21 @@ pub enum InspectorEvent {
     /// "Add an input": what can feed `node`, at `at`.
     AddInput {
         node: NodeId,
+        at: Point<Pixels>,
+    },
+    /// "+ Can ask": pick another agent/team that `node` can ask, at `at`.
+    AddAsk {
+        node: NodeId,
+        at: Point<Pixels>,
+    },
+    /// "+ Can talk": pick another agent/team (or self for copies) `node` can talk with, at `at`.
+    AddTalk {
+        node: NodeId,
+        at: Point<Pixels>,
+    },
+    /// Click an existing ask/talk row to open its wire popover at `at`.
+    EditWire {
+        wire: WireId,
         at: Point<Pixels>,
     },
     Notice(SharedString),
@@ -648,32 +663,130 @@ impl Inspector {
 
         // Can ask.
         let mut asks = ui::section("Can ask", None, &t);
-        let mut any = false;
+        let mut any_ask = false;
         for wire in graph.wires.iter().filter(|wire| geometry::is_ask(wire) && wire.from.node == id) {
-            any = true;
+            any_ask = true;
             let Some(asked) = graph.node(&wire.to.node) else { continue };
             let ask = wire.ask.clone().unwrap_or_default();
+            let doc_rm = doc.clone();
+            let wire_edit = wire.id.clone();
+            let wire_rm = wire.id.clone();
+            let hover = t.hover_bg;
             asks = asks.child(
                 h_flex()
+                    .id(SharedString::from(format!("flow-ask-row-{wire_edit}")))
                     .w_full()
-                    .h(px(23.))
+                    .h(px(24.))
                     .px(px(8.))
                     .gap(px(7.))
                     .rounded(px(6.))
                     .bg(t.veil(0x0a))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                        cx.emit(InspectorEvent::EditWire { wire: wire_edit.clone(), at: event.position() });
+                    }))
                     .child(ui::dot(hue(geometry::node_color(asked), &t)))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, asked)))
                     .when(!ask.purpose.trim().is_empty(), |row| {
                         row.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(ask.purpose.clone()))
                     })
                     .child(div().flex_1())
-                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("up to {}×", ask.max))),
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("up to {}×", ask.max)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("flow-ask-x-{wire_rm}")))
+                            .cursor_pointer()
+                            .child(Icon::new(IconName::X).size(px(15.)).text_color(t.text_muted))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                let _ = doc_rm.update(cx, |doc, cx| {
+                                    if let Some(edit) = Edit::remove(
+                                        doc.flow(),
+                                        doc.scope(),
+                                        &Default::default(),
+                                        &std::collections::BTreeSet::from([wire_rm.clone()]),
+                                    ) {
+                                        doc.apply(edit, cx);
+                                    }
+                                });
+                            }),
+                    ),
             );
         }
-        if !any {
-            asks = asks.child(div().text_size(px(12.)).text_color(t.text_muted).child("Drag from can ask onto another agent."));
+        if !any_ask {
+            asks = asks.child(div().text_size(px(12.)).text_color(t.text_muted).child("Drag from can ask onto another agent, or add one."));
+        }
+        {
+            let id = id.clone();
+            asks = asks.child(ui::add_link("flow-add-ask", "Add an agent it can ask", &t).on_click(
+                cx.listener(move |_, event: &ClickEvent, _, cx| cx.emit(InspectorEvent::AddAsk { node: id.clone(), at: event.position() })),
+            ));
         }
         out.push(asks);
+
+        // Can talk.
+        let mut talks = ui::section("Can talk", None, &t);
+        let mut any_talk = false;
+        for wire in graph.wires.iter().filter(|wire| geometry::is_talk(wire) && (wire.from.node == id || wire.to.node == id)) {
+            any_talk = true;
+            let self_loop = wire.from.node == wire.to.node;
+            let peer_id = if wire.from.node == id { &wire.to.node } else { &wire.from.node };
+            let Some(peer) = graph.node(peer_id) else { continue };
+            let label = if self_loop { "Own copies".to_owned() } else { geometry::node_title(&flow.swarms, peer) };
+            let doc_rm = doc.clone();
+            let wire_edit = wire.id.clone();
+            let wire_rm = wire.id.clone();
+            let hover = t.hover_bg;
+            talks = talks.child(
+                h_flex()
+                    .id(SharedString::from(format!("flow-talk-row-{wire_edit}")))
+                    .w_full()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(7.))
+                    .rounded(px(6.))
+                    .bg(t.veil(0x0a))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                        cx.emit(InspectorEvent::EditWire { wire: wire_edit.clone(), at: event.position() });
+                    }))
+                    .child(ui::dot(t.flow.talk))
+                    .child(div().text_size(px(12.5)).text_color(t.text).child(label))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("flow-talk-x-{wire_rm}")))
+                            .cursor_pointer()
+                            .child(Icon::new(IconName::X).size(px(15.)).text_color(t.text_muted))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                let _ = doc_rm.update(cx, |doc, cx| {
+                                    if let Some(edit) = Edit::remove(
+                                        doc.flow(),
+                                        doc.scope(),
+                                        &Default::default(),
+                                        &std::collections::BTreeSet::from([wire_rm.clone()]),
+                                    ) {
+                                        doc.apply(edit, cx);
+                                    }
+                                });
+                            }),
+                    ),
+            );
+        }
+        if !any_talk {
+            talks = talks
+                .child(div().text_size(px(12.)).text_color(t.text_muted).child("Drag between can talk diamonds on cards, or add a peer."));
+        }
+        {
+            let id = id.clone();
+            talks = talks.child(ui::add_link("flow-add-talk", "Add a peer it can talk to", &t).on_click(cx.listener(
+                move |_, event: &ClickEvent, _, cx| cx.emit(InspectorEvent::AddTalk { node: id.clone(), at: event.position() }),
+            )));
+        }
+        out.push(talks);
 
         // Can use.
         let chips = grant_chips(&agent.tools);
@@ -1237,23 +1350,53 @@ impl Inspector {
             .child(ui::caps("WHO TALKS TO WHOM", &t));
         let graph = &flow.graph;
         let mut any = false;
-        for wire in graph.wires.iter().filter(|wire| geometry::is_ask(wire)) {
-            let (Some(asker), Some(asked)) = (graph.node(&wire.from.node), graph.node(&wire.to.node)) else { continue };
-            any = true;
-            let both = wire.ask.as_ref().is_some_and(|ask| ask.both_ways);
+        if flow.talk == TalkMode::Open {
             talk = talk.child(
-                h_flex()
-                    .gap(px(6.))
-                    .child(ui::dot(hue(geometry::node_color(asker), &t)))
-                    .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, asker)))
-                    .child(Icon::new(IconName::Reply).size(px(13.)).text_color(t.text_muted))
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if both { "ask each other" } else { "can ask" }))
-                    .child(ui::dot(hue(geometry::node_color(asked), &t)))
-                    .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, asked))),
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(t.text_secondary)
+                    .child("Open talk: every agent in the run can message every other."),
             );
         }
-        if !any {
-            talk = talk.child(div().text_size(px(12.)).text_color(t.text_muted).child("Nobody asks anyone: each agent works alone."));
+        for wire in graph.wires.iter().filter(|wire| geometry::is_ask(wire) || geometry::is_talk(wire)) {
+            let (Some(asker), Some(asked)) = (graph.node(&wire.from.node), graph.node(&wire.to.node)) else { continue };
+            any = true;
+            if geometry::is_talk(wire) {
+                let self_loop = wire.from.node == wire.to.node;
+                talk = talk.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(ui::dot(hue(geometry::node_color(asker), &t)))
+                        .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, asker)))
+                        .child(Icon::new(IconName::MessageCircle).size(px(13.)).text_color(t.flow.talk))
+                        .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if self_loop {
+                            "copies can talk"
+                        } else {
+                            "can talk"
+                        }))
+                        .when(!self_loop, |row| {
+                            row.child(ui::dot(hue(geometry::node_color(asked), &t)))
+                                .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, asked)))
+                        }),
+                );
+            } else {
+                let both = wire.ask.as_ref().is_some_and(|ask| ask.both_ways);
+                talk = talk.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(ui::dot(hue(geometry::node_color(asker), &t)))
+                        .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, asker)))
+                        .child(Icon::new(IconName::Reply).size(px(13.)).text_color(t.text_muted))
+                        .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if both { "ask each other" } else { "can ask" }))
+                        .child(ui::dot(hue(geometry::node_color(asked), &t)))
+                        .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, asked))),
+                );
+            }
+        }
+        if !any && flow.talk == TalkMode::Wired {
+            talk = talk
+                .child(div().text_size(px(12.)).text_color(t.text_muted).child("Nobody asks or talks to anyone: each agent works alone."));
         }
         v_flex()
             .w_full()

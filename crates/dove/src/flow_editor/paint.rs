@@ -45,6 +45,7 @@ pub fn look_color(look: WireLook, f: &FlowTokens) -> Hsla {
         WireLook::No => f.wire_no,
         WireLook::Data(ty) => pin_color(ty, f),
         WireLook::Ask => f.ask,
+        WireLook::Talk => f.talk,
     }
 }
 
@@ -126,7 +127,7 @@ pub fn paint_wire(wire: &WireShape, origin: Point<Pixels>, view: &Viewport, f: &
         let halo = wire.problem.unwrap_or(f.selection);
         stroke(&wire.path, origin, view, width + 5. * z.max(0.5), None, halo.opacity(0.35), window);
     }
-    let dashed = (wire.ai || wire.look == WireLook::Ask).then(|| dash(z));
+    let dashed = (wire.ai || matches!(wire.look, WireLook::Ask | WireLook::Talk)).then(|| dash(z));
     stroke(&wire.path, origin, view, width, dashed, color, window);
     for dot in &wire.dots {
         let c = at(origin, view, *dot);
@@ -147,7 +148,7 @@ pub fn paint_ghost(
     window: &mut Window,
 ) {
     let color = look_color(look, f).opacity(0.85);
-    let dashed = (dashed || look == WireLook::Ask).then(|| dash(view.zoom));
+    let dashed = (dashed || matches!(look, WireLook::Ask | WireLook::Talk)).then(|| dash(view.zoom));
     stroke(path, origin, view, wire_width(view.zoom), dashed, color, window);
 }
 
@@ -215,6 +216,34 @@ pub fn paint_port(port: &PortShape, origin: Point<Pixels>, view: &Viewport, f: &
                 let r = 8. * z;
                 let bounds = Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r)));
                 window.paint_quad(quad(bounds, px(r), f.ask.opacity(0.18), px(1.), f.ask, BorderStyle::Solid));
+            }
+        }
+        Pin::Talk => {
+            let mut color = f.talk;
+            if port.dimmed {
+                color = color.opacity(0.3);
+            }
+            let d = geometry::DIAMOND * z * grow;
+            let mut fill_path = PathBuilder::fill();
+            fill_path.move_to(point(c.x, c.y - px(d)));
+            fill_path.line_to(point(c.x + px(d), c.y));
+            fill_path.line_to(point(c.x, c.y + px(d)));
+            fill_path.line_to(point(c.x - px(d), c.y));
+            fill_path.close();
+            if let Ok(path) = fill_path.build() {
+                window.paint_path(path, if port.lit { color } else { node_bg });
+            }
+            let mut stroke_path = PathBuilder::stroke(px((1.5 * z).max(1.)));
+            stroke_path.move_to(point(c.x, c.y - px(d)));
+            stroke_path.line_to(point(c.x + px(d), c.y));
+            stroke_path.line_to(point(c.x, c.y + px(d)));
+            stroke_path.line_to(point(c.x - px(d), c.y));
+            stroke_path.close();
+            if let Ok(path) = stroke_path.build() {
+                window.paint_path(path, color);
+            }
+            if port.lit {
+                paint_pin_ring(port.at, origin, view, color, window);
             }
         }
     }

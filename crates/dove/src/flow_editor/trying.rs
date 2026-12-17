@@ -728,15 +728,35 @@ impl Trying {
                         }),
                 ),
             );
-            // Whom it talked to.
-            let asks: Vec<_> = flow.graph.wires.iter().filter(|wire| geometry::is_ask(wire) && wire.from.node == node.id).collect();
+            // Whom it talked to (can ask and can talk wires).
+            let asks: Vec<_> = flow
+                .graph
+                .wires
+                .iter()
+                .filter(|wire| {
+                    (geometry::is_ask(wire) && wire.from.node == node.id)
+                        || (geometry::is_talk(wire) && (wire.from.node == node.id || wire.to.node == node.id))
+                })
+                .collect();
             for ask in asks {
-                let Some(asked) = flow.graph.node(&ask.to.node) else { continue };
+                let is_talk = geometry::is_talk(ask);
+                let is_self_talk = is_talk && ask.from.node == ask.to.node;
+                let peer_id = if ask.from.node == node.id { &ask.to.node } else { &ask.from.node };
+                let Some(asked) = flow.graph.node(peer_id) else { continue };
                 let other = geometry::node_title(&flow.swarms, asked);
-                let other_sub = session.subagents().iter().rev().find(|other| other.node.as_deref() == Some(asked.id.as_str()));
+                let peer_subs: Vec<_> = if is_self_talk {
+                    session
+                        .subagents()
+                        .iter()
+                        .filter(|other| other.node.as_deref() == Some(node.id.as_str()) && other.name != sub.name)
+                        .collect()
+                } else {
+                    session.subagents().iter().filter(|other| other.node.as_deref() == Some(asked.id.as_str())).collect()
+                };
                 // The agent a trigger starts is the session's own lead, not a
                 // worker: `Flock` on the bus (`Flock-2`… beside other sessions).
-                let entry = other_sub.is_none()
+                let entry = !is_self_talk
+                    && peer_subs.is_empty()
                     && flow.graph.wires.iter().any(|wire| {
                         wire.kind == WireKind::RunsNext
                             && wire.to.node == asked.id
@@ -745,32 +765,58 @@ impl Trying {
                 let lead = entry
                     .then(|| session.messages().iter().flat_map(|message| [&*message.from, &*message.to]).find(|name| is_lead_name(name)))
                     .flatten();
-                let names: Vec<&str> =
-                    std::iter::once(sub.name.as_str()).chain(other_sub.map(|other| other.name.as_str())).chain(lead).collect();
-                // Their questions and answers; a finished one's report is "What it handed in".
+                let peer_names: Vec<&str> = peer_subs.iter().map(|other| other.name.as_str()).chain(lead).collect();
+                // Their questions, answers, and peer messages; a finished one's report is "What it handed in".
                 let messages: Vec<_> = session
                     .messages()
                     .iter()
-                    .filter(|message| matches!(message.kind, MessageKind::Question | MessageKind::Answer | MessageKind::Message))
                     .filter(|message| {
-                        names.contains(&&*message.from) && names.iter().any(|name| message.to.split(", ").any(|to| to == *name))
+                        if is_talk {
+                            matches!(message.kind, MessageKind::Message | MessageKind::Question | MessageKind::Answer)
+                        } else {
+                            matches!(message.kind, MessageKind::Question | MessageKind::Answer)
+                        }
+                    })
+                    .filter(|message| {
+                        let from_me = &*message.from == sub.name.as_str();
+                        let from_peer = peer_names.contains(&&*message.from);
+                        let to_me = message.to.split(", ").any(|to| to == sub.name.as_str());
+                        let to_peer = peer_names.iter().any(|name| message.to.split(", ").any(|to| to == *name));
+                        (from_me && to_peer) || (from_peer && to_me)
                     })
                     .collect();
-                let asked_count =
-                    messages.iter().filter(|message| &*message.from == sub.name.as_str() && message.kind == MessageKind::Question).count();
-                let max = ask.ask.as_ref().map_or(3, |ask| ask.max);
-                let mut section = ui::section(format!("Talked to {other}"), Some(ui::muted(format!("{asked_count} of up to {max}"), t)), t);
+                let mut section = if is_talk {
+                    let heading = if is_self_talk { "Copies talked".to_owned() } else { format!("Talked with {other}") };
+                    ui::section(heading, None, t)
+                } else {
+                    let asked_count = messages
+                        .iter()
+                        .filter(|message| &*message.from == sub.name.as_str() && message.kind == MessageKind::Question)
+                        .count();
+                    let max = ask.ask.as_ref().map_or(3, |ask| ask.max);
+                    ui::section(format!("Talked to {other}"), Some(ui::muted(format!("{asked_count} of up to {max}"), t)), t)
+                };
                 if messages.is_empty() {
                     section = section.child(div().text_size(px(12.)).text_color(t.text_muted).child("Not yet."));
                 }
                 for message in messages.iter().rev().take(6).rev() {
                     let mine = &*message.from == sub.name.as_str();
+                    let speaker = peer_subs.iter().find(|other| other.name.as_str() == &*message.from).copied();
                     let who = if mine {
                         name.clone()
+                    } else if is_self_talk {
+                        format!(
+                            "{}{}",
+                            message.from,
+                            speaker
+                                .and_then(|other| other.model.as_deref())
+                                .map(|model| format!(" · {}", models::label(model).0))
+                                .unwrap_or_default()
+                        )
                     } else {
                         format!(
                             "{other}{}",
-                            other_sub
+                            speaker
                                 .and_then(|other| other.model.as_deref())
                                 .map(|model| format!(" · {}", models::label(model).0))
                                 .unwrap_or_default()

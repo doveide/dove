@@ -70,12 +70,19 @@ pub fn wire_key(wire: &Wire) -> String {
 }
 
 /// What a marked wire's pill says on the graph: "added: can ask for more",
-/// "removed: explanation", "changed: at most 2×".
+/// "added: can talk", "removed: explanation", "changed: at most 2×".
 pub fn wire_label(mark: Mark, wire: &Wire) -> String {
     let what = match wire.kind {
-        WireKind::CanTalk if wire.ask.as_ref().is_some_and(|ask| ask.max > 1) => "can ask for more".to_owned(),
-        WireKind::CanTalk => "can ask".to_owned(),
+        WireKind::CanTalk if wire.from.node == wire.to.node => "copies can talk".to_owned(),
+        WireKind::CanTalk => "can talk".to_owned(),
         WireKind::Results => port_words(wire.from.port.as_str()),
+        WireKind::HandsWorkTo if wire.from.port.as_str() == "hands" => {
+            if wire.ask.as_ref().is_some_and(|ask| ask.max > 1) {
+                "can ask for more".to_owned()
+            } else {
+                "can ask".to_owned()
+            }
+        }
         WireKind::HandsWorkTo => "hands work".to_owned(),
         WireKind::RunsNext => wire.retry.map_or_else(|| "then".to_owned(), |times| format!("at most {times}×")),
     };
@@ -416,8 +423,10 @@ fn carried(node: Option<&Node>, port: &str) -> String {
 
 fn wire_change(mark: Mark, wire: &Wire, from: &str, to: &str, what: &str) -> Change {
     match wire.kind {
-        WireKind::CanTalk => Change::new(mark, format!("{from} can ask {to}"), ask_words(wire)),
+        WireKind::CanTalk if wire.from.node == wire.to.node => Change::new(mark, format!("{from} copies can talk"), String::new()),
+        WireKind::CanTalk => Change::new(mark, format!("{from} and {to} can talk"), String::new()),
         WireKind::Results => Change::new(mark, format!("{to} gets the {what}"), format!("from {from}")),
+        WireKind::HandsWorkTo if wire.from.port.as_str() == "hands" => Change::new(mark, format!("{from} can ask {to}"), ask_words(wire)),
         WireKind::HandsWorkTo => Change::new(mark, format!("{from} hands work to {to}"), String::new()),
         WireKind::RunsNext => match wire.retry {
             Some(times) => Change::new(mark, format!("{to} runs again after {from}"), format!("at most {times}×")),
@@ -428,8 +437,10 @@ fn wire_change(mark: Mark, wire: &Wire, from: &str, to: &str, what: &str) -> Cha
 
 fn wire_gone(wire: &Wire, from: &str, to: &str, what: &str) -> Change {
     let title = match wire.kind {
-        WireKind::CanTalk => format!("{from} can't ask {to} any more"),
+        WireKind::CanTalk if wire.from.node == wire.to.node => format!("{from} copies can't talk any more"),
+        WireKind::CanTalk => format!("{from} and {to} can't talk any more"),
         WireKind::Results => format!("{to} no longer gets the {what}"),
+        WireKind::HandsWorkTo if wire.from.port.as_str() == "hands" => format!("{from} can't ask {to} any more"),
         WireKind::HandsWorkTo => format!("{from} no longer hands work to {to}"),
         WireKind::RunsNext => format!("{to} no longer runs after {from}"),
     };
