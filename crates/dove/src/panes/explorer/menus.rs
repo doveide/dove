@@ -74,16 +74,6 @@ impl FileTree {
             let path = path.clone();
             items.push(item(this, "Open changes", move |this, window, cx| this.open_changes(path.clone(), window, cx)).detail("diff"));
         }
-        // A program or library (its first bytes say so): the Binary view.
-        if !crate::remote::is_remote(&path) && dove_binary::sniff::probe(&path).ok().flatten().is_some() {
-            let path = path.clone();
-            items.push(
-                MenuItem::new("Open in Binary")
-                    .icon(IconName::Binary)
-                    .kbd(keys(&crate::actions::OpenFileInBinary, cx))
-                    .on_select(move |window, cx| window.dispatch_action(Box::new(crate::binary::OpenInBinary { path: path.clone() }), cx)),
-            );
-        }
         if !read_only {
             let (new, rename, duplicate, delete) = (folder.clone(), path.clone(), path.clone(), path.clone());
             items.extend([

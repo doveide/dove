@@ -12,5 +12,5 @@ pub use commands::{
     discover_slash_commands_with_env, expand_template, find_command, format_command_prompt, parse_mcp_prompt_args,
 };
 pub use context_files::{ContextFile, ContextScope, discover_context_files, expand_imports};
-pub use skills::{FoundSkills, Skill, SkillScope, add_bundled, discover_skills};
+pub use skills::{FoundSkills, Skill, SkillScope, discover_skills};
 pub use system::{PromptInputs, agent_prompt, build_system_prompt};

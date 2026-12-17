@@ -48,10 +48,6 @@ pub struct StatusInfo {
     /// A live debug session ("Debugging dove · paused") and whether it is
     /// paused (yellow), shown in the caret's place where there is none.
     pub debug: Option<(SharedString, bool)>,
-    /// In the Binary view, in the caret's place: the active binary's
-    /// architecture, format, selected address and function ("x64", "PE",
-    /// "0x140001300", "main"), or what happens while it opens.
-    pub binary: Vec<SharedString>,
     /// Items of features outside the design, after the agents: a Live
     /// Share session's people, a remote project's host.
     pub extras: Vec<AnyElement>,
@@ -78,7 +74,6 @@ impl StatusInfo {
             encoding: None,
             language: None,
             debug: None,
-            binary: Vec::new(),
             extras: Vec::new(),
             popups,
             anchors,
@@ -233,14 +228,11 @@ impl RenderOnce for StatusBar {
             encoding,
             language,
             debug,
-            binary,
             extras,
             popups,
             anchors,
             open,
         } = self.info;
-        // A narrow window keeps where you are (the address) only.
-        let binary = binary_words(binary, fit.compact_bar);
         let debug = debug.filter(|_| cursor.is_none());
         let (indent, encoding) = if fit.compact_bar { (None, None) } else { (indent, encoding) };
         let cursor = if fit.icon_tabs {
@@ -397,7 +389,6 @@ impl RenderOnce for StatusBar {
             .when_some(debug, |this, (text, paused)| {
                 this.child(div().flex_none().text_color(if paused { t.yellow } else { t.text_muted }).child(text))
             })
-            .children(binary.into_iter().map(|word| div().flex_none().text_color(t.text_muted).child(word)))
             // Suggestions as you type, while a file is in front (sheet
             // 162146): lit while they show, else why not.
             .when(indent.is_some(), |this| {
@@ -437,27 +428,9 @@ impl RenderOnce for StatusBar {
     }
 }
 
-/// The Binary view's words the bar has room for: all of them, or in a
-/// compact bar the address alone (a word starting `0x`), else the first.
-fn binary_words(words: Vec<SharedString>, compact: bool) -> Vec<SharedString> {
-    if !compact || words.len() <= 1 {
-        return words;
-    }
-    let address = words.iter().position(|word| word.starts_with("0x")).unwrap_or(0);
-    words.into_iter().nth(address).into_iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{AgentsPart, agents_parts, binary_words, elsewhere_parts};
-
-    #[test]
-    fn a_compact_bar_keeps_the_binarys_address() {
-        let words = || vec!["x64".into(), "PE".into(), "0x140001300".into(), "main".into()];
-        assert_eq!(binary_words(words(), false).len(), 4);
-        assert_eq!(binary_words(words(), true), ["0x140001300"]);
-        assert_eq!(binary_words(vec!["Opening a.exe…".into()], true), ["Opening a.exe…"]);
-    }
+    use super::{AgentsPart, agents_parts, elsewhere_parts};
 
     /// #349: a task you paused reads "1 paused", not "1 agent working".
     #[test]

@@ -100,11 +100,6 @@ fn part(text: &str, fallback: &str) -> String {
     if out.is_empty() { fallback.to_owned() } else { out }
 }
 
-/// A server's name as its tools' names carry it.
-pub(super) fn server_part(server: &str) -> String {
-    part(server, "server")
-}
-
 /// [`DIGEST_DIGITS`] base-36 digits of `name`'s XXH64.
 fn digest(name: &str) -> String {
     let modulus = 36u64.pow(DIGEST_DIGITS as u32);

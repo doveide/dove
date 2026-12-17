@@ -41,10 +41,7 @@ pub fn outcome(call: &ToolCall) -> Option<Outcome> {
     if let Some(pattern) = rules::refused_pattern(output) {
         return Some(Outcome::Stopped(pattern.to_owned()));
     }
-    ["Agents", "Binary analysis"]
-        .iter()
-        .find_map(|page| output.split_once(&format!(" is set to Never in Settings › {page}")))
-        .map(|(doing, _)| Outcome::Stopped(doing.to_lowercase()))
+    output.split_once(" is set to Never in Settings › Agents").map(|(doing, _)| Outcome::Stopped(doing.to_lowercase()))
 }
 
 /// A call's command line, from its title (`$ cargo bench …`).

@@ -15,10 +15,6 @@
 //!
 //! A skill folder sits right inside its root. A skill whose description is
 //! missing is left out with a warning, which the session shows as a notice.
-//!
-//! Dove also brings skills of its own for its built-in MCP servers
-//! ([`add_bundled`]): listed after all of these, so a skill of the same name
-//! the user or the project has wins, and only while their server runs.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -34,19 +30,6 @@ const MAX_DESCRIPTION_CHARS: usize = 1024;
 
 /// dove's own skill folders inside a project, by precedence.
 const PROJECT_ROOTS: [&str; 2] = [".dove/skills", ".agents/skills"];
-
-/// A skill that comes with dove, for the MCP server whose tools it uses.
-struct Bundled {
-    name: &'static str,
-    server: &'static str,
-    text: &'static str,
-}
-
-const BUNDLED: [Bundled; 1] = [Bundled { name: "binary-analysis", server: "zword", text: include_str!("skills/binary-analysis/SKILL.md") }];
-
-/// Where in the agent directory bundled skills are written, so the prompt
-/// can point at a file the agent reads.
-const BUNDLED_ROOT: &str = "builtin-skills";
 
 // ===== compat =====
 // Other agents' skill folders dove reads after its own roots:
@@ -150,28 +133,6 @@ pub fn discover_skills(cwd: &Path, home: &Path, agent_dir: &Path) -> FoundSkills
         }
     }
     found
-}
-
-/// Add to `skills` dove's own skills whose server is one of `servers`,
-/// unless a skill of that name is there already. Each is written to
-/// `agent_dir/builtin-skills/<name>/SKILL.md` when that file doesn't hold
-/// this dove's text; one that can't be written is left out (logged).
-pub fn add_bundled(skills: &mut Vec<Skill>, agent_dir: &Path, servers: &[&str]) {
-    for bundled in BUNDLED.iter().filter(|bundled| servers.contains(&bundled.server)) {
-        if skills.iter().any(|skill| skill.name == bundled.name) {
-            continue;
-        }
-        let file = agent_dir.join(BUNDLED_ROOT).join(bundled.name).join(SKILL_FILE);
-        if std::fs::read_to_string(&file).ok().as_deref() != Some(bundled.text) {
-            let written =
-                std::fs::create_dir_all(file.parent().expect("a skill's folder")).and_then(|()| std::fs::write(&file, bundled.text));
-            if let Err(error) = written {
-                log::warn!("couldn't write dove's skill {}: {error}", file.display());
-                continue;
-            }
-        }
-        skills.push(read_skill(bundled.text, &file, SkillScope::Global).expect("a bundled skill is well formed"));
-    }
 }
 
 /// The skill `file` describes: the frontmatter's `name` (its folder's name
@@ -330,30 +291,6 @@ mod tests {
                 })
                 .collect()
         }
-    }
-
-    #[test]
-    fn a_bundled_skill_is_listed_while_its_server_runs_and_yours_wins() {
-        let w = World::new();
-        let mut none = w.found(&w.repo).skills;
-        add_bundled(&mut none, &w.agent, &["github"]);
-        assert!(none.is_empty(), "without its server");
-
-        let file = w.agent.join("builtin-skills/binary-analysis/SKILL.md");
-        write(&w.agent, "builtin-skills/binary-analysis/SKILL.md", "an older dove's text");
-        let mut skills = w.found(&w.repo).skills;
-        add_bundled(&mut skills, &w.agent, &["zword"]);
-        assert_eq!(skills.len(), 1);
-        assert_eq!(
-            (skills[0].name.as_str(), skills[0].path.as_path(), skills[0].scope),
-            ("binary-analysis", file.as_path(), SkillScope::Global)
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), BUNDLED[0].text, "written over with this dove's text, for the agent to read");
-
-        write(&w.repo, ".dove/skills/binary-analysis/SKILL.md", &skill("binary-analysis", "Our own way"));
-        let mut skills = w.found(&w.repo).skills;
-        add_bundled(&mut skills, &w.agent, &["zword"]);
-        assert_eq!(skills.iter().map(|skill| skill.description.as_str()).collect::<Vec<_>>(), ["Our own way"]);
     }
 
     #[test]

@@ -10,13 +10,7 @@
 //! Unset, edits are allowed (asked for under the old `ask` mode), commands,
 //! deletes, the internet and pushes/publishing ask, MCP tools that only
 //! read are allowed and the rest ask.
-//!
-//! Tools of dove's binary analysis server (Zword) are judged by name
-//! ([`binary`]): reading counts as an MCP tool that only reads, and
-//! `approvals.binary.{change, emulate, debug, libraries, write}` decide the
-//! rest. Unset, changing names and types is allowed and the others ask.
 
-pub mod binary;
 pub mod request;
 pub mod rules;
 pub mod trust;
@@ -43,31 +37,9 @@ pub enum Category {
     Publish,
     McpRead,
     McpChange,
-    /// Saving names, comments, types or functions of a binary in Zword's
-    /// store.
-    BinaryChange,
-    /// Running a binary's code in Zword's emulator.
-    BinaryEmulate,
-    /// Starting or driving a program under Zword's debugger.
-    BinaryDebug,
-    /// Reading static libraries installed on this machine to name a
-    /// binary's library functions.
-    BinaryLibraries,
-    /// Writing a file from a binary: a patched copy, annotations for
-    /// another tool.
-    BinaryWrite,
 }
 
 impl Category {
-    /// Whether it is one of the binary analysis actions (Settings › Binary
-    /// analysis).
-    pub fn is_binary(self) -> bool {
-        matches!(
-            self,
-            Category::BinaryChange | Category::BinaryEmulate | Category::BinaryDebug | Category::BinaryLibraries | Category::BinaryWrite
-        )
-    }
-
     /// What the action is, for a refusal ("Deleting files is set to Never").
     fn doing(self) -> &'static str {
         match self {
@@ -78,23 +50,8 @@ impl Category {
             Category::Publish => "Pushing or publishing",
             Category::McpRead => "Tools that only read",
             Category::McpChange => "Tools that change things",
-            Category::BinaryChange => "Changing names and types in binaries",
-            Category::BinaryEmulate => "Running code in the emulator",
-            Category::BinaryDebug => "Using the debugger on binaries",
-            Category::BinaryLibraries => "Reading the libraries on this computer",
-            Category::BinaryWrite => "Writing files from binaries",
         }
     }
-}
-
-/// The binary analysis policies (`approvals.binary`; `None`: the default).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BinaryRules {
-    pub change: Option<Policy>,
-    pub emulate: Option<Policy>,
-    pub debug: Option<Policy>,
-    pub libraries: Option<Policy>,
-    pub write: Option<Policy>,
 }
 
 /// An MCP server's own read and change policies (`None`: the shared one).
@@ -115,7 +72,6 @@ pub struct Rules {
     pub allowed_commands: Vec<String>,
     pub mcp: McpRules,
     pub mcp_servers: BTreeMap<String, McpRules>,
-    pub binary: BinaryRules,
 }
 
 /// How one call is judged: the strictest policy among its actions, and the
@@ -136,14 +92,6 @@ impl Rules {
             read: policy(value.and_then(|value| value.get("read"))),
             change: policy(value.and_then(|value| value.get("change"))),
         };
-        let mut mcp_servers: BTreeMap<String, McpRules> = map
-            .get(keys::MCP_SERVER_APPROVALS)
-            .and_then(Value::as_object)
-            .map(|servers| servers.iter().map(|(name, rules)| (name.clone(), mcp_rules(Some(rules)))).collect())
-            .unwrap_or_default();
-        if let Some(binary_read) = policy(map.get(keys::BINARY_READ)) {
-            mcp_servers.entry(binary::SERVER.to_owned()).or_default().read = Some(binary_read);
-        }
         Self {
             edit: policy(map.get(keys::ALLOW_EDIT)),
             run: policy(map.get(keys::ALLOW_RUN)),
@@ -156,14 +104,11 @@ impl Rules {
                 .map(|list| list.iter().filter_map(Value::as_str).map(normalize).filter(|command| !command.is_empty()).collect())
                 .unwrap_or_default(),
             mcp: McpRules { read: policy(map.get(keys::TOOLS_READ)), change: policy(map.get(keys::TOOLS_CHANGE)) },
-            mcp_servers,
-            binary: BinaryRules {
-                change: policy(map.get(keys::BINARY_CHANGE)),
-                emulate: policy(map.get(keys::BINARY_EMULATE)),
-                debug: policy(map.get(keys::BINARY_DEBUG)),
-                libraries: policy(map.get(keys::BINARY_LIBRARIES)),
-                write: policy(map.get(keys::BINARY_WRITE)),
-            },
+            mcp_servers: map
+                .get(keys::MCP_SERVER_APPROVALS)
+                .and_then(Value::as_object)
+                .map(|servers| servers.iter().map(|(name, rules)| (name.clone(), mcp_rules(Some(rules)))).collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -176,7 +121,6 @@ impl Rules {
             change: policy(value.and_then(|value| value.get("change"))),
         };
         let mcp = approvals.get("mcp");
-        let binary = |key: &str| policy(approvals.get("binary").and_then(|binary| binary.get(key)));
         Self {
             edit: policy(approvals.get("edit")),
             run: policy(approvals.get("run")),
@@ -194,13 +138,6 @@ impl Rules {
                 .and_then(Value::as_object)
                 .map(|servers| servers.iter().map(|(name, rules)| (name.clone(), mcp_rules(Some(rules)))).collect())
                 .unwrap_or_default(),
-            binary: BinaryRules {
-                change: binary("change"),
-                emulate: binary("emulate"),
-                debug: binary("debug"),
-                libraries: binary("libraries"),
-                write: binary("write"),
-            },
         }
     }
 
@@ -216,11 +153,6 @@ impl Rules {
             Category::Publish => self.publish.unwrap_or(Policy::Prompt),
             Category::McpRead => own.and_then(|own| own.read).or(self.mcp.read).unwrap_or(Policy::Allow),
             Category::McpChange => own.and_then(|own| own.change).or(self.mcp.change).unwrap_or(Policy::Prompt),
-            Category::BinaryChange => self.binary.change.unwrap_or(Policy::Allow),
-            Category::BinaryEmulate => self.binary.emulate.unwrap_or(Policy::Prompt),
-            Category::BinaryDebug => self.binary.debug.unwrap_or(Policy::Prompt),
-            Category::BinaryLibraries => self.binary.libraries.unwrap_or(Policy::Prompt),
-            Category::BinaryWrite => self.binary.write.unwrap_or(Policy::Prompt),
         }
     }
 
@@ -244,22 +176,13 @@ pub struct ProjectRules {
     pub delete: Option<Policy>,
     pub internet: Option<Policy>,
     pub publish: Option<Policy>,
-    /// `binary.allow.{change, emulate, debug, libraries, write}` (Settings ›
-    /// Binary analysis; "Allow for this project" on a request's card).
-    pub binary: BinaryRules,
 }
 
 impl ProjectRules {
     /// `rules` with this project's policies over the user's: in a project
     /// you trust they replace yours, elsewhere only a stricter one applies.
     pub fn over<'a>(&self, rules: &'a Rules, trusted: bool) -> std::borrow::Cow<'a, Rules> {
-        if self.edit.is_none()
-            && self.run.is_none()
-            && self.delete.is_none()
-            && self.internet.is_none()
-            && self.publish.is_none()
-            && self.binary == BinaryRules::default()
-        {
+        if self.edit.is_none() && self.run.is_none() && self.delete.is_none() && self.internet.is_none() && self.publish.is_none() {
             return std::borrow::Cow::Borrowed(rules);
         }
         let pick = |project: Option<Policy>, user: Option<Policy>, category: Category| match project {
@@ -272,13 +195,6 @@ impl ProjectRules {
         out.delete = pick(self.delete, rules.delete, Category::Delete);
         out.internet = pick(self.internet, rules.internet, Category::Internet);
         out.publish = pick(self.publish, rules.publish, Category::Publish);
-        out.binary = BinaryRules {
-            change: pick(self.binary.change, rules.binary.change, Category::BinaryChange),
-            emulate: pick(self.binary.emulate, rules.binary.emulate, Category::BinaryEmulate),
-            debug: pick(self.binary.debug, rules.binary.debug, Category::BinaryDebug),
-            libraries: pick(self.binary.libraries, rules.binary.libraries, Category::BinaryLibraries),
-            write: pick(self.binary.write, rules.binary.write, Category::BinaryWrite),
-        };
         std::borrow::Cow::Owned(out)
     }
 }
@@ -311,13 +227,6 @@ pub fn project_rules(cwd: &Path) -> Arc<ProjectRules> {
         delete: policy("agents.allow.delete"),
         internet: policy("agents.allow.internet"),
         publish: policy("agents.allow.push"),
-        binary: BinaryRules {
-            change: policy("binary.allow.change"),
-            emulate: policy("binary.allow.emulate"),
-            debug: policy("binary.allow.debug"),
-            libraries: policy("binary.allow.libraries"),
-            write: policy("binary.allow.write"),
-        },
     });
     cache.insert(path, (stamp, rules.clone()));
     rules
@@ -325,8 +234,7 @@ pub fn project_rules(cwd: &Path) -> Arc<ProjectRules> {
 
 impl Rules {
     /// Judge a call of `tool` with `args` whose tier is `tier`. An
-    /// `mcp__<server>_…` tool takes its server's own rules when it has some;
-    /// Zword's are judged by what they do ([`binary::category`]).
+    /// `mcp__<server>_…` tool takes its server's own rules when it has some.
     pub fn judge(&self, tool: &str, args: &Value, tier: Tier, ask_edits: bool, project: &[String]) -> Verdict {
         let read = Verdict { policy: Policy::Allow, category: None };
         let one = |category: Category, server: Option<&str>| Verdict {
@@ -335,9 +243,6 @@ impl Rules {
         };
         if let Some(command) = shell_command(tool, args) {
             return self.judge_command(command, ask_edits, project);
-        }
-        if let Some(category) = binary::category(tool, args) {
-            return one(category, Some(binary::SERVER));
         }
         if tool.starts_with("mcp__") {
             let server = mcp_server(tool, self.mcp_servers.keys());
@@ -394,8 +299,7 @@ impl Rules {
 
 /// The refusal a call set to Never gets.
 pub fn refusal(category: Category) -> String {
-    let page = if category.is_binary() { "Binary analysis" } else { "Agents" };
-    format!("{} is set to Never in Settings › {page}. Find another way to do this, or ask the user to do it.", category.doing())
+    format!("{} is set to Never in Settings › Agents. Find another way to do this, or ask the user to do it.", category.doing())
 }
 
 fn strictness(policy: Policy) -> u8 {
@@ -887,21 +791,6 @@ pub fn save_mcp_policy(agent_dir: &Path, server: Option<&str>, read: bool, polic
     }
 }
 
-/// Set `binary.allow.<key>` (`change`, `emulate`, `debug`, `libraries`,
-/// `write`) in the unified `settings.jsonc`, or remove it (`None`: the default).
-pub fn save_binary_policy(agent_dir: &Path, key: &str, policy: Option<Policy>) -> anyhow::Result<()> {
-    let dotted = match key {
-        "change" => dove_config::agent::keys::BINARY_CHANGE,
-        "emulate" => dove_config::agent::keys::BINARY_EMULATE,
-        "debug" => dove_config::agent::keys::BINARY_DEBUG,
-        "libraries" => dove_config::agent::keys::BINARY_LIBRARIES,
-        "write" => dove_config::agent::keys::BINARY_WRITE,
-        other => anyhow::bail!("unknown binary approval policy key `{other}`"),
-    };
-    let val = policy.map(|p| Value::from(p.name()));
-    dove_config::agent::save_agent_setting(agent_dir, dotted, val.as_ref())
-}
-
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -1001,51 +890,19 @@ mod tests {
     }
 
     #[test]
-    fn zword_tools_take_the_binary_policies() {
-        let defaults = Rules::default();
-        let verdict = |rules: &Rules, tool: &str, args: Value| judge(rules, tool, args, Tier::Write);
-        assert_eq!(
-            verdict(&defaults, "mcp__zword_decompile", json!({})),
-            Verdict { policy: Policy::Allow, category: Some(Category::McpRead) }
-        );
-        assert_eq!(verdict(&defaults, "mcp__zword_annotate", json!({})).policy, Policy::Allow, "renaming is allowed unless set");
-        let emulate = json!({ "name": "emulate_function", "arguments": { "path": "a.dll", "name": "main" } });
-        assert_eq!(
-            verdict(&defaults, "mcp__zword_invoke_tool", emulate.clone()),
-            Verdict { policy: Policy::Prompt, category: Some(Category::BinaryEmulate) }
-        );
-        assert_eq!(verdict(&defaults, "mcp__zword_frobnicate", json!({})).category, Some(Category::McpChange));
-        let set = rules(json!({
-            "binary": { "change": "ask", "emulate": "allow", "debug": "deny", "write": "allow" },
-            "mcp": { "servers": { "zword": { "read": "ask" } } }
-        }));
-        assert_eq!(verdict(&set, "mcp__zword_define_types", json!({})).policy, Policy::Prompt);
-        assert_eq!(verdict(&set, "mcp__zword_invoke_tool", emulate).policy, Policy::Allow);
-        assert_eq!(verdict(&set, "mcp__zword_debug_open", json!({})).policy, Policy::Deny);
-        assert_eq!(verdict(&set, "mcp__zword_patch_write", json!({})).policy, Policy::Allow);
-        assert_eq!(verdict(&set, "mcp__zword_apply_signatures", json!({})).policy, Policy::Prompt, "unset, the default");
-        assert_eq!(verdict(&set, "mcp__zword_list_functions", json!({})).policy, Policy::Prompt, "Zword's own read rule");
-        assert!(refusal(Category::BinaryDebug).contains("Settings › Binary analysis"));
-    }
-
-    #[test]
     fn rules_survive_being_saved() {
         let dir = crate::session::testing::TempDir::new();
         save_policy(dir.path(), "delete", Some(Policy::Allow)).unwrap();
         save_allowed_commands(dir.path(), &["cargo  check".into(), " ".into()]).unwrap();
         save_mcp_policy(dir.path(), Some("linear"), true, Some(Policy::Prompt)).unwrap();
         save_mcp_policy(dir.path(), None, false, Some(Policy::Deny)).unwrap();
-        save_binary_policy(dir.path(), "debug", Some(Policy::Deny)).unwrap();
         let loaded = load_rules(dir.path());
         assert_eq!(loaded.delete, Some(Policy::Allow));
         assert_eq!(loaded.allowed_commands, ["cargo check"]);
         assert_eq!(loaded.mcp.change, Some(Policy::Deny));
         assert_eq!(loaded.mcp_servers["linear"].read, Some(Policy::Prompt));
-        assert_eq!(loaded.binary.debug, Some(Policy::Deny));
         save_policy(dir.path(), "delete", None).unwrap();
-        save_binary_policy(dir.path(), "debug", None).unwrap();
         assert_eq!(load_rules(dir.path()).delete, None);
-        assert_eq!(load_rules(dir.path()).binary.debug, None);
     }
 
     #[test]

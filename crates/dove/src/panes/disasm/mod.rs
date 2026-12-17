@@ -100,7 +100,7 @@ pub struct DisasmState {
     pub function: Option<String>,
 }
 
-/// "Show machine code": the function at `file`'s cursor, in the build's
+/// "Show disassembly": the function at `file`'s cursor, in the build's
 /// output, beside the file with the loop analysis under it.
 pub fn show_for_file(file: &Entity<FilePanel>, window: &mut Window, cx: &mut App) {
     let (path, line, workspace) = {
@@ -116,19 +116,10 @@ pub fn show_for_file(file: &Entity<FilePanel>, window: &mut Window, cx: &mut App
     });
 }
 
-/// The source's and the machine code's widths in the design frame (E3: the
-/// editor area's 830 as 437, the 1px between them, and 392).
-const SPLIT_WIDTHS: (Pixels, Pixels) = (px(437.), px(392.));
-
-/// The machine code pane right of `beside` (or brought forward). E3 shows
-/// it alone beside the source; the loop analysis opens from its ⋯ menu
-/// ([`open_loops`]).
+/// The assembly pane right of `beside` (or brought forward) and the loop
+/// analysis pane in the bottom dock.
 pub(crate) fn open_panes(workspace: &mut Workspace, beside: Option<EntityId>, window: &mut Window, cx: &mut Context<Workspace>) {
-    workspace.show_pane_beside::<asm::AsmPanel>(beside, Some(SPLIT_WIDTHS), asm::AsmPanel::new, window, cx);
-}
-
-/// The loop analysis pane in the bottom dock.
-pub(crate) fn open_loops(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    workspace.show_pane_beside::<asm::AsmPanel>(beside, asm::AsmPanel::new, window, cx);
     workspace.show_pane::<loops::LoopPanel>(gpui_kit::component::dock::DockPlacement::Bottom, loops::LoopPanel::new, window, cx);
 }
 

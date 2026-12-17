@@ -25,7 +25,6 @@ use tokio::{
 };
 
 use super::{
-    builtin::Builtins,
     config::{McpServerConfig, McpTransport},
     hub::{Command, McpAuth, human_error},
     sse::LegacySse,
@@ -44,8 +43,6 @@ pub(super) struct Context {
     /// Reported in `roots/list`; the first is the project directory.
     pub roots: Vec<PathBuf>,
     pub auth: Option<Arc<dyn McpAuth>>,
-    /// The app's own servers ([`McpTransport::Builtin`]).
-    pub builtins: Builtins,
 }
 
 impl Context {
@@ -241,7 +238,6 @@ pub(super) async fn connect(
             let sse = legacy_sse || matches!(config.transport, McpTransport::Sse { .. });
             connect_remote(config, url, headers, sse, cx, commands).await
         }
-        McpTransport::Builtin { id } => within(config.timeout, connect_builtin(id, cx, commands)).await,
     };
     match &result {
         Ok(_) => log::info!("MCP server {} connected in {} ms", config.name, started.elapsed().as_millis()),
@@ -305,17 +301,6 @@ async fn connect_stdio(
         }
         result => result,
     }
-}
-
-/// Open the app's server `id` in memory and start the client on it.
-async fn connect_builtin(id: &str, cx: &Context, commands: WeakUnboundedSender<Command>) -> Result<Connection, Failure> {
-    let server = cx
-        .builtins
-        .iter()
-        .find(|server| server.name() == id)
-        .ok_or_else(|| Failure::Other(format!("dove has no built-in server `{id}` in this session")))?;
-    let stream = server.open(&cx.project_dir()).await.map_err(|error| Failure::Other(format!("{error:#}")))?;
-    start(stream, cx, commands).await
 }
 
 /// Start the server process: no console window, in a process tree

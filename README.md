@@ -303,4 +303,4 @@ cargo test --workspace --locked
 
 dove is licensed under the [Apache License 2.0](LICENSE).
 
-Third-party components retain their respective licenses: Inter and JetBrains Mono (SIL OFL 1.1, in `assets/fonts`), Simple Icons (CC0), Lucide (ISC), GPUI and gpui-component (Apache-2.0, in `vendor/`), Zword (Apache-2.0, in `vendor/zword`, with the notices of the sources of its prototype tables in `vendor/zword/licenses`), and provider integrations adapted from MIT-licensed code (see [crates/dove-llm/THIRD_PARTY.md](crates/dove-llm/THIRD_PARTY.md)).
+Third-party components retain their respective licenses: Inter and JetBrains Mono (SIL OFL 1.1, in `assets/fonts`), Simple Icons (CC0), Lucide (ISC), GPUI and gpui-component (Apache-2.0, in `vendor/`), and provider integrations adapted from MIT-licensed code (see [crates/dove-llm/THIRD_PARTY.md](crates/dove-llm/THIRD_PARTY.md)).

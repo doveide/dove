@@ -266,11 +266,6 @@ pub(super) fn render(
     }
     // Newest first: tabs open at the end.
     let hidden: Vec<&TabInfo> = tabs.iter().zip(&fits).filter(|(_, fit)| !**fit).map(|(tab, _)| tab).rev().collect();
-    // A binary document's own controls (Compare's), left of ⋯.
-    let doc_tools = tabs
-        .iter()
-        .find(|tab| Some(tab.id) == shown)
-        .and_then(|tab| crate::pages::binary::document::bar_tools(&tab.panel.view(), window, cx));
 
     let mut bar = div()
         .id(("dove-editor-bar", node.as_u64() as usize))
@@ -296,19 +291,7 @@ pub(super) fn render(
                 .flex()
                 .flex_none()
                 .items_center()
-                .when(split_shown(tabs.iter().find(|tab| Some(tab.id) == shown), area, cx), |tools| {
-                    tools.child(split_button(
-                        group,
-                        tabs.iter().find(|tab| Some(tab.id) == shown),
-                        area,
-                        workspace,
-                        &menu,
-                        frame.clone(),
-                        cx,
-                    ))
-                })
-                // 8px before ⋯ (frame C1).
-                .children(doc_tools.map(|tools| div().flex().flex_none().items_center().mr(px(8.)).child(tools)))
+                .child(split_button(group, tabs.iter().find(|tab| Some(tab.id) == shown), area, workspace, &menu, frame.clone(), cx))
                 .child(more_button(group, &tabs, workspace, &menu, frame, cx))
                 .child(canvas(move |bounds, _, _| tools.set(bounds), |_, _, _, _| {}).absolute().size_full())
         })
@@ -779,19 +762,6 @@ fn bar_button(id: ElementId, pressed: bool, cx: &App) -> Stateful<Div> {
         .map(|button| if pressed { button.bg(t.veil(0x14)) } else { button.hover(|style| style.bg(t.veil(0x0f))) })
 }
 
-/// Whether the bar offers Split: always, but over a binary document only
-/// when it splits and isn't split already (frames A2 and A5).
-fn split_shown(shown: Option<&TabInfo>, area: &WeakEntity<DockArea>, cx: &App) -> bool {
-    match shown.and_then(|tab| crate::pages::binary::document::splits(&tab.panel.view(), cx)) {
-        None => true,
-        Some(false) => false,
-        Some(true) => !area
-            .upgrade()
-            .and_then(|area| area.read(cx).layout(DockPlacement::Center).map(|tree| count_groups(tree.root()) > 1))
-            .unwrap_or(false),
-    }
-}
-
 /// Split ▾: split this group, join the splits, the task's chat or a
 /// terminal beside it.
 fn split_button(
@@ -953,7 +923,6 @@ fn more_button(
     let saved: Vec<PanelId> = tabs.iter().filter(|tab| !tab.dirty && !is_pinned(tab.id, cx)).map(|tab| tab.id).collect();
     // The shown pane's own tools (a disassembly's Run, a profile's Refresh) lead the menu.
     let tools = group.active_panel().and_then(|panel| crate::panes::tools_of(&panel.view(), cx));
-    let shown_view = group.active_panel().map(|panel| panel.view());
     let group = group.clone();
     let workspace = workspace.clone();
     let slot = menu.clone();
@@ -964,13 +933,6 @@ fn more_button(
         .control(accesskit::Role::Button, "All tabs and more", &t)
         .aria_expanded(menus::is_open(menu, MENU_MORE, cx))
         .on_click(move |_, window, cx| {
-            // A binary document with its own menu shows only that (a
-            // function's, state 22).
-            if let Some(items) = shown_view.as_ref().and_then(|view| crate::pages::binary::document::menu(view, window, cx)) {
-                let width = crate::pages::binary::menu::WIDTH;
-                menus::open(&slot, MENU_MORE, items, bar_menu_corner(bar.get()), Anchor::TopRight, width, window, cx);
-                return;
-            }
             let mut items = Vec::new();
             if let Some(tools) = &tools {
                 for (ix, tool) in tools.iter().enumerate() {

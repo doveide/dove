@@ -38,16 +38,11 @@ pub struct Review {
     pub viewed: HashSet<FileId>,
     /// Only this agent's files.
     pub agent: Option<Arc<str>>,
-    /// The binary picked instead of a file: its analysis ([`super::binary`]).
-    pub binary: Option<String>,
-    pub viewed_binaries: HashSet<String>,
-    /// The binary review's selected row.
-    pub binary_row: usize,
 }
 
 impl Review {
     pub fn new(session: Entity<AgentSession>, set: Entity<ChangeSet>, agent: Option<Arc<str>>) -> Self {
-        Self { session, set, picked: None, viewed: HashSet::new(), agent, binary: None, viewed_binaries: HashSet::new(), binary_row: 0 }
+        Self { session, set, picked: None, viewed: HashSet::new(), agent }
     }
 }
 
@@ -61,38 +56,19 @@ impl ChangesPage {
         let agent = review.agent.clone();
         let all = super::task_files(&session, &set, cx);
         let files: Vec<_> = all.into_iter().filter(|file| agent.as_ref().is_none_or(|agent| file.agents.contains(agent))).collect();
-        // What the task changed in binaries' analysis, listed first.
-        let binaries = if agent.is_none() { self.task_binaries(&session, cx) } else { Vec::new() };
-        let super::Mode::Review(review) = &mut self.mode else { return None };
-        if files.is_empty() && binaries.is_empty() {
+        if files.is_empty() {
             return None;
         }
-        if review.binary.as_ref().is_some_and(|id| !binaries.iter().any(|binary| &binary.binary_id == id)) {
-            review.binary = None;
-        }
-        if review.binary.is_none() && review.picked.is_none_or(|id| !files.iter().any(|file| file.id == id)) {
+        if review.picked.is_none_or(|id| !files.iter().any(|file| file.id == id)) {
             review.picked = files.iter().find(|file| !review.viewed.contains(&file.id)).or(files.first()).map(|file| file.id);
-            if review.picked.is_none() {
-                review.binary = binaries.first().map(|binary| binary.binary_id.clone());
-            }
         }
-        let picked_binary = review.binary.clone();
-        let binary_row = review.binary_row;
-        let viewed_binaries = review.viewed_binaries.clone();
-        let picked = review.picked.filter(|_| picked_binary.is_none());
+        let picked = review.picked?;
         let viewed = review.viewed.clone();
         let task = tasks::summarize(&session, cx);
+        let group = Group { role: super::file_role(&session, &files[0], cx), task: task.clone(), set: set.clone(), files: files.clone() };
         let _ = groups;
-        let group = files.first().map(|first| Group {
-            role: super::file_role(&session, first, cx),
-            task: task.clone(),
-            set: set.clone(),
-            files: files.clone(),
-        });
-        let file = picked.and_then(|picked| files.iter().find(|file| file.id == picked)).cloned();
-        if let Some(picked) = picked {
-            self.ensure_diff(vec![(SectionKind::Agent, set.clone(), picked)], cx);
-        }
+        let file = files.iter().find(|file| file.id == picked)?.clone();
+        self.ensure_diff(vec![(SectionKind::Agent, set.clone(), picked)], cx);
 
         // Left: the task and its files.
         let roles = task_roles(&session, &files, cx);
@@ -118,17 +94,11 @@ impl ChangesPage {
         } else {
             tasks::age(task.elapsed, true)
         };
-        let done = files.iter().filter(|file| viewed.contains(&file.id)).count()
-            + binaries.iter().filter(|binary| viewed_binaries.contains(&binary.binary_id)).count();
-        let total = files.len() + binaries.len();
-        let progress = if total == 0 { 0. } else { done as f32 / total as f32 };
+        let done = files.iter().filter(|file| viewed.contains(&file.id)).count();
+        let progress = if files.is_empty() { 0. } else { done as f32 / files.len() as f32 };
         let mut list = div().id("changes-review-files").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap(px(1.)).p(px(6.));
-        for binary in &binaries {
-            let selected = picked_binary.as_ref() == Some(&binary.binary_id);
-            list = list.child(self.render_binary_row(binary, selected, viewed_binaries.contains(&binary.binary_id), cx));
-        }
         for row in &files {
-            let selected = Some(row.id) == picked;
+            let selected = row.id == picked;
             let seen = viewed.contains(&row.id);
             let path = row.new_path.clone().or_else(|| row.old_path.clone()).unwrap_or_default();
             let (name, _) = super::model::name_and_folder(&row.display);
@@ -155,7 +125,6 @@ impl ChangesPage {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let super::Mode::Review(review) = &mut this.mode {
                             review.picked = Some(id);
-                            review.binary = None;
                         }
                         this.diff.reset();
                         cx.notify();
@@ -180,10 +149,9 @@ impl ChangesPage {
                     .when_some(row.counts, |this, counts| this.child(counts_label(counts.added, counts.removed, 11.5, &t))),
             );
         }
-        let count = total;
+        let count = files.len();
         let (undo_set, undo_session) = (set.clone(), session.clone());
         let keep = group.clone();
-        let keep_session = session.clone();
         let left = div()
             .flex()
             .flex_col()
@@ -265,7 +233,6 @@ impl ChangesPage {
                             .items_center()
                             .gap(px(8.))
                             .child(Btn::new("changes-undo-all", "Undo all").on_click(cx.listener(move |this, _, window, cx| {
-                                this.settle_task_binaries(&undo_session, false, window, cx);
                                 this.undo_agent(undo_set.clone(), undo_session.clone(), None, window, cx)
                             })))
                             .child(div().flex_1())
@@ -273,14 +240,7 @@ impl ChangesPage {
                                 Btn::new("changes-keep-all", format!("Keep all {}", super::model::files(count)))
                                     .primary()
                                     .large()
-                                    .on_click(cx.listener(move |this, _, window, cx| match &keep {
-                                        // Keeping the group keeps its binaries' changes too.
-                                        Some(keep) => this.keep_group(keep, cx),
-                                        None => {
-                                            this.settle_task_binaries(&keep_session, true, window, cx);
-                                            this.after_settle(keep_session.clone(), cx)
-                                        }
-                                    })),
+                                    .on_click(cx.listener(move |this, _, _, cx| this.keep_group(&keep, cx))),
                             ),
                     )
                     .child(
@@ -292,27 +252,17 @@ impl ChangesPage {
                     ),
             );
 
-        // Middle: the file, or the binary's analysis.
-        let middle = match (&picked_binary, file, group) {
-            (Some(binary), _, _) => {
-                let seen = viewed_binaries.contains(binary);
-                self.render_binary_review(&session, binary, seen, binary_row, cx)
-            }
-            (None, Some(file), Some(group)) => {
-                let path = file.new_path.clone().or_else(|| file.old_path.clone()).unwrap_or_default();
-                let display = file.display.to_string();
-                div()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .bg(t.panel_bg)
-                    .child(self.render_diff_header(&path, &display, true, Some(viewed.contains(&file.id)), &t, cx))
-                    .child(self.render_attribution(&group, &file, true, &t, cx))
-                    .child(self.render_body(&path, true, window, cx))
-                    .into_any_element()
-            }
-            _ => return None,
-        };
+        // Middle: the file.
+        let path = file.new_path.clone().or_else(|| file.old_path.clone()).unwrap_or_default();
+        let display = file.display.to_string();
+        let middle = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.panel_bg)
+            .child(self.render_diff_header(&path, &display, true, Some(viewed.contains(&picked)), &t, cx))
+            .child(self.render_attribution(&group, &file, true, &t, cx))
+            .child(self.render_body(&path, true, window, cx));
 
         // Right: what the task was about.
         let right = self.render_about(&session, &task, &t, cx);
@@ -494,16 +444,11 @@ impl ChangesPage {
     }
 
     pub(super) fn toggle_viewed(&mut self, cx: &mut Context<Self>) {
-        if let super::Mode::Review(review) = &mut self.mode {
-            if let Some(binary) = review.binary.clone() {
-                if !review.viewed_binaries.remove(&binary) {
-                    review.viewed_binaries.insert(binary);
-                }
-            } else if let Some(id) = review.picked
-                && !review.viewed.remove(&id)
-            {
-                review.viewed.insert(id);
-            }
+        if let super::Mode::Review(review) = &mut self.mode
+            && let Some(id) = review.picked
+            && !review.viewed.remove(&id)
+        {
+            review.viewed.insert(id);
         }
         cx.notify();
     }
@@ -511,58 +456,21 @@ impl ChangesPage {
     /// Mark the file viewed and show the next one not viewed, in the list's
     /// order (the order the agents wrote them).
     pub(super) fn next_review_file(&mut self, cx: &mut Context<Self>) {
-        let super::Mode::Review(review) = &self.mode else { return };
-        let (session, one_agent) = (review.session.clone(), review.agent.is_some());
-        let binaries: Vec<String> =
-            if one_agent { Vec::new() } else { self.task_binaries(&session, cx).into_iter().map(|binary| binary.binary_id).collect() };
         let super::Mode::Review(review) = &mut self.mode else { return };
         let agent = review.agent.clone();
-        // The binaries come first, as listed.
-        let rows: Vec<Result<String, FileId>> = binaries
+        let files: Vec<FileId> = super::task_files(&review.session, &review.set, cx)
             .into_iter()
-            .map(Ok)
-            .chain(
-                super::task_files(&review.session, &review.set, cx)
-                    .into_iter()
-                    .filter(|file| agent.as_ref().is_none_or(|agent| file.agents.contains(agent)))
-                    .map(|file| Err(file.id)),
-            )
+            .filter(|file| agent.as_ref().is_none_or(|agent| file.agents.contains(agent)))
+            .map(|file| file.id)
             .collect();
-        let current = match &review.binary {
-            Some(binary) => Some(Ok(binary.clone())),
-            None => review.picked.map(Err),
-        };
-        match &current {
-            Some(Ok(binary)) => {
-                review.viewed_binaries.insert(binary.clone());
-            }
-            Some(Err(id)) => {
-                review.viewed.insert(*id);
-            }
-            None => {}
+        if let Some(id) = review.picked {
+            review.viewed.insert(id);
         }
-        let at = current.and_then(|current| rows.iter().position(|row| *row == current)).unwrap_or(0);
-        let next = rows
-            .iter()
-            .cycle()
-            .skip(at + 1)
-            .take(rows.len())
-            .find(|row| match row {
-                Ok(binary) => !review.viewed_binaries.contains(binary),
-                Err(id) => !review.viewed.contains(id),
-            })
-            .cloned();
-        match next {
-            Some(Ok(binary)) => {
-                review.binary = Some(binary);
-                review.binary_row = 0;
-            }
-            Some(Err(id)) => {
-                review.binary = None;
-                review.picked = Some(id);
-                self.diff.reset();
-            }
-            None => {}
+        let at = review.picked.and_then(|id| files.iter().position(|file| *file == id)).unwrap_or(0);
+        let next = files.iter().cycle().skip(at + 1).take(files.len()).find(|file| !review.viewed.contains(file)).copied();
+        if let Some(next) = next {
+            review.picked = Some(next);
+            self.diff.reset();
         }
         cx.notify();
     }
@@ -599,13 +507,7 @@ pub fn step_of_edit(items: &[Item], cwd: &Path, path: &Path) -> Option<String> {
         }
         _ => false,
     })?;
-    step_before(&items[..edit])
-}
-
-/// The plan step under way at the end of `before` (the items before a
-/// call): [`step_of_edit`]'s answer for any call, an annotation of a
-/// binary too.
-pub fn step_before(before: &[Item]) -> Option<String> {
+    let before = &items[..edit];
     let from_call = before.iter().rev().find_map(|item| match item {
         Item::Tool(call) => call.output.lines().find_map(|line| {
             let (n, text) = line.trim().strip_prefix("[>] ")?.split_once(' ')?;

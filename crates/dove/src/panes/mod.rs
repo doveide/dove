@@ -9,7 +9,6 @@
 
 pub mod agent;
 pub mod agents_panel;
-pub(crate) mod binary_meta;
 pub mod build;
 pub mod changes_view;
 pub mod debug;

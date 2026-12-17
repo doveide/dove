@@ -19,7 +19,6 @@ mod app_menu;
 mod approvals;
 mod assets;
 mod automation;
-mod binary;
 mod browser_live;
 mod capture;
 mod changes;
@@ -123,10 +122,6 @@ fn folder_argument(path: PathBuf) -> PathBuf {
 }
 
 fn main() {
-    // `dove --binary-worker ...`: an analysis worker of the Binary view or
-    // an agent's binary tools. First of all: its standard output carries the
-    // worker protocol, and on Windows it may start no other process.
-    dove_binary::worker::run_if_asked();
     env_logger_init();
     // "Restart now": wait for the dove that started this one to be gone.
     pages::settings::restart::wait_for_previous();

@@ -33,7 +33,6 @@ use gpui_kit::*;
 use crate::{
     actions::*,
     agents::{AgentSession, AgentStore, AgentStoreEvent},
-    binary::session::{BinaryKey, BinarySession, Place, SessionEvent, Target},
     chrome::{
         agents_manager::{AgentsManager, AgentsManagerEvent},
         nest::{NestCard, NestEvent, NestKind, NestView},
@@ -70,7 +69,6 @@ use crate::{
 };
 use dove_flow::{model::FlowId, store::FlowStore};
 
-mod binary_layout;
 mod code_layout;
 mod keyboard;
 
@@ -377,16 +375,6 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     if view.clone().downcast::<crate::panes::disasm::loops::LoopPanel>().is_ok() {
         return simple(NestKind::Build, "Loop analysis");
     }
-    // The Binary view's documents name themselves; its tools their tab.
-    if let Ok(doc) = view.clone().downcast::<crate::pages::binary::DocumentPanel>() {
-        return PanelSummary { label: doc.read(cx).document().title(cx), ..simple(NestKind::Build, "") };
-    }
-    if let Ok(tool) = view.clone().downcast::<crate::pages::binary::bottom::ToolPanel>() {
-        return simple(NestKind::Build, tool.read(cx).tool().label());
-    }
-    if view.clone().downcast::<crate::pages::binary::SidebarPanel>().is_ok() {
-        return simple(NestKind::Build, "Binary");
-    }
     // The debugger's chip says what the program does ("paused", "running").
     if view.clone().downcast::<crate::panes::debug::panel::DebugPanel>().is_ok() {
         let label = crate::panes::debug::activity(cx).unwrap_or_else(|| SharedString::new_static("Debug"));
@@ -528,10 +516,6 @@ pub struct Workspace {
     keys: keyboard::State,
     /// How the code view's docks follow the window.
     dock_fit: DockFit,
-    /// The project's open binaries (the Binary view).
-    binary: Entity<BinarySession>,
-    /// The Binary view's documents in front and RECENT.
-    binary_view: binary_layout::State,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -561,10 +545,6 @@ impl Workspace {
         let nest = cx.new(NestView::new);
         let agents_manager = cx.new(AgentsManager::new);
         let flow_editor = cx.new(|cx| FlowEditor::new(window, cx));
-        let binary = cx.new(|cx| BinarySession::new(project.clone(), weak.clone(), cx));
-        crate::binary::changed::Changed::of(&binary, &project, cx);
-        // What Dove learns about the binaries: imports each one's notes as it opens.
-        crate::binary::learn::Learn::of(&binary, cx);
         let agent_store = AgentStore::global(cx);
         let builds = build::builds(cx);
         let problem_store = problems::store_for(&project_root, cx);
@@ -581,10 +561,6 @@ impl Workspace {
 
         let subscriptions = vec![
             cx.observe(&project, |_, _, cx| cx.notify()),
-            // The Binary tab shows while a binary is open or the view is;
-            // the view follows the session (`binary_layout`).
-            cx.observe(&binary, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&binary, window, |this, _, event: &SessionEvent, window, cx| this.binary_session_event(*event, window, cx)),
             // The status bar's "2 servers running" follows them.
             cx.subscribe(&background, |_, _, _: &crate::pages::run::background::ServersChanged, cx| cx.notify()),
             cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| match event {
@@ -703,8 +679,6 @@ impl Workspace {
             code: code_layout::State::default(),
             keys: keyboard::State::default(),
             dock_fit: DockFit::default(),
-            binary,
-            binary_view: binary_layout::State::default(),
             _subscriptions: subscriptions,
         };
         if !blank {
@@ -723,11 +697,6 @@ impl Workspace {
     /// The project this workspace shows.
     pub(crate) fn project(&self) -> &Entity<Project> {
         &self.project
-    }
-
-    /// The project's open binaries.
-    pub(crate) fn binary_session(&self) -> &Entity<BinarySession> {
-        &self.binary
     }
 
     /// The top bar's and status bar's popups.
@@ -1054,7 +1023,7 @@ impl Workspace {
             ViewKind::Code => {
                 self.enter_code(window, cx);
             }
-            kind @ (ViewKind::Agents | ViewKind::Run | ViewKind::Changes | ViewKind::Binary) => self.open_page_view(kind, window, cx),
+            kind @ (ViewKind::Agents | ViewKind::Run | ViewKind::Changes) => self.open_page_view(kind, window, cx),
             ViewKind::Flow => self.open_flow(window, cx),
             ViewKind::Profiler => self.open_profiler(window, cx),
             ViewKind::Orchestration => self.open_latest_orchestration(window, cx),
@@ -1069,7 +1038,7 @@ impl Workspace {
         let session = self.views.shown().session.as_ref().and_then(WeakEntity::upgrade);
         match kind {
             ViewKind::Code => self.reset_code_arrangement(window, cx),
-            ViewKind::Agents | ViewKind::Run | ViewKind::Changes | ViewKind::Binary | ViewKind::Settings => {
+            ViewKind::Agents | ViewKind::Run | ViewKind::Changes | ViewKind::Settings => {
                 self.close_view(kind, window, cx);
                 self.open_page_view(kind, window, cx);
             }
@@ -1121,7 +1090,6 @@ impl Workspace {
             || crate::remote::overlay(cx).is_some()
             || crate::live_share::overlay(cx).is_some()
             || crate::ai::overlay(window, cx).is_some()
-            || crate::pages::binary::goto::is_open(window, cx)
             || crate::pages::flows::dialog_open(window, cx)
             || crate::shell::updates::dialog_open(window, cx)
     }
@@ -2496,11 +2464,6 @@ impl Workspace {
 
     /// Bring the file before (or after) this one in the history to the front.
     fn go(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // The Binary view walks its own places.
-        if self.views.current() == ViewKind::Binary {
-            self.binary.update(cx, |session, cx| if back { session.back(cx) } else { session.forward(cx) });
-            return;
-        }
         let file = if back { self.history.back() } else { self.history.forward() };
         if let Some(path) = file.map(Path::to_path_buf) {
             self.open_file(path, window, cx);
@@ -2651,13 +2614,11 @@ impl Workspace {
     }
 
     /// Like [`Self::show_pane`], but the first time in a split right of the
-    /// centre pane `beside` (else in the centre), the two dividing the width
-    /// as `widths` (left, right) do in the design frame (else in halves).
-    /// The machine code pane shows this way.
+    /// centre pane `beside` (else in the centre). The disassembly shows its
+    /// assembly pane this way.
     pub(crate) fn show_pane_beside<T: gpui_kit::component::dock::Panel>(
         &mut self,
         beside: Option<EntityId>,
-        widths: Option<(Pixels, Pixels)>,
         make: impl FnOnce(PaneDeps, &mut Window, &mut Context<T>) -> T,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2667,38 +2628,13 @@ impl Workspace {
             return self.show_pane(DockPlacement::Center, make, window, cx);
         }
         let focused = window.focused(cx);
-        let source = beside
+        let target = beside
             .and_then(|id| self.locate(PanelId::from(id), cx))
             .filter(|(placement, _)| *placement == DockPlacement::Center)
-            .map(|(_, node)| node);
-        let target = source.map(|node| InsertTarget::Split { node, placement: Placement::Right, size: None });
+            .map(|(_, node)| InsertTarget::Split { node, placement: Placement::Right, size: None });
         let deps = self.deps();
         let pane = cx.new(|cx| make(deps, window, cx));
-        let id = PanelId::from(pane.entity_id());
         self.add_panel(panel_handle(pane.clone()), DockPlacement::Center, target, window, cx);
-        if let (Some(source), Some((left, right))) = (source, widths) {
-            // The split the two now share, sized as the design frame has
-            // them, scaled to the window.
-            let split = self.dock_area.read(cx).layout(DockPlacement::Center).and_then(|tree| {
-                let new = tree.find_panel_node(id)?;
-                let mut found = None;
-                tree.root().walk(&mut |node| {
-                    if let PaneRef::Split { children, .. } = node.kind()
-                        && children.len() == 2
-                        && children[0].id() == source
-                        && children[1].id() == new
-                    {
-                        found = Some(node.id());
-                    }
-                });
-                found
-            });
-            if let Some(split) = split {
-                let scale = window.viewport_size().width / skin::DESIGN_FRAME.width;
-                let sizes = vec![left * scale, right * scale];
-                self.dock_area.update(cx, |dock, cx| dock.set_split_sizes(split, sizes, window, cx));
-            }
-        }
         if let Some(focused) = focused {
             focused.focus(window, cx);
         }
@@ -2964,10 +2900,6 @@ impl Workspace {
     /// Ctrl+`. From a tool view it shows the code view's terminals rather
     /// than putting them away.
     fn toggle_terminal_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The Binary view has its own terminal tab.
-        if self.views.current() == ViewKind::Binary {
-            return self.binary_show_tool(crate::pages::binary::bottom::Tool::Terminal, None, window, cx);
-        }
         let from_view = self.enter_code(window, cx);
         let has_terminals = !self.dock_area.read(cx).is_empty(DockPlacement::Bottom, cx);
         if has_terminals {
@@ -3031,8 +2963,6 @@ impl Workspace {
         for slot in self.views.close_all() {
             self.discard_view(slot, window, cx);
         }
-        // The binaries were the old folder's.
-        self.binary.update(cx, |session, cx| session.close_all(cx));
         self.save_layout_now(cx);
         self.project.update(cx, |project, cx| project.set_root(root.clone(), cx));
         settings::state::update(|stored| stored.last_folder = Some(root));
@@ -3103,7 +3033,6 @@ impl Workspace {
             new_files,
             branch: project.git().map(|git| SharedString::from(git.branch.name.clone())),
             active: self.active_file().map(|file| file.read(cx).path().to_path_buf()),
-            binary: !self.binary.read(cx).is_empty(),
         };
         self.palette.update(cx, |palette, cx| palette.open(mode, context, window, cx));
     }
@@ -3134,7 +3063,6 @@ impl Workspace {
             return TopBarInfo {
                 project: None,
                 view: None,
-                binary: false,
                 needs_you: 0,
                 changes: 0,
                 branch: None,
@@ -3157,7 +3085,6 @@ impl Workspace {
             ViewKind::Agents | ViewKind::Orchestration => Some(ViewTab::Agents),
             ViewKind::Changes => Some(ViewTab::Changes),
             ViewKind::Run => Some(ViewTab::Run),
-            ViewKind::Binary => Some(ViewTab::Binary),
             ViewKind::Flow | ViewKind::Profiler | ViewKind::Settings => None,
         };
         let needs_you = tasks::counts_of(Some(project.root()), cx).needs;
@@ -3165,7 +3092,6 @@ impl Workspace {
         TopBarInfo {
             project: Some((name, letter, color)),
             view,
-            binary: self.binary_tab_shown(cx),
             needs_you,
             changes: crate::pages::changes::tab_count(self.git_changes, project.root(), cx),
             branch,
@@ -3204,10 +3130,7 @@ impl Workspace {
         // Changes views, as the design has it), not over Settings or Flows.
         let editor_shown = matches!(self.views.current(), ViewKind::Code | ViewKind::Changes);
         let file = self.active_file.as_ref().and_then(WeakEntity::upgrade).filter(|_| editor_shown);
-        // A program's page says what the program is in the caret's place
-        // ("notepad.exe", "PE · x64", "360 KB", "Program").
-        let program = file.as_ref().and_then(|file| file.read(cx).executable_status_words());
-        let (cursor, indent, encoding, language) = match file.filter(|_| program.is_none()) {
+        let (cursor, indent, encoding, language) = match file {
             Some(file) => {
                 let indent = crate::shell::indent::indent_of(file.read(cx), cx);
                 let language = crate::shell::indent::language_of(file.read(cx), cx);
@@ -3237,11 +3160,6 @@ impl Workspace {
             language,
             // The Run view says what the debugger is doing in the caret's place.
             debug: (self.views.current() == ViewKind::Run).then(|| crate::pages::run::debug_status(cx)).flatten(),
-            // The Binary view says where you are in the binary in front.
-            binary: match self.views.current() {
-                ViewKind::Binary => crate::binary::status_words(self.binary.read(cx)),
-                _ => program.unwrap_or_default(),
-            },
             extras: crate::live_share::status_item(cx).into_iter().chain(crate::remote::status_item(project.root(), cx)).collect(),
             popups: self.shell_popups.downgrade(),
             anchors,
@@ -3265,72 +3183,7 @@ impl Workspace {
             }
             ViewTab::Changes => self.open_page_view(ViewKind::Changes, window, cx),
             ViewTab::Run => self.open_page_view(ViewKind::Run, window, cx),
-            // With nothing open it shows its empty state (state 1).
-            ViewTab::Binary => self.open_page_view(ViewKind::Binary, window, cx),
         }
-    }
-
-    // The Binary view.
-
-    /// Open `path` in the Binary view: the project's session opens it (or
-    /// brings it to the front) and the view shows.
-    pub(crate) fn open_in_binary(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> BinaryKey {
-        crate::projects::leave_start(self.weak.entity_id(), cx);
-        let key = self.binary.update(cx, |session, cx| session.open(path, cx));
-        self.open_page_view(ViewKind::Binary, window, cx);
-        key
-    }
-
-    /// Show `show`'s place in the Binary view, opening its binary first
-    /// when it isn't open: the binary's key, and the task that ends with
-    /// the place shown, or why there is none; `Err` when the binary can't
-    /// be found at all.
-    pub(crate) fn show_in_binary(
-        &mut self,
-        show: &crate::binary::ShowInBinary,
-        reveal: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(BinaryKey, Task<Result<Place, SharedString>>), String> {
-        let root = self.root(cx);
-        let key = match crate::binary::resolve_binary(&show.binary, &root, self.binary.read(cx).binaries())? {
-            crate::binary::Resolved::Open(key) => key,
-            crate::binary::Resolved::Path(path) => {
-                if !path.is_file() {
-                    return Err(format!("{} isn't a file", path.display()));
-                }
-                self.binary.update(cx, |session, cx| session.open(path, cx))
-            }
-        };
-        let target = Target { function: show.function.clone(), address: show.address };
-        let shown = self.binary.update(cx, |session, cx| session.show(key, target, cx));
-        // An agent never moves the view (state 21): the Binary view opens
-        // there behind the one shown, and the chat card's link shows it.
-        if reveal {
-            crate::projects::leave_start(self.weak.entity_id(), cx);
-            self.open_page_view(ViewKind::Binary, window, cx);
-        } else if !self.views.is_open(ViewKind::Binary) {
-            self.open_binary_view(window, cx);
-        }
-        Ok((key, shown))
-    }
-
-    /// Ctrl K's Open a binary…: pick a file, open it in the Binary view.
-    fn pick_binary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Open in Binary".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update_in(cx, |this, window, cx| this.open_in_binary(path, window, cx));
-            }
-        })
-        .detach();
     }
 
     /// Open `kind` (Agents or Run): one page filling the view, built the
@@ -3357,12 +3210,6 @@ impl Workspace {
                     let page = cx.new(|cx| crate::pages::settings::SettingsView::new(self.deps(), window, cx));
                     let primary = PanelId::from(page.entity_id());
                     (panel_handle(page), primary)
-                }
-                // A dock of its own (`binary_layout`).
-                ViewKind::Binary => {
-                    self.open_binary_view(window, cx);
-                    self.show_view(kind, window, cx);
-                    return;
                 }
                 _ => return,
             };
@@ -3485,8 +3332,6 @@ impl Render for Workspace {
             self.last_focus = focused;
             self.note_focus(window, cx);
         }
-        // The Binary view's document in front: the session goes there.
-        self.binary_follow_front(window, cx);
         let t = tokens(cx);
         // A narrow window: the panes that became rails, and what is open
         // over the editor (`crate::narrow`).
@@ -3636,97 +3481,6 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &ShowAgentsView, window, cx| this.show_tab(ViewTab::Agents, window, cx)))
                     .on_action(cx.listener(|this, _: &ShowChangesView, window, cx| this.show_tab(ViewTab::Changes, window, cx)))
                     .on_action(cx.listener(|this, _: &ShowRunView, window, cx| this.show_tab(ViewTab::Run, window, cx)))
-                    .on_action(cx.listener(|this, _: &ShowBinaryView, window, cx| this.show_tab(ViewTab::Binary, window, cx)))
-                    .on_action(cx.listener(|this, _: &OpenBinaryFile, window, cx| this.pick_binary(window, cx)))
-                    // The view closes with the last binary (the session's Closed).
-                    .on_action(cx.listener(|this, _: &CloseBinary, _, cx| {
-                        this.binary.update(cx, |session, cx| {
-                            if let Some(key) = session.active_key() {
-                                session.close(key, cx);
-                            }
-                        })
-                    }))
-                    .on_action(cx.listener(|this, open: &crate::binary::OpenInBinary, window, cx| {
-                        this.open_in_binary(open.path.clone(), window, cx);
-                    }))
-                    .on_action(cx.listener(|this, compare: &crate::binary::CompareWith, window, cx| {
-                        let key = this.open_in_binary(compare.path.clone(), window, cx);
-                        crate::pages::binary::compare::start(&this.binary.clone(), key, compare.other.clone(), cx);
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::CompareBuilds, window, cx| {
-                        crate::pages::binary::compare::pick_other(&this.binary.clone(), window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowCode, window, cx| {
-                        this.binary_mode(Some(crate::pages::binary::document::function::Mode::C), window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowAssembly, window, cx| {
-                        this.binary_mode(Some(crate::pages::binary::document::function::Mode::Assembly), window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowGraph, window, cx| {
-                        this.binary_mode(Some(crate::pages::binary::document::function::Mode::Graph), window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::ToggleCodeAssembly, window, cx| this.binary_mode(None, window, cx)))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowOverview, _, cx| this.binary_overview(cx)))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowReferences, window, cx| {
-                        this.binary_show_tool(crate::pages::binary::bottom::Tool::References, None, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowCallTree, window, cx| {
-                        this.binary_show_tool(crate::pages::binary::bottom::Tool::CallTree, None, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowBytes, window, cx| {
-                        this.binary_show_tool(crate::pages::binary::bottom::Tool::Bytes, None, window, cx)
-                    }))
-                    // The Bytes tab's "Find these bytes": the sidebar is not on its focus path.
-                    .on_action(cx.listener(|this, action: &crate::pages::binary::sidebar::FindBytesFor, window, cx| {
-                        for panel in this.panels_of::<crate::pages::binary::SidebarPanel>(cx) {
-                            let sidebar = panel.read(cx).sidebar().clone();
-                            sidebar.update(cx, |sidebar, cx| sidebar.find_bytes_for(&action.hex, window, cx));
-                        }
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowOutput, window, cx| {
-                        this.binary_show_tool(crate::pages::binary::bottom::Tool::Output, None, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::ShowFlow, window, cx| {
-                        this.binary_show_tool(crate::pages::binary::bottom::Tool::Flow, None, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::AskAboutFunction, window, cx| this.binary_ask(window, cx)))
-                    .on_action(cx.listener(|this, _: &crate::binary::GoToAddress, window, cx| {
-                        crate::pages::binary::goto::open(&this.binary_session().clone(), window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::NameLibraryFunctions, window, cx| {
-                        crate::pages::binary::libraries::show_active(&this.binary_session().clone(), cx);
-                        this.show_tab(ViewTab::Binary, window, cx);
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::LoadDebugInfo, window, cx| {
-                        crate::pages::binary::libraries::load_debug_info(&this.binary_session().clone(), window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::pages::binary::emulate::EmulateFunction, window, cx| {
-                        crate::pages::binary::emulate::open_for_active(&this.binary.clone(), window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::ShowBookmarks, window, cx| {
-                        crate::binary::learn::bookmarks::toggle(&this.binary, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::learn::KeepHere, window, cx| {
-                        crate::binary::learn::act_here(&this.binary, crate::binary::learn::Here::Keep, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::learn::UndoHere, window, cx| {
-                        crate::binary::learn::act_here(&this.binary, crate::binary::learn::Here::Undo, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::binary::learn::ToggleBookmark, window, cx| {
-                        crate::binary::learn::act_here(&this.binary, crate::binary::learn::Here::Bookmark, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, show: &crate::binary::ShowInBinary, window, cx| {
-                        match this.show_in_binary(show, true, window, cx) {
-                            Ok((_, shown)) => cx
-                                .spawn_in(window, async move |_, cx| {
-                                    if let Err(message) = shown.await {
-                                        let _ = cx.update(|window, cx| notify(window, cx, NoticeLevel::Error, message));
-                                    }
-                                })
-                                .detach(),
-                            Err(message) => notify(window, cx, NoticeLevel::Error, message),
-                        }
-                    }))
                     .on_action(cx.listener(|this, _: &JumpToNeedsYou, window, cx| this.jump_to_needs_you(window, cx)))
                     .on_action(cx.listener(|this, _: &crate::actions::FindInFiles, window, cx| this.search_files_for("", window, cx)))
                     .on_action(cx.listener(|this, _: &AllowRequest, _, cx| this.answer_request(tasks::Answer::Allow, cx)))
@@ -3814,7 +3568,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &ShowTests, window, cx| this.show_tests(false, window, cx)))
                     .on_action(cx.listener(|this, _: &RunProject, window, cx| this.run_project(window, cx)))
                     .on_action(cx.listener(|this, _: &ShowProfiler, window, cx| this.toggle_view(ViewKind::Profiler, window, cx)))
-                    .on_action(cx.listener(|this, _: &ShowMachineCode, window, cx| {
+                    .on_action(cx.listener(|this, _: &ShowDisassembly, window, cx| {
                         // Its frames show it in the code layout.
                         this.enter_code(window, cx);
                         match this.active_file() {
@@ -3894,22 +3648,20 @@ impl Render for Workspace {
                 cx,
             ))
             // A task that needs you, while you are in another view (but not
-            // the one the open agents panel shows, with its own Allow: the
-            // Code view's, or the Binary view's own).
-            .children({
-                let panel_in_sight = match self.views.current() {
-                    ViewKind::Code => self.agents_panel_in_sight(),
-                    ViewKind::Binary => self.binary_agents_extent(cx) > px(0.),
-                    _ => false,
-                };
-                crate::pages::agents::needs_you_notice(
-                    &self.root(cx),
-                    self.views.current() != ViewKind::Agents && !(panel_in_sight && crate::panes::agents_panel::lists_tasks(cx)),
-                    panel_in_sight.then(|| crate::panes::agents_panel::shown_task(cx)).flatten().map(|task| task.session.entity_id()),
-                    self.agents_right_extent(cx),
-                    cx,
-                )
-            })
+            // the one the open agents panel shows, with its own Allow).
+            .children(crate::pages::agents::needs_you_notice(
+                &self.root(cx),
+                self.views.current() != ViewKind::Agents
+                    && !(self.views.current() == ViewKind::Code
+                        && self.agents_panel_in_sight()
+                        && crate::panes::agents_panel::lists_tasks(cx)),
+                (self.views.current() == ViewKind::Code && self.agents_panel_in_sight())
+                    .then(|| crate::panes::agents_panel::shown_task(cx))
+                    .flatten()
+                    .map(|task| task.session.entity_id()),
+                self.agents_right_extent(cx),
+                cx,
+            ))
             // The Projects sheet's scrim.
             .children(crate::projects::overlays(true, window, cx))
             .child(
@@ -3928,8 +3680,6 @@ impl Render for Workspace {
                 self.shell_popups.read(cx).open_popup().is_none().then(|| crate::shell::updates::banner_overlay(window, cx)).flatten(),
             )
             .child(self.shell_popups.clone())
-            // The Binary view's bookmarks (Ctrl Shift D).
-            .children(self.binary_tab_shown(cx).then(|| crate::binary::learn::bookmarks::overlay(&self.binary, cx)).flatten())
             // A notification while Dove is in front (crate::notify::banner).
             .children(crate::notify::banner::overlay(window, cx))
             // "This task may cost about $2.40" (crate::spending::estimate).
@@ -3947,7 +3697,6 @@ impl Render for Workspace {
             // whichever pane or page opened them: drawn here only, so each
             // shows once a frame.
             .children(crate::ai::overlay(window, cx))
-            .children(crate::pages::binary::goto::overlay(window, cx))
             // What's new / Update available modal.
             .children(crate::shell::updates::dialog_overlay(window, cx))
             // The model picker, whichever control opened it.

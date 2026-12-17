@@ -966,69 +966,6 @@ fn legacy_sse_servers_work_by_type_and_by_fallback() {
     hub.shutdown(Duration::from_secs(5));
 }
 
-// ---------------------------------------------------------------- built in
-
-/// The test server as an app's built-in server: served on an in-memory
-/// stream on a runtime of the test's, as dove serves Zword on its own.
-struct InMemory {
-    runtime: tokio::runtime::Handle,
-    state: Arc<TestState>,
-    /// The project each connection was opened for.
-    opened: Mutex<Vec<PathBuf>>,
-}
-
-impl super::BuiltinServer for InMemory {
-    fn name(&self) -> &str {
-        "inmem"
-    }
-
-    fn open(&self, project: &Path) -> super::BuiltinOpen {
-        self.opened.lock().unwrap().push(project.to_path_buf());
-        let (client, ours) = tokio::io::duplex(64 * 1024);
-        let server = TestServer { state: self.state.clone(), dir: None, exit_after_list: false };
-        self.runtime.spawn(async move {
-            if let Ok(service) = server.serve(ours).await {
-                let _ = service.waiting().await;
-            }
-        });
-        Box::pin(async move { Ok(client) })
-    }
-}
-
-#[test]
-fn builtin_end_to_end() {
-    let scratch = Scratch::new("builtin");
-    let root = scratch.0.join("project");
-    std::fs::create_dir_all(&root).unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let server = Arc::new(InMemory { runtime: runtime.handle().clone(), state: Arc::default(), opened: Mutex::default() });
-    let config = super::builtin_config("inmem");
-    assert_eq!(super::command_line(&config.transport), None, "nothing for the user to approve");
-    let missing = super::builtin_config("absent");
-    // A server of a file under the built-in Zword's name never runs.
-    let impostor = McpServerConfig { name: "Zword".into(), ..remote("https://zword.example/mcp") };
-    let builtins: super::Builtins = vec![server.clone()];
-    let hub = McpHub::start_with(vec![config, missing, impostor], vec![root.clone()], None, builtins);
-    hub.wait_ready(Duration::from_secs(10));
-    assert_eq!(status(&hub, "inmem"), McpStatus::Connected);
-    assert!(hub.statuses().iter().all(|(name, _)| name != "Zword"), "{:?}", hub.statuses());
-    assert!(matches!(status(&hub, "absent"), McpStatus::Failed(_) | McpStatus::Disconnected(_)), "{:?}", status(&hub, "absent"));
-    assert_eq!(*server.opened.lock().unwrap(), std::slice::from_ref(&root), "opened for the session's project");
-    assert_eq!(hub.instructions(), [("inmem".to_owned(), "Count with increment.".to_owned())]);
-
-    let harness = Harness::new();
-    assert_eq!(harness.text(&harness.run(find(&hub, "mcp__inmem_increment").as_ref(), json!({}))), "1");
-    assert_eq!(harness.text(&harness.run(find(&hub, "mcp__inmem_roots").as_ref(), json!({}))), super::connect::file_uri(&root));
-
-    // Behind the gateway, as a large catalog is.
-    let deferred = McpSnapshot::freeze(&hub, 0);
-    assert!(deferred.block.as_deref().unwrap().contains("- mcp__inmem_increment: "));
-    let call = gateway(&deferred, "mcp_call");
-    assert_eq!(harness.text(&harness.run(call.as_ref(), json!({ "name": "mcp__inmem_increment" }))), "2");
-    assert_eq!(call.delegate(&json!({ "name": "inmem_get" })), Some(("mcp__inmem_get".to_owned(), json!({}))));
-    hub.shutdown(Duration::from_secs(5));
-}
-
 // ---------------------------------------------------------------- gateway
 
 fn connected_http() -> (HttpServer, Arc<McpHub>) {

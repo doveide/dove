@@ -664,19 +664,6 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
             with_window(handle, cx, |window, cx| window.set_active_status(active, cx))?;
             Ok(json!({ "settled": settle(handle, cx).await }))
         }
-        Command::Resize { width, height } => {
-            if !(width >= 1. && height >= 1.) {
-                return Err(format!("{width} x {height} is not a window size"));
-            }
-            with_window(handle, cx, |window, _| window.resize(size(px(width), px(height))))?;
-            let settled = settle(handle, cx).await;
-            let shown = with_window(handle, cx, |window, _| window.viewport_size())?;
-            Ok(json!({
-                "settled": settled,
-                "width": f32::from(shown.width),
-                "height": f32::from(shown.height),
-            }))
-        }
         Command::Panic => cx.update(|_| panic!("automation: a forced test panic")),
         Command::Quit => {
             cx.update(|cx| cx.quit());
@@ -794,14 +781,6 @@ fn state(window: &Window, cx: &App) -> Value {
         // "flow", "profiler" or "orchestration" (crate::views).
         "view": shown_workspace.as_ref().map(|workspace| workspace.read(cx).view().name()),
         "workspace": shown_workspace.as_ref().map(|workspace| workspace.read(cx).automation_state(cx)),
-        // The shown project's open binaries (each with its load, format
-        // and place) and the active one (crate::binary).
-        "binary": shown_workspace.as_ref().map(|workspace| workspace.read(cx).binary_session().read(cx).automation_state()),
-        // What Dove learned of them: the agents' changes waiting for
-        // you, kept counts, bookmarks, the notes file (crate::binary::learn).
-        "binary_learn": shown_workspace.as_ref().and_then(|workspace| {
-            crate::binary::learn::existing(workspace.read(cx).binary_session(), cx).map(|learn| learn.read(cx).automation_state())
-        }),
         "windows": windows,
         "panes": panes,
         // The confirmation card open over the window, if any (title,

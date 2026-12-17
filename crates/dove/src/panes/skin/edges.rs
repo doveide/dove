@@ -56,7 +56,7 @@ pub(crate) const DESIGN_FRAME: Size<Pixels> = size(px(1440.), px(900.));
 /// for the bottom panel), where the design frame is `frame`: its `design`
 /// size from the frame's size up, and in a smaller window that share of it,
 /// down to `min`.
-pub(crate) fn pane_size(design: Pixels, min: Pixels, extent: Pixels, frame: Pixels) -> Pixels {
+fn pane_size(design: Pixels, min: Pixels, extent: Pixels, frame: Pixels) -> Pixels {
     (design * (extent / frame)).max(min).min(design)
 }
 

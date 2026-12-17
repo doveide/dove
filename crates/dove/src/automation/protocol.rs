@@ -159,13 +159,6 @@ pub enum Command {
     Active {
         active: bool,
     },
-    /// Resize the window's client area to `width` × `height` logical
-    /// pixels, as dragging its edge would: a screenshot then has a known
-    /// size (design reviews compare it with the design at the same size).
-    Resize {
-        width: f32,
-        height: f32,
-    },
     Wait {
         ms: u64,
     },
@@ -384,7 +377,6 @@ mod tests {
         assert_eq!(parse(r#"{"cmd":"state"}"#), Command::State);
         assert_eq!(parse(r#"{"cmd":"stats"}"#), Command::Stats);
         assert_eq!(parse(r#"{"cmd":"active","active":true}"#), Command::Active { active: true });
-        assert_eq!(parse(r#"{"cmd":"resize","width":1440,"height":900}"#), Command::Resize { width: 1440., height: 900. });
         assert_eq!(parse(r#"{"cmd":"wait","ms":250}"#), Command::Wait { ms: 250 });
         assert_eq!(
             parse(r#"{"cmd":"drop","x":7,"y":8,"paths":["C:/a.png","b.md"]}"#),

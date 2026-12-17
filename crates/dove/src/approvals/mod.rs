@@ -12,7 +12,6 @@
 //! reads before its next call.
 
 mod ask;
-mod binary;
 mod card;
 mod chat;
 mod needs;

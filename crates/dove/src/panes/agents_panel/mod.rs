@@ -166,15 +166,6 @@ pub fn new_task_with(context: Vec<CodeRef>, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// The tasks list with its new-task box focused, holding `quote` (the
-/// Binary view's "Ask about this function": a place's chip).
-pub(crate) fn new_task_with_quote(quote: Quote, window: &mut Window, cx: &mut App) {
-    with_panel(window, cx, move |panel, window, cx| {
-        panel.show_list(window, cx);
-        panel.new_task.update(cx, |new_task, cx| new_task.add_quote(quote, window, cx));
-    });
-}
-
 /// Put terminal output in the chat box that shows ("Add to chat"): a chip
 /// "cargo check · 12 lines", sent as the output under the message.
 pub fn add_output(source: SharedString, text: String, window: &mut Window, cx: &mut App) {
