@@ -1992,7 +1992,7 @@ impl FlowRun {
             NodeKind::Build { .. } => "Build".to_owned(),
             NodeKind::McpTool { server, tool, .. } => format!("{server} · {tool}"),
             NodeKind::Commit { .. } => "Commit".to_owned(),
-            NodeKind::Branch { .. } => "Branch".to_owned(),
+            NodeKind::Branch { .. } => "Check".to_owned(),
             NodeKind::Parallel { .. } => "Parallel".to_owned(),
             NodeKind::WaitForAll { .. } => "Wait for all".to_owned(),
             NodeKind::LoopUntil { .. } => "Loop until".to_owned(),

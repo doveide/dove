@@ -106,17 +106,17 @@ fn a_failed_run_reads_where_it_failed_and_what_each_step_did() {
     assert_eq!(run.ended_text(false), ("Failed at Run tests · 2 of 14 failed".to_owned(), Tone::Bad));
     let steps = run.steps();
     let names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
-    assert_eq!(names, ["Analyst", "Reverser", "Branch", "Coder", "Run tests"]);
+    assert_eq!(names, ["Analyst", "Reverser", "Check", "Coder", "Run tests"]);
     let note = |name: &str| steps.iter().find(|step| step.name == name).unwrap().note.clone();
     assert_eq!(note("Analyst"), "ran twice");
     assert_eq!(note("Reverser"), "asked Analyst 3×");
-    assert_eq!(note("Branch"), "no, then yes");
+    assert_eq!(note("Check"), "no, then yes");
     assert_eq!(note("Coder"), "2 files");
     assert_eq!(note("Run tests"), "2 of 14 failed");
     assert_eq!(steps[0].cost, 0.05, "a node's spend is its last total, not a sum");
     assert_eq!(run.took_ms(), 662_000);
     assert_eq!(took(run.took_ms(), false), "11m 02s");
-    assert!(run.story().starts_with("Branch sent it back once: the table isn't explained."), "{}", run.story());
+    assert!(run.story().starts_with("Check sent it back once: the table isn't explained."), "{}", run.story());
     assert!(run.story().ends_with("Run tests: 2 of 14 failed."), "{}", run.story());
 }
 
@@ -129,7 +129,7 @@ fn a_step_that_reads_done_after_handing_on_is_kept() {
     run.events[done].t = 600_050;
     run.events.insert(done, node(600_000, "x", Mark::Running, None));
     let kept: Vec<String> = kept_before(&run, "x").into_iter().map(|step| step.name).collect();
-    assert_eq!(kept, ["Analyst", "Reverser", "Branch", "Coder"]);
+    assert_eq!(kept, ["Analyst", "Reverser", "Check", "Coder"]);
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn replay_moments_and_frames_follow_the_clock() {
     assert_eq!(titles[1], "Analyst started");
     assert_eq!(titles[2], "Analyst decompiled crc_update");
     assert!(titles.contains(&"Reverser asked Analyst".to_owned()));
-    assert!(titles.contains(&"Branch said no".to_owned()));
+    assert!(titles.contains(&"Check said no".to_owned()));
     assert!(titles.contains(&"Back to Analyst".to_owned()));
     assert!(titles.contains(&"Run tests: 2 of 14 failed".to_owned()));
     let back = run.moments().into_iter().find(|moment| moment.kind == MomentKind::Back).unwrap();
@@ -186,7 +186,7 @@ fn live_and_cut_off_runs_read_differently() {
         },
     });
     run.events.push(node(70_000, "e", Mark::NeedsYou, None));
-    assert_eq!(run.ended_text(true), ("Waiting for you at Branch".to_owned(), Tone::Needs));
+    assert_eq!(run.ended_text(true), ("Waiting for you at Check".to_owned(), Tone::Needs));
     run.events.push(Stamped { t: 80_000, ev: Ev::Answered { node: "e".into(), answer: "stopped".into(), note: None } });
     run.events.push(node(80_000, "e", Mark::Done, None));
     run.events.push(Stamped { t: 80_000, ev: Ev::End { outcome: Outcome::Stopped, cost: 0.1 } });
@@ -234,7 +234,7 @@ fn stats_filters_and_compare() {
     assert_eq!(row("Run tests").a_tone, Tone::Bad);
     assert_eq!(compare_note(&failed, &ok), "#21: the table isn't explained; that cost one loop and 3 extra questions.");
     let kept: Vec<String> = kept_before(&failed, "c").into_iter().map(|step| step.name).collect();
-    assert_eq!(kept, ["Analyst", "Reverser", "Branch"]);
+    assert_eq!(kept, ["Analyst", "Reverser", "Check"]);
 }
 
 #[test]
