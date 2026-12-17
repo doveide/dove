@@ -55,8 +55,55 @@ const ALLOWED_FOR: Duration = Duration::from_secs(4);
 const TICK: Duration = Duration::from_secs(20);
 /// How long the keyboard hints stay after the first arrow key.
 const HINTS_FOR: Duration = Duration::from_secs(8);
-/// The width of the task column ("Agents · task open").
-const TASK_WIDTH: f32 = 344.;
+/// The default width of the task column ("Agents · task open").
+pub(super) const TASK_WIDTH: f32 = 344.;
+/// The narrowest the open task column can be dragged.
+pub(super) const TASK_MIN_WIDTH: f32 = 280.;
+/// The narrowest the board keeps while the open task column grows.
+pub(super) const BOARD_MIN_WIDTH: f32 = 360.;
+/// Below this board width (when a widened task column narrows it), the board
+/// switches to one column at a time so four columns aren't crushed.
+const BOARD_TABS_BELOW: f32 = 760.;
+/// Below this board width, the narrow board stacks cards one per row.
+pub(super) const BOARD_SINGLE_COL_BELOW: f32 = 540.;
+/// Below this board width, the narrow board drops the "Wider windows…" hint.
+pub(super) const BOARD_HINT_MIN_WIDTH: f32 = 660.;
+/// Below this board width, the column tab switch wraps onto a second row.
+pub(super) const BOARD_WRAP_TABS_BELOW: f32 = 480.;
+/// The invisible hit strip along the task column's left edge.
+pub(super) const TASK_GRIP: f32 = 7.;
+/// The blue highlight bar shown while the edge is hovered or dragged.
+pub(super) const TASK_EDGE_LIT: f32 = 3.;
+
+/// The open task column's left edge being dragged.
+#[derive(Clone)]
+pub(super) struct ResizeTask;
+
+impl Render for ResizeTask {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// Clamp a requested task column width so both the task column and the board
+/// stay usable inside a page `container_width` px wide.
+pub(super) fn clamp_task_width(desired: f32, container_width: f32) -> f32 {
+    let desired = if desired.is_finite() { desired } else { TASK_WIDTH };
+    if !container_width.is_finite() || container_width <= 0. {
+        return desired.max(TASK_MIN_WIDTH).round();
+    }
+    let max_width = (container_width - BOARD_MIN_WIDTH - 1.).max(TASK_MIN_WIDTH);
+    desired.clamp(TASK_MIN_WIDTH, max_width).round()
+}
+
+/// Expanded search box width inside a narrow board header so the box and
+/// "New task" button stay within `board_width` down to [`BOARD_MIN_WIDTH`].
+pub(super) fn narrow_search_width(board_width: f32) -> f32 {
+    if !board_width.is_finite() || board_width <= 0. {
+        return 112.;
+    }
+    (board_width - 150.).clamp(112., 240.).round()
+}
 
 /// One popover of the board; one is open at a time.
 #[derive(Clone)]
@@ -106,6 +153,16 @@ pub struct AgentsPage {
     query: SharedString,
     new_task: Entity<NewTask>,
     open: Option<OpenTask>,
+    /// Preferred width of the open task column on the right (remembered in `state.json`).
+    task_width: f32,
+    /// Width last persisted to `state.json` (`None` at the default), to write only on change.
+    saved_task_width: Option<f32>,
+    /// Whether the pointer is hovering the open task column's resize edge.
+    pub(super) task_edge_hovered: bool,
+    /// Whether the open task column's left edge is currently being dragged.
+    pub(super) resizing_task: bool,
+    /// Pointer y (relative to the page top) while dragging, for the live size pill.
+    pub(super) task_drag_y: Option<Pixels>,
     /// The card the arrow keys are on (and Enter opens, Ctrl+Enter allows).
     selected: Option<EntityId>,
     /// The keys moved the choice: the chosen card is ringed. A task just
@@ -222,6 +279,10 @@ impl AgentsPage {
                 }
             }
         });
+        let saved_task_width = crate::settings::state::read(|stored| {
+            stored.agents_task_width.filter(|width| width.is_finite()).map(|width| width.max(TASK_MIN_WIDTH).round())
+        });
+        let task_width = saved_task_width.unwrap_or(TASK_WIDTH);
         let mut page = Self {
             deps,
             focus_handle: cx.focus_handle(),
@@ -229,6 +290,11 @@ impl AgentsPage {
             query: SharedString::default(),
             new_task,
             open: None,
+            task_width,
+            saved_task_width,
+            task_edge_hovered: false,
+            resizing_task: false,
+            task_drag_y: None,
             selected: None,
             keyboard: false,
             hints: None,
@@ -516,8 +582,83 @@ impl AgentsPage {
 
     fn close_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = None;
+        self.task_edge_hovered = false;
+        self.task_drag_y = None;
+        if self.resizing_task {
+            self.resizing_task = false;
+            self.remember_task_width();
+        }
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    /// Rendered width of the open task column for `window`'s current size.
+    pub(super) fn effective_task_width(&self, window: &Window) -> f32 {
+        clamp_task_width(self.task_width, f32::from(window.viewport_size().width))
+    }
+
+    /// Width available to the board beside the open task column (or the full
+    /// window width when no task is open).
+    pub(super) fn board_width(&self, window: &Window) -> f32 {
+        let viewport = f32::from(window.viewport_size().width);
+        if self.open.is_some() { (viewport - self.effective_task_width(window) - 1.).max(0.) } else { viewport }
+    }
+
+    /// Whether the board shows one column at a time: either the window itself
+    /// is narrow, or a widened task column left the board too narrow for four.
+    pub(super) fn board_tabs(&self, window: &Window) -> bool {
+        crate::narrow::Fit::of(window).board_tabs || (self.open.is_some() && self.board_width(window) < BOARD_TABS_BELOW)
+    }
+
+    /// Update the open task column's width while dragging its left edge.
+    pub(super) fn resize_task_column(&mut self, desired: f32, container_width: f32, drag_y: Option<Pixels>, cx: &mut Context<Self>) {
+        let width = clamp_task_width(desired, container_width);
+        let moved = (width - self.task_width).abs() >= 0.5 || !self.resizing_task || self.task_drag_y != drag_y;
+        self.task_width = width;
+        self.resizing_task = true;
+        self.task_drag_y = drag_y;
+        if moved {
+            cx.notify();
+        }
+    }
+
+    /// Reset the open task column to its default width (double-click on the edge).
+    pub(super) fn reset_task_width(&mut self, cx: &mut Context<Self>) {
+        let was_lit = self.task_edge_hovered || self.resizing_task || self.task_drag_y.is_some();
+        self.task_edge_hovered = false;
+        self.resizing_task = false;
+        self.task_drag_y = None;
+        let width_changed = (self.task_width - TASK_WIDTH).abs() >= 0.5 || self.saved_task_width.is_some();
+        if width_changed {
+            self.task_width = TASK_WIDTH;
+            self.remember_task_width();
+        }
+        if width_changed || was_lit {
+            cx.notify();
+        }
+    }
+
+    /// Finish an active resize drag and persist the new width if it changed.
+    pub(super) fn finish_task_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing_task || self.task_drag_y.is_some() || self.task_edge_hovered {
+            self.task_edge_hovered = false;
+            self.resizing_task = false;
+            self.task_drag_y = None;
+            self.remember_task_width();
+            cx.notify();
+        }
+    }
+
+    /// Persist the task column width to `state.json` when it changed.
+    pub(super) fn remember_task_width(&mut self) {
+        let now = ((self.task_width - TASK_WIDTH).abs() >= 0.5).then_some(self.task_width);
+        if now == self.saved_task_width {
+            return;
+        }
+        self.saved_task_width = now;
+        crate::settings::state::update(|stored| {
+            stored.agents_task_width = now;
+        });
     }
 
     fn open_in_code(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
@@ -952,12 +1093,13 @@ impl AgentsPage {
             }
             let cards = self.cards(cx);
             let columns = self.columns(&cards, cx);
-            if crate::narrow::Fit::of(window).board_tabs {
-                // A narrow window: one column, two cards to a row.
+            if self.board_tabs(window) {
+                // A narrow board: one column, two cards to a row (or one when very narrow).
+                let cols = if self.board_width(window) < BOARD_SINGLE_COL_BELOW { 1 } else { 2 };
                 let cut_off = !self.split_past(&self.past_shown(&self.past_tasks(cx))).0.is_empty();
                 let shown = &columns[column_ix(self.narrow_column(&columns, cut_off))];
                 let at = self.selected.and_then(|id| shown.iter().position(|ix| cards[*ix].id == id));
-                if let Some(next) = board::grid_step(shown.len(), 2, at, dir) {
+                if let Some(next) = board::grid_step(shown.len(), cols, at, dir) {
                     self.selected = Some(cards[shown[next]].id);
                     self.keyboard = true;
                 }
@@ -1427,6 +1569,19 @@ impl Render for AgentsPage {
             self.drawn = true;
             self.read_past(cx);
         }
+        if self.open.is_none() {
+            self.task_edge_hovered = false;
+            self.task_drag_y = None;
+            if self.resizing_task {
+                self.resizing_task = false;
+                self.remember_task_width();
+            }
+        } else if self.resizing_task && !cx.has_active_drag() {
+            self.task_edge_hovered = false;
+            self.resizing_task = false;
+            self.task_drag_y = None;
+            self.remember_task_width();
+        }
         if crate::pages::flows::shown(self.deps.project.read(cx).root(), cx) {
             let deps = self.deps.clone();
             let flows = self.flows.get_or_insert_with(|| cx.new(|cx| crate::pages::flows::FlowsPage::new(deps, window, cx))).clone();
@@ -1465,7 +1620,8 @@ impl Render for AgentsPage {
         let found = columns.iter().map(Vec::len).sum::<usize>() + past_shown.len();
         let empty = !loading && total == 0;
         let no_match = !loading && !empty && !self.query.trim().is_empty() && found == 0;
-        let dock = Dock::of(self.composing, self.open.is_some(), self.carry.is_some(), empty, crate::narrow::Fit::of(window).board_tabs);
+        let board_tabs = self.board_tabs(window);
+        let dock = Dock::of(self.composing, self.open.is_some(), self.carry.is_some(), empty, board_tabs);
         let board = div()
             .relative()
             .flex()
@@ -1486,7 +1642,7 @@ impl Render for AgentsPage {
                         cx.listener(|this, idea: &SharedString, window, cx| this.start_idea(idea, window, cx)),
                         &t,
                     ))
-                } else if crate::narrow::Fit::of(window).board_tabs {
+                } else if board_tabs {
                     this.child(self.render_narrow_board(&cards, &columns, &past_shown, earlier, window, cx))
                 } else {
                     this.child(self.render_columns(&cards, &columns, &past_shown, earlier, window, cx))
@@ -1518,6 +1674,14 @@ impl Render for AgentsPage {
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::open_selected))
             .on_action(cx.listener(Self::allow_selected))
+            .on_drag_move::<ResizeTask>(cx.listener(|this, event: &DragMoveEvent<ResizeTask>, _, cx| {
+                let desired = f32::from(event.bounds.right() - event.event.position.x);
+                let container = f32::from(event.bounds.size.width);
+                let drag_y =
+                    (event.event.position.y - event.bounds.top()).max(px(12.)).min((event.bounds.size.height - px(32.)).max(px(12.)));
+                this.resize_task_column(desired, container, Some(drag_y), cx);
+            }))
+            .on_drop(cx.listener(|this, _: &ResizeTask, _, cx| this.finish_task_resize(cx)))
             .flex()
             .size_full()
             .bg(t.hairline)
@@ -1525,7 +1689,7 @@ impl Render for AgentsPage {
             .child(board)
             .when_some(self.open.as_ref(), |this, open| {
                 let open_id = open.session.entity_id().as_u64();
-                let column = self.render_task_column(open, cx);
+                let column = self.render_task_column(open, window, cx);
                 let enter = crate::motion::duration(std::time::Duration::from_millis(180), cx);
                 if enter.is_zero() {
                     this.child(column)
@@ -1698,5 +1862,85 @@ mod tests {
             assert_eq!(ids(&counted), [at_work.entity_id()], "Working counts the task at work only");
             assert_eq!(ids(&group), [waiting.entity_id()], "the waiting one is in its group");
         });
+    }
+
+    #[test]
+    fn clamp_task_width_keeps_task_column_and_board_usable() {
+        assert_eq!(clamp_task_width(TASK_WIDTH, 1440.), TASK_WIDTH);
+        assert_eq!(clamp_task_width(640., 1440.), 640.);
+        assert_eq!(clamp_task_width(120., 1440.), TASK_MIN_WIDTH);
+        assert_eq!(clamp_task_width(1400., 1440.), 1440. - BOARD_MIN_WIDTH - 1.);
+        assert_eq!(clamp_task_width(600., 720.), 720. - BOARD_MIN_WIDTH - 1.);
+        assert_eq!(clamp_task_width(500., 500.), TASK_MIN_WIDTH);
+        assert_eq!(clamp_task_width(f32::NAN, 1440.), TASK_WIDTH);
+        assert_eq!(clamp_task_width(520.4, 0.), 520.);
+    }
+
+    #[test]
+    fn narrow_search_width_fits_down_to_minimum_board_width() {
+        assert_eq!(narrow_search_width(BOARD_MIN_WIDTH), 210.);
+        assert_eq!(narrow_search_width(420.), 240.);
+        assert_eq!(narrow_search_width(700.), 240.);
+        assert_eq!(narrow_search_width(240.), 112.);
+        assert_eq!(narrow_search_width(f32::NAN), 112.);
+    }
+
+    #[test]
+    fn resizing_the_task_column_updates_width_adapts_board_and_resets() {
+        let cx = gpui_test::TestAppContext::single();
+        let (window, session) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            let session = cx.new(|_| crate::agents::tests::session_in("/work/resize-demo"));
+            crate::agents::tests::install_store_with(vec![session.clone()], cx);
+            let project = cx.new(|cx| crate::project::Project::new(PathBuf::from("/work/resize-demo"), cx));
+            cx.set_global(PaneDeps { project: project.clone(), workspace: WeakEntity::new_invalid() });
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
+                ..WindowOptions::default()
+            };
+            let window = cx
+                .open_window(options, |window, cx| {
+                    cx.new(|cx| {
+                        let mut page = AgentsPage::new(PaneDeps { project, workspace: WeakEntity::new_invalid() }, window, cx);
+                        page.task_width = TASK_WIDTH;
+                        page.saved_task_width = None;
+                        page
+                    })
+                })
+                .expect("the test platform opens windows");
+            (window, session)
+        });
+        window
+            .update(&mut cx.to_async(), |page, window, cx| {
+                page.open_task(session.clone(), window, cx);
+                assert_eq!(page.effective_task_width(window), TASK_WIDTH);
+                assert!(!page.board_tabs(window), "1440 px window with default task column shows all four columns");
+
+                page.resize_task_column(520., 1440., Some(px(200.)), cx);
+                assert!(page.resizing_task);
+                assert_eq!(page.effective_task_width(window), 520.);
+                assert!(!page.board_tabs(window), "board still has 919 px for four columns");
+
+                page.task_edge_hovered = true;
+                page.finish_task_resize(cx);
+                assert!(!page.resizing_task);
+                assert!(!page.task_edge_hovered);
+
+                page.resize_task_column(800., 1440., Some(px(200.)), cx);
+                assert_eq!(page.effective_task_width(window), 800.);
+                assert!(page.board_tabs(window), "board narrowed to 639 px switches to column tabs");
+
+                page.resize_task_column(1400., 1440., Some(px(200.)), cx);
+                assert_eq!(page.effective_task_width(window), 1440. - BOARD_MIN_WIDTH - 1.);
+
+                page.task_edge_hovered = true;
+                page.reset_task_width(cx);
+                assert!(!page.resizing_task);
+                assert!(!page.task_edge_hovered);
+                assert_eq!(page.effective_task_width(window), TASK_WIDTH);
+                assert!(!page.board_tabs(window));
+            })
+            .expect("the window is open");
     }
 }

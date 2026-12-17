@@ -3,12 +3,12 @@
 //! bottom and the open task's column.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, input::Input};
+use gpui_kit::component::{Icon, input::Input, tooltip::Tooltip};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    AgentsPage, OpenTask, Popup, TASK_WIDTH,
+    AgentsPage, BOARD_HINT_MIN_WIDTH, BOARD_SINGLE_COL_BELOW, BOARD_WRAP_TABS_BELOW, OpenTask, Popup, ResizeTask, TASK_EDGE_LIT, TASK_GRIP,
     board::{self, Day},
     card::Card,
 };
@@ -34,7 +34,8 @@ impl AgentsPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = tokens(cx);
-        let narrow = crate::narrow::Fit::of(window).board_tabs;
+        let narrow = self.board_tabs(window);
+        let board_width = self.board_width(window);
         let project = self.deps.project.read(cx);
         let tasks::Counts { working, paused, needs } = tasks::counts_of(Some(project.root()), cx);
         // Tasks held by Tasks at once sit in Working but nothing works on them.
@@ -68,13 +69,21 @@ impl AgentsPage {
         } else {
             total.to_string()
         };
+        let search_width = if !narrow {
+            240.
+        } else if focused || searching {
+            super::narrow_search_width(board_width)
+        } else {
+            112.
+        };
         let search = div()
             .id("task-search")
             .flex()
             .flex_none()
             .items_center()
             .gap(px(if narrow { 6. } else { 7. }))
-            .w(px(if narrow && !focused && !searching { 112. } else { 240. }))
+            .w(px(search_width))
+            .max_w_full()
             .h(px(if narrow { 25. } else { 28. }))
             .pl(px(if narrow { 9. } else { 10. }))
             .pr(px(if searching {
@@ -114,19 +123,39 @@ impl AgentsPage {
                 )
             });
         if narrow {
+            let controls = div()
+                .flex()
+                .flex_wrap()
+                .flex_none()
+                .max_w_full()
+                .items_center()
+                .gap_x(px(10.))
+                .gap_y(px(8.))
+                .child(search)
+                .when(new_task, |this| this.child(self.new_task_button(cx)));
             return div()
                 .flex()
+                .flex_wrap()
                 .flex_none()
                 .w_full()
                 .items_center()
-                .gap(px(10.))
+                .justify_between()
+                .gap_x(px(10.))
+                .gap_y(px(8.))
                 .pt(px(10.))
                 .px(px(16.))
-                .child(crate::pages::flows::tasks_flows_switch(false, &t))
-                .child(div().text_size(px(12.)).text_color(t.text_muted).whitespace_nowrap().child(state))
-                .child(div().flex_1())
-                .child(search)
-                .when(new_task, |this| this.child(self.new_task_button(cx)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .max_w_full()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(crate::pages::flows::tasks_flows_switch(false, &t))
+                        .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.text_muted).truncate().child(state)),
+                )
+                .child(controls)
                 .into_any_element();
         }
         div()
@@ -546,10 +575,18 @@ impl AgentsPage {
         columns: &[Vec<usize>; 4],
         past: &[(usize, Day)],
         earlier: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = tokens(cx);
+        let board_width = self.board_width(window);
+        let single_column = board_width < BOARD_SINGLE_COL_BELOW;
+        let show_hint = board_width >= BOARD_HINT_MIN_WIDTH;
+        let hint = if crate::narrow::Fit::of(window).board_tabs {
+            "Wider windows show all four side by side"
+        } else {
+            "Narrow the task column to show all four"
+        };
         let searching = !self.query.trim().is_empty();
         // A task dove's closing cut off waits for your Resume, open or not.
         let (cut, past) = self.split_past(past);
@@ -558,7 +595,9 @@ impl AgentsPage {
         let switch = div()
             .id("board-columns")
             .flex()
+            .when(board_width < BOARD_WRAP_TABS_BELOW, |this| this.flex_wrap())
             .flex_none()
+            .max_w_full()
             .items_center()
             .gap(px(2.))
             .p(px(2.))
@@ -636,11 +675,21 @@ impl AgentsPage {
         } else {
             let mut tiles: Vec<AnyElement> = shown.iter().map(|card| self.render_card(card, cx)).collect();
             tiles.extend(waiting.iter().map(|(ix, day)| self.render_past(&self.past[*ix], *day, false, cx)));
-            let mut grid = pairs(div().flex().flex_col().gap(px(10.)), tiles);
+            let add_tiles = |mut grid: Div, items: Vec<AnyElement>| {
+                if single_column {
+                    for item in items {
+                        grid = grid.child(item);
+                    }
+                    grid
+                } else {
+                    pairs(grid, items)
+                }
+            };
+            let mut grid = add_tiles(div().flex().flex_col().gap(px(10.)), tiles);
             // Waiting for a free slot: a group of their own (#350).
             if !slot.is_empty() {
                 grid = grid.child(waiting_head(slot.len(), cx));
-                grid = pairs(grid, slot.iter().map(|card| self.render_card(card, cx)).collect());
+                grid = add_tiles(grid, slot.iter().map(|card| self.render_card(card, cx)).collect());
             }
             grid.into_any_element()
         };
@@ -654,9 +703,9 @@ impl AgentsPage {
             .pt(px(12.))
             .px(px(16.))
             .pb(px(16.))
-            .child(div().flex().flex_none().items_center().gap(px(8.)).child(switch).child(div().flex_1()).child(
-                div().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child("Wider windows show all four side by side"),
-            ))
+            .child(div().flex().flex_none().items_center().gap(px(8.)).child(switch).when(show_hint, |this| {
+                this.child(div().flex_1()).child(div().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child(hint))
+            }))
             .child(div().id("board-narrow-cards").flex_1().min_h_0().overflow_y_scroll().child(body))
             .into_any_element()
     }
@@ -746,15 +795,21 @@ impl AgentsPage {
     }
 
     /// The open task: its title, Open in Code, close, and its view.
-    pub(super) fn render_task_column(&self, open: &OpenTask, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_task_column(&self, open: &OpenTask, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let title = tasks::title(open.session.read(cx));
         let session = open.session.clone();
+        let width = self.effective_task_width(window);
+        let lit = self.task_edge_hovered || self.resizing_task;
+        let dragging = self.resizing_task;
+        let on_blue = if t.dark { t.mark_bg } else { t.on_primary };
+        let page = cx.weak_entity();
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(TASK_WIDTH))
+            .w(px(width))
             .h_full()
             .bg(t.chrome_bg)
             .child(
@@ -792,6 +847,58 @@ impl AgentsPage {
                     ),
             )
             .child(div().flex_1().min_h_0().child(open.view.clone()))
+            .when(lit, |this| this.child(div().absolute().top_0().bottom_0().left(px(-2.)).w(px(TASK_EDGE_LIT)).bg(t.blue)))
+            .when_some(self.task_drag_y.filter(|_| dragging), |this, y| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(14.))
+                        .top((y - px(10.)).max(px(8.)))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(t.blue)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(on_blue)
+                        .whitespace_nowrap()
+                        .child(format!("Task · {} px", width.round() as i32)),
+                )
+            })
+            .child(
+                div()
+                    .id("agents-task-resize-edge")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-4.))
+                    .w(px(TASK_GRIP))
+                    .cursor_col_resize()
+                    .occlude()
+                    .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                        if this.task_edge_hovered != *inside {
+                            this.task_edge_hovered = *inside;
+                            cx.notify();
+                        }
+                    }))
+                    .when(!dragging, |this| {
+                        this.tooltip(|window, cx| Tooltip::new("Drag to resize · double-click to reset").build(window, cx))
+                    })
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            cx.stop_propagation();
+                            this.reset_task_width(cx);
+                        }
+                    }))
+                    .on_drag(ResizeTask, move |drag, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = page.update(cx, |this, cx| {
+                            this.resizing_task = true;
+                            cx.notify();
+                        });
+                        cx.new(|_| drag.clone())
+                    }),
+            )
             .into_any_element()
     }
 }
