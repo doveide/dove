@@ -23,8 +23,9 @@ use std::{
 
 use dove_agents::native::{self, McpServerTools, McpToolInfo};
 use dove_flow::model::{
-    AgentNode, Builtin, CommitMessage, Condition, Effort, Flow, McpGrant, McpGrants, Node, NodeColor, NodeId, NodeKind, PinType, PortId,
-    PrCommentFilter, ReportWhen, Returns, Schedule, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId, WireKind,
+    AgentNode, Builtin, CommitMessage, Condition, Effort, Flow, GuardRef, McpGrant, McpGrants, MergeMode, Node, NodeColor, NodeId,
+    NodeKind, PinType, PortId, PrCommentFilter, ReportWhen, Returns, Schedule, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId,
+    WireKind,
 };
 use dove_flow::ports;
 use gpui_kit::assets::IconName;
@@ -45,9 +46,13 @@ use super::{
     geometry, models,
     node_card::{self, hue},
     teams,
+    tools_sheet::{self, ToolsSheet},
     ui::{self, RIGHT_W, TABS_H},
 };
-use crate::theme::{Tokens, tokens, with_alpha};
+use crate::{
+    guards::GuardLibrary,
+    theme::{Tokens, tokens, with_alpha},
+};
 
 /// The colours a node can wear, in the design's order.
 const COLORS: [NodeColor; 6] = [NodeColor::Teal, NodeColor::Indigo, NodeColor::Pink, NodeColor::Orange, NodeColor::Blue, NodeColor::Grey];
@@ -268,6 +273,9 @@ pub struct Inspector {
     name_wanted: bool,
     pub(super) mcp: Mcp,
     mcp_task: Option<Task<()>>,
+    definitions: Vec<String>,
+    _defs_task: Option<Task<()>>,
+    tools_sheet: Option<ToolsSheet>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -280,13 +288,112 @@ fn agent_mut(kind: &mut NodeKind) -> Option<&mut AgentNode> {
     }
 }
 
-/// An effort's place in Low / Med / High.
-fn effort_index(effort: Option<Effort>) -> usize {
-    match effort {
-        Some(Effort::Low) => 0,
-        Some(Effort::Medium) | None => 1,
-        Some(Effort::High | Effort::XHigh | Effort::Max) => 2,
+const EFFORTS: [(Option<Effort>, &str); 6] = [
+    (None, "Default"),
+    (Some(Effort::Low), "Low"),
+    (Some(Effort::Medium), "Medium"),
+    (Some(Effort::High), "High"),
+    (Some(Effort::XHigh), "Extra high"),
+    (Some(Effort::Max), "Max"),
+];
+
+fn effort_label(effort: Option<Effort>) -> &'static str {
+    EFFORTS.iter().find(|(choice, _)| *choice == effort).map_or("Default", |(_, label)| *label)
+}
+
+const MERGE_MODES: [(Option<MergeMode>, &str); 4] = [
+    (None, "Project default"),
+    (Some(MergeMode::Patch), "Apply patch"),
+    (Some(MergeMode::Markers), "Conflict markers"),
+    (Some(MergeMode::Review), "Hold for review"),
+];
+
+fn merge_label(mode: Option<MergeMode>) -> &'static str {
+    MERGE_MODES.iter().find(|(choice, _)| *choice == mode).map_or("Project default", |(_, label)| *label)
+}
+
+fn load_definitions(cwd: Option<std::path::PathBuf>) -> Vec<String> {
+    let found = native::agent_dir()
+        .zip(cwd.or_else(|| std::env::current_dir().ok()))
+        .map(|(agent_dir, cwd)| dove_agent::discover_agents(&cwd, &agent_dir).into_iter().map(|def| def.name).collect::<Vec<_>>());
+    match found {
+        Some(names) if !names.is_empty() => names,
+        _ => dove_flow::default::bundled().into_iter().map(|def| def.name).collect(),
     }
+}
+
+/// Reusable Guards chips + "+ Add guard" dropdown (used for both agent-level and flow-level guards).
+pub(super) fn guards_control(
+    id_prefix: &'static str,
+    refs: &[GuardRef],
+    on_change: Rc<dyn Fn(Vec<GuardRef>, &mut App)>,
+    t: &Tokens,
+    cx: &mut App,
+) -> Div {
+    let library_entity = GuardLibrary::global(cx);
+    let root = crate::ai::sheet::project_root(cx);
+    library_entity.update(cx, |lib, cx| lib.ensure_loaded(root, cx));
+    let catalog_guards: Vec<(String, String)> =
+        library_entity.read(cx).catalog().guards.iter().map(|g| (g.id.to_string(), g.name.clone())).collect();
+    let name_of = |guard_ref: &GuardRef| -> String {
+        match guard_ref {
+            GuardRef::Id(id) => catalog_guards.iter().find(|(gid, _)| gid == id).map_or_else(|| id.clone(), |(_, name)| name.clone()),
+            GuardRef::Inline { name, .. } => format!("{name} · in this flow"),
+        }
+    };
+
+    let mut chips = h_flex().w_full().gap(px(6.)).flex_wrap();
+    if refs.is_empty() {
+        chips = chips.child(div().text_size(px(12.)).text_color(t.text_muted).child("No extra guards"));
+    } else {
+        for (ix, guard_ref) in refs.iter().enumerate() {
+            let rest: Vec<GuardRef> = refs.iter().enumerate().filter(|(other, _)| *other != ix).map(|(_, kept)| kept.clone()).collect();
+            let on_change = on_change.clone();
+            chips = chips.child(
+                h_flex()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .gap(px(5.))
+                    .rounded(px(5.))
+                    .bg(t.flow.tool_chip_bg)
+                    .child(Icon::new(IconName::ShieldCheck).size(px(12.)).text_color(t.text_secondary))
+                    .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(name_of(guard_ref)))
+                    .child(
+                        div()
+                            .id((SharedString::from(format!("{id_prefix}-rm")), ix))
+                            .cursor_pointer()
+                            .child(Icon::new(IconName::X).size(px(13.)).text_color(t.text_muted))
+                            .on_click(move |_, _, cx| on_change(rest.clone(), cx)),
+                    ),
+            );
+        }
+    }
+
+    let existing = refs.to_vec();
+    let add = ui::outline(id_prefix, "Guard", Some(IconName::Plus), t).on_click(move |event, window, cx| {
+        let library = GuardLibrary::global(cx);
+        let items_src: Vec<(String, String)> =
+            library.read(cx).catalog().guards.iter().map(|g| (g.id.to_string(), g.name.clone())).collect();
+        let mut items: Vec<crate::kit::MenuItem> = items_src
+            .into_iter()
+            .map(|(gid, gname)| {
+                let on = existing.iter().any(|r| matches!(r, GuardRef::Id(id) if id == &gid));
+                let mut next = existing.clone();
+                if on {
+                    next.retain(|r| !matches!(r, GuardRef::Id(id) if id == &gid));
+                } else {
+                    next.push(GuardRef::Id(gid));
+                }
+                let on_change = on_change.clone();
+                crate::kit::MenuItem::new(gname).checked(on).on_select(move |_, cx| on_change(next.clone(), cx))
+            })
+            .collect();
+        if items.is_empty() {
+            items.push(crate::kit::MenuItem::new("No guards loaded yet").disabled(true));
+        }
+        super::open_menu(items, event.position(), 240., window, cx);
+    });
+    v_flex().w_full().gap(px(8.)).child(chips).child(h_flex().child(add))
 }
 
 /// "Text", "Files", "Yes or no", "List".
@@ -315,17 +422,32 @@ fn trigger_note(kind: &NodeKind) -> &'static str {
 
 impl Inspector {
     pub fn new(doc: Entity<FlowDoc>, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![cx.subscribe(&doc, |this: &mut Self, _, event: &DocEvent, cx| {
-            if matches!(event, DocEvent::ScopeChanged | DocEvent::SelectionChanged) {
-                // Fields of what's no longer shown go; they're made again on the way back.
-                this.lines.retain(|key, _| key.owner == "flow");
-                this.areas.retain(|key, _| key.owner == "flow");
-                if matches!(this.mcp, Mcp::Failed(_)) {
-                    this.mcp = Mcp::Idle;
+        let guard_library = GuardLibrary::global(cx);
+        let guard_root = crate::ai::sheet::project_root(cx);
+        guard_library.update(cx, |lib, cx| lib.ensure_loaded(guard_root, cx));
+        let subscriptions = vec![
+            cx.subscribe(&doc, |this: &mut Self, _, event: &DocEvent, cx| {
+                if matches!(event, DocEvent::ScopeChanged | DocEvent::SelectionChanged) {
+                    // Fields of what's no longer shown go; they're made again on the way back.
+                    this.lines.retain(|key, _| key.owner == "flow");
+                    this.areas.retain(|key, _| key.owner == "flow");
+                    if matches!(this.mcp, Mcp::Failed(_)) {
+                        this.mcp = Mcp::Idle;
+                    }
+                    this.tools_sheet = None;
                 }
-            }
-            cx.notify();
-        })];
+                cx.notify();
+            }),
+            cx.observe(&guard_library, |_, _, cx| cx.notify()),
+        ];
+        let cwd = crate::ai::sheet::project_root(cx);
+        let defs_task = cx.spawn(async move |this, cx| {
+            let defs = cx.background_executor().spawn(async move { load_definitions(cwd) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.definitions = defs;
+                cx.notify();
+            });
+        });
         Self {
             doc,
             lines: HashMap::new(),
@@ -334,7 +456,34 @@ impl Inspector {
             name_wanted: false,
             mcp: Mcp::Idle,
             mcp_task: None,
+            definitions: Vec::new(),
+            _defs_task: Some(defs_task),
+            tools_sheet: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub(super) fn open_tools_sheet(&mut self, node: NodeId, expand: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_mcp(cx);
+        self.tools_sheet = Some(ToolsSheet::new(node, expand, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn toggle_tools_server_expanded(&mut self, server: &str, cx: &mut Context<Self>) {
+        if let Some(sheet) = &mut self.tools_sheet {
+            if !sheet.expanded.remove(server) {
+                sheet.expanded.insert(server.to_owned());
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_sheets(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.tools_sheet.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -780,10 +929,10 @@ impl Inspector {
         let graph = self.doc.read(cx).graph().clone();
         let mut out = Vec::new();
 
-        // Model.
+        // Model & Effort.
         let (model, logo) = models::label(&agent.model);
         let bounds = self.model_bounds.clone();
-        let picked = effort_index(geometry::agent_effort(agent));
+        let current_effort = geometry::agent_effort(agent);
         let model_select = {
             let anchor = bounds.clone();
             let id = id.clone();
@@ -797,25 +946,45 @@ impl Inspector {
         let effort = {
             let doc = doc.clone();
             let id = id.clone();
-            ui::options("flow-effort", &["Low", "Med", "High"], picked, &t, move |ix, _, cx| {
-                let _ = doc.update(cx, |doc, cx| {
-                    doc.update_node(
-                        &id,
-                        None,
-                        |kind| {
-                            if let Some(agent) = agent_mut(kind) {
-                                agent.model = geometry::strip_effort(&agent.model).to_owned();
-                                agent.effort = Some([Effort::Low, Effort::Medium, Effort::High][ix]);
-                            }
-                        },
-                        cx,
-                    )
-                });
+            ui::select("flow-effort", effort_label(current_effort), None, &t).on_click(move |event, window, cx| {
+                let items = EFFORTS
+                    .iter()
+                    .map(|&(choice, label)| {
+                        let doc = doc.clone();
+                        let id = id.clone();
+                        crate::kit::MenuItem::new(label).checked(choice == current_effort).on_select(move |_, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let Some(agent) = agent_mut(kind) {
+                                            agent.model = geometry::strip_effort(&agent.model).to_owned();
+                                            agent.effort = choice;
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                    })
+                    .collect();
+                super::open_menu(items, event.position(), 160., window, cx);
             })
         };
         out.push(
             ui::section("Model", None, &t).child(h_flex().w_full().gap(px(8.)).child(model_select).child(div().flex_1()).child(effort)),
         );
+
+        // Purpose (what a lead reads to decide when to hand this agent work, and shown on team cards).
+        let write_purpose = self.kind_writer(&id, "purpose", |kind, text| {
+            if let Some(agent) = agent_mut(kind) {
+                agent.purpose = text;
+            }
+        });
+        let purpose_state =
+            self.area(owner, "purpose", &agent.purpose, "When a lead should hand this agent work", write_purpose, window, cx);
+        out.push(ui::section("Purpose", None, &t).child(area_box(&purpose_state, &t)));
 
         // Instructions.
         let write = self.kind_writer(&id, "instructions", |kind, text| {
@@ -1069,11 +1238,17 @@ impl Inspector {
             uses = uses.child(div().text_size(px(12.5)).text_color(t.text_muted).child("No tools"));
         } else {
             let hover = t.veil(0x14);
+            let chip_hover = t.hover_bg;
             for chip in chips {
                 let label = chip.label();
                 let key = chip.id_suffix();
+                let expand = match &chip {
+                    ToolGrantChip::McpServer { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
                 let doc = doc.clone();
-                let id = id.clone();
+                let id_rm = id.clone();
+                let id_chip = id.clone();
                 uses = uses.child(
                     h_flex()
                         .items_center()
@@ -1083,7 +1258,19 @@ impl Inspector {
                         .py(px(2.))
                         .rounded(px(5.))
                         .bg(t.flow.tool_chip_bg)
-                        .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(label.clone()))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("flow-tool-chip-{key}")))
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .cursor_pointer()
+                                .rounded(px(3.))
+                                .hover(move |style| style.bg(chip_hover))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.open_tools_sheet(id_chip.clone(), expand.clone(), window, cx);
+                                }))
+                                .child(label.clone()),
+                        )
                         .child(
                             div()
                                 .id(SharedString::from(format!("flow-tool-x-{key}")))
@@ -1099,7 +1286,7 @@ impl Inspector {
                                 .on_click(move |_, _, cx| {
                                     let _ = doc.update(cx, |doc, cx| {
                                         doc.update_node(
-                                            &id,
+                                            &id_rm,
                                             None,
                                             |kind| {
                                                 if let Some(agent) = agent_mut(kind) {
@@ -1114,13 +1301,213 @@ impl Inspector {
                 );
             }
         }
-        {
+        let tool_actions = {
+            let id_quick = id.clone();
+            let id_sheet = id.clone();
+            h_flex()
+                .w_full()
+                .gap(px(6.))
+                .child(ui::outline("flow-add-tool", "Tool", Some(IconName::Plus), &t).on_click(cx.listener(
+                    move |_, event: &ClickEvent, _, cx| cx.emit(InspectorEvent::Tools { node: id_quick.clone(), at: event.position() }),
+                )))
+                .child(ui::outline("flow-choose-tools", "Choose tools…", None, &t).on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| this.open_tools_sheet(id_sheet.clone(), None, window, cx)),
+                ))
+        };
+        out.push(ui::section("Can use", None, &t).child(uses).child(tool_actions));
+
+        // Based on (agent definition).
+        let def_label = agent.definition.clone().unwrap_or_else(|| "None".to_owned());
+        let def_select = {
+            let doc = doc.clone();
             let id = id.clone();
-            uses = uses.child(div().flex_1()).child(ui::outline("flow-add-tool", "Tool", Some(IconName::Plus), &t).on_click(
-                cx.listener(move |_, event: &ClickEvent, _, cx| cx.emit(InspectorEvent::Tools { node: id.clone(), at: event.position() })),
-            ));
+            let current = agent.definition.clone();
+            let mut defs = self.definitions.clone();
+            if let Some(cur) = &current
+                && !defs.contains(cur)
+            {
+                defs.push(cur.clone());
+            }
+            ui::select("flow-based-on", def_label, None, &t).on_click(move |event, window, cx| {
+                let mut items = Vec::with_capacity(defs.len() + 1);
+                {
+                    let doc = doc.clone();
+                    let id = id.clone();
+                    items.push(crate::kit::MenuItem::new("None").checked(current.is_none()).on_select(move |_, cx| {
+                        let _ = doc.update(cx, |doc, cx| {
+                            doc.update_node(
+                                &id,
+                                None,
+                                |kind| {
+                                    if let Some(agent) = agent_mut(kind) {
+                                        agent.definition = None;
+                                    }
+                                },
+                                cx,
+                            )
+                        });
+                    }));
+                }
+                for name in &defs {
+                    let doc = doc.clone();
+                    let id = id.clone();
+                    let picked = name.clone();
+                    items.push(crate::kit::MenuItem::new(name.clone()).checked(current.as_deref() == Some(name.as_str())).on_select(
+                        move |_, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let Some(agent) = agent_mut(kind) {
+                                            agent.definition = Some(picked.clone());
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        },
+                    ));
+                }
+                super::open_menu(items, event.position(), 220., window, cx);
+            })
+        };
+        out.push(ui::section("Based on", None, &t).child(def_select));
+
+        // Per-agent Guards.
+        {
+            let doc_g = doc.clone();
+            let id_g = id.clone();
+            let on_change: Rc<dyn Fn(Vec<GuardRef>, &mut App)> = Rc::new(move |refs, cx| {
+                let _ = doc_g.update(cx, |doc, cx| {
+                    doc.update_node(
+                        &id_g,
+                        None,
+                        |kind| {
+                            if let Some(agent) = agent_mut(kind) {
+                                agent.guards = refs;
+                            }
+                        },
+                        cx,
+                    )
+                });
+            });
+            out.push(ui::section("Guards", None, &t).child(guards_control("flow-agent-guard", &agent.guards, on_change, &t, cx)));
         }
-        out.push(ui::section("Can use", None, &t).child(uses));
+
+        // Limits: copies, per-task budget, isolation worktree & merge mode.
+        let copies = agent.limits.copies.max(1);
+        let budget = agent.limits.budget_per_task;
+        let own_worktree = agent.limits.own_worktree;
+        let merge = agent.limits.merge;
+        let mut limits_sec = ui::section("Limits", None, &t)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.5)).text_color(t.text).child("Copies"))
+                    .child(div().flex_1())
+                    .child({
+                        let doc = doc.clone();
+                        let id = id.clone();
+                        ui::stepper("flow-agent-copies", copies.to_string(), "at once", &t, move |up, _, cx| {
+                            let next = if up { copies.saturating_add(1).min(64) } else { copies.saturating_sub(1).max(1) };
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let Some(agent) = agent_mut(kind) {
+                                            agent.limits.copies = next;
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.5)).text_color(t.text).child("Budget per task"))
+                    .child(div().flex_1())
+                    .child({
+                        let doc = doc.clone();
+                        let id = id.clone();
+                        ui::stepper("flow-agent-budget", budget.map_or("any".to_owned(), ui::money), "at most", &t, move |up, _, cx| {
+                            let next = step_money(budget, up);
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let Some(agent) = agent_mut(kind) {
+                                            agent.limits.budget_per_task = next;
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                    }),
+            )
+            .child({
+                let doc = doc.clone();
+                let id = id.clone();
+                switch_row("flow-agent-worktree", "Run in its own worktree", own_worktree, &t, move |on, _, cx| {
+                    let _ = doc.update(cx, |doc, cx| {
+                        doc.update_node(
+                            &id,
+                            None,
+                            |kind| {
+                                if let Some(agent) = agent_mut(kind) {
+                                    agent.limits.own_worktree = on;
+                                }
+                            },
+                            cx,
+                        )
+                    });
+                })
+            });
+        if own_worktree {
+            let doc = doc.clone();
+            let id = id.clone();
+            let merge_select = ui::select("flow-agent-merge", merge_label(merge), None, &t).on_click(move |event, window, cx| {
+                let items = MERGE_MODES
+                    .iter()
+                    .map(|&(choice, label)| {
+                        let doc = doc.clone();
+                        let id = id.clone();
+                        crate::kit::MenuItem::new(label).checked(choice == merge).on_select(move |_, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let Some(agent) = agent_mut(kind) {
+                                            agent.limits.merge = choice;
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                    })
+                    .collect();
+                super::open_menu(items, event.position(), 190., window, cx);
+            });
+            limits_sec = limits_sec.child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Merge changes"))
+                    .child(div().flex_1())
+                    .child(merge_select),
+            );
+        }
+        out.push(limits_sec);
 
         // Returns.
         let returns = agent.returns.clone().unwrap_or_default();
@@ -2265,7 +2652,20 @@ impl Render for Inspector {
             (None, Some(swarm)) => self.render_team(swarm, None, window, cx),
             (None, None) => self.render_flow(cx),
         };
-        v_flex().id("flow-details").flex_none().w(px(RIGHT_W)).h_full().bg(t.chrome_bg).overflow_y_scroll().child(body)
+        let sheet = self.tools_sheet.as_ref().and_then(|sheet| {
+            let read = self.doc.read(cx);
+            let node = read.node(&sheet.node)?;
+            let agent = node.kind.agent()?.clone();
+            let name = geometry::node_title(&read.flow().swarms, node);
+            Some(tools_sheet::render(sheet, &agent, &name, &self.mcp, self.doc.downgrade(), cx))
+        });
+        div()
+            .relative()
+            .flex_none()
+            .w(px(RIGHT_W))
+            .h_full()
+            .child(v_flex().id("flow-details").size_full().bg(t.chrome_bg).overflow_y_scroll().child(body))
+            .children(sheet)
     }
 }
 

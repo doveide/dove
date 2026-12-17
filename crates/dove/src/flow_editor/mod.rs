@@ -31,6 +31,7 @@ pub mod palette;
 pub mod preview;
 pub mod run_view;
 mod teams;
+mod tools_sheet;
 mod trying;
 mod ui;
 
@@ -1519,7 +1520,8 @@ impl FlowEditor {
         // floats on top itself: a popover, the search, a menu. (The model
         // picker takes its own keys.)
         let search = self.search.take().is_some();
-        if self.popover.take().is_some() || search || self.menu.take().is_some() {
+        let sheet = self.session.as_ref().is_some_and(|session| session.inspector.update(cx, |inspector, cx| inspector.close_sheets(cx)));
+        if self.popover.take().is_some() || search || self.menu.take().is_some() || sheet {
             if let Some(session) = &self.session {
                 session.canvas.update(cx, |canvas, cx| canvas.set_pending(None, cx));
                 let focus = session.canvas.read(cx).focus_handle(cx);
