@@ -68,6 +68,10 @@ impl Selection {
     pub fn single_node(&self) -> Option<&NodeId> {
         (self.nodes.len() == 1 && self.wires.is_empty()).then(|| self.nodes.iter().next()).flatten()
     }
+
+    pub fn single_wire(&self) -> Option<&WireId> {
+        (self.wires.len() == 1 && self.nodes.is_empty()).then(|| self.wires.iter().next()).flatten()
+    }
 }
 
 /// The title bar's "your flow · saved".

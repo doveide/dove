@@ -23,9 +23,9 @@ use std::{
 
 use dove_agents::native::{self, McpServerTools, McpToolInfo};
 use dove_flow::model::{
-    AgentNode, Builtin, CommitMessage, Condition, Effort, Flow, GuardRef, McpGrant, McpGrants, MergeMode, Node, NodeColor, NodeId,
-    NodeKind, PinType, PortId, PrCommentFilter, ReportWhen, Returns, Schedule, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId,
-    WireKind,
+    AgentNode, AskAnswers, Builtin, CommitMessage, Condition, Effort, Flow, GuardRef, McpGrant, McpGrants, MergeMode, NoAnswer, Node,
+    NodeColor, NodeId, NodeKind, PinType, PortId, PrCommentFilter, ReportNode, ReportWhen, Returns, Schedule, Swarm, SwarmId, TalkMode,
+    ToolGrants, Wire, WireId, WireKind,
 };
 use dove_flow::ports;
 use gpui_kit::assets::IconName;
@@ -45,7 +45,7 @@ use super::{
     edit::{self, Edit},
     geometry, models,
     node_card::{self, hue},
-    teams,
+    report_sheet, teams,
     tools_sheet::{self, ToolsSheet},
     ui::{self, RIGHT_W, TABS_H},
 };
@@ -276,6 +276,7 @@ pub struct Inspector {
     definitions: Vec<String>,
     _defs_task: Option<Task<()>>,
     tools_sheet: Option<ToolsSheet>,
+    report_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -435,6 +436,7 @@ impl Inspector {
                         this.mcp = Mcp::Idle;
                     }
                     this.tools_sheet = None;
+                    this.report_open = false;
                 }
                 cx.notify();
             }),
@@ -459,13 +461,39 @@ impl Inspector {
             definitions: Vec::new(),
             _defs_task: Some(defs_task),
             tools_sheet: None,
+            report_open: false,
             _subscriptions: subscriptions,
         }
     }
 
+    pub(super) fn doc_weak(&self) -> WeakEntity<FlowDoc> {
+        self.doc.downgrade()
+    }
+
+    pub(super) fn line_field(
+        &mut self,
+        owner: &str,
+        field: impl Into<String>,
+        value: &str,
+        placeholder: &'static str,
+        write: Write,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        self.line(owner, field, value, placeholder, write, window, cx)
+    }
+
     pub(super) fn open_tools_sheet(&mut self, node: NodeId, expand: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_mcp(cx);
+        self.report_open = false;
         self.tools_sheet = Some(ToolsSheet::new(node, expand, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn open_report_sheet(&mut self, cx: &mut Context<Self>) {
+        self.ensure_mcp(cx);
+        self.tools_sheet = None;
+        self.report_open = true;
         cx.notify();
     }
 
@@ -479,12 +507,16 @@ impl Inspector {
     }
 
     pub(super) fn close_sheets(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.tools_sheet.take().is_some() {
+        if self.tools_sheet.take().is_some() || std::mem::take(&mut self.report_open) {
             cx.notify();
             true
         } else {
             false
         }
+    }
+
+    pub(super) fn clear_owner_lines(&mut self, owner: &str) {
+        self.lines.retain(|key, _| key.owner != owner);
     }
 
     /// Load the project's MCP servers and their tools in the background,
@@ -766,27 +798,42 @@ impl Inspector {
             NodeKind::McpTool { server, tool, args, .. } => {
                 body = body.children(self.render_mcp_tool(&node, server, tool, args, &owner, window, cx));
             }
-            NodeKind::AskMeFirst { question, .. } => {
-                let write = self.kind_writer(&id, "question", |kind, text| {
-                    if let NodeKind::AskMeFirst { question, .. } = kind {
-                        *question = text;
-                    }
-                });
-                let state = self.area(&owner, "question", question, "What to ask you", write, window, cx);
-                body = body.child(
-                    ui::section("It asks you", None, &t)
-                        .child(area_box(&state, &t))
-                        .child(note("The run waits here until you answer in the task.", &t)),
-                );
+            NodeKind::AskMeFirst { question, answers, choices, wait_mins, if_no_answer, notify, .. } => {
+                body = body.children(self.render_ask_me(
+                    &node,
+                    question,
+                    *answers,
+                    choices,
+                    *wait_mins,
+                    *if_no_answer,
+                    *notify,
+                    &owner,
+                    window,
+                    cx,
+                ));
             }
-            NodeKind::RunCommand { command, .. } => {
+            NodeKind::RunCommand { command, timeout_secs, .. } => {
                 let write = self.kind_writer(&id, "command", |kind, text| {
                     if let NodeKind::RunCommand { command, .. } = kind {
                         *command = text;
                     }
                 });
                 let state = self.line(&owner, "command", command, "cargo test -p dove", write, window, cx);
-                body = body.child(ui::section("Command", None, &t).child(mono_box(&state, &t)));
+                let write_timeout = self.kind_writer(&id, "timeout", |kind, text| {
+                    if let NodeKind::RunCommand { timeout_secs, .. } = kind {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            *timeout_secs = None;
+                        } else if let Ok(secs) = trimmed.parse::<u32>() {
+                            *timeout_secs = Some(secs.max(1));
+                        }
+                    }
+                });
+                let timeout_text = timeout_secs.map(|s| s.to_string()).unwrap_or_default();
+                let timeout_state = self.line(&owner, "timeout", &timeout_text, "no timeout", write_timeout, window, cx);
+                body = body
+                    .child(ui::section("Command", None, &t).child(mono_box(&state, &t)))
+                    .child(ui::section("Timeout (seconds)", None, &t).child(mono_box(&timeout_state, &t)));
             }
             NodeKind::RunTests { filter, command, .. } => {
                 let write = self.kind_writer(&id, "filter", |kind, text| {
@@ -875,46 +922,26 @@ impl Inspector {
                 );
             }
             NodeKind::ReportToYou(report) => {
-                let when = match report.when {
-                    ReportWhen::Always => 0,
-                    ReportWhen::OnFailure => 1,
-                    ReportWhen::OnSuccess => 2,
-                };
-                let doc = doc.clone();
-                let id = id.clone();
-                body = body.child(
-                    ui::section("When", None, &t)
-                        .child(ui::options(
-                            "flow-report-when",
-                            &["Always", "When it fails", "When it works"],
-                            when,
-                            &t,
-                            move |ix, _, cx| {
-                                let _ = doc.update(cx, |doc, cx| {
-                                    doc.update_node(
-                                        &id,
-                                        None,
-                                        |kind| {
-                                            if let NodeKind::ReportToYou(report) = kind {
-                                                report.when = [ReportWhen::Always, ReportWhen::OnFailure, ReportWhen::OnSuccess][ix];
-                                            }
-                                        },
-                                        cx,
-                                    )
-                                });
-                            },
-                        ))
-                        .child(note("In the task's chat: what each input carried, as a summary.", &t)),
-                );
+                body = body.children(self.render_report(&node, report, cx));
             }
             kind if kind.is_trigger() => body = body.child(self.render_trigger(&node, &owner, window, cx)),
             NodeKind::SwarmInput => {
                 body = body
                     .child(ui::section("From the flow", None, &t).child(note("What the team node gets: its request goes to the Lead.", &t)))
             }
-            NodeKind::SwarmOutput { .. } => {
-                body = body
-                    .child(ui::section("Back to the flow", None, &t).child(note("What the team node returns: what's plugged in here.", &t)))
+            NodeKind::SwarmOutput { outputs } => {
+                let joined = outputs.join(", ");
+                let write = self.kind_writer(&id, "swarm-outputs", |kind, text| {
+                    if let NodeKind::SwarmOutput { outputs } = kind {
+                        *outputs = text.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+                    }
+                });
+                let state = self.line(&owner, "swarm-outputs", &joined, "findings, notes", write, window, cx);
+                body = body.child(
+                    ui::section("Outputs", None, &t)
+                        .child(mono_box(&state, &t))
+                        .child(note("Comma-separated names: each becomes a result port on the Team node outside.", &t)),
+                );
             }
             _ => {}
         }
@@ -1978,10 +2005,247 @@ impl Inspector {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_ask_me(
+        &mut self,
+        node: &Node,
+        question: &str,
+        answers: AskAnswers,
+        choices: &[String],
+        wait_mins: Option<u32>,
+        if_no_answer: NoAnswer,
+        notify: bool,
+        owner: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let t = tokens(cx);
+        let doc = self.doc.downgrade();
+        let id = node.id.clone();
+
+        let write_q = self.kind_writer(&id, "question", |kind, text| {
+            if let NodeKind::AskMeFirst { question, .. } = kind {
+                *question = text;
+            }
+        });
+        let q_state = self.area(owner, "question", question, "What to ask you", write_q, window, cx);
+        let q_sec = ui::section("It asks you", None, &t)
+            .child(area_box(&q_state, &t))
+            .child(note("The run waits here until you answer in the task.", &t));
+
+        let ans_ix = match answers {
+            AskAnswers::ApproveChange => 0,
+            AskAnswers::Choices => 1,
+            AskAnswers::Typed => 2,
+        };
+        let mut ans_sec = ui::section("Answers", None, &t).child({
+            let doc = doc.clone();
+            let id = id.clone();
+            ui::options("flow-ask-answers", &["Approve / Change", "Choices", "Typed"], ans_ix, &t, move |ix, _, cx| {
+                let next = [AskAnswers::ApproveChange, AskAnswers::Choices, AskAnswers::Typed][ix];
+                let _ = doc.update(cx, |doc, cx| {
+                    doc.update_node(
+                        &id,
+                        None,
+                        |kind| {
+                            if let NodeKind::AskMeFirst { answers, .. } = kind {
+                                *answers = next;
+                            }
+                        },
+                        cx,
+                    )
+                });
+            })
+        });
+        if matches!(answers, AskAnswers::Choices | AskAnswers::Typed) {
+            let joined = choices.join(", ");
+            let write_c = self.kind_writer(&id, "ask-choices", |kind, text| {
+                if let NodeKind::AskMeFirst { choices, .. } = kind {
+                    *choices = text.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+                }
+            });
+            let placeholder = if answers == AskAnswers::Choices { "Option A, Option B" } else { "Optional suggestions, comma-separated" };
+            let c_state = self.line(owner, "ask-choices", &joined, placeholder, write_c, window, cx);
+            ans_sec =
+                ans_sec.child(ui::field_box(&t).h(px(28.)).child(Input::new(&c_state).appearance(false).px_0().py_0().text_size(px(12.5))));
+        }
+
+        let wait_text = wait_mins.map(|m| m.to_string()).unwrap_or_default();
+        let write_wait = self.kind_writer(&id, "ask-wait", |kind, text| {
+            if let NodeKind::AskMeFirst { wait_mins, .. } = kind {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    *wait_mins = None;
+                } else if let Ok(mins) = trimmed.parse::<u32>() {
+                    *wait_mins = Some(mins.max(1));
+                }
+            }
+        });
+        let wait_state = self.line(owner, "ask-wait", &wait_text, "as long as it takes", write_wait, window, cx);
+        let mut wait_sec = ui::section("Waiting & notifications", None, &t)
+            .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Wait (minutes)"))
+            .child(mono_box(&wait_state, &t));
+        if wait_mins.is_some() {
+            let doc_na = doc.clone();
+            let id_na = id.clone();
+            let na_ix = usize::from(if_no_answer == NoAnswer::Approve);
+            wait_sec = wait_sec.child(div().text_size(px(11.5)).text_color(t.text_muted).child("If no answer in time")).child(ui::options(
+                "flow-ask-no-answer",
+                &["Stop the run", "Go on as approved"],
+                na_ix,
+                &t,
+                move |ix, _, cx| {
+                    let next = if ix == 1 { NoAnswer::Approve } else { NoAnswer::Stop };
+                    let _ = doc_na.update(cx, |doc, cx| {
+                        doc.update_node(
+                            &id_na,
+                            None,
+                            |kind| {
+                                if let NodeKind::AskMeFirst { if_no_answer, .. } = kind {
+                                    *if_no_answer = next;
+                                }
+                            },
+                            cx,
+                        )
+                    });
+                },
+            ));
+        }
+        wait_sec = wait_sec.child({
+            let doc = doc.clone();
+            let id = id.clone();
+            switch_row("flow-ask-notify", "Send system notification", notify, &t, move |on, _, cx| {
+                let _ = doc.update(cx, |doc, cx| {
+                    doc.update_node(
+                        &id,
+                        None,
+                        |kind| {
+                            if let NodeKind::AskMeFirst { notify, .. } = kind {
+                                *notify = on;
+                            }
+                        },
+                        cx,
+                    )
+                });
+            })
+        });
+        vec![q_sec, ans_sec, wait_sec]
+    }
+
+    fn render_report(&self, node: &Node, report: &ReportNode, cx: &mut Context<Self>) -> Vec<Div> {
+        let t = tokens(cx);
+        let doc = self.doc.downgrade();
+        let id = node.id.clone();
+
+        let mut places = ui::section("Where the result goes", None, &t).child(
+            h_flex()
+                .w_full()
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(7.))
+                .rounded(px(6.))
+                .bg(t.veil(0x0a))
+                .child(Icon::new(IconName::MessageSquare).size(px(13.)).text_color(t.text_muted))
+                .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Task chat"))
+                .child(div().text_size(px(11.)).text_color(t.text_muted).child("always")),
+        );
+        for dest in &report.destinations {
+            let state = if !dest.enabled {
+                "off".to_owned()
+            } else {
+                match dest.when {
+                    Some(ReportWhen::OnFailure) => "on failure".to_owned(),
+                    Some(ReportWhen::OnSuccess) => "on success".to_owned(),
+                    Some(ReportWhen::Always) => "always".to_owned(),
+                    None => "on".to_owned(),
+                }
+            };
+            places = places.child(
+                h_flex()
+                    .w_full()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(7.))
+                    .rounded(px(6.))
+                    .bg(t.veil(0x0a))
+                    .child(Icon::new(IconName::LayoutGrid).size(px(13.)).text_color(t.text_muted))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(format!(
+                        "{} · {}",
+                        geometry::title_case(&dest.server),
+                        dest.tool
+                    )))
+                    .child(div().text_size(px(11.)).text_color(t.text_muted).child(state)),
+            );
+        }
+        places = places.child(
+            h_flex().child(
+                ui::outline("flow-open-report-sheet", "Edit destinations…", None, &t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_report_sheet(cx))),
+            ),
+        );
+
+        let when = match report.when {
+            ReportWhen::Always => 0,
+            ReportWhen::OnFailure => 1,
+            ReportWhen::OnSuccess => 2,
+        };
+        let when_sec = ui::section("When", None, &t)
+            .child(ui::options("flow-report-when", &["Always", "When it fails", "When it works"], when, &t, move |ix, _, cx| {
+                let _ = doc.update(cx, |doc, cx| {
+                    doc.update_node(
+                        &id,
+                        None,
+                        |kind| {
+                            if let NodeKind::ReportToYou(report) = kind {
+                                report.when = [ReportWhen::Always, ReportWhen::OnFailure, ReportWhen::OnSuccess][ix];
+                            }
+                        },
+                        cx,
+                    )
+                });
+            }))
+            .child(note("In the task's chat and any enabled external destinations.", &t));
+        vec![places, when_sec]
+    }
+
     fn render_check(&mut self, node: &Node, condition: &Condition, owner: &str, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
         let t = tokens(cx);
+        let doc = self.doc.downgrade();
         let id = node.id.clone();
         let mut out = Vec::new();
+        let selected = condition_index(condition);
+        let cond_select = {
+            let doc = doc.clone();
+            let id = id.clone();
+            ui::select("flow-check-cond", CONDITIONS[selected], None, &t).on_click(move |event, window, cx| {
+                let items = CONDITIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, label)| {
+                        let doc = doc.clone();
+                        let id = id.clone();
+                        crate::kit::MenuItem::new(*label).checked(ix == selected).on_select(move |_, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let NodeKind::Branch { condition } = kind
+                                            && condition_index(condition) != ix
+                                        {
+                                            *condition = new_condition(ix);
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                    })
+                    .collect();
+                super::open_menu(items, event.position(), 180., window, cx);
+            })
+        };
+        out.push(ui::section("Condition", None, &t).child(cond_select));
         match condition {
             Condition::Judge { question, model } => {
                 let shown = if model.trim().is_empty() { "@runner".to_owned() } else { model.clone() };
@@ -2023,8 +2287,26 @@ impl Inspector {
                         .child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5)))),
                 );
             }
-            Condition::Field { path, .. } => {
-                out.push(ui::section("It checks", None, &t).child(note(format!("The field {path} of what's plugged in."), &t)))
+            Condition::Field { path, equals } => {
+                let write_path = self.kind_writer(&id, "field-path", |kind, value| {
+                    if let NodeKind::Branch { condition: Condition::Field { path, .. } } = kind {
+                        *path = value;
+                    }
+                });
+                let path_state = self.line(owner, "field-path", path, "passed", write_path, window, cx);
+                let write_eq = self.kind_writer(&id, "field-equals", |kind, value| {
+                    if let NodeKind::Branch { condition: Condition::Field { equals, .. } } = kind {
+                        *equals = json_value(&value, None);
+                    }
+                });
+                let eq_state = self.line(owner, "field-equals", &condition_field_text(equals), "true", write_eq, window, cx);
+                out.push(
+                    ui::section("Field check", None, &t)
+                        .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Field path"))
+                        .child(mono_box(&path_state, &t))
+                        .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Equals"))
+                        .child(mono_box(&eq_state, &t)),
+                );
             }
         }
         out
@@ -2036,14 +2318,25 @@ impl Inspector {
         let doc = self.doc.downgrade();
         let mut section = ui::section("Starts", None, &t).child(note(trigger_note(&node.kind), &t));
         match &node.kind {
-            NodeKind::OnFileSave { pattern, .. } => {
+            NodeKind::OnFileSave { pattern, debounce_ms } => {
                 let write = self.kind_writer(&id, "pattern", |kind, text| {
                     if let NodeKind::OnFileSave { pattern, .. } = kind {
                         *pattern = text;
                     }
                 });
                 let state = self.line(owner, "pattern", pattern, "src/**", write, window, cx);
-                section = section.child(mono_box(&state, &t));
+                let write_db = self.kind_writer(&id, "debounce", |kind, text| {
+                    if let NodeKind::OnFileSave { debounce_ms, .. } = kind
+                        && let Ok(ms) = text.trim().parse::<u32>()
+                    {
+                        *debounce_ms = ms;
+                    }
+                });
+                let db_state = self.line(owner, "debounce", &debounce_ms.to_string(), "1000", write_db, window, cx);
+                section = section
+                    .child(mono_box(&state, &t))
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Debounce (ms)"))
+                    .child(mono_box(&db_state, &t));
             }
             NodeKind::OnSchedule { schedule } => {
                 let (picked, at) = match schedule {
@@ -2370,6 +2663,159 @@ impl Inspector {
         v_flex().w_full().child(head).child(how).child(members).child(gets).child(limits).child(reuse)
     }
 
+    // A single selected wire.
+
+    fn render_wire(&self, wire: Wire, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let doc_read = self.doc.read(cx);
+        let flow = doc_read.flow();
+        let graph = doc_read.graph();
+        let (title, icon, color) = if geometry::is_talk(&wire) {
+            ("Can talk", IconName::MessageCircle, t.flow.talk)
+        } else if geometry::is_ask(&wire) {
+            ("Can ask", IconName::Reply, t.flow.ask)
+        } else {
+            match wire.kind {
+                WireKind::RunsNext => ("Runs next", IconName::ArrowRight, t.flow.exec),
+                WireKind::HandsWorkTo => ("Hands work to", IconName::Send, t.flow.delegate),
+                WireKind::Results => ("Results", IconName::CornerDownRight, t.flow.pin_text),
+                WireKind::CanTalk => ("Can talk", IconName::MessageCircle, t.flow.talk),
+            }
+        };
+        let doc = self.doc.downgrade();
+        let end_row = |id_str: &'static str, label: &'static str, end: &dove_flow::model::PortRef| {
+            let node = graph.node(&end.node);
+            let name = node.map_or_else(|| end.node.to_string(), |n| geometry::node_title(&flow.swarms, n));
+            let port = node.and_then(|n| ports::find(&n.kind, &flow.swarms, &end.port)).map_or_else(|| end.port.to_string(), |p| p.label);
+            let target = end.node.clone();
+            let doc = doc.clone();
+            let hover = t.hover_bg;
+            h_flex()
+                .id(id_str)
+                .w_full()
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(8.))
+                .rounded(px(6.))
+                .bg(t.veil(0x0a))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(move |_, _, cx| {
+                    let _ = doc.update(cx, |doc, cx| doc.select(Selection::node(target.clone()), cx));
+                })
+                .child(div().w(px(36.)).flex_none().text_size(px(11.5)).text_color(t.text_muted).child(label))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name))
+                .child(div().text_size(px(11.)).text_color(t.text_muted).child(port))
+        };
+
+        let head = h_flex()
+            .w_full()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(28.))
+                    .rounded(px(7.))
+                    .bg(with_alpha(color, 0x26))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(icon).size(px(14.)).text_color(color)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+                    .child(div().text_size(px(11.)).text_color(t.text_muted).child("Wire")),
+            )
+            .child(ui::outline("flow-wire-delete", "Delete", Some(IconName::Trash), &t).on_click({
+                let doc = doc.clone();
+                move |_, _, cx| {
+                    let _ = doc.update(cx, |doc, cx| doc.delete_selection(cx));
+                }
+            }));
+
+        let mut out = v_flex().w_full().child(head).child(
+            ui::section("Connects", None, &t).child(end_row("flow-wire-from", "From", &wire.from)).child(end_row(
+                "flow-wire-to",
+                "To",
+                &wire.to,
+            )),
+        );
+
+        if geometry::is_ask(&wire) || geometry::is_talk(&wire) || wire.retry.is_some() {
+            let summary = if geometry::is_ask(&wire) {
+                let ask = wire.ask.clone().unwrap_or_default();
+                let both = if ask.both_ways { " · both ways" } else { "" };
+                format!("Up to {}× per run{both}", ask.max)
+            } else if let Some(retry) = wire.retry {
+                format!("Retry loop: at most {retry}×")
+            } else {
+                "Agents can message each other directly on the bus.".to_owned()
+            };
+            let wire_id = wire.id.clone();
+            out = out.child(ui::section("Settings", None, &t).child(note(summary, &t)).child(h_flex().child(
+                ui::outline("flow-wire-edit", "Edit wire…", None, &t).on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                    cx.emit(InspectorEvent::EditWire { wire: wire_id.clone(), at: event.position() });
+                })),
+            )));
+        }
+        out
+    }
+
+    // Multiple nodes or wires selected.
+
+    fn render_many(&self, selection: Selection, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let doc = self.doc.downgrade();
+        let nodes = selection.nodes.len();
+        let wires = selection.wires.len();
+        let title = match (nodes, wires) {
+            (n, 0) => format!("{n} nodes selected"),
+            (0, w) => format!("{w} wires selected"),
+            (n, w) => format!("{n} nodes, {w} wires"),
+        };
+        let mut actions = v_flex().w_full().gap(px(8.));
+        if nodes > 0 {
+            let doc_dup = doc.clone();
+            actions = actions.child(ui::outline("flow-many-dup", "Duplicate", Some(IconName::Copy), &t).on_click(move |_, _, cx| {
+                let _ = doc_dup.update(cx, |doc, cx| doc.duplicate(cx));
+            }));
+        }
+        if nodes >= 2 {
+            let doc_team = doc.clone();
+            let this = cx.entity().downgrade();
+            actions =
+                actions.child(ui::outline("flow-many-team", "Collapse into team", Some(IconName::Bot), &t).on_click(move |_, _, cx| {
+                    let result = doc_team.update(cx, |doc, cx| doc.make_swarm(true, cx));
+                    if let Ok(Err(err)) = result {
+                        let _ = this.update(cx, |_, cx| cx.emit(InspectorEvent::Notice(err.into())));
+                    }
+                }));
+        }
+        let doc_del = doc.clone();
+        actions = actions.child(ui::outline("flow-many-del", "Delete selection", Some(IconName::Trash), &t).on_click(move |_, _, cx| {
+            let _ = doc_del.update(cx, |doc, cx| doc.delete_selection(cx));
+        }));
+
+        v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(TABS_H))
+                    .px(px(14.))
+                    .border_b_1()
+                    .border_color(t.veil(0x0f))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title)),
+            )
+            .child(ui::section("Selection", None, &t).child(actions))
+    }
+
     // Nothing selected.
 
     fn render_flow(&self, cx: &mut Context<Self>) -> Div {
@@ -2642,23 +3088,40 @@ impl Render for Inspector {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let doc = self.doc.read(cx);
-        let selected = doc.selection().single_node().and_then(|id| doc.node(id)).cloned();
+        let selection = doc.selection().clone();
+        let selected_node = selection.single_node().and_then(|id| doc.node(id)).cloned();
+        let selected_wire = selection.single_wire().and_then(|id| doc.wire(id)).cloned();
         let scope_swarm = doc.scope_swarm();
-        if selected.as_ref().is_some_and(|node| matches!(node.kind, NodeKind::McpTool { .. } | NodeKind::ReportToYou(_))) {
+        if selected_node.as_ref().is_some_and(|node| matches!(node.kind, NodeKind::McpTool { .. } | NodeKind::ReportToYou(_))) {
             self.ensure_mcp(cx);
         }
-        let body = match (selected, scope_swarm) {
-            (Some(node), _) => self.render_node(node, window, cx),
-            (None, Some(swarm)) => self.render_team(swarm, None, window, cx),
-            (None, None) => self.render_flow(cx),
+        let body = match (selected_node.clone(), selected_wire, scope_swarm) {
+            (Some(node), _, _) => self.render_node(node, window, cx),
+            (None, Some(wire), _) => self.render_wire(wire, cx),
+            (None, None, _) if !selection.is_empty() => self.render_many(selection, cx),
+            (None, None, Some(swarm)) => self.render_team(swarm, None, window, cx),
+            (None, None, None) => self.render_flow(cx),
         };
-        let sheet = self.tools_sheet.as_ref().and_then(|sheet| {
-            let read = self.doc.read(cx);
-            let node = read.node(&sheet.node)?;
-            let agent = node.kind.agent()?.clone();
-            let name = geometry::node_title(&read.flow().swarms, node);
-            Some(tools_sheet::render(sheet, &agent, &name, &self.mcp, self.doc.downgrade(), cx))
-        });
+        let sheet = if let Some(sheet) = &self.tools_sheet {
+            let info = {
+                let read = self.doc.read(cx);
+                read.node(&sheet.node).and_then(|node| {
+                    let agent = node.kind.agent()?.clone();
+                    let name = geometry::node_title(&read.flow().swarms, node);
+                    Some((agent, name))
+                })
+            };
+            info.map(|(agent, name)| tools_sheet::render(sheet, &agent, &name, &self.mcp, self.doc.downgrade(), cx))
+        } else if self.report_open
+            && let Some(node) = &selected_node
+            && let NodeKind::ReportToYou(report) = &node.kind
+        {
+            let id = node.id.clone();
+            let report = report.clone();
+            Some(report_sheet::render(self, &id, &report, window, cx))
+        } else {
+            None
+        };
         div()
             .relative()
             .flex_none()
