@@ -736,6 +736,10 @@ impl Inspector {
         let head =
             self.render_head(&owner, node_card::node_icon(&node), geometry::node_color(&node), &name, set_color, write_name, window, cx);
         let mut body = v_flex().w_full().child(head);
+        let node_problems: Vec<dove_flow::Problem> = self.doc.read(cx).node_problems(&id).into_iter().cloned().collect();
+        if !node_problems.is_empty() {
+            body = body.child(problems_section("Problems", &node_problems, false, &t));
+        }
         match &node.kind {
             NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
                 body = body.children(self.render_agent(&node, agent, &owner, window, cx));
@@ -2739,13 +2743,16 @@ impl Inspector {
                 }
             }));
 
-        let mut out = v_flex().w_full().child(head).child(
-            ui::section("Connects", None, &t).child(end_row("flow-wire-from", "From", &wire.from)).child(end_row(
-                "flow-wire-to",
-                "To",
-                &wire.to,
-            )),
-        );
+        let wire_problems: Vec<dove_flow::Problem> = doc_read.wire_problems(&wire.id).into_iter().cloned().collect();
+        let mut out = v_flex().w_full().child(head);
+        if !wire_problems.is_empty() {
+            out = out.child(problems_section("Problems", &wire_problems, false, &t));
+        }
+        out = out.child(ui::section("Connects", None, &t).child(end_row("flow-wire-from", "From", &wire.from)).child(end_row(
+            "flow-wire-to",
+            "To",
+            &wire.to,
+        )));
 
         if geometry::is_ask(&wire) || geometry::is_talk(&wire) || wire.retry.is_some() {
             let summary = if geometry::is_ask(&wire) {
@@ -2928,6 +2935,8 @@ impl Inspector {
             talk = talk
                 .child(div().text_size(px(12.)).text_color(t.text_muted).child("Nobody asks or talks to anyone: each agent works alone."));
         }
+        let all_problems: Vec<dove_flow::Problem> = doc.problems().cloned().collect();
+        let flow_problems = (!all_problems.is_empty()).then(|| problems_section("PROBLEMS", &all_problems, true, &t));
         v_flex()
             .w_full()
             .child(
@@ -2943,6 +2952,7 @@ impl Inspector {
             )
             .child(list)
             .child(talk)
+            .children(flow_problems)
     }
 
     #[cfg(automation)]
@@ -3049,6 +3059,39 @@ pub fn step_money(now: Option<f64>, up: bool) -> Option<f64> {
         (Some(c), false) if c <= 5 => None,
         (Some(c), up) => Some((((c / 5) * 5 + if up { 5 } else { -5 }) as f64) / 100.),
     }
+}
+
+fn problems_section(heading: &'static str, problems: &[dove_flow::Problem], jump: bool, t: &Tokens) -> Div {
+    let mut sec = v_flex().w_full().gap(px(6.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.veil(0x0f)).child(
+        if heading.chars().all(|c| !c.is_lowercase()) {
+            ui::caps(heading, t)
+        } else {
+            div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(heading)
+        },
+    );
+    for (ix, problem) in problems.iter().enumerate() {
+        let color = if problem.severity == dove_flow::Severity::Error { t.red } else { t.yellow };
+        let target = jump.then(|| problem.at.first().cloned()).flatten();
+        let hover = t.hover_bg;
+        let row = h_flex()
+            .id(("flow-insp-problem", ix))
+            .w_full()
+            .items_start()
+            .gap(px(7.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(with_alpha(color, 0x16))
+            .child(Icon::new(IconName::TriangleAlert).flex_none().size(px(13.)).text_color(color))
+            .child(div().flex_1().min_w_0().text_size(px(11.5)).line_height(px(16.)).text_color(t.text).child(problem.message.clone()))
+            .when_some(target, |row, target| {
+                row.cursor_pointer().hover(move |style| style.bg(hover)).on_click(move |_, _, cx| {
+                    super::reveal_target(target.clone(), cx);
+                })
+            });
+        sec = sec.child(row);
+    }
+    sec
 }
 
 fn note(text: impl Into<SharedString>, t: &Tokens) -> Div {
