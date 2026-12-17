@@ -366,10 +366,10 @@ impl AgentStore {
     }
 
     /// Start a freshly forked `/btw` side thread. `initial_side` marks the
-    /// session as a read-only side thread immediately (before backend replay
-    /// finishes) so task lists, queues, and folder checks isolate it from
-    /// frame 0; `initial_prompt` (if any) is sent as soon as `Event::SideThread`
-    /// lands after the inherited transcript has replayed.
+    /// session as a side thread immediately (before backend replay finishes)
+    /// so task lists and queues isolate it from frame 0;
+    /// `initial_prompt` (if any) is sent as soon as `Event::SideThread` lands
+    /// after the inherited transcript has replayed.
     pub fn start_side_thread(
         &mut self,
         agent: &AgentInfo,
@@ -396,7 +396,7 @@ impl AgentStore {
             .sessions
             .iter()
             .filter(|session| {
-                session.read(cx).side_thread().is_some_and(|side| side.read_only && &*side.root_session_id == root_session_id)
+                session.read(cx).side_thread().is_some_and(|side| !side.promoted && &*side.root_session_id == root_session_id)
             })
             .cloned()
             .collect();
@@ -404,9 +404,9 @@ impl AgentStore {
         threads
     }
 
-    /// Graduate an open `/btw` side thread into a normal writable task: marks
-    /// it promoted in SQLite, closes the read-only backend, and restarts it
-    /// with full tools, MCP, and task-list visibility on the same session id.
+    /// Graduate an open `/btw` side thread into a standalone task: marks it
+    /// promoted in SQLite and restarts it with task-list visibility, idle
+    /// keep-warm, and memory consolidation on the same session id.
     pub fn promote_side_thread(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) -> anyhow::Result<Entity<AgentSession>> {
         let (id, cwd, info) = {
             let s = session.read(cx);
@@ -1324,9 +1324,9 @@ impl AgentSession {
         self.side_thread.as_ref()
     }
 
-    /// True while this session is an unpromoted read-only `/btw` side thread.
+    /// True while this session is an unpromoted `/btw` side thread.
     pub fn is_unpromoted_side_thread(&self) -> bool {
-        self.side_thread.as_ref().is_some_and(|side| side.read_only)
+        self.side_thread.as_ref().is_some_and(|side| !side.promoted)
     }
 
     /// Initial `/btw` prompt waiting for backend replay, if any.

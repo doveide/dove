@@ -207,7 +207,7 @@ impl NewTask {
             flow,
             external_cli,
             allow_btw: false,
-            read_only_side: false,
+            side_thread: false,
         };
         self.composer.update(cx, |composer, cx| composer.set_task_look(look, cx));
     }

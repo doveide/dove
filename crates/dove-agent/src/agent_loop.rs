@@ -906,8 +906,7 @@ impl Agent {
             self.local_tools = tools;
             self.mcp = McpAllow::None;
             self.role = Some(
-                "You are answering in a read-only `/btw` side thread forked from the main task. \
-                 The main task may still be running and modifying files in this folder. \
+                "You are running in read-only mode. \
                  Answer concisely using read-only inspection only; do not attempt to edit files, run commands, or spawn subagents."
                     .into(),
             );
@@ -1158,7 +1157,7 @@ impl Agent {
             match self.log.branch() {
                 Ok(branch) => {
                     forked_items = self.replay(&branch, side.as_ref().and_then(|s| s.forked_entry_id.as_deref()));
-                    if !self.shared.settings.read_only {
+                    if !self.shared.settings.read_only && side.as_ref().is_none_or(|s| !s.is_unpromoted()) {
                         self.restore_plan(&branch);
                     }
                     self.restore_guards(&branch);
@@ -1198,7 +1197,7 @@ impl Agent {
                     root_session_id: root.clone(),
                     forked_items,
                     forked_messages: side.forked_messages,
-                    read_only: side.read_only,
+                    promoted: side.promoted_at.is_some(),
                 }));
             }
             // The run's agents as the bus kept them (a running one is

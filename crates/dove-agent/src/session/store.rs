@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS session_side_threads (
     root_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
     forked_messages INTEGER NOT NULL DEFAULT 0,
     forked_entry_id TEXT,
-    read_only       INTEGER NOT NULL DEFAULT 1,
+    read_only       INTEGER NOT NULL DEFAULT 0,
     promoted_at     INTEGER
 );
 CREATE INDEX IF NOT EXISTS session_side_threads_root ON session_side_threads(root_session_id);
@@ -211,10 +211,16 @@ pub struct SideThreadRecord {
     pub forked_messages: usize,
     /// Last copied entry id in this forked session (`None` if source was empty).
     pub forked_entry_id: Option<EntryId>,
-    /// True until promoted to a full writable task.
-    pub read_only: bool,
     /// Unix ms when promoted; `None` while still a side thread.
     pub promoted_at: Option<i64>,
+}
+
+impl SideThreadRecord {
+    /// True while this `/btw` side thread has not been promoted into a
+    /// standalone task.
+    pub fn is_unpromoted(&self) -> bool {
+        self.promoted_at.is_none()
+    }
 }
 
 /// A full-text match.
@@ -468,7 +474,8 @@ impl SessionStore {
         Ok(info)
     }
 
-    /// Fork `session` at its current leaf into a read-only `/btw` side thread.
+    /// Fork `session` at its current leaf into a `/btw` side thread with the
+    /// same flow, approval mode, and per-session grants as `session`.
     ///
     /// Anchors `root_session_id` (and `parent_session_id`) to the root main
     /// task in 1 hop—so running `/btw` inside an existing `/btw` thread copies
@@ -523,8 +530,12 @@ impl SessionStore {
             params![session, id],
         )?;
         tx.execute(
+            "INSERT INTO session_grants (session_id, tool) SELECT ?2, tool FROM session_grants WHERE session_id = ?1",
+            params![session, id],
+        )?;
+        tx.execute(
             "INSERT INTO session_side_threads (session_id, root_session_id, forked_messages, forked_entry_id, read_only, promoted_at)
-             VALUES (?1, ?2, ?3, ?4, 1, NULL)",
+             VALUES (?1, ?2, ?3, ?4, 0, NULL)",
             params![id, root_id, forked_messages as i64, forked_entry_id.as_deref()],
         )?;
         let info = session_info(&tx, &id)?;
@@ -533,7 +544,6 @@ impl SessionStore {
             root_session_id: Some(Arc::from(root_id)),
             forked_messages,
             forked_entry_id,
-            read_only: true,
             promoted_at: None,
         };
         tx.commit()?;
@@ -568,7 +578,7 @@ impl SessionStore {
         Ok(rows)
     }
 
-    /// Graduate a `/btw` side thread into a normal writable task. Returns true
+    /// Graduate a `/btw` side thread into a standalone task. Returns true
     /// when a side-thread row was updated.
     pub fn promote_side_thread(&self, session: &str) -> anyhow::Result<bool> {
         let db = self.db();
@@ -1079,13 +1089,11 @@ fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionInfo> {
 
 fn side_thread_row(row: &Row<'_>) -> rusqlite::Result<SideThreadRecord> {
     let forked_messages: i64 = row.get(2)?;
-    let read_only: i64 = row.get(4)?;
     Ok(SideThreadRecord {
         session_id: row.get::<_, String>(0)?.into(),
         root_session_id: row.get::<_, Option<String>>(1)?.map(Arc::from),
         forked_messages: usize::try_from(forked_messages).unwrap_or_default(),
         forked_entry_id: row.get::<_, Option<String>>(3)?.map(Arc::from),
-        read_only: read_only != 0,
         promoted_at: row.get(5)?,
     })
 }
@@ -1600,20 +1608,25 @@ mod tests {
         let store = memory();
         let root = store.create(Path::new("/work")).unwrap().id;
         store.set_title(&root, "gutter debounce", false).unwrap();
+        store.set_approval_mode(&root, Some("yolo")).unwrap();
+        store.add_grant(&root, "bash").unwrap();
         store.append(&root, message(user("debounce gutter"))).unwrap();
         store.append(&root, message(assistant("adding 120ms debounce"))).unwrap();
         store.append(&root, message(user("add test"))).unwrap();
         store.append(&root, message(assistant("working on it"))).unwrap();
 
-        // First /btw off root: untitled, read-only, 4 inherited messages, anchored to root.
+        // First /btw off root: untitled, unpromoted, 4 inherited messages,
+        // anchored to root, inheriting approval mode and session grants.
         let (btw1, rec1) = store.fork_side_thread(&root).unwrap();
         assert_eq!(btw1.parent_session.as_deref(), Some(&*root));
         assert_eq!(btw1.title, None, "side thread titles itself from its own /btw prompt");
         assert_eq!(rec1.root_session_id.as_deref(), Some(&*root));
         assert_eq!(rec1.forked_messages, 4);
         assert_eq!(rec1.forked_entry_id, btw1.leaf);
-        assert!(rec1.read_only);
+        assert!(rec1.is_unpromoted());
         assert_eq!(rec1.promoted_at, None);
+        assert_eq!(store.approval_mode(&btw1.id).unwrap().as_deref(), Some("yolo"));
+        assert_eq!(store.grants(&btw1.id).unwrap(), vec!["bash"]);
 
         // Add a /btw exchange to btw1, then run /btw again *inside* btw1:
         // copies btw1's 6 messages, but anchors parent_session & root_session_id
@@ -1624,17 +1637,19 @@ mod tests {
         assert_eq!(btw2.parent_session.as_deref(), Some(&*root), "nested /btw anchors 1-hop to root");
         assert_eq!(rec2.root_session_id.as_deref(), Some(&*root));
         assert_eq!(rec2.forked_messages, 6);
-        assert!(rec2.read_only);
+        assert!(rec2.is_unpromoted());
+        assert_eq!(store.approval_mode(&btw2.id).unwrap().as_deref(), Some("yolo"));
+        assert_eq!(store.grants(&btw2.id).unwrap(), vec!["bash"]);
         assert_eq!(store.branch(&root).unwrap().len(), 4, "root transcript untouched");
 
         let active = store.side_threads_of(&root).unwrap();
         assert_eq!(active.len(), 2);
 
-        // Promote btw1: read_only becomes false and it leaves unpromoted side_threads_of.
+        // Promote btw1: promoted_at is set and it leaves unpromoted side_threads_of.
         assert!(store.promote_side_thread(&btw1.id).unwrap());
         assert!(!store.promote_side_thread(&btw1.id).unwrap(), "second promote is a no-op");
         let after_promote = store.side_thread(&btw1.id).unwrap().unwrap();
-        assert!(!after_promote.read_only);
+        assert!(!after_promote.is_unpromoted());
         assert!(after_promote.promoted_at.is_some());
         let remaining = store.side_threads_of(&root).unwrap();
         assert_eq!(remaining.len(), 1);

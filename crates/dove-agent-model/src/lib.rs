@@ -856,9 +856,8 @@ pub struct SideThread {
     pub forked_items: usize,
     /// Number of user and assistant messages in the inherited snapshot.
     pub forked_messages: usize,
-    /// Enforces read-only tools and lightweight isolation until promoted to
-    /// a full task.
-    pub read_only: bool,
+    /// True once the side thread has been promoted into a standalone task.
+    pub promoted: bool,
 }
 
 /// Options for starting a session.

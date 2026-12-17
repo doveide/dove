@@ -6049,7 +6049,7 @@ fn a_grant_the_request_did_not_offer_allows_the_call_once() {
 }
 
 #[test]
-fn side_thread_enforces_read_only_tools_and_mid_turn_fork_starts_idle() {
+fn side_thread_inherits_main_session_access_and_mid_turn_fork_starts_idle() {
     let n = DIRS.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("dove-side-thread-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -6058,6 +6058,8 @@ fn side_thread_enforces_read_only_tools_and_mid_turn_fork_starts_idle() {
     std::fs::create_dir_all(&cwd).unwrap();
     let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
     let root = store.create(&cwd).unwrap().id;
+    store.set_approval_mode(&root, Some("yolo")).unwrap();
+    store.add_grant(&root, "bash").unwrap();
     store
         .append(
             &root,
@@ -6098,40 +6100,60 @@ fn side_thread_enforces_read_only_tools_and_mid_turn_fork_starts_idle() {
         .unwrap();
 
     let (fork, record) = store.fork_side_thread(&root).unwrap();
-    assert!(record.read_only);
+    assert!(record.is_unpromoted());
+    assert_eq!(store.approval_mode(&fork.id).unwrap().as_deref(), Some("yolo"));
+    assert_eq!(store.grants(&fork.id).unwrap(), vec!["bash"]);
 
-    // Prepare the resumed side thread and verify all safety invariants directly.
-    let mut providers = Providers::default();
-    providers.register(Arc::new(FakeProvider::new(Box::new(|_ctx, _opts, sink| reply(sink, vec![text("ok")], StopReason::Stop)))));
-    let deps = RuntimeDeps {
-        providers: Arc::new(providers),
-        catalog: Arc::new(Catalog::from_models(vec![model()])),
-        creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
-        sessions: store.clone(),
-        mcp: None,
-        agent_dir: agent_dir.clone(),
-        overrides: Overrides::default(),
+    // Prepare both the root and the resumed side thread and verify they expose
+    // the exact same tool set while keeping lightweight background settings.
+    let make_deps = || {
+        let mut providers = Providers::default();
+        providers.register(Arc::new(FakeProvider::new(Box::new(|_ctx, _opts, sink| reply(sink, vec![text("ok")], StopReason::Stop)))));
+        RuntimeDeps {
+            providers: Arc::new(providers),
+            catalog: Arc::new(Catalog::from_models(vec![model()])),
+            creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+            sessions: store.clone(),
+            mcp: None,
+            agent_dir: agent_dir.clone(),
+            overrides: Overrides::default(),
+        }
     };
+    let (root_shared, _, _) =
+        prepare(make_deps(), &StartOptions { cwd: cwd.clone(), model: None, resume: Some(root.clone()), flow: None }, Hooks::default())
+            .unwrap();
+    let root_flow = root_shared.flow();
+    let root_tools: Vec<String> =
+        root_shared.agent_tools(&root_flow, root_flow.entry.as_ref(), 0).iter().map(|tool| tool.spec().name).collect();
+
     let (shared, resume, _) =
-        prepare(deps, &StartOptions { cwd: cwd.clone(), model: None, resume: Some(fork.id.clone()), flow: None }, Hooks::default())
+        prepare(make_deps(), &StartOptions { cwd: cwd.clone(), model: None, resume: Some(fork.id.clone()), flow: None }, Hooks::default())
             .unwrap();
     assert!(resume.is_some());
-    assert!(shared.settings.read_only, "unpromoted side thread forces read_only");
+    assert!(!shared.settings.read_only, "side thread must have the same tool access as main session");
     assert!(shared.settings.disable_keep_warm, "unpromoted side thread disables idle keep-warm");
     assert!(shared.settings.skip_memory_consolidation, "unpromoted side thread skips consolidation");
     let flow = shared.flow();
     let tools = shared.agent_tools(&flow, flow.entry.as_ref(), 0);
     let names: Vec<String> = tools.iter().map(|tool| tool.spec().name).collect();
-    for forbidden in ["write", "edit", "bash", "task", "service", "build", "browser", "computer", "plan", "ask"] {
-        assert!(!names.iter().any(|name| name == forbidden), "read-only side thread must not expose `{forbidden}`, got {names:?}");
+    assert_eq!(names, root_tools, "side thread must expose the same tools as main session");
+    for expected in ["bash", "edit", "write", "read", "search", "files"] {
+        assert!(names.iter().any(|name| name == expected), "side thread must expose `{expected}`, got {names:?}");
     }
-    assert!(names.iter().any(|name| name == "read"));
-    assert!(names.iter().any(|name| name == "search"));
-    assert!(names.iter().any(|name| name == "files"));
+
+    // Explicit Overrides::read_only still restricts tools when requested.
+    let mut ro_deps = make_deps();
+    ro_deps.overrides.read_only = true;
+    let (ro_shared, _, _) =
+        prepare(ro_deps, &StartOptions { cwd: cwd.clone(), model: None, resume: Some(fork.id.clone()), flow: None }, Hooks::default())
+            .unwrap();
+    let ro_flow = ro_shared.flow();
+    let ro_names: Vec<String> = ro_shared.agent_tools(&ro_flow, ro_flow.entry.as_ref(), 0).iter().map(|tool| tool.spec().name).collect();
+    assert!(!ro_names.iter().any(|name| name == "bash"), "explicit read_only override must hide bash");
 
     // Start the side thread runtime on the mid-turn fork: it must emit
-    // Event::SideThread with exact forked_items and go straight to Idle
-    // (never Interrupted with a "cut off" warning).
+    // Event::SideThread with exact forked_items, inherit the parent's approval
+    // mode, and go straight to Idle (never Interrupted with a "cut off" warning).
     let mut providers2 = Providers::default();
     providers2.register(Arc::new(FakeProvider::new(Box::new(|ctx, _opts, sink| {
         if title_reply(ctx, sink) {
@@ -6152,11 +6174,13 @@ fn side_thread_enforces_read_only_tools_and_mid_turn_fork_starts_idle() {
         start_with(deps2, StartOptions { cwd, model: None, resume: Some(fork.id.clone()), flow: None }, Hooks::default()).unwrap();
     let events = session.events();
     let mut saw_side = None;
+    let mut saw_approval = None;
     let mut saw_interrupted = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         match events.recv_blocking() {
             Ok(Event::SideThread(side)) => saw_side = Some(side),
+            Ok(Event::ApprovalMode(mode)) => saw_approval = Some(mode),
             Ok(Event::Status(Status::Interrupted)) => saw_interrupted = true,
             Ok(Event::Status(Status::Idle)) => break,
             Ok(_) => {}
@@ -6167,7 +6191,131 @@ fn side_thread_enforces_read_only_tools_and_mid_turn_fork_starts_idle() {
     assert_eq!(&*side.root_session_id, &*root);
     assert_eq!(side.forked_items, 3, "1 user + 1 assistant text + 1 tool call");
     assert_eq!(side.forked_messages, 2);
-    assert!(side.read_only);
+    assert!(!side.promoted);
+    assert_eq!(saw_approval.flatten().as_deref(), Some("yolo"), "side thread must inherit parent's approval mode");
     assert!(!saw_interrupted, "mid-turn /btw fork must not enter Status::Interrupted");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unpromoted_side_thread_skips_parent_plan_and_preserves_approval_modes() {
+    let n = DIRS.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("dove-side-thread-plan-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agent_dir = dir.join("agent");
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let root = store.create(&cwd).unwrap().id;
+    store.set_approval_mode(&root, Some("ask")).unwrap();
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::User(dove_llm::UserMessage {
+                    content: vec![Content::Text { text: "make a plan".into(), text_signature: None }],
+                    timestamp: 1,
+                }),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![Content::ToolCall {
+                        id: "plan-1".into(),
+                        name: crate::tools::plan::NAME.into(),
+                        arguments: json!({ "set": ["Step 1", "Step 2"] }),
+                        thought_signature: None,
+                    }],
+                    api: Api::AnthropicMessages,
+                    provider: "fake".into(),
+                    model: "m1".into(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 2,
+                }),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::ToolResult(dove_llm::ToolResultMessage {
+                    tool_call_id: "plan-1".into(),
+                    tool_name: crate::tools::plan::NAME.into(),
+                    content: vec![Content::Text { text: "[ ] 1 Step 1\n[ ] 2 Step 2".into(), text_signature: None }],
+                    is_error: false,
+                    timestamp: 3,
+                }),
+            },
+        )
+        .unwrap();
+
+    let (fork, _) = store.fork_side_thread(&root).unwrap();
+    assert_eq!(store.approval_mode(&fork.id).unwrap().as_deref(), Some("ask"), "AlwaysAsk mode copied intact");
+
+    let make_deps = || {
+        let mut providers = Providers::default();
+        providers.register(Arc::new(FakeProvider::new(Box::new(|ctx, _opts, sink| {
+            if !title_reply(ctx, sink) {
+                reply(sink, vec![text("ok")], StopReason::Stop);
+            }
+        }))));
+        RuntimeDeps {
+            providers: Arc::new(providers),
+            catalog: Arc::new(Catalog::from_models(vec![model()])),
+            creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+            sessions: store.clone(),
+            mcp: None,
+            agent_dir: agent_dir.clone(),
+            overrides: Overrides::default(),
+        }
+    };
+
+    let collect_until_idle = |id: &str| {
+        let session =
+            start_with(make_deps(), StartOptions { cwd: cwd.clone(), model: None, resume: Some(id.into()), flow: None }, Hooks::default())
+                .unwrap();
+        let events = session.events();
+        let mut saw_plan = false;
+        let mut saw_approval = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking() {
+                Ok(Event::ItemAdded(Item::Plan { .. })) => saw_plan = true,
+                Ok(Event::ApprovalMode(mode)) => saw_approval = Some(mode),
+                Ok(Event::Status(Status::Idle)) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        (saw_plan, saw_approval)
+    };
+
+    let (unpromoted_plan, unpromoted_approval) = collect_until_idle(&fork.id);
+    assert!(!unpromoted_plan, "unpromoted /btw side thread must not restore parent's active plan card");
+    assert_eq!(unpromoted_approval.flatten().as_deref(), Some("ask"));
+    assert_eq!(store.approval_mode(&fork.id).unwrap().as_deref(), Some("ask"));
+
+    // Once promoted, the plan card restores normally on resume.
+    store.promote_side_thread(&fork.id).unwrap();
+    let (promoted_plan, _) = collect_until_idle(&fork.id);
+    assert!(promoted_plan, "promoted side thread restores its plan card on resume");
+
+    // A parent with no explicit session_modes row (following Settings' default)
+    // forks with no row and emits Event::ApprovalMode(None).
+    let default_root = store.create(&cwd).unwrap().id;
+    let (default_fork, _) = store.fork_side_thread(&default_root).unwrap();
+    assert_eq!(store.approval_mode(&default_fork.id).unwrap(), None);
+    let (_, default_approval) = collect_until_idle(&default_fork.id);
+    assert_eq!(default_approval, Some(None));
+    assert_eq!(store.approval_mode(&default_fork.id).unwrap(), None);
+
     let _ = std::fs::remove_dir_all(dir);
 }

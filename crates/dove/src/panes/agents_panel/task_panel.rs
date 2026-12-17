@@ -239,7 +239,7 @@ impl Render for TaskPanel {
                             .min_w_0()
                             .gap(px(5.))
                             .items_center()
-                            .when(side.read_only, |this| {
+                            .when(!side.promoted, |this| {
                                 this.child(
                                     div()
                                         .flex_none()

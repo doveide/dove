@@ -102,9 +102,9 @@ pub struct TaskLook {
     pub external_cli: bool,
     /// `/btw` is available (an open task chat, not the New task composer).
     pub allow_btw: bool,
-    /// Showing an unpromoted read-only `/btw` side thread: replace Ask / Always
-    /// allow with a Read-only badge and Promote to task action.
-    pub read_only_side: bool,
+    /// Showing an unpromoted `/btw` side thread: show a Promote to task action
+    /// in the context row while keeping the normal Ask / Always allow switch.
+    pub side_thread: bool,
 }
 
 /// What the composer needs from its pane.
@@ -194,10 +194,10 @@ pub enum ComposerEvent {
     ContextDetails,
     /// "Change the default" under the Ask / Always allow card.
     ChangeDefaultPermission,
-    /// `/btw [text]` submitted: fork the current session into a read-only side
-    /// thread and ask `text` there without disturbing the running main task.
+    /// `/btw [text]` submitted: fork the current session into a side thread
+    /// and ask `text` there without disturbing the running main task.
     Btw { text: String, attachments: Vec<Attachment> },
-    /// "Promote to task" pressed in a read-only `/btw` side thread's footer.
+    /// "Promote to task" pressed in a `/btw` side thread's composer.
     PromoteSideThread,
 }
 

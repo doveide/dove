@@ -124,7 +124,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
             name: "btw".into(),
             qualified_name: "btw".into(),
             invoke_name: "btw".into(),
-            description: "Ask a side question in a read-only forked thread".into(),
+            description: "Ask a side question in a forked thread".into(),
             argument_hint: Some("[question]".into()),
             group: "Commands".into(),
             source: "built-in".into(),

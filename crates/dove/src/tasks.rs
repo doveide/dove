@@ -462,18 +462,10 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
 }
 
 /// The title of another task at work in `session`'s folder: two tasks there
-/// change one working tree. Read-only `/btw` side threads cannot edit files
-/// and never collide with the working tree.
+/// change one working tree.
 pub fn other_at_work_in(session: &Entity<AgentSession>, cx: &App) -> Option<SharedString> {
-    let s = session.read(cx);
-    if s.is_unpromoted_side_thread() {
-        return None;
-    }
-    let cwd = s.cwd();
-    let others = AgentStore::read_global(cx)
-        .sessions()
-        .iter()
-        .filter(|other| other.entity_id() != session.entity_id() && !other.read(cx).is_unpromoted_side_thread());
+    let cwd = session.read(cx).cwd();
+    let others = AgentStore::read_global(cx).sessions().iter().filter(|other| other.entity_id() != session.entity_id());
     let other = first_in(cwd, others.map(|other| (other.read(cx).cwd(), other.read(cx).is_working(), other)))?;
     Some(title_of(other, cx))
 }
@@ -1065,8 +1057,9 @@ pub fn init(cx: &mut App) {
 /// config's, sent to its runtime; a saved chat opened again (it has its id
 /// from the start) the one it ran on, which its runtime kept, goes on with
 /// and reports. Until then (and for a chat that kept none) it shows Ask,
-/// and nothing is sent: that would replace the kept mode. A choice made
-/// meanwhile ([`set_permission`]) wins.
+/// and nothing is sent: that would replace the kept mode (or weaken `"ask"`
+/// to `"write"`, or pin a row where the chat followed Settings' default). A
+/// choice made meanwhile ([`set_permission`]) wins.
 fn first_permission(session: &Entity<AgentSession>, cx: &mut App) {
     let id = session.entity_id();
     let (reopened, kept) = {
@@ -1079,7 +1072,7 @@ fn first_permission(session: &Entity<AgentSession>, cx: &mut App) {
         return;
     }
     if let Some(kept) = kept {
-        set_permission(session, Permission::of_kept(kept.as_deref()), cx);
+        sync_permission(session, Permission::of_kept(kept.as_deref()), cx);
         return;
     }
     let heard = cx.subscribe(session, |session, event: &AgentSessionEvent, cx| {
@@ -1089,11 +1082,28 @@ fn first_permission(session: &Entity<AgentSession>, cx: &mut App) {
             return;
         }
         let kept = Permission::of_kept(session.read(cx).kept_approval_mode().flatten());
-        set_permission(&session, kept, cx);
+        sync_permission(&session, kept, cx);
     });
     let permissions = cx.default_global::<Permissions>();
     permissions.modes.insert(id, Permission::Ask);
     permissions.reopening.insert(id, heard);
+}
+
+/// Seed the UI permission cache for a reopened or forked session while its
+/// runtime has not yet emitted `ApprovalModeKept`. Never sends
+/// `Command::SetApprovalMode` (which would mutate SQLite `session_modes`) and
+/// keeps the `reopening` subscription intact so the runtime's reported mode
+/// still takes effect once it arrives.
+pub fn seed_permission(session: &Entity<AgentSession>, permission: Permission, cx: &mut App) {
+    let id = session.entity_id();
+    if !cx.default_global::<Permissions>().modes.contains_key(&id) {
+        first_permission(session, cx);
+    }
+    let permissions = cx.default_global::<Permissions>();
+    if permissions.reopening.contains_key(&id) {
+        permissions.modes.insert(id, permission);
+        cx.refresh_windows();
+    }
 }
 
 /// Run `session`'s agents on `permission` from now on: a call waiting on
@@ -1107,6 +1117,14 @@ pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx
     session.update(cx, |session, cx| {
         session.command(dove_agents::Command::SetApprovalMode { mode: Some(mode) }, cx);
     });
+    cx.default_global::<Permissions>().reopening.remove(&id);
+    sync_permission(session, permission, cx);
+}
+
+/// Sync `session`'s UI permission cache and auto-keep watcher to `permission`
+/// without sending `Command::SetApprovalMode` to the runtime.
+fn sync_permission(session: &Entity<AgentSession>, permission: Permission, cx: &mut App) {
+    let id = session.entity_id();
     let keeper = (permission == Permission::AlwaysAllow).then(|| {
         let set = change_set(session, cx);
         let watched = session.downgrade();
@@ -1123,7 +1141,6 @@ pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx
     });
     let permissions = cx.default_global::<Permissions>();
     permissions.modes.insert(id, permission);
-    permissions.reopening.remove(&id);
     match keeper {
         Some(keeper) => permissions.keepers.insert(id, keeper),
         None => permissions.keepers.remove(&id),

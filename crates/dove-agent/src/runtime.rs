@@ -77,7 +77,7 @@ pub struct Overrides {
     /// What the embedding app watches of services and builds.
     pub watch: crate::tools::Watch,
     /// Enforce pure read-only tools (no file edits, shell execution, subagents,
-    /// or MCP tools), e.g. for `/btw` side threads.
+    /// or MCP tools).
     pub read_only: bool,
     /// Disable background idle prompt-cache keep-warm refreshes.
     pub disable_keep_warm: bool,
@@ -85,7 +85,7 @@ pub struct Overrides {
     pub skip_memory_consolidation: bool,
 }
 
-/// Built-in tools allowed when a session runs in read-only `/btw` mode.
+/// Built-in tools allowed when a session runs with [`Overrides::read_only`].
 /// `lsp` is additionally wrapped in [`ReadOnlyLsp`] so renames and code-action
 /// edits are refused at the tool boundary.
 pub const READ_ONLY_TOOLS: &[&str] = &["read", "search", "files", "show_image", "lsp", "web", "memory_recall", "memory_read"];
@@ -666,7 +666,7 @@ pub(crate) struct Settings {
     /// `tools.browser`: agents get the built-in `browser` tool; on unless
     /// `false`.
     pub browser: bool,
-    /// Pure read-only tool sandbox (for unpromoted `/btw` side threads).
+    /// Pure read-only tool sandbox (when [`Overrides::read_only`] is set).
     pub read_only: bool,
     /// Disable background idle prompt-cache keep-warm pings.
     pub disable_keep_warm: bool,
@@ -855,13 +855,12 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
     let (mut settings, settings_warning) = Settings::load(&deps.agent_dir);
     crate::privacy::set_patterns(&settings.never_send);
     settings.apply(&deps.overrides);
-    // An unpromoted `/btw` side thread always runs read-only without idle
-    // keep-warm pings or background memory consolidation, even when resumed
-    // after a restart.
+    // An unpromoted `/btw` side thread keeps the same tools, MCP servers, and
+    // permissions as the main session, while skipping idle keep-warm pings and
+    // background memory consolidation until promoted.
     if let Some(info) = &resume
-        && deps.sessions.side_thread(&info.id).ok().flatten().is_some_and(|side| side.read_only)
+        && deps.sessions.side_thread(&info.id).ok().flatten().is_some_and(|side| side.is_unpromoted())
     {
-        settings.read_only = true;
         settings.disable_keep_warm = true;
         settings.skip_memory_consolidation = true;
     }

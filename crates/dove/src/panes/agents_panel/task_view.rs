@@ -80,9 +80,9 @@ pub enum TaskViewEvent {
     Resume(Option<String>),
     /// Enter on `/resume`: the host opens the chat its history highlights.
     ResumePick,
-    /// `/btw [text]` submitted: fork this task into a read-only side thread.
+    /// `/btw [text]` submitted: fork this task into a side thread.
     Btw { text: String, attachments: Vec<Attachment> },
-    /// "Promote to task" pressed in a read-only `/btw` side thread.
+    /// "Promote to task" pressed in a `/btw` side thread.
     PromoteSideThread,
 }
 
@@ -626,11 +626,11 @@ impl TaskView {
         let permission = tasks::permission(&self.session, cx);
         let compacting = session.compacting().is_some();
         let allow_btw = self.agent.is_none() && !external_cli;
-        let read_only_side = self.agent.is_none() && session.is_unpromoted_side_thread();
+        let side_thread = self.agent.is_none() && session.is_unpromoted_side_thread();
         self.composer.update(cx, |composer, cx| {
             let reply = composer.task_look().and_then(|look| look.reply.clone());
             composer
-                .set_task_look(TaskLook { permission, model, model_fixed, reply, flow: None, external_cli, allow_btw, read_only_side }, cx);
+                .set_task_look(TaskLook { permission, model, model_fixed, reply, flow: None, external_cli, allow_btw, side_thread }, cx);
             composer.set_busy(busy, cx);
             composer.set_compacting(compacting, cx);
             composer.set_context(context, cx);

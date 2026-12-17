@@ -34,7 +34,7 @@ impl Composer {
     pub(super) fn render_task(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let look = self.task.clone().unwrap_or_default();
         let reply = look.reply.as_ref().map(|(preview, _)| self.render_reply(preview.clone(), t, cx));
-        let context = self.render_context_row(t, cx);
+        let context = self.render_context_row(&look, t, cx);
         let prompt = match () {
             #[cfg(feature = "voice")]
             () if self.is_dictating() => self.render_dictated(t, cx),
@@ -128,8 +128,8 @@ impl Composer {
             .into_any_element()
     }
 
-    /// The chips, "+ Context" and the context ring.
-    fn render_context_row(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    /// The chips, "+ Context", optional `/btw` Promote action, and the context ring.
+    fn render_context_row(&self, look: &TaskLook, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let chips: Vec<AnyElement> = self.chips.iter().enumerate().map(|(ix, chip)| task_chip(ix, chip, t, cx)).collect();
         let add_bounds = self.add_bounds.clone();
         let hover = t.veil(0x0d);
@@ -184,13 +184,38 @@ impl Composer {
                     cx.emit(ComposerEvent::ContextDetails);
                 }))
         });
-        // Many chips wrap onto more lines; the ring keeps its place at the
-        // right.
+        let promote = look.side_thread.then(|| {
+            let hover = t.text;
+            let hover_bg = t.veil(0x0d);
+            div()
+                .id("task-composer-promote")
+                .control(gpui_kit::accesskit::Role::Button, "Promote to task", t)
+                .flex_none()
+                .whitespace_nowrap()
+                .py(px(2.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_secondary)
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover_bg).text_color(hover))
+                .managed_tooltip(|window, cx| Tooltip::new("Promote to a standalone task").build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(ComposerEvent::PromoteSideThread);
+                }))
+                .child("Promote")
+        });
+        // Many chips wrap onto more lines; Promote and the ring keep their
+        // place at the right (leaving the footer bar uncrowded in narrow columns).
         h_flex()
             .w_full()
             .min_h(px(21.))
             .gap(px(6.))
             .child(h_flex().flex_1().min_w_0().flex_wrap().gap(px(6.)).children(chips).child(add))
+            .children(promote)
             .children(ring)
             .into_any_element()
     }
@@ -226,64 +251,20 @@ impl Composer {
                 })
                 .child(option.label())
         });
-        let switch: AnyElement = if look.read_only_side {
-            let hover = t.text;
-            h_flex()
-                .flex_none()
-                .gap(px(6.))
-                .items_center()
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .py(px(2.))
-                        .px(px(6.))
-                        .rounded(px(5.))
-                        .bg(with_alpha(t.purple, 0x24))
-                        .border_1()
-                        .border_color(with_alpha(t.purple, 0x66))
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.purple)
-                        .child("Read-only"),
-                )
-                .child(
-                    div()
-                        .id("task-composer-promote")
-                        .control(gpui_kit::accesskit::Role::Button, "Promote to task", t)
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |this| this.text_color(hover))
-                        .managed_tooltip(|window, cx| Tooltip::new("Promote to a full writable task").build(window, cx))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(ComposerEvent::PromoteSideThread);
-                        }))
-                        .child("Promote"),
-                )
-                .into_any_element()
-        } else {
-            h_flex()
-                .id("task-composer-permission")
-                .role(gpui_kit::accesskit::Role::RadioGroup)
-                .aria_label("Permission")
-                .flex_none()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(6.))
-                .bg(t.veil(0x0d))
-                .children(segments)
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.permission_tip[0] = *hovered;
-                    cx.notify();
-                }))
-                .into_any_element()
-        };
+        let switch = h_flex()
+            .id("task-composer-permission")
+            .role(gpui_kit::accesskit::Role::RadioGroup)
+            .aria_label("Permission")
+            .flex_none()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(6.))
+            .bg(t.veil(0x0d))
+            .children(segments)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.permission_tip[0] = *hovered;
+                cx.notify();
+            }));
         let fixed = look.model_fixed;
         let model = look.model.clone().map(|(name, logo)| {
             let bounds = self.model_bounds.clone();
