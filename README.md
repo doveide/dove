@@ -174,7 +174,7 @@ Under the hood, dove is an editor first: Tree-sitter syntax highlighting, langua
 | **Live Browser & Computer Use** | Agents drive a real Chromium with a live preview overlay (outlined targets, console, network) or drive native desktop apps with an explicit heads-up, visual outline, and instant `Esc` stop. |
 | **Remote Projects (SSH & WSL)** | Keep multiple local, SSH, and WSL projects open in one window, each with its own layout, persistent daemon terminals, builds, and running agents. |
 | **Profiler & Disassembly** | Record CPU profiles with `samply`, `pprof`, `py-spy`, and `dotnet-trace` into call trees and flame graphs; inspect source-mapped disassembly, loops, `llvm-mca`, and optimization remarks. |
-| **MCP Servers & Local Voice** | Connect local or remote MCP servers (with OAuth sign-in) and dictate prompts to Flock using on-device speech-to-text powered by `whisper.cpp`. |
+| **MCP Servers & Local Voice** | Connect local or remote MCP servers (with OAuth sign-in) and dictate prompts to Flock using on-device speech-to-text powered by `transcribe.cpp`. |
 | **`flock` CLI** | Run the exact same Flock agent runtime and flows straight from your terminal: `cargo run -p dove-agents --bin flock -- "add a --verbose flag" --cwd path/to/project`. |
 
 Explore the full reference in [docs/features.md](docs/features.md) and shortcuts in [docs/features.md#keybindings](docs/features.md#keybindings).
@@ -203,7 +203,7 @@ make update           # or: cargo xtask update
 - **Linux:** atomically installs `dove`, `dove.desktop`, icons, and metainfo under `~/.local` (or `--prefix`).
 - **Windows:** installs `dove.exe` (and `dove.pdb`) under `%LOCALAPPDATA%\Programs\dove`, adds it to user `PATH`, and creates a Start Menu shortcut.
 
-Pass `--native` (`make install NATIVE=1`) to tune `whisper.cpp` for your CPU, `--with-cli` (`WITH_CLI=1`) to also install `dove-ctl` and `flock`, or run `make uninstall` (`cargo xtask uninstall`) to remove it while keeping your settings and sessions.
+Pass `--native` (`make install NATIVE=1`) to tune `transcribe.cpp` for your CPU, `--with-cli` (`WITH_CLI=1`) to also install `dove-ctl` and `flock`, or run `make uninstall` (`cargo xtask uninstall`) to remove it while keeping your settings and sessions.
 
 <details>
 <summary><strong>macOS</strong> — Xcode Command Line Tools + CMake</summary>
@@ -231,7 +231,7 @@ Install Visual Studio's C++ workload (MSVC and the Windows SDK, for `fxc.exe` an
 cargo run --release --locked -p dove -- .
 ```
 
-On x64, `target\release\dove.exe` needs no extra runtime. Copy it (and `dove.pdb`, for readable crash reports) anywhere, or [package it as an installer](tools/release/README.md#windows). Set `GGML_NATIVE=OFF` in the environment before building a binary to copy to another machine: otherwise `whisper.cpp` is compiled for your CPU and can crash on another one ([#59](https://github.com/doveide/dove/issues/59)).
+On x64, `target\release\dove.exe` needs no extra runtime. Copy it (and `dove.pdb`, for readable crash reports) anywhere, or [package it as an installer](tools/release/README.md#windows). Keep `TRANSCRIBE_CMAKE_ARGS="-DGGML_NATIVE=OFF"` (the `.cargo/config.toml` default) before building a binary to copy to another machine: otherwise `transcribe.cpp` is compiled for your CPU and can crash on another one ([#59](https://github.com/doveide/dove/issues/59)).
 
 </details>
 
@@ -272,7 +272,7 @@ crates/
   dove-disasm/       disassembly, debug info, loop analysis
   dove-profile/      CPU profiling: recording, call trees, flame graphs
   dove-remote/       SSH and WSL hosts, SFTP, persistent session daemon
-  dove-voice/        microphone capture and local whisper.cpp speech-to-text
+  dove-voice/        microphone capture and local transcribe.cpp speech-to-text
   dove-home/         platform config and data paths
   dove-os/           unified OS abstractions for Windows, macOS, and Linux
   dove-ctl/          automation client for driving a running dove

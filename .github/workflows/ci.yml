@@ -23,8 +23,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # whisper.cpp built for the runner's CPU can use instructions others lack (#59).
+  # transcribe.cpp (ggml) built for the runner's CPU can use instructions others lack (#59).
   GGML_NATIVE: "OFF"
+  TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF"
   # gpui-pre unoptimized: it starts the longest build chain, and Cargo.toml's opt-level 3 made the
   # rebuild ~60 s longer on Windows and ~15 s on Linux, with dove's tests no faster (#226).
   CARGO_PROFILE_DEV_PACKAGE_GPUI_PRE_OPT_LEVEL: "0"
@@ -105,9 +106,9 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: cargo fmt --all --check
 
-      # ggml (whisper.cpp, for voice) refuses MSVC on ARM: build it with clang-cl through Ninja. clang-cl
+      # ggml (transcribe.cpp, for voice) refuses MSVC on ARM: build it with clang-cl through Ninja. clang-cl
       # finds Visual Studio and the SDK itself; -EHsc because it doesn't get MSVC's default exception flag.
-      - name: clang-cl for whisper.cpp
+      - name: clang-cl for transcribe.cpp
         if: matrix.os == 'windows-11-arm'
         shell: bash
         run: |
@@ -188,12 +189,12 @@ jobs:
         run: |
           with_voice="$(cargo tree --locked -p dove --edges normal,build --prefix none)"
           without_voice="$(cargo tree --locked -p dove --no-default-features --edges normal,build --prefix none)"
-          if ! grep -q '^whisper-rs-sys ' <<<"$with_voice"; then
-            echo "::error::default build is missing whisper-rs-sys"
+          if ! grep -q '^transcribe-cpp-sys ' <<<"$with_voice"; then
+            echo "::error::default build is missing transcribe-cpp-sys"
             exit 1
           fi
-          if grep -q '^whisper-rs-sys ' <<<"$without_voice"; then
-            echo "::error::no-default-features build still depends on whisper-rs-sys"
+          if grep -q '^transcribe-cpp-sys ' <<<"$without_voice"; then
+            echo "::error::no-default-features build still depends on transcribe-cpp-sys"
             exit 1
           fi
           cargo check --locked -p dove --no-default-features --tests

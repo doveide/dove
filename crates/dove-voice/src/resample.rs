@@ -1,5 +1,5 @@
-//! Microphone audio to whisper's input: interleaved device frames down-mixed
-//! to mono, then a streaming windowed-sinc resampler to 16 kHz.
+//! Microphone audio to 16 kHz mono input: interleaved device frames
+//! down-mixed to mono, then a streaming windowed-sinc resampler to 16 kHz.
 
 use cpal::{FromSample, Sample};
 

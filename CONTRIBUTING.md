@@ -12,13 +12,13 @@ you need to build dove, check a change the way CI does, and get it merged.
 
 ## Build
 
-Use the current stable Rust toolchain (`rustup update stable`). Voice input builds whisper.cpp, so
+Use the current stable Rust toolchain (`rustup update stable`). Voice input builds transcribe.cpp, so
 every platform also needs CMake and a C/C++ compiler.
 
 | Platform | What to install |
 | --- | --- |
 | Windows x64 | Visual Studio's C++ workload (MSVC and the Windows SDK, for `fxc.exe` and `rc.exe`), CMake |
-| Windows arm64 | The same, plus LLVM and Ninja: whisper.cpp does not build with MSVC on ARM (see below) |
+| Windows arm64 | The same, plus LLVM and Ninja: transcribe.cpp (ggml) does not build with MSVC on ARM (see below) |
 | macOS | Xcode's command line tools (`xcode-select --install`), CMake |
 | Linux | The packages below |
 
@@ -46,7 +46,7 @@ cd dove
 cargo run -p dove -- path/to/a/project
 ```
 
-For a development build without dictation or whisper.cpp, use
+For a development build without dictation or transcribe.cpp, use
 `cargo run -p dove --no-default-features -- path/to/a/project`. Keep `-p dove`:
 a workspace-wide build can still select `dove-voice` directly.
 
@@ -68,10 +68,10 @@ Release installs from a Git checkout record the revision so Dove can show what's
 `make update` installs a different commit of the same version. Debug installs and ordinary Cargo
 builds don't read Git history.
 
-whisper.cpp is built for any CPU of your architecture, not tuned to yours, so a build you hand to
-someone else runs on their machine too (`GGML_NATIVE = "OFF"` in `.cargo/config.toml`;
-`GGML_NATIVE=ON` in the environment tunes it to your CPU). Packaging is in
-[tools/release/README.md](tools/release/README.md).
+transcribe.cpp (ggml) is built for any CPU of your architecture, not tuned to yours, so a build you
+hand to someone else runs on their machine too (`TRANSCRIBE_CMAKE_ARGS` pins `-DGGML_NATIVE=OFF` in
+`.cargo/config.toml`; pass `-DGGML_NATIVE=ON` in `TRANSCRIBE_CMAKE_ARGS` to tune it to your CPU).
+Packaging is in [tools/release/README.md](tools/release/README.md).
 
 ## Check a change before you send it
 

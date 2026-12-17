@@ -71,7 +71,7 @@ regex = "1"
 # feature set) the vendored editor's provider traits are written against.
 dove-lsp = { path = "crates/dove-lsp" }
 lsp-types = { version = "0.97.0", features = ["proposed"] }
-# Voice input: microphone capture and local whisper.cpp speech-to-text.
+# Voice input: microphone capture and local transcribe.cpp speech-to-text.
 dove-voice = { path = "crates/dove-voice" }
 # The debugger's Debug Adapter Protocol client, adapter registry and installs.
 dove-dap = { path = "crates/dove-dap" }

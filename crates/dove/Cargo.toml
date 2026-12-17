@@ -37,7 +37,7 @@ dove-profile.workspace = true
 # Disassembly and loop analysis: llvm-objdump, DWARF/PDB lines, loops, llvm-mca.
 dove-disasm.workspace = true
 dove-lsp.workspace = true
-# Push-to-talk in the agent composer: microphone and local whisper.cpp.
+# Push-to-talk in the agent composer: microphone and local transcribe.cpp.
 dove-voice = { workspace = true, optional = true }
 # Remote hosts and the persistence daemon (`dove --daemon`) that owns terminal PTYs.
 dove-remote.workspace = true

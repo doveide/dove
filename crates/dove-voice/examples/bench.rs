@@ -1,33 +1,75 @@
-//! Time whisper.cpp settings on the test fixture: CPU against the GPU (Metal
-//! on Apple Silicon), the full 30 s `audio_ctx` against one sized to the
-//! audio, flash attention, and the Silero VAD pass, on 3 s, 11 s, 44 s and
-//! 121 s clips (the fixture cut or repeated). Best of three runs each.
+//! Benchmark `transcribe.cpp` catalog models and Silero VAD v6.2 on the test
+//! fixture (`jfk.wav`: 3 s, 11 s, 44 s, and 121 s clips), best of three runs.
 //!
 //! ```text
-//! cargo run -p dove-voice --example bench [models-dir]
+//! cargo run -p dove-voice --example bench [models-dir] [model-id ...]
 //! ```
 //!
-//! The models come from `models-dir`, else `$DOVE_VOICE_MODELS`, else
-//! `<temp>/dove-voice-models`, where the crate's tests and the `listen`
-//! example download them: run one of those first.
+//! Any already-downloaded catalog models found in `models-dir` (or
+//! `$DOVE_VOICE_MODELS`, else `<temp>/dove-voice-models`) are benchmarked on
+//! CPU (and on the GPU backend where enabled). Pass one or more catalog IDs
+//! (e.g. `parakeet-unified-en-0.6b`, `moonshine-streaming-small`,
+//! `whisper-base.en`) to select specific models.
 
+use dove_voice::catalog::{self, CatalogModel};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
-};
+use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, SessionOptions, TimestampKind, VadOptions, VadSessionOptions};
 
 const SAMPLE_RATE: usize = 16_000;
 const RUNS: usize = 3;
 
 fn main() {
-    let models_dir = std::env::args_os()
-        .nth(1)
-        .or_else(|| std::env::var_os("DOVE_VOICE_MODELS"))
-        .map_or_else(|| std::env::temp_dir().join("dove-voice-models"), PathBuf::from);
-    let whisper = require(&models_dir, "ggml-base.en.bin");
-    let vad = require(&models_dir, "ggml-silero-v5.1.2.bin");
-    whisper_rs::install_logging_hooks();
+    transcribe_cpp::init_logging();
+    let _ = transcribe_cpp::init_backends_default();
+
+    let mut args = std::env::args().skip(1);
+    let mut models_dir =
+        std::env::var_os("DOVE_VOICE_MODELS").map_or_else(|| std::env::temp_dir().join("dove-voice-models"), PathBuf::from);
+    let mut requested: Vec<&'static CatalogModel> = Vec::new();
+
+    if let Some(first) = args.next() {
+        if let Some(model) = catalog::by_id(&first) {
+            requested.push(model);
+        } else {
+            models_dir = PathBuf::from(first);
+        }
+    }
+    for id in args {
+        match catalog::by_id(&id) {
+            Some(model) => requested.push(model),
+            None => {
+                eprintln!("unknown model id `{id}`");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let targets: Vec<(&'static CatalogModel, PathBuf)> = if requested.is_empty() {
+        catalog::catalog()
+            .iter()
+            .filter_map(|m| {
+                let p = models_dir.join(m.file_name());
+                p.is_file().then_some((m, p))
+            })
+            .collect()
+    } else {
+        requested
+            .into_iter()
+            .map(|m| {
+                let p = require(&models_dir, m.file_name());
+                (m, p)
+            })
+            .collect()
+    };
+
+    if targets.is_empty() {
+        eprintln!(
+            "No downloaded models found in {}. Run `cargo test -p dove-voice -- --ignored` or the `listen` example once first.",
+            models_dir.display()
+        );
+        std::process::exit(1);
+    }
 
     let fixture = fixture();
     let clips: Vec<(&str, Vec<f32>)> = vec![
@@ -37,81 +79,74 @@ fn main() {
         ("121 s", fixture.repeat(11)),
     ];
 
-    let configs = [
-        ("CPU", false, false, false),
-        ("CPU + sized ctx", false, false, true),
-        ("CPU + flash attn", false, true, false),
-        ("CPU + flash attn + sized ctx", false, true, true),
-        ("GPU + flash attn", true, true, false),
-        ("GPU + flash attn + sized ctx", true, true, true),
-    ];
-    println!("{:<30} {}", "", clips.iter().map(|(name, _)| format!("{name:>10}")).collect::<String>());
-    for (name, gpu, flash_attn, sized) in configs {
-        let started = Instant::now();
-        let params = WhisperContextParameters { use_gpu: gpu, flash_attn, ..Default::default() };
-        let context = WhisperContext::new_with_params(&whisper, params).expect("the model loads");
-        let loaded = started.elapsed();
-        let mut state = context.create_state().expect("a whisper state");
-        let mut first = None;
-        let mut row = String::new();
-        for (_, clip) in &clips {
-            // A sized context covers at most 30 s.
-            if sized && clip.len() > 30 * SAMPLE_RATE {
-                row.push_str(&format!("{:>10}", "n/a"));
-                continue;
+    println!("{:<40} {}", "", clips.iter().map(|(name, _)| format!("{name:>10}")).collect::<String>());
+    let backends: &[(&str, Backend)] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &[("CPU", Backend::Cpu), ("GPU", Backend::Auto)]
+    } else {
+        &[("CPU", Backend::Cpu)]
+    };
+
+    for (entry, path) in &targets {
+        for &(label, backend) in backends {
+            let started = Instant::now();
+            let model = Model::load_with(path, &ModelOptions { backend, ..Default::default() }).expect("the model loads");
+            let loaded = started.elapsed();
+            let mut session = model.session_with(&SessionOptions { n_threads: threads(), ..Default::default() }).expect("a session");
+            let mut first = None;
+            let mut row = String::new();
+            let language = entry.languages.contains(&"en").then(|| "en".to_string());
+            let options = RunOptions { timestamps: TimestampKind::None, language, ..Default::default() };
+            for (_, clip) in &clips {
+                let mut best: Option<Duration> = None;
+                let mut too_long = false;
+                for _ in 0..RUNS {
+                    let started = Instant::now();
+                    match session.run(clip, &options) {
+                        Ok(_) => {
+                            let took = started.elapsed();
+                            first.get_or_insert(took);
+                            best = Some(best.map_or(took, |prev| prev.min(took)));
+                        }
+                        Err(transcribe_cpp::Error::InputTooLong(_)) => {
+                            too_long = true;
+                            break;
+                        }
+                        Err(e) => panic!("transcribe runs: {e}"),
+                    }
+                }
+                if too_long {
+                    row.push_str(&format!("{:>10}", "n/a"));
+                } else {
+                    row.push_str(&format!("{:>10}", ms(best.unwrap_or_default())));
+                }
             }
-            let best = (0..RUNS)
-                .map(|_| {
-                    let took = transcribe(&mut state, clip, sized);
-                    first.get_or_insert(took);
-                    took
-                })
-                .min()
-                .unwrap_or_default();
-            row.push_str(&format!("{:>10}", ms(best)));
+            let title = format!("{} ({label})", entry.id);
+            println!("{title:<40} {row}   (load {}, first pass {})", ms(loaded), ms(first.unwrap_or_default()));
         }
-        println!("{name:<30} {row}   (load {}, first pass {})", ms(loaded), ms(first.unwrap_or_default()));
     }
 
-    for threads in [1, threads()] {
-        let mut params = WhisperVadContextParams::new();
-        params.set_n_threads(threads);
-        let mut context = WhisperVadContext::new(&vad.to_string_lossy(), params).expect("the VAD model loads");
-        let row: String = clips
-            .iter()
-            .map(|(_, clip)| {
-                let best = (0..RUNS)
-                    .map(|_| {
-                        let started = Instant::now();
-                        context.segments_from_samples(WhisperVadParams::new(), clip).expect("VAD runs");
-                        started.elapsed()
-                    })
-                    .min()
-                    .unwrap_or_default();
-                format!("{:>10}", ms(best))
-            })
-            .collect();
-        println!("{:<30} {row}", format!("Silero VAD (CPU, {threads} threads)"));
+    let vad_path = models_dir.join("silero-vad-v6.2-F32.gguf");
+    if vad_path.is_file() {
+        let vad_model = Model::load_with(&vad_path, &ModelOptions { backend: Backend::Cpu, ..Default::default() }).expect("VAD loads");
+        for n_threads in [1, threads()] {
+            let mut session = vad_model.vad_session_with(&VadSessionOptions { n_threads }).expect("VAD session");
+            let row: String = clips
+                .iter()
+                .map(|(_, clip)| {
+                    let best = (0..RUNS)
+                        .map(|_| {
+                            let started = Instant::now();
+                            session.run(clip, &VadOptions::default()).expect("VAD runs");
+                            started.elapsed()
+                        })
+                        .min()
+                        .unwrap_or_default();
+                    format!("{:>10}", ms(best))
+                })
+                .collect();
+            println!("{:<40} {row}", format!("Silero VAD v6.2 (CPU, {n_threads} threads)"));
+        }
     }
-}
-
-/// One greedy pass over `audio`, as dove-voice runs it.
-fn transcribe(state: &mut whisper_rs::WhisperState, audio: &[f32], sized: bool) -> Duration {
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    params.set_n_threads(threads());
-    params.set_language(Some("en"));
-    params.set_no_timestamps(true);
-    params.set_no_context(true);
-    params.set_print_special(false);
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    if sized {
-        params.set_audio_ctx((audio.len() / 320 + 64).min(1500) as i32);
-    }
-    let started = Instant::now();
-    state.full(params, audio).expect("whisper runs");
-    started.elapsed()
 }
 
 fn threads() -> i32 {
@@ -126,16 +161,13 @@ fn ms(duration: Duration) -> String {
 fn require(dir: &Path, file: &str) -> PathBuf {
     let path = dir.join(file);
     if !path.is_file() {
-        eprintln!(
-            "{} is missing: run `cargo test -p dove-voice -- --ignored` or the `listen` example once to download it.",
-            path.display()
-        );
+        eprintln!("{} is missing in {}", file, dir.display());
         std::process::exit(1);
     }
     path
 }
 
-/// whisper.cpp's `samples/jfk.wav` (11 s, 16 kHz mono).
+/// 11 s of JFK's 1961 inaugural address (public domain, 16 kHz mono).
 fn fixture() -> Vec<f32> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/jfk.wav");
     let mut reader = hound::WavReader::open(path).expect("the fixture");
