@@ -86,6 +86,9 @@ pub struct AppState {
     /// Whether the Changes pane's file tree is hidden.
     #[serde(deserialize_with = "super::lenient")]
     pub changes_tree_hidden: bool,
+    /// Width of the Agents board's open task column (`None` until dragged).
+    #[serde(deserialize_with = "super::lenient", skip_serializing_if = "Option::is_none")]
+    pub agents_task_width: Option<f32>,
     /// Floating browser live view position and size (`None` until moved/resized).
     #[serde(deserialize_with = "super::lenient", skip_serializing_if = "Option::is_none")]
     pub browser_view: Option<crate::browser_live::Place>,
@@ -393,11 +396,19 @@ mod tests {
         update(|s| {
             s.changes_split = true;
             s.changes_tree_width = Some(312.0);
+            s.agents_task_width = Some(520.0);
         });
         flush();
         let saved_state: Value = serde_json::from_str(&std::fs::read_to_string(path()).unwrap()).unwrap();
         assert_eq!(saved_state["changes_split"], json!(true));
         assert_eq!(saved_state["changes_tree_width"], json!(312.0));
+        assert_eq!(saved_state["agents_task_width"], json!(520.0));
         assert_eq!(std::fs::read_to_string(super::super::settings_path()).unwrap(), original);
+
+        // Clearing agents_task_width back to default omits it from state.json.
+        update(|s| s.agents_task_width = None);
+        flush();
+        let cleared_state: Value = serde_json::from_str(&std::fs::read_to_string(path()).unwrap()).unwrap();
+        assert!(cleared_state.get("agents_task_width").is_none());
     }
 }
