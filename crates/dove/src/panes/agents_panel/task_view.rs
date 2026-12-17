@@ -41,6 +41,7 @@ use super::{
     CodeRef,
     chat::{self, From, Inputs, Reply, Row},
     model_menu::{ContextCard, chat_picker},
+    steps::{CachedLog, ViewRow, expand_log_rows},
     symbol_picker::{SymbolPicker, SymbolPickerEvent},
 };
 use crate::{
@@ -115,6 +116,13 @@ pub struct TaskView {
     pub(super) composer: Entity<Composer>,
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
+    /// Virtualized rows fed to [`Self::list`]: each folded or non-log row is
+    /// one [`ViewRow::Chat`], while an open [`Row::Log`] expands into its
+    /// header, individual rail steps/groups, and footer.
+    pub(super) view_rows: Vec<ViewRow>,
+    /// Cached computed models for each [`Row::Log`], keyed by `(from, start)`,
+    /// so scrolling never recomputes steps, edit line hashes, or folded chips.
+    pub(super) log_cache: HashMap<(From, usize), CachedLog>,
     pub(super) replies: HashMap<usize, Reply>,
     /// The work logs opened or folded by hand, by transcript and first
     /// item: else a log at work is open and a finished one folded.
@@ -236,6 +244,8 @@ impl TaskView {
             composer,
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
             rows: Vec::new(),
+            view_rows: Vec::new(),
+            log_cache: HashMap::new(),
             replies: HashMap::new(),
             logs_toggled: HashMap::new(),
             open_steps: HashSet::new(),
@@ -341,30 +351,43 @@ impl TaskView {
         ];
         // Keep and undo anywhere show in the plan and the file chips.
         let set = tasks::change_set(&session, cx);
-        self.session_subscriptions.push(cx.observe(&set, |_, _, cx| cx.notify()));
+        self.session_subscriptions.push(cx.observe(&set, |this, _, cx| {
+            this.invalidate_folded_logs(cx);
+            cx.notify();
+        }));
         // "Warn me when context reaches" decides whether the chat ends on
         // the compact card, and "Collapse long messages you send" decides
         // whether long user bubbles start collapsed: follow both as they change.
         self.session_subscriptions.push(cx.observe_global::<crate::settings::store::Changed>(|this, cx| {
             let collapse = chat::collapse_long_messages_setting();
-            if collapse != this.collapse_user_messages {
+            let collapse_changed = collapse != this.collapse_user_messages;
+            if collapse_changed {
                 this.collapse_user_messages = collapse;
                 this.user_expanded.clear();
                 this.said_expanded.clear();
-                this.list.remeasure();
             }
             this.rebuild(cx);
+            if collapse_changed {
+                for row_ix in 0..this.rows.len() {
+                    if matches!(this.rows[row_ix], Row::User { .. } | Row::Said { .. }) {
+                        this.remeasure_chat_row(row_ix);
+                    }
+                }
+            }
             cx.notify();
         }));
         self.replies.clear();
         self.forget_logs();
+        self.rows.clear();
+        self.view_rows.clear();
+        self.list.reset(0);
         self.diagram_source.clear();
         self.user_expanded.clear();
         self.said_expanded.clear();
         self.feedback.clear();
         self.show_inherited = false;
         self.rebuild(cx);
-        self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
+        self.list.scroll_to(ListOffset { item_ix: self.view_rows.len(), offset_in_item: px(0.) });
         // The box holds what this task's held when it last showed.
         let draft = cx.default_global::<Drafts>().0.remove(&session.entity_id()).unwrap_or_default();
         self.composer.update(cx, |composer, cx| composer.set_draft(draft, window, cx));
@@ -396,6 +419,9 @@ impl TaskView {
         }
         self.replies.clear();
         self.forget_logs();
+        self.rows.clear();
+        self.view_rows.clear();
+        self.list.reset(0);
         self.diagram_source.clear();
         self.user_expanded.clear();
         self.said_expanded.clear();
@@ -434,21 +460,48 @@ impl TaskView {
             .map_or_else(|| "agent".to_owned(), |agent| agent.name.clone())
     }
 
+    fn mark_item_log_dirty(&mut self, from: From, item: usize) {
+        for ((at, _), cached) in &mut self.log_cache {
+            if *at == from && cached.range.contains(&item) {
+                cached.dirty = true;
+            }
+        }
+    }
+
+    fn mark_all_logs_dirty(&mut self) {
+        for cached in self.log_cache.values_mut() {
+            cached.dirty = true;
+        }
+    }
+
     fn on_worker_event(&mut self, _: &Entity<AgentSession>, event: &AgentSessionEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event {
             AgentSessionEvent::TextAppended(ix) => {
                 if self.agent.is_some() && self.sync_reply(*ix, cx) {
                     if let Some(row) = self.rows.iter().position(|row| *row == Row::Reply { item: *ix }) {
-                        self.list.remeasure_items(row..row + 1);
+                        self.remeasure_chat_row(row);
                     }
                     cx.notify();
                     return;
                 }
-                self.rebuild(cx);
+                self.mark_item_log_dirty(From::Shown, *ix);
+                self.rebuild_for(Some(*ix), false, cx);
+            }
+            AgentSessionEvent::ItemChanged(ix) => {
+                self.mark_item_log_dirty(From::Shown, *ix);
+                self.rebuild_for(Some(*ix), false, cx);
             }
             AgentSessionEvent::ItemsRemoved(range) => {
                 self.forget_from(range.start);
                 self.rebuild(cx);
+            }
+            AgentSessionEvent::GuardsChanged
+            | AgentSessionEvent::NeedsYouChanged
+            | AgentSessionEvent::FlockChanged
+            | AgentSessionEvent::StatusChanged
+            | AgentSessionEvent::FlowChanged => {
+                self.mark_all_logs_dirty();
+                self.rebuild_for(None, true, cx);
             }
             _ => self.rebuild(cx),
         }
@@ -461,12 +514,25 @@ impl TaskView {
             AgentSessionEvent::TextAppended(ix) => {
                 if self.agent.is_none() && self.sync_reply(*ix, cx) {
                     if let Some(row) = self.rows.iter().position(|row| *row == Row::Reply { item: *ix }) {
-                        self.list.remeasure_items(row..row + 1);
+                        self.remeasure_chat_row(row);
                     }
                     cx.notify();
                     return;
                 }
-                self.rebuild(cx);
+                if self.agent.is_none() {
+                    self.mark_item_log_dirty(From::Shown, *ix);
+                    self.rebuild_for(Some(*ix), false, cx);
+                } else {
+                    self.rebuild(cx);
+                }
+            }
+            AgentSessionEvent::ItemChanged(ix) => {
+                if self.agent.is_none() {
+                    self.mark_item_log_dirty(From::Shown, *ix);
+                    self.rebuild_for(Some(*ix), false, cx);
+                } else {
+                    self.rebuild(cx);
+                }
             }
             AgentSessionEvent::ItemsRemoved(range) => {
                 self.forget_from(range.start);
@@ -478,6 +544,14 @@ impl TaskView {
                     crate::ai::queue::send_or_wait(&self.session, text, attachments, cx);
                 }
             }
+            AgentSessionEvent::GuardsChanged
+            | AgentSessionEvent::NeedsYouChanged
+            | AgentSessionEvent::FlockChanged
+            | AgentSessionEvent::StatusChanged
+            | AgentSessionEvent::FlowChanged => {
+                self.mark_all_logs_dirty();
+                self.rebuild_for(None, true, cx);
+            }
             _ => self.rebuild(cx),
         }
         let _ = window;
@@ -487,6 +561,10 @@ impl TaskView {
     /// Rebuild the rows from the sessions; splice the list from the first
     /// that differs.
     pub(super) fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_for(None, false, cx);
+    }
+
+    fn rebuild_for(&mut self, changed_item: Option<usize>, plan_dirty: bool, cx: &mut Context<Self>) {
         // A reopened task's finished agents: their saved work, for the
         // task's chat to show (once each; one at work arrives live).
         if self.agent.is_none() {
@@ -523,7 +601,9 @@ impl TaskView {
                 _ => None,
             })
             .collect();
+        let mut synced_replies: HashSet<usize> = HashSet::new();
         for (ix, text) in texts {
+            synced_replies.insert(ix);
             self.replies.entry(ix).or_default().sync(&text, &fade, cx);
         }
         let rows = {
@@ -582,26 +662,176 @@ impl TaskView {
             !matches!(row, Row::Notice(ix) if unsent_at.is_some_and(|user| *ix > user)
                 && matches!(items.get(*ix), Some(Item::Notice { level: NoticeLevel::Error, .. })))
         });
-        let first_change = self.rows.iter().zip(&rows).position(|(old, new)| old != new).unwrap_or(self.rows.len().min(rows.len()));
-        let old_len = self.rows.len();
-        self.rows = rows;
-        if first_change < old_len || first_change < self.rows.len() {
-            self.list.splice(first_change..old_len, self.rows.len() - first_change);
+        let old_rows = std::mem::replace(&mut self.rows, rows);
+        let mut changed_rows = diff_logical_rows(&old_rows, &self.rows);
+        for (row_ix, row) in self.rows.iter().enumerate() {
+            if let Row::Reply { item } = row
+                && synced_replies.contains(item)
+            {
+                changed_rows.insert(row_ix);
+            }
+            if changed_item.is_some_and(|ix| row_references_item(row, ix)) {
+                changed_rows.insert(row_ix);
+            }
+            if was_unsent != self.unsent && matches!(row, Row::User { item, .. } if Some(*item) == was_unsent || Some(*item) == self.unsent)
+            {
+                changed_rows.insert(row_ix);
+            }
+            if plan_dirty && *row == Row::Plan {
+                changed_rows.insert(row_ix);
+            }
         }
-        // The same row grows or loses its "Not sent" line.
-        if was_unsent != self.unsent {
-            for (at, row) in self.rows.iter().enumerate() {
-                if matches!(row, Row::User { item, .. } if Some(*item) == was_unsent || Some(*item) == self.unsent) {
-                    self.list.remeasure_items(at..at + 1);
+        let log_remeasures = self.refresh_log_cache(changed_item, cx);
+        for (row_ix, row) in self.rows.iter().enumerate() {
+            if let Row::Log { from, range, .. } = row
+                && log_remeasures.get(&(*from, range.start)).is_some_and(|diff| diff.all_rows)
+            {
+                changed_rows.insert(row_ix);
+            }
+        }
+        self.sync_view_rows_with(|view_row| {
+            if changed_rows.contains(&view_row.chat_row()) {
+                return true;
+            }
+            match view_row {
+                ViewRow::Chat(_) => false,
+                ViewRow::LogHeader { from, start, .. } => log_remeasures.get(&(*from, *start)).is_some_and(|diff| diff.header),
+                ViewRow::LogFooter { from, start, .. } => log_remeasures.get(&(*from, *start)).is_some_and(|diff| diff.footer),
+                ViewRow::LogStep { from, start, step_ix, .. } => {
+                    log_remeasures.get(&(*from, *start)).is_some_and(|diff| diff.steps.contains(step_ix))
+                }
+                ViewRow::LogGroup { from, start, group_ix, .. } => {
+                    log_remeasures.get(&(*from, *start)).is_some_and(|diff| diff.groups.contains(group_ix))
+                }
+            }
+        });
+    }
+
+    /// Refresh [`Self::log_cache`] for every [`Row::Log`] in [`Self::rows`]:
+    /// finished logs whose range, status, and toggle state did not change are
+    /// reused directly without recomputing steps or edit line hashes.
+    ///
+    /// Returns per-log remeasure hints for every entry that was rebuilt so
+    /// [`Self::sync_view_rows_with`] remeasures changed/running steps without
+    /// touching unchanged finished steps.
+    fn refresh_log_cache(&mut self, changed_item: Option<usize>, cx: &App) -> HashMap<(From, usize), LogRemeasure> {
+        let mut active: HashSet<(From, usize)> = HashSet::new();
+        let mut remeasures: HashMap<(From, usize), LogRemeasure> = HashMap::new();
+        let logs: Vec<(From, std::ops::Range<usize>, bool)> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Log { from, range, live } => Some((*from, range.clone(), *live)),
+                _ => None,
+            })
+            .collect();
+        for (from, range, live) in logs {
+            let key = (from, range.start);
+            active.insert(key);
+            let all = self.all_steps.contains(&key);
+            let toggled = self.logs_toggled.get(&key).copied();
+            let reuse = !live
+                && self.log_cache.get(&key).is_some_and(|cached| {
+                    self.source(from, cx).is_some_and(|source| {
+                        let session = source.read(cx);
+                        let is_last_of_turn = super::steps::last_of_turn(session.items(), range.end);
+                        let was_stopped = from == From::Shown && self.agent.is_none() && crate::tasks::was_stopped(session);
+                        can_reuse_cached_log(cached, &range, live, all, toggled, is_last_of_turn, was_stopped)
+                    })
+                });
+            if !reuse {
+                let model = self.build_cached_log(from, range, live, cx);
+                let prev = self.log_cache.get(&key);
+                match model {
+                    Some(model) => {
+                        let diff = diff_cached_log(prev, &model, from, changed_item, &self.open_steps);
+                        self.log_cache.insert(key, model);
+                        remeasures.insert(key, diff);
+                    }
+                    None => {
+                        self.log_cache.remove(&key);
+                        remeasures.insert(key, LogRemeasure { all_rows: true, ..Default::default() });
+                    }
                 }
             }
         }
-        // The last row may have changed its height (a reply that streams),
-        // and so may the live row (thinking that streams, with the compact
-        // card under it).
-        let live = self.rows.iter().rposition(|row| matches!(row, Row::Log { live: true, .. }));
-        for at in [self.rows.len().checked_sub(1), live].into_iter().flatten() {
-            self.list.remeasure_items(at..at + 1);
+        self.log_cache.retain(|key, _| active.contains(key));
+        remeasures
+    }
+
+    /// Recompute folded logs' file chips when the task's change set updates
+    /// (e.g. a file was kept or undone).
+    fn invalidate_folded_logs(&mut self, cx: &App) {
+        let logs: Vec<(usize, From, std::ops::Range<usize>, bool)> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row_ix, row)| match row {
+                Row::Log { from, range, live } if !live => Some((row_ix, *from, range.clone(), *live)),
+                _ => None,
+            })
+            .collect();
+        for (row_ix, from, range, live) in logs {
+            let key = (from, range.start);
+            if self.log_cache.get(&key).is_some_and(|cached| !cached.open)
+                && let Some(model) = self.build_cached_log(from, range, live, cx)
+            {
+                let changed = self
+                    .log_cache
+                    .get(&key)
+                    .is_none_or(|prev| prev.chips != model.chips || prev.title != model.title || prev.rest != model.rest);
+                self.log_cache.insert(key, model);
+                if changed {
+                    self.remeasure_chat_row(row_ix);
+                }
+            }
+        }
+    }
+
+    /// Rebuild [`Self::view_rows`] from [`Self::rows`] + [`Self::log_cache`]
+    /// and splice [`Self::list`] across the minimal changed span.
+    pub(super) fn sync_view_rows(&mut self) {
+        self.sync_view_rows_with(|_| false);
+    }
+
+    /// Rebuild [`Self::view_rows`], splice structural changes into
+    /// [`Self::list`], and remeasure any surviving [`ViewRow`] for which
+    /// `needs_remeasure` returns `true`.
+    pub(super) fn sync_view_rows_with(&mut self, needs_remeasure: impl FnMut(&ViewRow) -> bool) {
+        let mut next = Vec::with_capacity(self.rows.len());
+        for (row_ix, row) in self.rows.iter().enumerate() {
+            match row {
+                Row::Log { from, range, .. } => {
+                    if let Some(cached) = self.log_cache.get(&(*from, range.start)) {
+                        expand_log_rows(row_ix, *from, range.start, cached, &self.open_groups, &mut next);
+                    } else {
+                        next.push(ViewRow::Chat(row_ix));
+                    }
+                }
+                _ => next.push(ViewRow::Chat(row_ix)),
+            }
+        }
+        let plan = plan_view_row_sync(&self.view_rows, &next, needs_remeasure);
+        self.view_rows = next;
+        if let Some((old_range, new_count)) = plan.splice {
+            self.list.splice(old_range, new_count);
+        }
+        for range in plan.remeasure {
+            self.list.remeasure_items(range);
+        }
+    }
+
+    /// First index in [`Self::list`] corresponding to logical chat row `row_ix`.
+    pub(super) fn list_index_of(&self, row_ix: usize) -> Option<usize> {
+        self.view_rows.iter().position(|row| row.chat_row() == row_ix)
+    }
+
+    /// Remeasure every [`Self::list`] item belonging to logical chat row `row_ix`.
+    pub(super) fn remeasure_chat_row(&mut self, row_ix: usize) {
+        if let Some(first) = self.view_rows.iter().position(|row| row.chat_row() == row_ix)
+            && let Some(last) = self.view_rows.iter().rposition(|row| row.chat_row() == row_ix)
+        {
+            self.list.remeasure_items(first..last + 1);
         }
     }
 
@@ -754,7 +984,7 @@ impl TaskView {
             self.rebuild(cx);
         }
         crate::ai::queue::send_or_wait(&self.session, text, attachments, cx);
-        self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
+        self.list.scroll_to(ListOffset { item_ix: self.view_rows.len(), offset_in_item: px(0.) });
     }
 
     /// Write to agent `agent` of the task, as the lead: it reads it at its
@@ -810,6 +1040,7 @@ impl TaskView {
         self.open_groups.clear();
         self.all_steps.clear();
         self.thought_texts.clear();
+        self.log_cache.clear();
     }
 
     /// The items from `start` on went (a rewind, a retry): what was opened
@@ -826,6 +1057,7 @@ impl TaskView {
         self.open_groups.retain(|(from, item, _)| kept(from, *item));
         self.all_steps.retain(|(from, item)| kept(from, *item));
         self.thought_texts.retain(|(from, item), _| kept(from, *item));
+        self.log_cache.retain(|(from, item), _| kept(from, *item));
         self.diagram_source.retain(|(item, _)| *item < start);
         self.user_expanded.retain(|item, _| *item < start);
         self.said_expanded.retain(|(item, _), _| *item < start);
@@ -841,9 +1073,8 @@ impl TaskView {
     pub(super) fn toggle_user_message(&mut self, row: usize, item: usize, cx: &mut Context<Self>) {
         let collapsed = self.user_message_collapsed(item);
         self.user_expanded.insert(item, collapsed);
-        if row < self.rows.len() {
-            self.list.remeasure_items(row..row + 1);
-        }
+        let row = self.rows.iter().position(|r| matches!(r, Row::User { item: at, .. } if *at == item)).unwrap_or(row);
+        self.remeasure_chat_row(row);
         cx.notify();
     }
 
@@ -856,9 +1087,7 @@ impl TaskView {
     pub(super) fn toggle_said_message(&mut self, row: usize, key: (usize, usize), cx: &mut Context<Self>) {
         toggle_said_override(self.collapse_user_messages, &mut self.said_expanded, key);
         let row = self.rows.iter().position(|r| matches!(r, Row::Said { item, ordinal, .. } if (*item, *ordinal) == key)).unwrap_or(row);
-        if row < self.rows.len() {
-            self.list.remeasure_items(row..row + 1);
-        }
+        self.remeasure_chat_row(row);
         cx.notify();
     }
 
@@ -867,9 +1096,7 @@ impl TaskView {
         if !self.diagram_source.remove(&key) {
             self.diagram_source.insert(key);
         }
-        if row < self.rows.len() {
-            self.list.remeasure_items(row..row + 1);
-        }
+        self.remeasure_chat_row(row);
         cx.notify();
     }
 
@@ -969,8 +1196,10 @@ impl TaskView {
         }
         self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
         self.list.scroll_by(shown);
-        self.list.remeasure_items(row..row + 1);
-        self.reveal_row.set(Some(row));
+        if let Some(list_ix) = self.list_index_of(row) {
+            self.list.remeasure_items(list_ix..list_ix + 1);
+            self.reveal_row.set(Some(list_ix));
+        }
         cx.notify();
     }
 
@@ -1482,7 +1711,7 @@ impl TaskView {
 
     /// "Show" on the pinned plan: scroll the plan card into view.
     pub(super) fn show_plan(&mut self, cx: &mut Context<Self>) {
-        if let Some(row) = self.rows.iter().position(|row| *row == Row::Plan) {
+        if let Some(row) = self.rows.iter().position(|row| *row == Row::Plan).and_then(|row| self.list_index_of(row)) {
             self.list.scroll_to_reveal_item(row);
         }
         cx.notify();
@@ -1504,7 +1733,7 @@ impl TaskView {
     /// Whether the chat is scrolled up from its end.
     fn scrolled_up(&self) -> bool {
         let top = self.list.logical_scroll_top();
-        self.rows.len() > 1 && !self.list.is_scrolled_to_end().unwrap_or(true) && top.item_ix + 1 < self.rows.len()
+        self.view_rows.len() > 1 && !self.list.is_scrolled_to_end().unwrap_or(true) && top.item_ix + 1 < self.view_rows.len()
     }
 
     /// "● flaky watcher test is ready to review  Review": another task
@@ -2367,6 +2596,190 @@ fn chat_scrollbar(list: &ListState, t: &Tokens) -> impl IntoElement {
     }))
 }
 
+/// What changed inside a rebuilt [`CachedLog`] so [`TaskView::sync_view_rows_with`]
+/// remeasures only the affected header, steps, groups, or footer instead of
+/// invalidating every step of a long log.
+#[derive(Default)]
+struct LogRemeasure {
+    header: bool,
+    footer: bool,
+    all_rows: bool,
+    steps: HashSet<usize>,
+    groups: HashSet<usize>,
+}
+
+/// Logical row indices in `new_rows` whose identity or non-log content differs
+/// from `old_rows` at the same index. Two [`Row::Log`]s at the same index with
+/// the same `(from, range.start)` are diffed per-step via [`diff_cached_log`]
+/// instead of blindly invalidating every step row.
+fn diff_logical_rows(old_rows: &[Row], new_rows: &[Row]) -> HashSet<usize> {
+    let mut changed = HashSet::new();
+    for (row_ix, new_row) in new_rows.iter().enumerate() {
+        match old_rows.get(row_ix) {
+            Some(old_row) if old_row == new_row => {}
+            Some(Row::Log { from: f1, range: r1, .. }) => match new_row {
+                Row::Log { from: f2, range: r2, .. } if f1 == f2 && r1.start == r2.start => {}
+                _ => {
+                    changed.insert(row_ix);
+                }
+            },
+            _ => {
+                changed.insert(row_ix);
+            }
+        }
+    }
+    changed
+}
+
+/// Whether non-log `row` renders content directly from item `item_ix` of the
+/// shown transcript.
+fn row_references_item(row: &Row, item_ix: usize) -> bool {
+    match row {
+        Row::User { item, .. }
+        | Row::Said { item, .. }
+        | Row::Reply { item }
+        | Row::Notice(item)
+        | Row::Retrying(item)
+        | Row::Image(item)
+        | Row::Result { item }
+        | Row::Outcome { from: From::Shown, item }
+        | Row::Card { from: From::Shown, item } => *item == item_ix,
+        _ => false,
+    }
+}
+
+/// Whether `cached` can be reused directly without rebuilding steps, edit line
+/// hashes, or folded chips.
+fn can_reuse_cached_log(
+    cached: &CachedLog,
+    range: &std::ops::Range<usize>,
+    live: bool,
+    all: bool,
+    toggled: Option<bool>,
+    is_last_of_turn: bool,
+    was_stopped: bool,
+) -> bool {
+    !live
+        && !cached.dirty
+        && !cached.live
+        && !cached.waiting
+        && !cached.stopped
+        && !cached.has_running
+        && cached.range == *range
+        && cached.all == all
+        && toggled.is_none_or(|want| want == cached.open)
+        && cached.last_of_turn == is_last_of_turn
+        && (!is_last_of_turn || !was_stopped)
+}
+
+/// Compute which parts of a rebuilt [`CachedLog`] need remeasurement relative
+/// to its previous cached state (`prev`).
+fn diff_cached_log(
+    prev: Option<&CachedLog>,
+    next: &CachedLog,
+    from: From,
+    changed_item: Option<usize>,
+    open_steps: &HashSet<(From, usize)>,
+) -> LogRemeasure {
+    let mut out = LogRemeasure::default();
+    let Some(prev) = prev else {
+        out.all_rows = true;
+        return out;
+    };
+    if !next.open {
+        if prev.open
+            || prev.live != next.live
+            || prev.stopped != next.stopped
+            || prev.run_stopped != next.run_stopped
+            || prev.waiting != next.waiting
+            || prev.title != next.title
+            || prev.rest != next.rest
+            || prev.chips != next.chips
+        {
+            out.all_rows = true;
+        }
+        return out;
+    }
+    if !prev.open {
+        out.all_rows = true;
+        return out;
+    }
+    if next.live
+        || prev.live != next.live
+        || prev.waiting != next.waiting
+        || prev.stopped != next.stopped
+        || prev.title != next.title
+        || prev.rest != next.rest
+    {
+        out.header = true;
+    }
+    if next.live
+        || prev.live != next.live
+        || prev.stopped != next.stopped
+        || prev.run_stopped != next.run_stopped
+        || prev.all != next.all
+        || (prev.steps.len() >= super::steps::LONG) != (next.steps.len() >= super::steps::LONG)
+    {
+        out.footer = true;
+    }
+    for (step_ix, step) in next.steps.iter().enumerate() {
+        let running = step.end == super::steps::End::Running;
+        let step_changed = prev.steps.get(step_ix) != Some(step);
+        let item_updated = changed_item.is_some_and(|ix| from == From::Shown && step.item == ix);
+        let dirty_body = prev.dirty && (step.shows_body || open_steps.contains(&(from, step.item)));
+        if running || step_changed || item_updated || dirty_body {
+            out.steps.insert(step_ix);
+        }
+    }
+    if let Some(next_groups) = &next.groups {
+        let prev_groups = prev.groups.as_deref();
+        for (group_ix, group) in next_groups.iter().enumerate() {
+            if prev_groups.and_then(|groups| groups.get(group_ix)) != Some(group) {
+                out.groups.insert(group_ix);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ViewRowSyncPlan {
+    splice: Option<(std::ops::Range<usize>, usize)>,
+    remeasure: Vec<std::ops::Range<usize>>,
+}
+
+/// Compute the minimal `ListState::splice` and out-of-splice `remeasure_items`
+/// ranges to transition from `old` to `next`, remeasuring any surviving
+/// [`ViewRow`] for which `needs_remeasure` returns `true`.
+fn plan_view_row_sync(old: &[ViewRow], next: &[ViewRow], mut needs_remeasure: impl FnMut(&ViewRow) -> bool) -> ViewRowSyncPlan {
+    let old_len = old.len();
+    let new_len = next.len();
+    let prefix = old.iter().zip(next).take_while(|(a, b)| a == b).count();
+    let max_suffix = (old_len - prefix).min(new_len - prefix);
+    let suffix =
+        old[old_len - max_suffix..].iter().rev().zip(next[new_len - max_suffix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let old_end = old_len - suffix;
+    let new_end = new_len - suffix;
+    let splice = (prefix < old_end || prefix < new_end).then_some((prefix..old_end, new_end - prefix));
+    let mut remeasure: Vec<std::ops::Range<usize>> = Vec::new();
+    for (ix, row) in next.iter().enumerate() {
+        // Items inside `prefix..new_end` are already freshly unmeasured by `splice`.
+        if ix >= prefix && ix < new_end {
+            continue;
+        }
+        if needs_remeasure(row) {
+            if let Some(last) = remeasure.last_mut()
+                && last.end == ix
+            {
+                last.end = ix + 1;
+            } else {
+                remeasure.push(ix..ix + 1);
+            }
+        }
+    }
+    ViewRowSyncPlan { splice, remeasure }
+}
+
 /// Whether a pending rewind still points at an existing user message in
 /// `items`, so sending a replacement message won't fail with a missing index.
 fn pending_rewind_valid(items: &[Item], rewind: &PendingRewind) -> bool {
@@ -2607,5 +3020,172 @@ mod tests {
         assert!(said_is_collapsed(true, &overrides, first_key_after));
         assert!(!said_is_collapsed(true, &overrides, second_key_after));
         assert!(said_is_collapsed(true, &overrides, third_key_after));
+    }
+
+    fn test_step(item: usize, end: super::super::steps::End, shows_body: bool) -> super::super::steps::Step {
+        super::super::steps::Step {
+            item,
+            kind: "read",
+            icon: gpui_kit::assets::IconName::FileText,
+            verb: "Read".into(),
+            object: super::super::steps::Object::Nothing,
+            detail: None,
+            counts: None,
+            badge: None,
+            end,
+            opens: true,
+            shows_body,
+            opened: None,
+            time: None,
+        }
+    }
+
+    fn test_cached_log(steps: Vec<super::super::steps::Step>, live: bool, open: bool) -> super::CachedLog {
+        let has_running = steps.iter().any(|step| step.end == super::super::steps::End::Running);
+        super::CachedLog {
+            range: 0..steps.len(),
+            live,
+            open,
+            all: true,
+            stopped: false,
+            run_stopped: false,
+            waiting: false,
+            last_of_turn: false,
+            has_running,
+            dirty: false,
+            steps,
+            title: "Working 1s".into(),
+            rest: String::new(),
+            groups: None,
+            chips: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn expanding_inherited_rows_remeasures_shifted_chat_indices() {
+        use super::{Row, ViewRow, diff_logical_rows, plan_view_row_sync};
+
+        let collapsed = vec![Row::ForkDivider { messages: 2, expanded: false }, Row::User { item: 2, user: 1 }, Row::Reply { item: 3 }];
+        let expanded = vec![
+            Row::User { item: 0, user: 0 },
+            Row::Reply { item: 1 },
+            Row::ForkDivider { messages: 2, expanded: true },
+            Row::User { item: 2, user: 1 },
+            Row::Reply { item: 3 },
+        ];
+        let changed = diff_logical_rows(&collapsed, &expanded);
+        assert_eq!(changed, std::collections::HashSet::from([0, 1, 2, 3, 4]));
+
+        let old_vr = vec![ViewRow::Chat(0), ViewRow::Chat(1), ViewRow::Chat(2)];
+        let new_vr = vec![ViewRow::Chat(0), ViewRow::Chat(1), ViewRow::Chat(2), ViewRow::Chat(3), ViewRow::Chat(4)];
+        let plan = plan_view_row_sync(&old_vr, &new_vr, |vr| changed.contains(&vr.chat_row()));
+        // New rows 3..5 are spliced in; existing indices 0..3 changed logical rows and must be remeasured.
+        assert_eq!(plan.splice, Some((3..3, 2)));
+        assert_eq!(plan.remeasure, vec![0..3]);
+    }
+
+    #[test]
+    fn live_log_step_update_remeasures_running_and_changed_steps_only() {
+        use super::super::steps::End;
+        use super::{From, ViewRow, diff_cached_log, plan_view_row_sync};
+
+        let prev = test_cached_log(
+            vec![test_step(0, End::Took(None), false), test_step(1, End::Running, false), test_step(2, End::Running, false)],
+            true,
+            true,
+        );
+        // Step 1 transitions Running -> Failed with shows_body = true; step 2 keeps Running; step 0 is untouched.
+        let next = test_cached_log(
+            vec![
+                test_step(0, End::Took(None), false),
+                test_step(1, End::Failed(Some("exit 1".into())), true),
+                test_step(2, End::Running, true),
+            ],
+            true,
+            true,
+        );
+        let diff = diff_cached_log(Some(&prev), &next, From::Shown, None, &std::collections::HashSet::new());
+        assert!(diff.header);
+        assert!(diff.footer);
+        assert!(!diff.steps.contains(&0), "finished untouched step should not remeasure");
+        assert!(diff.steps.contains(&1), "step that changed end/shows_body must remeasure");
+        assert!(diff.steps.contains(&2), "running step must remeasure as its body streams");
+
+        let rows = vec![
+            ViewRow::Chat(0),
+            ViewRow::LogHeader { row_ix: 1, from: From::Shown, start: 0 },
+            ViewRow::LogStep {
+                row_ix: 1,
+                from: From::Shown,
+                start: 0,
+                step_ix: 0,
+                indented: false,
+                first_in_rail: true,
+                last_in_rail: false,
+            },
+            ViewRow::LogStep {
+                row_ix: 1,
+                from: From::Shown,
+                start: 0,
+                step_ix: 1,
+                indented: false,
+                first_in_rail: false,
+                last_in_rail: false,
+            },
+            ViewRow::LogStep {
+                row_ix: 1,
+                from: From::Shown,
+                start: 0,
+                step_ix: 2,
+                indented: false,
+                first_in_rail: false,
+                last_in_rail: true,
+            },
+            ViewRow::LogFooter { row_ix: 1, from: From::Shown, start: 0 },
+        ];
+        let plan = plan_view_row_sync(&rows, &rows, |vr| match vr {
+            ViewRow::LogHeader { .. } => diff.header,
+            ViewRow::LogFooter { .. } => diff.footer,
+            ViewRow::LogStep { step_ix, .. } => diff.steps.contains(step_ix),
+            _ => false,
+        });
+        assert_eq!(plan.splice, None);
+        // Header (1), step 1 (3), step 2 (4), footer (5) — skipping Chat(0) and finished step 0 (2).
+        assert_eq!(plan.remeasure, vec![1..2, 3..6]);
+    }
+
+    #[test]
+    fn cached_log_reuse_rejects_dirty_waiting_stopped_and_turn_tail_changes() {
+        use super::super::steps::End;
+        use super::can_reuse_cached_log;
+
+        let base = test_cached_log(vec![test_step(0, End::Took(None), false)], false, false);
+        assert!(can_reuse_cached_log(&base, &(0..1), false, true, None, false, false));
+
+        // Dirty from session event -> must rebuild.
+        let mut dirty = test_cached_log(vec![test_step(0, End::Took(None), false)], false, false);
+        dirty.dirty = true;
+        assert!(!can_reuse_cached_log(&dirty, &(0..1), false, true, None, false, false));
+
+        // Waiting on approval/guard -> must rebuild.
+        let mut waiting = test_cached_log(vec![test_step(0, End::NeedsYou, false)], false, true);
+        waiting.waiting = true;
+        assert!(!can_reuse_cached_log(&waiting, &(0..1), false, true, None, false, false));
+
+        // Stopped log (continuing after stop) -> must rebuild.
+        let mut stopped = test_cached_log(vec![test_step(0, End::Stopped, false)], false, true);
+        stopped.stopped = true;
+        assert!(!can_reuse_cached_log(&stopped, &(0..1), false, true, None, false, false));
+
+        // Non-live log with a running step (e.g. waits_on_agents) -> must rebuild.
+        let running = test_cached_log(vec![test_step(0, End::Running, false)], false, true);
+        assert!(!can_reuse_cached_log(&running, &(0..1), false, true, None, false, false));
+
+        // Turn-tail status changed or session became stopped at turn tail -> must rebuild.
+        let mut tail = test_cached_log(vec![test_step(0, End::Took(None), false)], false, false);
+        tail.last_of_turn = true;
+        assert!(can_reuse_cached_log(&tail, &(0..1), false, true, None, true, false));
+        assert!(!can_reuse_cached_log(&tail, &(0..1), false, true, None, false, false));
+        assert!(!can_reuse_cached_log(&tail, &(0..1), false, true, None, true, true));
     }
 }

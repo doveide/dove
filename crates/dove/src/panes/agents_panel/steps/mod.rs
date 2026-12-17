@@ -344,7 +344,7 @@ pub(super) fn stands_alone(call: &ToolCall) -> bool {
 }
 
 pub(super) use asks::pause_said_again;
-pub(super) use log::open_path_at;
+pub(super) use log::{CachedLog, ViewRow, expand_log_rows, last_of_turn, open_path_at};
 pub(super) use web::shows_image;
 
 /// The kind named `id`.

@@ -41,7 +41,7 @@ impl TaskView {
         }
         let row = self.rows.iter().position(|row| *row == Row::Card { from, item });
         if let Some(row) = row {
-            self.list.remeasure_items(row..row + 1);
+            self.remeasure_chat_row(row);
         }
         cx.notify();
     }

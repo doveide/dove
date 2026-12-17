@@ -514,7 +514,9 @@ impl ChangesPage {
                     let staged: Vec<String> = git.files.iter().filter(|file| file.staged.is_some()).map(|file| file.path.clone()).collect();
                     for path in staged {
                         self.kept_from.remove(&path);
-                        self.kept_order.remove(&path);
+                        if self.kept_order.remove(&path).is_some() {
+                            self.kept_order_gen = self.kept_order_gen.wrapping_add(1);
+                        }
                     }
                 }
                 self.pushed_hint = true;

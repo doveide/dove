@@ -23,12 +23,20 @@ use super::{
     menu::{Item, Row},
     model::{self, Mine},
     opened::Opened,
+    sight::Sight,
 };
 use crate::{
     github::{self, GhError, Inbox, PrSummary, ReviewEvent},
     kit::{Btn, Control as _, Role, role_icon, section_label},
     theme::{Tokens, tokens, with_alpha},
 };
+
+/// Fixed height of one rail row in History (8px top stem + 10px dot + 30px bottom stem).
+const RAIL_ROW_HEIGHT: f32 = 48.;
+/// Fixed height of one branch row in Branches.
+const BRANCH_ROW_HEIGHT: f32 = 30.;
+/// Overscan above and below the viewport for History and Branches lists.
+const SIDE_OVERSCAN: f32 = 400.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -89,6 +97,8 @@ pub struct SideState {
     /// Stashes, a comparison, and the question asked before a switch, a
     /// pull or a new pull request.
     pub work: super::branchwork::Work,
+    pub history_scroll: ScrollHandle,
+    pub branches_scroll: ScrollHandle,
 }
 
 impl SideState {
@@ -115,6 +125,8 @@ impl SideState {
             fetching: false,
             prs_filter: 0,
             work: super::branchwork::Work::default(),
+            history_scroll: ScrollHandle::new(),
+            branches_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -144,7 +156,7 @@ impl ChangesPage {
         }
         let body = match self.side.tab {
             Tab::History => self.render_history(groups, mine, &t, window, cx),
-            Tab::Branches => self.render_branches(&t, cx),
+            Tab::Branches => self.render_branches(&t, window, cx),
             Tab::PullRequests => self.render_prs_tab(&t, cx),
         };
         div()
@@ -253,7 +265,7 @@ impl ChangesPage {
             })
     }
 
-    fn render_history(&mut self, groups: &[Group], mine: &[Mine], t: &Tokens, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history(&mut self, groups: &[Group], mine: &[Mine], t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(snapshot) = self.snapshot.clone() else {
             return div()
                 .flex()
@@ -266,7 +278,8 @@ impl ChangesPage {
                 }))
                 .into_any_element();
         };
-        let mut list = div().id("changes-history").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+        let mut list =
+            div().id("changes-history").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.side.history_scroll);
         if self.side.filtering {
             list = list.child(
                 div().pt(px(10.)).pb(px(4.)).px(px(10.)).child(
@@ -357,29 +370,32 @@ impl ChangesPage {
                 || commit.author.to_lowercase().contains(&query)
                 || commit.id.starts_with(&query)
         };
-        let mut graph = div().flex().flex_col().py(px(8.));
         let incoming: Vec<&CommitInfo> =
             if self.side.file.is_none() { snapshot.incoming.iter().filter(|commit| matches(commit)).collect() } else { Vec::new() };
         let uncommitted = self.side.file.is_none() && (!mine.is_empty() || !groups.is_empty());
         let commits: Vec<&CommitInfo> = snapshot.log.iter().filter(|commit| matches(commit)).collect();
-        let total = incoming.len() + usize::from(uncommitted) + commits.len() + self.undone().len();
-        let mut at = 0;
-        let next = |at: &mut usize| {
-            let first = *at == 0;
-            *at += 1;
-            (first, *at == total)
-        };
-        for commit in incoming {
-            let (first, last) = next(&mut at);
-            graph = graph.child(self.commit_row(commit, Node::Incoming, first, last, now, &snapshot, t, cx));
-        }
-        if uncommitted {
-            let (first, last) = next(&mut at);
-            // The files under "From agents · not kept yet"; a task ready to
-            // review is counted on its own row.
-            let agents: usize =
-                groups.iter().filter(|group| group.task.column != crate::tasks::Column::ReadyToReview).map(|group| group.files.len()).sum();
-            graph = graph.child(
+        let undone_count = self.undone().len();
+        let total = incoming.len() + usize::from(uncommitted) + undone_count + commits.len();
+        let scrolled = -f32::from(self.side.history_scroll.offset().y);
+        let viewport_h = f32::from(window.viewport_size().height);
+        let mut sight = Sight::new(scrolled - 8., viewport_h, SIDE_OVERSCAN);
+        let seen = sight.rows_in_sight(total, RAIL_ROW_HEIGHT);
+        let incoming_end = incoming.len();
+        let uncommitted_end = incoming_end + usize::from(uncommitted);
+        let undone_end = uncommitted_end + undone_count;
+        for at in seen.clone() {
+            let first = at == 0;
+            let last = at + 1 == total;
+            let row = if at < incoming_end {
+                self.commit_row(incoming[at], Node::Incoming, first, last, now, &snapshot, t, cx).into_any_element()
+            } else if at < uncommitted_end {
+                // The files under "From agents · not kept yet"; a task ready to
+                // review is counted on its own row.
+                let agents: usize = groups
+                    .iter()
+                    .filter(|group| group.task.column != crate::tasks::Column::ReadyToReview)
+                    .map(|group| group.files.len())
+                    .sum();
                 rail_row(
                     "changes-uncommitted",
                     Node::Uncommitted,
@@ -402,51 +418,55 @@ impl ChangesPage {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.mode = Mode::Changes;
                     cx.notify();
-                })),
-            );
+                }))
+                .into_any_element()
+            } else if at < undone_end {
+                let ix = at - uncommitted_end;
+                let path = self.undone[ix].path.clone();
+                let when = SystemTime::now() - self.undone[ix].at.elapsed();
+                let (name, _) = model::name_and_folder(&path);
+                rail_row(
+                    ("changes-undone", ix),
+                    Node::Undone,
+                    first,
+                    last,
+                    div().text_size(px(12.5)).text_color(t.text_secondary).child(format!("Undone changes to {name}")),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(model::ago(Self::seconds_since(when)))
+                        .child(dot_sep(t))
+                        .child(link(
+                            ("changes-bring-back", ix),
+                            "Bring back",
+                            t.blue,
+                            t,
+                            cx.listener(move |this, _, window, cx| this.bring_back(ix, window, cx)),
+                        )),
+                    t,
+                )
+                .into_any_element()
+            } else {
+                let commit = commits[at - undone_end];
+                self.commit_row(
+                    commit,
+                    if commit.parents.len() > 1 { Node::Merge } else { Node::Commit },
+                    first,
+                    last,
+                    now,
+                    &snapshot,
+                    t,
+                    cx,
+                )
+                .into_any_element()
+            };
+            sight.push(RAIL_ROW_HEIGHT, row);
         }
-        let undone: Vec<(String, SystemTime)> =
-            self.undone.iter().map(|undone| (undone.path.clone(), SystemTime::now() - undone.at.elapsed())).collect();
-        for (ix, (path, when)) in undone.into_iter().enumerate() {
-            let (first, last) = next(&mut at);
-            let (name, _) = model::name_and_folder(&path);
-            graph = graph.child(rail_row(
-                ("changes-undone", ix),
-                Node::Undone,
-                first,
-                last,
-                div().text_size(px(12.5)).text_color(t.text_secondary).child(format!("Undone changes to {name}")),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(11.5))
-                    .text_color(t.text_muted)
-                    .child(model::ago(Self::seconds_since(when)))
-                    .child(dot_sep(t))
-                    .child(link(
-                        ("changes-bring-back", ix),
-                        "Bring back",
-                        t.blue,
-                        t,
-                        cx.listener(move |this, _, window, cx| this.bring_back(ix, window, cx)),
-                    )),
-                t,
-            ));
-        }
-        for commit in commits {
-            let (first, last) = next(&mut at);
-            graph = graph.child(self.commit_row(
-                commit,
-                if commit.parents.len() > 1 { Node::Merge } else { Node::Commit },
-                first,
-                last,
-                now,
-                &snapshot,
-                t,
-                cx,
-            ));
-        }
+        sight.skip((total - seen.end) as f32 * RAIL_ROW_HEIGHT);
+        let graph = div().flex().flex_col().py(px(8.)).children(sight.into_rows());
         if snapshot.unborn {
             let staged = mine.iter().filter(|file| file.staged != model::Staged::No).count();
             list = list.child(
@@ -589,12 +609,17 @@ impl ChangesPage {
             .on_hover(cx.listener({
                 let id = id.clone();
                 move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.side.hovered = Some(id.clone());
+                    let next = if *hovered {
+                        Some(id.clone())
                     } else if this.side.hovered.as_ref() == Some(&id) {
-                        this.side.hovered = None;
+                        None
+                    } else {
+                        return;
+                    };
+                    if this.side.hovered != next {
+                        this.side.hovered = next;
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.open_commit(&open, cx)))
@@ -842,7 +867,7 @@ impl ChangesPage {
         );
     }
 
-    fn render_branches(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_branches(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let making = self.side.new_branch.clone();
         let input = if making.is_some() { &self.side.new_branch_name } else { &self.side.branch_query };
         // Why the name typed can't be made, said under the field as it is
@@ -896,6 +921,7 @@ impl ChangesPage {
                     }))
                     .into_any_element(),
             });
+        let has_problem = problem.is_some();
         let top = div().flex().flex_col().flex_none().child(field).when_some(problem, |this, problem| {
             this.child(
                 div()
@@ -932,12 +958,21 @@ impl ChangesPage {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.side.branches_scroll)
             .child(top)
             .children(self.render_compare(t, cx))
             .children(self.render_stashes(t, cx));
         let sub = |label: &'static str| {
             div().flex().flex_none().items_center().pt(px(12.)).pb(px(4.)).px(px(14.)).child(section_label(label, t.text_muted))
         };
+        let scrolled = -f32::from(self.side.branches_scroll.offset().y);
+        let viewport_h = f32::from(window.viewport_size().height);
+        let compare_state = self.side.work.compare.as_ref().map(|compare| match &compare.read {
+            None => CompareState::Loading,
+            Some(Err(_)) => CompareState::Error,
+            Some(Ok(comparison)) => CompareState::Files(comparison.files.len()),
+        });
+        let (mut min_offset, mut max_offset) = branches_header_height_bounds(has_problem, compare_state, self.side.work.stashes.len());
         if let Some(current) = branches.local.iter().find(|branch| branch.current && matches(&branch.name)) {
             let push = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.push);
             list = list.child(sub("Current")).child(branch_row(
@@ -948,11 +983,18 @@ impl ChangesPage {
                 true,
                 t,
             ));
+            min_offset += 30. + BRANCH_ROW_HEIGHT;
+            max_offset += 30. + BRANCH_ROW_HEIGHT;
         }
         let local: Vec<_> = branches.local.iter().filter(|branch| !branch.current && matches(&branch.name)).collect();
         if !local.is_empty() {
             list = list.child(sub("Local"));
-            for (ix, branch) in local.into_iter().enumerate() {
+            min_offset += 30.;
+            max_offset += 30.;
+            let mut sight = Sight::for_offset_range(scrolled, min_offset, max_offset, viewport_h, SIDE_OVERSCAN);
+            let seen = sight.rows_in_sight(local.len(), BRANCH_ROW_HEIGHT);
+            for ix in seen.clone() {
+                let branch = local[ix];
                 // Work left uncommitted in its worktree (a task's) is merged
                 // nowhere, whatever its commits say.
                 let note = if branch.uncommitted > 0 {
@@ -973,55 +1015,68 @@ impl ChangesPage {
                 let id: SharedString = format!("branch:{}", branch.name).into();
                 let hovered = self.side.hovered.as_ref() == Some(&id);
                 let (name, delete, compare) = (branch.name.clone(), branch.name.clone(), branch.name.clone());
-                list =
-                    list.child(
-                        // Hovered, its buttons take the note's place, so the name keeps its room.
-                        branch_row(
-                            ("changes-branch-local", ix),
-                            IconName::GitBranch,
-                            &branch.name,
-                            if hovered { String::new() } else { note },
-                            false,
-                            t,
-                        )
-                        .when(hovered, |this| this.bg(t.veil(0x0d)))
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if *hovered {
-                                this.side.hovered = Some(id.clone());
-                            } else if this.side.hovered.as_ref() == Some(&id) {
-                                this.side.hovered = None;
-                            }
+                sight.push(
+                    BRANCH_ROW_HEIGHT,
+                    // Hovered, its buttons take the note's place, so the name keeps its room.
+                    branch_row(
+                        ("changes-branch-local", ix),
+                        IconName::GitBranch,
+                        &branch.name,
+                        if hovered { String::new() } else { note },
+                        false,
+                        t,
+                    )
+                    .when(hovered, |this| this.bg(t.veil(0x0d)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let next = if *hovered {
+                            Some(id.clone())
+                        } else if this.side.hovered.as_ref() == Some(&id) {
+                            None
+                        } else {
+                            return;
+                        };
+                        if this.side.hovered != next {
+                            this.side.hovered = next;
                             cx.notify();
-                        }))
-                        .when(hovered, |this| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .gap(px(6.))
-                                    .child(
-                                        Btn::new(("changes-branch-compare", ix), "Compare")
-                                            .on_click(cx.listener(move |this, _, _, cx| this.compare_with(compare.clone(), cx))),
-                                    )
-                                    // A branch whose deleting loses nothing goes at once; otherwise
-                                    // Delete asks first, naming what goes.
-                                    .child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(
-                                        move |this, event: &ClickEvent, window, cx| {
-                                            this.ask_delete_branch(
-                                                delete.clone(),
-                                                point(event.position().x - px(280.), event.position().y + px(14.)),
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                    )))
-                                    .child(Btn::new(("changes-branch-switch", ix), "Switch").on_click(
+                        }
+                    }))
+                    .when(hovered, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .gap(px(6.))
+                                .child(
+                                    Btn::new(("changes-branch-compare", ix), "Compare")
+                                        .on_click(cx.listener(move |this, _, _, cx| this.compare_with(compare.clone(), cx))),
+                                )
+                                // A branch whose deleting loses nothing goes at once; otherwise
+                                // Delete asks first, naming what goes.
+                                .child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| {
+                                        this.ask_delete_branch(
+                                            delete.clone(),
+                                            point(event.position().x - px(280.), event.position().y + px(14.)),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )))
+                                .child(
+                                    Btn::new(("changes-branch-switch", ix), "Switch").on_click(
                                         cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), false, window, cx)),
-                                    )),
-                            )
-                        }),
-                    );
+                                    ),
+                                ),
+                        )
+                    })
+                    .into_any_element(),
+                );
             }
+            sight.skip((local.len() - seen.end) as f32 * BRANCH_ROW_HEIGHT);
+            list = list.children(sight.into_rows());
+            let local_h = local.len() as f32 * BRANCH_ROW_HEIGHT;
+            min_offset += local_h;
+            max_offset += local_h;
         }
         let remote: Vec<_> = branches.remote.iter().filter(|branch| matches(&branch.name)).collect();
         if !remote.is_empty() {
@@ -1030,20 +1085,29 @@ impl ChangesPage {
             } else {
                 "On the remote"
             }));
+            min_offset += 30.;
+            max_offset += 30.;
             let me = self.snapshot.as_ref().and_then(|snapshot| snapshot.me.clone());
-            for (ix, branch) in remote.into_iter().enumerate() {
+            let mut sight = Sight::for_offset_range(scrolled, min_offset, max_offset, viewport_h, SIDE_OVERSCAN);
+            let seen = sight.rows_in_sight(remote.len(), BRANCH_ROW_HEIGHT);
+            for ix in seen.clone() {
+                let branch = remote[ix];
                 let author = if me.is_some() { branch.author.clone() } else { String::new() };
                 let name = branch.name.clone();
                 let mine_branch = branches.local.iter().any(|local| local.upstream.as_deref() == Some(branch.name.as_str()));
                 let author =
                     if mine_branch || branch.name.ends_with("/main") || branch.name.ends_with("/master") { String::new() } else { author };
-                list = list.child(
+                sight.push(
+                    BRANCH_ROW_HEIGHT,
                     branch_row(("changes-branch-remote", ix), IconName::GitBranch, &branch.name, author, false, t)
                         .hover(|this| this.bg(t.veil(0x0d)))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), true, window, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), true, window, cx)))
+                        .into_any_element(),
                 );
             }
+            sight.skip((remote.len() - seen.end) as f32 * BRANCH_ROW_HEIGHT);
+            list = list.children(sight.into_rows());
         }
         list.into_any_element()
     }
@@ -1734,6 +1798,7 @@ fn rail_row(
         .id(id)
         .flex()
         .flex_none()
+        .h(px(RAIL_ROW_HEIGHT))
         .gap(px(10.))
         .pl(px(14.))
         .pr(px(10.))
@@ -1806,6 +1871,56 @@ fn small_icon(
         .child(Icon::new(icon).size(px(size)).text_color(t.text_secondary))
 }
 
+#[derive(Clone, Copy)]
+enum CompareState {
+    Loading,
+    Error,
+    Files(usize),
+}
+
+/// Estimated `[min, max]` pixel height of the sections rendered above
+/// `Current` / `Local` / `Remote` in the Branches tab (`top`,
+/// `render_compare`, and `render_stashes`).
+fn branches_header_height_bounds(has_problem: bool, compare: Option<CompareState>, stash_count: usize) -> (f32, f32) {
+    // Field row: pt(10) + h(28) + pb(4) = 42px; optional error line ~18..40px.
+    let mut min_h = 42.;
+    let mut max_h = 42.;
+    if has_problem {
+        min_h += 18.;
+        max_h += 40.;
+    }
+    if let Some(compare) = compare {
+        // Card: mt(8) + border(2) + head(38 + 1) = 49px.
+        min_h += 49.;
+        max_h += 49.;
+        match compare {
+            CompareState::Loading => {
+                // p(12)*2 + skeleton(10) = 34px.
+                min_h += 34.;
+                max_h += 34.;
+            }
+            CompareState::Error => {
+                // p(12)*2 + 1..3 lines of error text.
+                min_h += 40.;
+                max_h += 80.;
+            }
+            CompareState::Files(files) => {
+                // Summary bar: py(10)*2 + line(~18) + border(1) = ~39px.
+                // Each file row: py(7)*2 + line(~16..19) = 30..33px.
+                min_h += 37. + files as f32 * 30.;
+                max_h += 41. + files as f32 * 33.;
+            }
+        }
+    }
+    if stash_count > 0 {
+        // Section header: pt(12) + pb(4) + label(~14) = 30px.
+        // Each stash row: py(9)*2 + border(1) + gap(2) + subtitle(~15..17) + name(1..2 lines @ 17px) = 53..72px.
+        min_h += 30. + stash_count as f32 * 53.;
+        max_h += 30. + stash_count as f32 * 72.;
+    }
+    (min_h, max_h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1859,5 +1974,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "committed\nedited\n");
         assert!(!old.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branches_header_height_includes_compare_and_stashes() {
+        let (min_plain, max_plain) = branches_header_height_bounds(false, None, 0);
+        assert_eq!((min_plain, max_plain), (42., 42.));
+
+        // 25 stashes push Local branches well past SIDE_OVERSCAN (400px); scrolling down
+        // to the top of Local branches must still include row 0.
+        let (min_stash, max_stash) = branches_header_height_bounds(false, None, 25);
+        assert!(min_stash > 1000. && max_stash > min_stash);
+        let scrolled = max_stash;
+        let mut sight = Sight::for_offset_range(scrolled, min_stash + 30., max_stash + 30., 600., SIDE_OVERSCAN);
+        let seen = sight.rows_in_sight(500, BRANCH_ROW_HEIGHT);
+        assert_eq!(seen.start, 0, "top visible branch rows must not be blanked under a tall stash list");
+        assert!(seen.end < 500, "offscreen tail branches should still be skipped");
+
+        // Compare card with 40 files also pushes branches > 1200px down.
+        let (min_cmp, max_cmp) = branches_header_height_bounds(false, Some(CompareState::Files(40)), 0);
+        assert!(min_cmp > 1200. && max_cmp >= min_cmp);
+        let mut sight = Sight::for_offset_range(max_cmp, min_cmp + 30., max_cmp + 30., 600., SIDE_OVERSCAN);
+        let seen = sight.rows_in_sight(500, BRANCH_ROW_HEIGHT);
+        assert_eq!(seen.start, 0, "top visible branch rows must not be blanked under a tall compare card");
     }
 }

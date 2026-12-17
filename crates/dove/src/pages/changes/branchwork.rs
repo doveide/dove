@@ -210,7 +210,7 @@ impl ChangesPage {
     /// moved).
     pub(super) fn ask_switch(&mut self, branch: String, remote: bool, then_pull: bool, window: &mut Window, cx: &mut Context<Self>) {
         let groups = self.groups(cx);
-        let files: Vec<String> = self.mine(&groups, cx).into_iter().map(|file| file.path).collect();
+        let files: Vec<String> = self.mine(&groups, cx).iter().map(|file| file.path.clone()).collect();
         let mut ask = SwitchAsk { branch, remote, files, from: None, carry: Carry::Along, then_pull };
         if ask.files.is_empty() {
             return self.switch_carrying(ask, window, cx);

@@ -18,6 +18,7 @@ use super::{
     Banner, ChangesPage, Group, Pick,
     menu::{Item, Row},
     model::{self, Mine, Staged},
+    sight::Sight,
 };
 use crate::{
     changes::ChangeFile,
@@ -27,13 +28,22 @@ use crate::{
     theme::{Tokens, tokens, with_alpha},
 };
 
+/// Height of one file row (26px) plus its 1px bottom gap.
+const FILE_ROW_STRIDE: f32 = 27.;
+/// Approximate height of a section header above windowed rows.
+const SECTION_HEADER: f32 = 30.;
+/// Overscan above and below the viewport so wheel easing stays smooth.
+const FILES_OVERSCAN: f32 = 400.;
+
 impl ChangesPage {
     pub(super) fn render_files(&mut self, groups: &[Group], mine: &[Mine], window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let ready: Vec<&Group> = groups.iter().filter(|group| group.task.column == Column::ReadyToReview).collect();
         let waiting: Vec<&Group> = groups.iter().filter(|group| group.task.column != Column::ReadyToReview).collect();
         let checking = self.deps.project.read(cx).git().is_none();
-        let mut list = div().id("changes-files").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+        let scrolled = -f32::from(self.files_scroll.offset().y);
+        let viewport_h = f32::from(window.viewport_size().height);
+        let mut list = div().id("changes-files").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.files_scroll);
         if checking {
             list = list.child(self.render_checking(&t, cx));
         }
@@ -44,9 +54,10 @@ impl ChangesPage {
             list = list.child(self.render_rejected(&t, cx));
         }
         let dim = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.lock.is_some());
-        list = list.child(self.render_mine(mine, checking, dim, &t, window, cx));
+        list = list.child(self.render_mine(mine, checking, dim, scrolled, viewport_h, &t, window, cx));
         if !checking && (!waiting.is_empty() || mine.is_empty()) {
-            list = list.child(self.render_agents(&waiting, &t, cx));
+            let agents_offset = SECTION_HEADER + mine.len() as f32 * FILE_ROW_STRIDE;
+            list = list.child(self.render_agents(&waiting, scrolled - agents_offset, viewport_h, &t, cx));
         }
         if !ready.is_empty() {
             list = list
@@ -137,19 +148,24 @@ impl ChangesPage {
 
     /// Your changes: the section, its rows, or what to say when there are
     /// none.
-    fn render_mine(&mut self, mine: &[Mine], checking: bool, dim: bool, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    #[allow(clippy::too_many_arguments)] // Renders the windowed section from its scroll geometry and GPUI context.
+    fn render_mine(
+        &mut self,
+        mine: &[Mine],
+        checking: bool,
+        dim: bool,
+        scrolled: f32,
+        viewport_h: f32,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let label = if checking { "Your changes".to_string() } else { format!("Your changes · {}", mine.len()) };
-        let unstaged: Vec<String> = mine.iter().filter(|file| file.staged != Staged::All).map(|file| file.path.clone()).collect();
+        let has_unstaged = mine.iter().any(|file| file.staged != Staged::All);
         // Nothing can be staged while another program holds the index.
-        let stage_all = (!unstaged.is_empty() && !dim).then(|| {
-            link(
-                "changes-stage-all",
-                "Stage all",
-                t.blue,
-                t,
-                cx.listener(move |this, _, window, cx| this.stage_all(unstaged.clone(), window, cx)),
-            )
-            .into_any_element()
+        let stage_all = (has_unstaged && !dim).then(|| {
+            link("changes-stage-all", "Stage all", t.blue, t, cx.listener(|this, _, window, cx| this.stage_all_unstaged(window, cx)))
+                .into_any_element()
         });
         let mut column = div().flex().flex_col().child(section(section_label(label, t.text_muted).pt(px(0.5)), stage_all));
         if checking {
@@ -177,10 +193,16 @@ impl ChangesPage {
                 t,
             ));
         }
-        let mut rows = div().flex().flex_col().gap(px(1.)).px(px(6.)).when(dim, |this| this.opacity(0.5));
-        for file in mine {
-            rows = rows.child(self.render_mine_row(file, t, window, cx));
+        let mut sight = Sight::new(scrolled - SECTION_HEADER, viewport_h, FILES_OVERSCAN);
+        let seen = sight.rows_in_sight(mine.len(), FILE_ROW_STRIDE);
+        for file in &mine[seen.clone()] {
+            sight.push(
+                FILE_ROW_STRIDE,
+                div().flex_none().h(px(FILE_ROW_STRIDE)).pb(px(1.)).child(self.render_mine_row(file, t, window, cx)).into_any_element(),
+            );
         }
+        sight.skip((mine.len() - seen.end) as f32 * FILE_ROW_STRIDE);
+        let rows = div().flex().flex_col().px(px(6.)).when(dim, |this| this.opacity(0.5)).children(sight.into_rows());
         column = column.child(rows);
         column
     }
@@ -292,12 +314,17 @@ impl ChangesPage {
             .on_hover(cx.listener({
                 let id = id.clone();
                 move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.hovered_file = Some(id.clone());
+                    let next = if *hovered {
+                        Some(id.clone())
                     } else if this.hovered_file.as_ref() == Some(&id) {
-                        this.hovered_file = None;
+                        None
+                    } else {
+                        return;
+                    };
+                    if this.hovered_file != next {
+                        this.hovered_file = next;
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             }))
             .on_click(cx.listener({
@@ -444,7 +471,7 @@ impl ChangesPage {
     }
 
     /// From agents · not kept yet: each task's files.
-    fn render_agents(&mut self, groups: &[&Group], t: &Tokens, cx: &mut Context<Self>) -> Div {
+    fn render_agents(&mut self, groups: &[&Group], scrolled: f32, viewport_h: f32, t: &Tokens, cx: &mut Context<Self>) -> Div {
         if groups.is_empty() {
             return div()
                 .flex()
@@ -453,9 +480,10 @@ impl ChangesPage {
                 .child(div().px(px(14.)).text_size(px(12.)).text_color(t.text_muted).child("No agent changes waiting."));
         }
         let mut column = div().flex().flex_col().child(section(section_label("From agents · not kept yet", t.pink), None));
+        let mut offset = SECTION_HEADER;
         for group in groups {
             let keep = (*group).clone();
-            let mut rows = div().flex().flex_col().gap(px(1.)).pt(px(2.)).pb(px(4.)).px(px(6.)).child(
+            let mut rows = div().flex().flex_col().pt(px(2.)).pb(px(4.)).px(px(6.)).child(
                 div()
                     .flex()
                     .items_center()
@@ -482,9 +510,18 @@ impl ChangesPage {
                         cx.listener(move |this, _, _, cx| this.keep_group(&keep, cx)),
                     )),
             );
-            for file in &group.files {
-                rows = rows.child(self.render_agent_row(group, file, t, cx));
+            offset += 30.;
+            let mut sight = Sight::new(scrolled - offset, viewport_h, FILES_OVERSCAN);
+            let seen = sight.rows_in_sight(group.files.len(), FILE_ROW_STRIDE);
+            for file in &group.files[seen.clone()] {
+                sight.push(
+                    FILE_ROW_STRIDE,
+                    div().flex_none().h(px(FILE_ROW_STRIDE)).pb(px(1.)).child(self.render_agent_row(group, file, t, cx)).into_any_element(),
+                );
             }
+            sight.skip((group.files.len() - seen.end) as f32 * FILE_ROW_STRIDE);
+            rows = rows.children(sight.into_rows());
+            offset += group.files.len() as f32 * FILE_ROW_STRIDE + 6.;
             column = column.child(rows);
         }
         column.child(
