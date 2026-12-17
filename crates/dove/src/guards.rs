@@ -76,6 +76,13 @@ impl GuardLibrary {
         self.loaded
     }
 
+    /// Start loading the catalog if it is neither loaded nor already loading.
+    pub fn ensure_loaded(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        if !self.loaded && self.load.is_none() {
+            self.reload(root, cx);
+        }
+    }
+
     pub fn error(&self) -> Option<&SharedString> {
         self.error.as_ref()
     }
@@ -105,6 +112,7 @@ impl GuardLibrary {
                 this.stats = stats.into_iter().map(|stats| (stats.guard.clone(), stats)).collect();
                 this.suggestions = suggestions;
                 this.loaded = true;
+                this.load = None;
                 cx.notify();
             });
         }));
