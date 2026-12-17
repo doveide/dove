@@ -18,8 +18,8 @@
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use dove_flow::model::{
-    AgentNode, Condition, Effort, Node, NodeColor, NodeId, NodeKind, PinType, PrCommentFilter, ReportWhen, Returns, Schedule, Swarm,
-    SwarmId, WireKind,
+    AgentNode, Builtin, Condition, Effort, McpGrant, McpGrants, Node, NodeColor, NodeId, NodeKind, PinType, PrCommentFilter, ReportWhen,
+    Returns, Schedule, Swarm, SwarmId, ToolGrants, WireKind,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -29,6 +29,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use crate::kit::Control as _;
 
 use super::{
     doc::{DocEvent, FlowDoc, Selection},
@@ -674,21 +676,54 @@ impl Inspector {
         out.push(asks);
 
         // Can use.
-        let chips = geometry::tool_chips(agent);
+        let chips = grant_chips(&agent.tools);
         let mut uses = h_flex().w_full().gap(px(6.)).flex_wrap();
         if chips.is_empty() {
             uses = uses.child(div().text_size(px(12.5)).text_color(t.text_muted).child("No tools"));
         } else {
-            for chip in &chips {
+            let hover = t.veil(0x14);
+            for chip in chips {
+                let label = chip.label();
+                let key = chip.id_suffix();
+                let doc = doc.clone();
+                let id = id.clone();
                 uses = uses.child(
-                    div()
-                        .px(px(6.))
+                    h_flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .pl(px(6.))
+                        .pr(px(4.))
                         .py(px(2.))
                         .rounded(px(5.))
                         .bg(t.flow.tool_chip_bg)
-                        .text_size(px(11.5))
-                        .text_color(t.text_secondary)
-                        .child(chip.label()),
+                        .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(label.clone()))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("flow-tool-x-{key}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(14.))
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .control(accesskit::Role::Button, format!("Remove {label}"), &t)
+                                .child(Icon::new(IconName::X).size(px(11.)).text_color(t.text_muted))
+                                .on_click(move |_, _, cx| {
+                                    let _ = doc.update(cx, |doc, cx| {
+                                        doc.update_node(
+                                            &id,
+                                            None,
+                                            |kind| {
+                                                if let Some(agent) = agent_mut(kind) {
+                                                    remove_tool_grant(&mut agent.tools, &chip);
+                                                }
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        ),
                 );
             }
         }
@@ -1246,6 +1281,66 @@ impl Inspector {
     }
 }
 
+/// One removable chip in an agent's "Can use" section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolGrantChip {
+    AllMcp,
+    McpServer { name: String, count: Option<usize> },
+    Builtin(Builtin),
+}
+
+impl ToolGrantChip {
+    fn label(&self) -> String {
+        match self {
+            ToolGrantChip::AllMcp => geometry::ToolChip::Server("all MCP".to_owned(), None).label(),
+            ToolGrantChip::McpServer { name, count } => geometry::ToolChip::Server(name.clone(), *count).label(),
+            ToolGrantChip::Builtin(builtin) => geometry::builtin_word(*builtin).to_owned(),
+        }
+    }
+
+    fn id_suffix(&self) -> String {
+        match self {
+            ToolGrantChip::AllMcp => "all-mcp".to_owned(),
+            ToolGrantChip::McpServer { name, .. } => format!("mcp-{name}"),
+            ToolGrantChip::Builtin(builtin) => format!("builtin-{builtin:?}"),
+        }
+    }
+}
+
+/// The agent's granted tools as removable chips: MCP grants first, then built-ins.
+fn grant_chips(tools: &ToolGrants) -> Vec<ToolGrantChip> {
+    let mut chips = match &tools.mcp {
+        McpGrants::All => vec![ToolGrantChip::AllMcp],
+        McpGrants::Some(servers) => servers
+            .iter()
+            .map(|(name, grant)| {
+                let count = match grant {
+                    McpGrant::All => None,
+                    McpGrant::Only(only) => Some(only.len()),
+                };
+                ToolGrantChip::McpServer { name: name.clone(), count }
+            })
+            .collect(),
+    };
+    chips.extend(tools.builtin.iter().copied().map(ToolGrantChip::Builtin));
+    chips
+}
+
+/// Remove one tool chip's grant from `tools`.
+fn remove_tool_grant(tools: &mut ToolGrants, chip: &ToolGrantChip) {
+    match chip {
+        ToolGrantChip::AllMcp => tools.mcp = McpGrants::default(),
+        ToolGrantChip::McpServer { name, .. } => {
+            if let McpGrants::Some(grants) = &mut tools.mcp {
+                grants.remove(name);
+            }
+        }
+        ToolGrantChip::Builtin(builtin) => {
+            tools.builtin.remove(builtin);
+        }
+    }
+}
+
 /// The next count a stepper gives (`None`: no limit; − from 1 lifts it).
 fn step_count(now: Option<u16>, up: bool) -> Option<u16> {
     match (now, up) {
@@ -1359,5 +1454,30 @@ mod tests {
         assert_eq!(reschedule(&daily, 2), Schedule::EveryMinutes { minutes: 60 });
         // A count of 0 stays 0 on −.
         assert_eq!(step_count(Some(0), false), Some(0));
+    }
+
+    #[test]
+    fn removing_tool_chips_clears_builtin_server_and_all_mcp_grants() {
+        let mut tools = ToolGrants {
+            builtin: [Builtin::Terminal, Builtin::EditFiles].into(),
+            mcp: McpGrants::Some(
+                [("ida".to_owned(), McpGrant::All), ("windbg".to_owned(), McpGrant::Only(["read".to_owned(), "bp".to_owned()].into()))]
+                    .into(),
+            ),
+        };
+        let chips = grant_chips(&tools);
+        assert_eq!(chips.iter().map(ToolGrantChip::label).collect::<Vec<_>>(), vec!["IDA", "Windbg · 2", "Terminal", "Edit files"]);
+
+        remove_tool_grant(&mut tools, &ToolGrantChip::McpServer { name: "ida".to_owned(), count: None });
+        assert_eq!(tools.mcp, McpGrants::Some([("windbg".to_owned(), McpGrant::Only(["read".to_owned(), "bp".to_owned()].into()))].into()));
+
+        remove_tool_grant(&mut tools, &ToolGrantChip::Builtin(Builtin::Terminal));
+        assert_eq!(tools.builtin, [Builtin::EditFiles].into());
+
+        tools.mcp = McpGrants::All;
+        assert_eq!(grant_chips(&tools)[0], ToolGrantChip::AllMcp);
+        assert_eq!(grant_chips(&tools)[0].label(), "All MCP");
+        remove_tool_grant(&mut tools, &ToolGrantChip::AllMcp);
+        assert_eq!(tools.mcp, McpGrants::default());
     }
 }
