@@ -29,6 +29,7 @@ pub mod node_card;
 pub mod paint;
 pub mod palette;
 pub mod preview;
+mod report_sheet;
 pub mod run_view;
 mod teams;
 mod tools_sheet;
@@ -106,6 +107,11 @@ impl Global for Current {}
 pub(crate) fn open_menu(items: Vec<MenuItem>, at: Point<Pixels>, width: f32, window: &mut Window, cx: &mut App) {
     let Some(editor) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) else { return };
     editor.update(cx, |editor, cx| editor.show_menu(items, at, width, window, cx));
+}
+
+/// Whether a flow-editor dropdown menu overlay is currently open.
+pub(crate) fn menu_open(cx: &App) -> bool {
+    cx.try_global::<Current>().and_then(|current| current.0.upgrade()).is_some_and(|editor| editor.read(cx).menu.is_some())
 }
 
 /// What's open while editing.
