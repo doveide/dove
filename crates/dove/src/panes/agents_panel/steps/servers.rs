@@ -132,7 +132,7 @@ impl TaskView {
     /// service stopped).
     fn service_card_changed(&mut self, from: From, item: usize, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.iter().position(|row| *row == Row::Card { from, item }) {
-            self.list.remeasure_items(row..row + 1);
+            self.remeasure_chat_row(row);
         }
         cx.notify();
     }

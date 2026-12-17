@@ -1389,55 +1389,76 @@ pub(super) fn preview(text: &str, max: usize) -> String {
 }
 
 impl TaskView {
-    /// Row `ix`, drawn.
+    /// Virtualized list row `ix`, drawn.
     pub(super) fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(row) = self.rows.get(ix).cloned() else {
+        let Some(view_row) = self.view_rows.get(ix).cloned() else {
             return div().into_any_element();
         };
-        // A flow task's steps say what each agent does (flow_runs): no plan card.
-        if row == Row::Plan && self.session.read(cx).flow().is_some_and(|flow| !flow.is_builtin()) {
-            return div().into_any_element();
-        }
+        let chat_ix = view_row.chat_row();
+        let continuation = view_row.is_log_continuation();
         let t = crate::theme::tokens(cx);
-        let dimmed = self.dims_row(ix, cx);
-        let element = match row {
-            Row::Day(label) => day_divider(label, &t),
-            Row::User { item, user } => self.render_user(ix, item, user, &t, window, cx),
-            Row::Said { item, ordinal, text } => self.render_said(ix, item, ordinal, text, &t, cx),
-            Row::Reply { item } => self.render_reply(ix, item, &t, cx),
-            Row::Log { from, range, live } => self.render_log(from, range, live, &t, cx),
-            Row::Plan => {
-                // Where the card was painted: the pinned plan shows once it
-                // is scrolled away.
-                let slot = self.plan_bounds.clone();
-                div()
-                    .relative()
-                    .w_full()
-                    .child(self.render_plan(&t, window, cx))
-                    .child(canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                    .into_any_element()
+        let dimmed = self.dims_row(chat_ix, cx);
+        let element = match view_row {
+            super::steps::ViewRow::LogHeader { from, start, .. } => self.render_log_header(from, start, &t, cx),
+            super::steps::ViewRow::LogStep { from, start, step_ix, indented, first_in_rail, last_in_rail, .. } => {
+                self.render_log_step_row(from, start, step_ix, indented, first_in_rail, last_in_rail, &t, cx)
             }
-            Row::Brief(text) => self.render_brief(text, &t, cx),
-            Row::Notice(item) => super::steps::mcp::notice(self, ix, item, &t, cx)
-                .or_else(|| self.failed_card(item, &t, cx))
-                .unwrap_or_else(|| self.render_notice(item, &t, cx)),
-            Row::Retrying(item) => self.retry_card(item, &t, cx),
-            Row::Image(item) => self.render_image(item, &t, cx),
-            Row::Context => self.render_context_card(&t, cx),
-            Row::Rewound => self.render_rewound(&t, cx),
-            Row::Outcome { from, item } => self.render_outcome(from, item, cx),
-            Row::Result { item } => self.render_result(item, &t, cx),
-            Row::Card { from, item } => self.render_card(from, item, &t, cx),
-            Row::ForkDivider { messages, expanded } => self.render_fork_divider(messages, expanded, &t, cx),
+            super::steps::ViewRow::LogGroup { from, start, group_ix, first_in_rail, last_in_rail, .. } => {
+                self.render_log_group_row(from, start, group_ix, first_in_rail, last_in_rail, &t, cx)
+            }
+            super::steps::ViewRow::LogFooter { from, start, .. } => self.render_log_footer(from, start, &t, cx),
+            super::steps::ViewRow::Chat(row_ix) => {
+                let Some(row) = self.rows.get(row_ix).cloned() else {
+                    return div().into_any_element();
+                };
+                // A flow task's steps say what each agent does (flow_runs): no plan card.
+                if row == Row::Plan && self.session.read(cx).flow().is_some_and(|flow| !flow.is_builtin()) {
+                    return div().into_any_element();
+                }
+                match row {
+                    Row::Day(label) => day_divider(label, &t),
+                    Row::User { item, user } => self.render_user(row_ix, item, user, &t, window, cx),
+                    Row::Said { item, ordinal, text } => self.render_said(row_ix, item, ordinal, text, &t, cx),
+                    Row::Reply { item } => self.render_reply(row_ix, item, &t, cx),
+                    Row::Log { from, range, live } => self.render_log(from, range, live, &t, cx),
+                    Row::Plan => {
+                        // Where the card was painted: the pinned plan shows once it
+                        // is scrolled away.
+                        let slot = self.plan_bounds.clone();
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(self.render_plan(&t, window, cx))
+                            .child(
+                                canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
+                            )
+                            .into_any_element()
+                    }
+                    Row::Brief(text) => self.render_brief(text, &t, cx),
+                    Row::Notice(item) => super::steps::mcp::notice(self, row_ix, item, &t, cx)
+                        .or_else(|| self.failed_card(item, &t, cx))
+                        .unwrap_or_else(|| self.render_notice(item, &t, cx)),
+                    Row::Retrying(item) => self.retry_card(item, &t, cx),
+                    Row::Image(item) => self.render_image(item, &t, cx),
+                    Row::Context => self.render_context_card(&t, cx),
+                    Row::Rewound => self.render_rewound(&t, cx),
+                    Row::Outcome { from, item } => self.render_outcome(from, item, cx),
+                    Row::Result { item } => self.render_result(item, &t, cx),
+                    Row::Card { from, item } => self.render_card(from, item, &t, cx),
+                    Row::ForkDivider { messages, expanded } => self.render_fork_divider(messages, expanded, &t, cx),
+                }
+            }
         };
         let inherited = self.show_inherited
-            && self.rows.iter().position(|row| matches!(row, Row::ForkDivider { .. })).is_some_and(|divider| ix < divider);
-        // Rows are 12px apart, inside the chat's 14px sides.
+            && self.rows.iter().position(|row| matches!(row, Row::ForkDivider { .. })).is_some_and(|divider| chat_ix < divider);
+        // Top-level rows are 12px apart, inside the chat's 14px sides;
+        // continuation rows of an open work log sit flush so the vertical rail
+        // connects seamlessly.
         div()
             .w_full()
             .px(px(14.))
-            .pt(px(12.))
-            .when(ix + 1 == self.rows.len(), |this| this.pb(px(12.)))
+            .when(!continuation, |this| this.pt(px(12.)))
+            .when(ix + 1 == self.view_rows.len(), |this| this.pb(px(12.)))
             .when(dimmed, |this| this.opacity(0.3))
             .when(!dimmed && inherited, |this| this.opacity(0.75))
             .child(element)

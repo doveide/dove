@@ -150,9 +150,7 @@ pub(in crate::panes::agents_panel) fn notice(
                             if answers {
                                 answered.set_aside.insert(key);
                             }
-                            if row < this.rows.len() {
-                                this.list.remeasure_items(row..row + 1);
-                            }
+                            this.remeasure_chat_row(row);
                             cx.notify();
                         });
                     })
@@ -162,9 +160,7 @@ pub(in crate::panes::agents_panel) fn notice(
             ));
             let set_aside = Btn::new(id("without"), "Go on without it").on_click(cx.listener(move |this, _, _, cx| {
                 cx.default_global::<Answered>().set_aside.insert(key);
-                if row < this.rows.len() {
-                    this.list.remeasure_items(row..row + 1);
-                }
+                this.remeasure_chat_row(row);
                 cx.notify();
             }));
             let actions = h_flex().w_full().gap(px(6.)).child(retry).child(set_aside);
@@ -197,9 +193,7 @@ pub(in crate::panes::agents_panel) fn notice(
                                 answered.allowed.remove(&key);
                                 answered.lines.remove(&key);
                                 answered.changed.insert(key);
-                                if row < this.rows.len() {
-                                    this.list.remeasure_items(row..row + 1);
-                                }
+                                this.remeasure_chat_row(row);
                                 cx.notify();
                             });
                         })
@@ -255,9 +249,7 @@ fn waiting_line(
             let answered = cx.default_global::<Answered>();
             answered.looking.remove(&key);
             answered.lines.insert(key, line);
-            if row < this.rows.len() {
-                this.list.remeasure_items(row..row + 1);
-            }
+            this.remeasure_chat_row(row);
             cx.notify();
         });
     })

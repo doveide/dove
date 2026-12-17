@@ -29,6 +29,7 @@ use super::{
     files::{empty_note, link},
     hunks::{self, FileDiff, Hunk},
     model::{self, Mine},
+    sight::Sight,
 };
 use crate::{
     changes::{Act, ChangeFile, ChangeSet, FileId, SideText},
@@ -60,7 +61,7 @@ const STRIP: f32 = 16. + 10.5 * 1.21;
 const MORE: f32 = 20. + 12. * 1.21;
 /// How far past the list's visible part rows are built: a wheel turn eases
 /// the list along before the next build.
-const OVERSCAN: f32 = 600.;
+const OVERSCAN: f32 = 320.;
 /// Maximum bytes of a single code line shaped in the Changes diff view.
 const MAX_DISPLAY_LINE_BYTES: usize = 2048;
 /// Skip whole-file tree-sitter highlighting above this combined size.
@@ -596,13 +597,7 @@ impl ChangesPage {
             Vec::new()
         };
         let scrolled = -f32::from(self.diff.scroll.offset().y);
-        let mut sight = Sight {
-            top: scrolled - OVERSCAN,
-            bottom: scrolled + f32::from(window.viewport_size().height) + OVERSCAN,
-            y: 0.,
-            gap: 0.,
-            rows: Vec::new(),
-        };
+        let mut sight = Sight::new(scrolled, f32::from(window.viewport_size().height), OVERSCAN);
         if split && sight.sees(COLUMNS) {
             sight.push(COLUMNS, split_columns(self.diff.sections.first().map(|section| section.kind), &t).into_any_element());
         }
@@ -678,7 +673,7 @@ impl ChangesPage {
             // When inline comment cards exist on this file, avoid skipping
             // rows above the viewport with pure fixed-height estimates so
             // cards never cause scroll jumps.
-            let seen = if has_threads { 0..rows.len() } else { sight.rows_in_sight(rows.len()) };
+            let seen = if has_threads { 0..rows.len() } else { sight.rows_in_sight(rows.len(), ROW) };
             for row in rows.start + seen.start..rows.start + seen.end {
                 let element = if split {
                     self.render_side_row(ix, row, &file, &colors, kind, file_threads, t, cx)
@@ -876,9 +871,9 @@ impl ChangesPage {
                 } else if this.diff.hovered == Some((section, row)) {
                     None
                 } else {
-                    this.diff.hovered
+                    return;
                 };
-                if next != this.diff.hovered {
+                if this.diff.hovered != next {
                     this.diff.hovered = next;
                     cx.notify();
                 }
@@ -1458,9 +1453,9 @@ impl ChangesPage {
                 } else if this.diff.hovered == Some((section, row)) {
                     None
                 } else {
-                    this.diff.hovered
+                    return;
                 };
-                if next != this.diff.hovered {
+                if this.diff.hovered != next {
                     this.diff.hovered = next;
                     cx.notify();
                 }
@@ -1572,59 +1567,6 @@ fn section_strip(kind: SectionKind, t: &Tokens) -> Div {
         _ => "Not staged",
     };
     super::files::section(crate::kit::section_label(label, t.text_muted), None).h(px(STRIP)).pt(px(10.)).pb(px(6.))
-}
-
-/// The part of the diff's list in sight (with a margin) while the list is
-/// built: only what is there is built, the rest is blank space of the same
-/// height, so a change of thousands of lines costs what a screenful does
-/// and the list scrolls as far as it would with every row in it.
-struct Sight {
-    top: f32,
-    bottom: f32,
-    /// How far down the list has come.
-    y: f32,
-    /// Blank space not placed yet.
-    gap: f32,
-    rows: Vec<AnyElement>,
-}
-
-impl Sight {
-    /// Whether something `height` tall, next in the list, is in sight; if
-    /// not, it is passed as blank space.
-    fn sees(&mut self, height: f32) -> bool {
-        let seen = self.y + height > self.top && self.y < self.bottom;
-        if !seen {
-            self.skip(height);
-        }
-        seen
-    }
-
-    fn skip(&mut self, height: f32) {
-        self.gap += height;
-        self.y += height;
-    }
-
-    fn push(&mut self, height: f32, row: AnyElement) {
-        self.close_gap();
-        self.rows.push(row);
-        self.y += height;
-    }
-
-    fn close_gap(&mut self) {
-        if self.gap > 0. {
-            self.rows.push(div().flex_none().h(px(self.gap)).into_any_element());
-            self.gap = 0.;
-        }
-    }
-
-    /// Of the next `count` line rows, the ones in sight; those above it are
-    /// passed as blank space.
-    fn rows_in_sight(&mut self, count: usize) -> Range<usize> {
-        let first = (((self.top - self.y) / ROW).floor().max(0.) as usize).min(count);
-        let end = (((self.bottom - self.y) / ROW).ceil().max(0.) as usize).clamp(first, count);
-        self.skip(first as f32 * ROW);
-        first..end
-    }
 }
 
 /// "Kept. This file is now part of your changes."

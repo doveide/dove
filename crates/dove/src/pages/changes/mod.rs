@@ -36,6 +36,7 @@ mod pull;
 mod repo;
 mod review;
 mod side;
+mod sight;
 mod states;
 mod steps;
 
@@ -132,6 +133,18 @@ enum Dialog {
     DeleteBranch { name: String, at: Point<Pixels>, note: String },
 }
 
+/// Cached sorted list of your changed files (`model::mine`), invalidated only
+/// when git's `RepoState`, repository root, agents' pending paths, or
+/// `kept_order` changes — avoiding O(N log N) cloning and sorting on every
+/// scroll or hover frame.
+struct MineCache {
+    git: Arc<dove_git::RepoState>,
+    root: PathBuf,
+    pending: HashSet<PathBuf>,
+    kept_gen: u64,
+    mine: Arc<Vec<model::Mine>>,
+}
+
 pub struct ChangesPage {
     deps: PaneDeps,
     focus_handle: FocusHandle,
@@ -175,6 +188,12 @@ pub struct ChangesPage {
     /// Kept files not committed yet, listed after your own in the order
     /// kept: when, and the place in what was kept.
     kept_order: HashMap<String, (Instant, usize)>,
+    kept_order_gen: u64,
+    /// Cached sorted `Your changes` list.
+    mine_cache: Option<MineCache>,
+    /// Scroll state for the left column (`#changes-files`) so only visible
+    /// file rows are materialized.
+    files_scroll: ScrollHandle,
     /// The agents your kept files came from, for the commit's trailers.
     kept_from: HashMap<String, (Role, String)>,
     undone: Vec<Undone>,
@@ -259,6 +278,9 @@ impl ChangesPage {
             pushed_hint: false,
             arrived: HashMap::new(),
             kept_order: HashMap::new(),
+            kept_order_gen: 0,
+            mine_cache: None,
+            files_scroll: ScrollHandle::new(),
             kept_from: HashMap::new(),
             undone: Vec::new(),
             hovered_file: None,
@@ -283,6 +305,7 @@ impl ChangesPage {
             self.picked = None;
             self.diff = diff::DiffState::default();
             self.comments = comments::CommentsState::default();
+            self.mine_cache = None;
         }
         let Some(root) = root else {
             cx.notify();
@@ -394,12 +417,35 @@ impl ChangesPage {
             .collect()
     }
 
-    /// Your changed files.
-    fn mine(&self, groups: &[Group], cx: &App) -> Vec<model::Mine> {
+    /// Your changed files (cached across scroll/hover frames while git state,
+    /// agents' pending files, and kept order are unchanged).
+    fn mine(&mut self, groups: &[Group], cx: &App) -> Arc<Vec<model::Mine>> {
         let (Some(root), Some(git)) = (self.root.as_deref(), self.deps.project.read(cx).git()) else {
-            return Vec::new();
+            self.mine_cache = None;
+            return Arc::new(Vec::new());
         };
-        model::mine(&git.files, root, &Self::pending_paths(groups), &self.kept_order)
+        if let Some(cache) = &self.mine_cache
+            && Arc::ptr_eq(&cache.git, git)
+            && cache.root == root
+            && cache.kept_gen == self.kept_order_gen
+        {
+            if groups.is_empty() && cache.pending.is_empty() {
+                return cache.mine.clone();
+            }
+            let pending = Self::pending_paths(groups);
+            if cache.pending == pending {
+                return cache.mine.clone();
+            }
+            let mine = Arc::new(model::mine(&git.files, root, &pending, &self.kept_order));
+            self.mine_cache =
+                Some(MineCache { git: git.clone(), root: root.to_path_buf(), pending, kept_gen: self.kept_order_gen, mine: mine.clone() });
+            return mine;
+        }
+        let pending = if groups.is_empty() { HashSet::new() } else { Self::pending_paths(groups) };
+        let mine = Arc::new(model::mine(&git.files, root, &pending, &self.kept_order));
+        self.mine_cache =
+            Some(MineCache { git: git.clone(), root: root.to_path_buf(), pending, kept_gen: self.kept_order_gen, mine: mine.clone() });
+        mine
     }
 
     /// The task `session` is, among the groups.
@@ -494,6 +540,15 @@ impl ChangesPage {
         );
     }
 
+    /// Stage every unstaged file of yours (computed on click rather than cloned
+    /// on every render frame).
+    fn stage_all_unstaged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let groups = self.groups(cx);
+        let mine = self.mine(&groups, cx);
+        let paths: Vec<String> = mine.iter().filter(|file| file.staged != model::Staged::All).map(|file| file.path.clone()).collect();
+        self.stage_all(paths, window, cx);
+    }
+
     /// Stage every file of yours (not the agents' pending ones).
     fn stage_all(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         if paths.is_empty() {
@@ -542,6 +597,7 @@ impl ChangesPage {
             let relative = relative.to_string_lossy().replace('\\', "/");
             self.arrived.insert(relative.clone(), now);
             self.kept_order.insert(relative.clone(), (now, ix));
+            self.kept_order_gen = self.kept_order_gen.wrapping_add(1);
             self.kept_from.insert(relative, (file_role(&group.task.session, file, cx), group.task.title.to_string()));
         }
     }
