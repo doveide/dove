@@ -114,6 +114,13 @@ pub(crate) fn menu_open(cx: &App) -> bool {
     cx.try_global::<Current>().and_then(|current| current.0.upgrade()).is_some_and(|editor| editor.read(cx).menu.is_some())
 }
 
+/// Reveal `target` in the active flow editor: switches to the Flow tab for
+/// flow-level targets, or selects and centers the target node/wire.
+pub(crate) fn reveal_target(target: dove_flow::Target, cx: &mut App) {
+    let Some(editor) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) else { return };
+    editor.update(cx, |editor, cx| editor.reveal_target(target, cx));
+}
+
 /// What's open while editing.
 struct Session {
     doc: Entity<FlowDoc>,
@@ -769,7 +776,18 @@ impl FlowEditor {
             .problems()
             .find(|problem| problem.severity == dove_flow::Severity::Error)
             .and_then(|problem| problem.at.first().cloned());
-        let Some(target) = target else { return };
+        if let Some(target) = target {
+            self.reveal_target(target, cx);
+        }
+    }
+
+    fn reveal_target(&mut self, target: dove_flow::Target, cx: &mut Context<Self>) {
+        if matches!(target, dove_flow::Target::Flow) {
+            self.left = Left::Flow;
+            cx.notify();
+            return;
+        }
+        let Some(session) = &self.session else { return };
         if !session.doc.update(cx, |doc, cx| doc.reveal(&target, cx)) {
             return;
         }

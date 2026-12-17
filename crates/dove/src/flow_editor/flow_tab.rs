@@ -2,7 +2,9 @@
 //! flow's name, its limit per run (with what runs typically cost), what
 //! happens when a run reaches it, what starts it, and where it's saved.
 
-use dove_flow::model::{OnBudget, TalkMode};
+use std::rc::Rc;
+
+use dove_flow::model::{GuardRef, OnBudget, TalkMode};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, h_flex,
@@ -14,7 +16,7 @@ use gpui_kit::*;
 use super::{
     STARTS,
     doc::{DocEvent, FlowDoc, Place},
-    inspector::step_money,
+    inspector::{guards_control, step_money},
     start_index, ui,
 };
 use crate::theme::tokens;
@@ -22,6 +24,7 @@ use crate::theme::tokens;
 pub struct FlowTab {
     doc: Entity<FlowDoc>,
     name: Entity<InputState>,
+    summary: Entity<InputState>,
     /// What runs of this flow cost: typical (the median) and the highest.
     costs: Option<(f64, f64)>,
     _load: Task<()>,
@@ -39,21 +42,42 @@ pub fn typical(mut costs: Vec<f64>) -> Option<(f64, f64)> {
 
 impl FlowTab {
     pub fn new(doc: Entity<FlowDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let value = doc.read(cx).flow().name.clone();
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(value));
+        let (name_value, summary_value) = {
+            let flow = doc.read(cx).flow();
+            (flow.name.clone(), flow.summary.clone())
+        };
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(name_value));
+        let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Short description of this flow").default_value(summary_value));
+        let guard_library = crate::guards::GuardLibrary::global(cx);
+        let guard_root = crate::ai::sheet::project_root(cx);
+        guard_library.update(cx, |lib, cx| lib.ensure_loaded(guard_root, cx));
         let subscriptions = vec![
+            cx.observe(&guard_library, |_, _, cx| cx.notify()),
             cx.subscribe(&name, |this: &mut Self, name, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let text = name.read(cx).value().to_string();
                     this.doc.update(cx, |doc, cx| doc.update_meta(Some("name"), |meta| meta.name = text, cx));
                 }
             }),
+            cx.subscribe(&summary, |this: &mut Self, summary, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = summary.read(cx).value().to_string();
+                    this.doc.update(cx, |doc, cx| doc.update_meta(Some("summary"), |meta| meta.summary = text, cx));
+                }
+            }),
             cx.subscribe_in(&doc, window, |this, doc, event: &DocEvent, window, cx| {
                 if matches!(event, DocEvent::Changed) {
-                    let value = doc.read(cx).flow().name.clone();
-                    let focused = Focusable::focus_handle(this.name.read(cx), cx).is_focused(window);
-                    if !focused && this.name.read(cx).value().as_ref() != value {
+                    let (value, sum) = {
+                        let flow = doc.read(cx).flow();
+                        (flow.name.clone(), flow.summary.clone())
+                    };
+                    let name_focused = Focusable::focus_handle(this.name.read(cx), cx).is_focused(window);
+                    if !name_focused && this.name.read(cx).value().as_ref() != value {
                         this.name.update(cx, |name, cx| name.set_value(value, window, cx));
+                    }
+                    let sum_focused = Focusable::focus_handle(this.summary.read(cx), cx).is_focused(window);
+                    if !sum_focused && this.summary.read(cx).value().as_ref() != sum {
+                        this.summary.update(cx, |summary, cx| summary.set_value(sum, window, cx));
                     }
                 }
                 cx.notify();
@@ -74,26 +98,35 @@ impl FlowTab {
                 cx.notify();
             });
         });
-        Self { doc, name, costs: None, _load: load, _subscriptions: subscriptions }
+        Self { doc, name, summary, costs: None, _load: load, _subscriptions: subscriptions }
     }
 }
 
 impl Render for FlowTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let doc = self.doc.read(cx);
-        let flow = doc.flow();
-        let budget = flow.limits.budget;
-        let on_budget = flow.limits.on_budget;
-        let talk = flow.talk;
-        let start = flow.graph.nodes.iter().find_map(|node| start_index(&node.kind)).unwrap_or(0);
-        let saved_in = match doc.place() {
-            Some(Place::Project(path)) => {
-                let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                format!(".dove/flows/{file}, with git")
-            }
-            Some(Place::User(_)) => "Your flows, on this computer".to_owned(),
-            None => "Not saved yet".to_owned(),
+        let (budget, on_budget, max_agents, max_depth, talk, guards, start, saved_in, run_cost) = {
+            let doc = self.doc.read(cx);
+            let flow = doc.flow();
+            let saved_in = match doc.place() {
+                Some(Place::Project(path)) => {
+                    let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    format!(".dove/flows/{file}, with git")
+                }
+                Some(Place::User(_)) => "Your flows, on this computer".to_owned(),
+                None => "Not saved yet".to_owned(),
+            };
+            (
+                flow.limits.budget,
+                flow.limits.on_budget,
+                flow.limits.max_agents,
+                flow.limits.max_depth,
+                flow.talk,
+                flow.guards.clone(),
+                flow.graph.nodes.iter().find_map(|node| start_index(&node.kind)).unwrap_or(0),
+                saved_in,
+                super::models::run_cost(flow),
+            )
         };
         let label = |text: &'static str| div().text_size(px(11.5)).text_color(t.text_secondary).child(text);
         let doc_entity = self.doc.clone();
@@ -101,9 +134,30 @@ impl Render for FlowTab {
             let next = step_money(budget, up);
             doc_entity.update(cx, |doc, cx| doc.update_meta(None, |meta| meta.limits.budget = next, cx));
         };
+        let step_agents = {
+            let doc = self.doc.clone();
+            move |up: bool, _: &mut Window, cx: &mut App| {
+                let next = if up { max_agents.saturating_add(1).min(max_agents.max(64)) } else { max_agents.saturating_sub(1).max(1) };
+                doc.update(cx, |doc, cx| doc.update_meta(None, |meta| meta.limits.max_agents = next, cx));
+            }
+        };
+        let step_depth = {
+            let doc = self.doc.clone();
+            move |up: bool, _: &mut Window, cx: &mut App| {
+                let next = if up { max_depth.saturating_add(1).min(8) } else { max_depth.saturating_sub(1) };
+                doc.update(cx, |doc, cx| doc.update_meta(None, |meta| meta.limits.max_depth = next, cx));
+            }
+        };
         let typical_line = match self.costs {
             Some((typical, highest)) => format!("Typical run: {}. The highest was {}.", ui::money(typical), ui::money(highest)),
-            None => format!("No runs yet. About {} a run, by its models.", ui::money(super::models::run_cost(flow))),
+            None => format!("No runs yet. About {} a run, by its models.", ui::money(run_cost)),
+        };
+        let guards_el = {
+            let doc = self.doc.clone();
+            let on_change: Rc<dyn Fn(Vec<GuardRef>, &mut App)> = Rc::new(move |refs, cx| {
+                doc.update(cx, |doc, cx| doc.update_meta(None, |meta| meta.guards = refs, cx));
+            });
+            guards_control("flow-level-guard", &guards, on_change, &t, cx)
         };
         let reached = {
             let doc = self.doc.clone();
@@ -162,6 +216,14 @@ impl Render for FlowTab {
                 ),
             )
             .child(
+                v_flex().gap(px(6.)).child(label("Summary")).child(
+                    ui::field_box(&t)
+                        .h(px(32.))
+                        .rounded(px(7.))
+                        .child(Input::new(&self.summary).appearance(false).px_0().py_0().text_size(px(12.5))),
+                ),
+            )
+            .child(
                 v_flex()
                     .gap(px(8.))
                     .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Limit per run"))
@@ -169,6 +231,33 @@ impl Render for FlowTab {
                     .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(typical_line)),
             )
             .child(v_flex().gap(px(6.)).child(label("When it's reached")).child(h_flex().child(reached)))
+            .child(
+                v_flex()
+                    .gap(px(8.))
+                    .child(label("Concurrency & depth"))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(div().text_size(px(12.)).text_color(t.text).child("Max agents"))
+                            .child(div().flex_1())
+                            .child(ui::stepper("flow-max-agents", max_agents.to_string(), "at once", &t, step_agents)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(div().text_size(px(12.)).text_color(t.text).child("Max nesting"))
+                            .child(div().flex_1())
+                            .child(ui::stepper(
+                                "flow-max-depth",
+                                max_depth.to_string(),
+                                if max_depth == 1 { "level" } else { "levels" },
+                                &t,
+                                step_depth,
+                            )),
+                    ),
+            )
             .child(v_flex().gap(px(6.)).child(label("Starts from")).child(h_flex().child(starts)))
             .child(
                 v_flex()
@@ -177,6 +266,7 @@ impl Render for FlowTab {
                     .child(h_flex().child(talk_mode))
                     .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(talk_note)),
             )
+            .child(v_flex().gap(px(6.)).child(label("Guards for every agent")).child(guards_el))
             .child(
                 v_flex().gap(px(6.)).child(label("Saved in")).child(
                     h_flex()
