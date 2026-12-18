@@ -52,8 +52,9 @@ use crate::{
         PaneDeps,
         agent::{
             code_context::{Excerpt, Quote, Source},
-            composer::{Composer, ComposerDeps, ComposerEvent, ContextView, Draft, TaskLook, quote_block},
+            composer::{Composer, ComposerDeps, ComposerEvent, ContextView, Draft, TaskLook, has_attachable_file, quote_block},
         },
+        explorer::DraggedEntries,
     },
     project::NoticeLevel as Level,
     tasks,
@@ -191,8 +192,11 @@ impl TaskView {
     pub fn new(session: Entity<AgentSession>, host: Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
         tasks::init(cx);
         let cwd = session.read(cx).cwd().to_path_buf();
-        let composer =
-            cx.new(|cx| Composer::for_task(ComposerDeps { cwd, agent_name: "AI".into() }, "Ask AI, or describe a task", window, cx));
+        let composer = cx.new(|cx| {
+            let mut composer = Composer::for_task(ComposerDeps { cwd, agent_name: "AI".into() }, "Ask AI, or describe a task", window, cx);
+            composer.set_own_drop_target(false, cx);
+            composer
+        });
         let mut subscriptions = vec![cx.subscribe_in(&composer, window, Self::on_composer_event)];
         // A quote put in or taken out of the box frames its reply, or not.
         subscriptions.push(cx.observe(&composer, |this: &mut Self, composer, cx| {
@@ -2076,12 +2080,12 @@ impl Render for TaskView {
             .size_full()
             // Files dropped anywhere on the chat attach to its box. Its
             // popovers occlude, so a drop on them is refused on purpose.
-            .group(DROP_GROUP)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.composer.update(cx, |composer, cx| {
-                    composer.add_paths(paths.paths().to_vec(), cx);
-                    composer.focus(window, cx);
-                });
+                this.composer.update(cx, |composer, cx| composer.attach_paths(paths.paths().to_vec(), window, cx));
+            }))
+            .on_drop(cx.listener(|this, drag: &DraggedEntries, window, cx| {
+                drag.clear_tree(cx);
+                this.composer.update(cx, |composer, cx| composer.attach_paths(drag.paths().to_vec(), window, cx));
             }))
             .children(parent_alert)
             .children(flow)
@@ -2109,8 +2113,8 @@ impl Render for TaskView {
             .children(busy.then(|| super::queued::hint(&t)))
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
             .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))
-            .children(card)
             .child(drop_target(&t))
+            .children(card)
     }
 }
 
@@ -2262,13 +2266,12 @@ fn confirm_stop(question: Option<(String, &'static str)>, window: &mut Window, c
         .detach();
 }
 
-/// The group the chat's drop highlight follows.
-const DROP_GROUP: &str = "task-drop";
-
-/// The chat's one drop highlight: hidden until files are dragged over the
-/// chat, then a blue outline over all of it saying a drop attaches them.
-/// It has no handlers, so it never takes the pointer from what is under it.
-fn drop_target(t: &Tokens) -> Div {
+/// The chat's one drop highlight: hidden until attachable files are dragged
+/// over the chat, then a blue outline over all of it saying a drop attaches
+/// them. Uses `drag_over` (not `group_drag_over`, whose hitbox isn't created
+/// without another interactive prop) with `HitboxBehavior::Normal` so it never
+/// blocks pointer events from reaching the chat underneath.
+pub(super) fn drop_target(t: &Tokens) -> Div {
     let (border, tint) = (t.blue, with_alpha(t.blue, 0x14));
     div().absolute().inset_0().p(px(6.)).child(
         div()
@@ -2282,7 +2285,12 @@ fn drop_target(t: &Tokens) -> Div {
             .font_weight(FontWeight::MEDIUM)
             .text_color(t.blue)
             .invisible()
-            .group_drag_over::<ExternalPaths>(DROP_GROUP, move |style| style.visible().bg(tint).border_color(border))
+            .drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                if has_attachable_file(paths.paths()) { style.visible().bg(tint).border_color(border) } else { style }
+            })
+            .drag_over::<DraggedEntries>(move |style, drag, _, _| {
+                if has_attachable_file(drag.paths()) { style.visible().bg(tint).border_color(border) } else { style }
+            })
             .child("Drop to attach"),
     )
 }

@@ -327,6 +327,22 @@ pub(crate) struct DraggedEntries {
     tree: WeakEntity<FileTree>,
 }
 
+impl DraggedEntries {
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// Clear the source tree's drag dimming when dropped outside the tree
+    /// (for example onto the chat panel).
+    pub(crate) fn clear_tree(&self, cx: &mut App) {
+        let _ = self.tree.update(cx, |tree, cx| {
+            tree.dragging.clear();
+            tree.drop_target = None;
+            cx.notify();
+        });
+    }
+}
+
 pub struct FileTree {
     deps: PaneDeps,
     focus_handle: FocusHandle,

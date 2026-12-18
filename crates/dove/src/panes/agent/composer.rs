@@ -50,6 +50,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, TextareaState};
 use gpui_kit::*;
 
+pub(crate) use self::attach::has_attachable_file;
 #[cfg(feature = "voice")]
 use self::voice::Dictation;
 use self::{
@@ -312,6 +313,10 @@ pub struct Composer {
     /// The pointer is over Ask / Always allow: the card saying what each
     /// does shows.
     permission_tip: [bool; 2],
+    /// Whether the composer card handles file drops and shows its own drop
+    /// highlight. Hosts that provide a panel-wide drop target (`TaskView`,
+    /// `AgentsPanel`) turn this off so two outlines never show.
+    own_drop_target: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -424,6 +429,7 @@ impl Composer {
             add_bounds: Default::default(),
             ring_bounds: Default::default(),
             permission_tip: [false; 2],
+            own_drop_target: true,
             _subscriptions: subscriptions,
         };
         if this.steer_box.is_none() {
@@ -458,6 +464,15 @@ impl Composer {
     pub fn attach_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.add_paths(paths, cx);
         self.focus(window, cx);
+    }
+
+    /// Control whether the composer card handles file drops itself. Panel
+    /// hosts that draw a panel-wide "Drop to attach" target turn this off.
+    pub fn set_own_drop_target(&mut self, own: bool, cx: &mut Context<Self>) {
+        if self.own_drop_target != own {
+            self.own_drop_target = own;
+            cx.notify();
+        }
     }
 
     /// Ask for files (and optionally folders) to attach via the OS file picker.
@@ -1892,5 +1907,131 @@ mod tests {
                 })
                 .expect("the window is open");
         });
+    }
+
+    fn dispatch_file_drop(paths: Vec<PathBuf>, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths: ExternalPaths(paths.into()) }), cx);
+        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Pending { position }), cx);
+        window.draw(cx).clear(cx);
+        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit { position }), cx);
+        window.draw(cx).clear(cx);
+    }
+
+    #[test]
+    fn dropping_files_on_task_and_steer_composers_attaches_and_focuses() {
+        let dir = std::env::temp_dir().join(format!("dove-composer-drop-test-{}", std::process::id()));
+        let dll = dir.join("sample.dll");
+        let subfolder = dir.join("nested");
+        std::fs::create_dir_all(&subfolder).unwrap();
+        std::fs::write(&dll, b"binary").unwrap();
+
+        let cx = gpui_test::TestAppContext::single();
+        let (task_win, steer_win) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::agents::tests::install_store(cx);
+            let task_win = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let deps = ComposerDeps { cwd: dir.clone(), agent_name: "AI".into() };
+                    let composer = cx.new(|cx| Composer::for_task(deps, "Describe a new task, or ask AI", window, cx));
+                    cx.new(|_| Focused { composer })
+                })
+                .expect("the test platform opens windows");
+            let steer_win = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let deps = ComposerDeps { cwd: dir.clone(), agent_name: "Worker".into() };
+                    let look = SteerBox { lines: 3, scale: 1., framed: true, icon: None };
+                    let composer = cx.new(|cx| Composer::steer_box(deps, look, window, cx));
+                    cx.new(|_| Focused { composer })
+                })
+                .expect("the test platform opens windows");
+            (task_win, steer_win)
+        });
+
+        cx.update(|cx| {
+            let task_composer = task_win.read(cx).expect("open").composer.clone();
+            AnyWindowHandle::from(task_win)
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    dispatch_file_drop(vec![subfolder.clone(), dll.clone()], point(px(60.), px(40.)), window, cx);
+                    assert!(task_composer.read(cx).input.focus_handle(cx).is_focused(window));
+                })
+                .expect("open");
+            let attached: Vec<PathBuf> = task_composer.read(cx).attachments.iter().map(|a| a.path.clone()).collect();
+            assert_eq!(attached, vec![dll.clone()], "task composer attaches files and skips folders");
+
+            let steer_composer = steer_win.read(cx).expect("open").composer.clone();
+            AnyWindowHandle::from(steer_win)
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    dispatch_file_drop(vec![dll.clone()], point(px(60.), px(24.)), window, cx);
+                    assert!(steer_composer.read(cx).input.focus_handle(cx).is_focused(window));
+                })
+                .expect("open");
+            let steer_attached: Vec<PathBuf> = steer_composer.read(cx).attachments.iter().map(|a| a.path.clone()).collect();
+            assert_eq!(steer_attached, vec![dll.clone()], "steer composer attaches dropped files");
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_panel_takes_drop_when_composer_defers_own_drop_target() {
+        struct PanelHost {
+            composer: Entity<Composer>,
+            host_drops: usize,
+        }
+
+        impl Render for PanelHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                gpui_kit::component::v_flex()
+                    .id("host-panel")
+                    .size_full()
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.host_drops += 1;
+                        this.composer.update(cx, |composer, cx| composer.attach_paths(paths.paths().to_vec(), window, cx));
+                    }))
+                    .child(div().flex_1())
+                    .child(self.composer.clone())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dove-composer-host-drop-{}", std::process::id()));
+        let file = dir.join("notes.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+
+        let cx = gpui_test::TestAppContext::single();
+        let win = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::agents::tests::install_store(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let deps = ComposerDeps { cwd: dir.clone(), agent_name: "AI".into() };
+                let composer = cx.new(|cx| {
+                    let mut composer = Composer::for_task(deps, "Describe a new task, or ask AI", window, cx);
+                    composer.set_own_drop_target(false, cx);
+                    composer
+                });
+                cx.new(|_| PanelHost { composer, host_drops: 0 })
+            })
+            .expect("the test platform opens windows")
+        });
+
+        cx.update(|cx| {
+            let composer = win.read(cx).expect("open").composer.clone();
+            AnyWindowHandle::from(win)
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    // Drop in the empty area above the composer.
+                    dispatch_file_drop(vec![file.clone()], point(px(60.), px(40.)), window, cx);
+                })
+                .expect("open");
+            assert_eq!(win.read(cx).expect("open").host_drops, 1);
+            assert_eq!(composer.read(cx).attachments.len(), 1);
+            assert_eq!(composer.read(cx).attachments[0].path, file);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,7 @@
 //! the box's Ask / Always allow and model ([`tasks::start`]) and reports it
 //! ([`NewTaskEvent::Started`]).
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use gpui_kit::*;
 
@@ -111,6 +111,16 @@ impl NewTask {
     /// Put `code` in the box.
     pub fn add_context(&mut self, code: Vec<CodeRef>, window: &mut Window, cx: &mut Context<Self>) {
         add_code(&self.composer, code, window, cx);
+    }
+
+    /// Attach `paths` (dropped files) to the box and focus it.
+    pub fn attach_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| composer.attach_paths(paths, window, cx));
+    }
+
+    /// Control whether the inner composer card handles file drops itself.
+    pub fn set_own_drop_target(&mut self, own: bool, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| composer.set_own_drop_target(own, cx));
     }
 
     /// Carry `context` into the next task started from the box (the Agents
