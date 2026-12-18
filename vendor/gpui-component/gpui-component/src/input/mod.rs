@@ -37,6 +37,8 @@ pub use gpui_base::input::{LineMargin, MarginLine};
 pub use gpui_base::input::{EditorScrollbarContext, EditorScrollbarRenderer, GutterGeometry};
 // dove patch (completion look)
 pub use popovers::CompletionLook;
+// dove patch (large file perf)
+pub use gpui_base::input::RopeBuilder;
 // dove patch (inline hint)
 pub use gpui_base::input::InlineCompletionHint;
 /// The shared editing engine. Internal to the framework: components reach it

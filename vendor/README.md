@@ -397,6 +397,15 @@ The pass runs the injection query over the whole tree and parses every layer aga
 
 An editor always laid out every row inside its own bounds, which is right while its bounds are its viewport. dove's Changes pane puts the editor of a file being edited inside the diff at the file's full height, in the diff's own scroll (`crates/dove/src/panes/diff_surface/edit.rs`): without this a 20,000-line file would shape 20,000 rows every frame. An editor whose bounds are all on screen behaves as before. Marked `// dove patch (clipped rows)`.
 
+## gpui-base / gpui-component: large file loading, O(1) unwrapped display map, and bounded shaping
+
+- `gpui-component/gpui-base/src/input/editor/display_map/text_wrapper.rs`, `wrap_map.rs`, `display_map.rs`: `TextWrapper` defers rebuilds on `set_font`/`set_tab_size`/`set_wrapping_indent`/`set_wrap_width` until `prepare_if_need` (coalescing 3-4 first-frame full-file passes into 1), ignores non-positive `wrap_width <= 0`, and adds an O(1) zero-allocation direct mode (`UNWRAPPED_DIRECT_THRESHOLD = 4096`) when `wrap_width.is_none()` so multi-million-line files (e.g. 35M LOC) skip building a multi-GB `SumTree<LineItem>`.
+- `gpui-component/gpui-base/src/input/editor/display_map/fold_map.rs`: `is_fold_candidate` and `is_folded_at` use binary search (`O(log C)`) instead of linear scan (`O(C)`) per visible line per frame.
+- `gpui-component/gpui-base/src/input/base/element.rs`: moves `ensure_text_prepared` after `on_layout_changed`/`set_wrapping_indent`, caps `longest_row` shaping above 4 KiB, and caps unwrapped visible-line shaping to a generous window past the horizontal scroll viewport so 32 KB-1 MB single lines (wide TSVs/minified files) stay fast.
+- `gpui-component/gpui-base/src/input/base/state.rs`, `input/mod.rs`, `gpui-component/src/input/mod.rs`: exposes `RopeBuilder` and `InputBaseState::set_rope` for zero-copy streaming load off the UI thread, uses `Rope::len_utf16` in `replace_text`, avoids duplicate full-file `Rope::from` on whole-buffer replacement, bounds `previous_start_of_word_at`/`next_end_of_word_at` to a local window, and caps `aria_value` at 64 KiB so Windows UIA does not clone multi-MB buffers every frame.
+
+Marked `// dove patch (large file perf)`.
+
 ## gpui-pre-windows: drawing without a graphics card
 
 - `gpui-pre-windows/src/directx_devices.rs`: with `DOVE_GPU=software` in the environment, `get_adapter` passes over the real adapters and takes the software one (Microsoft Basic Render Driver), so a machine with a GPU draws the way a VDI or a remote desktop without one does. For measuring and testing; nothing changes when the variable is unset.

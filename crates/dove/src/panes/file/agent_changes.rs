@@ -20,6 +20,7 @@ use gpui_kit::component::input::{
     OverviewRulerDecorationCollection, OverviewRulerLane, RopeExt as _,
 };
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::FilePanel;
@@ -297,6 +298,14 @@ impl FilePanel {
                 let _ = this.update(cx, |this, cx| this.agent_changes.schedule(cx));
             });
         }
+        // Avoid allocating 2x full-file String + Arc<str> on the UI thread when
+        // no agent has pending edits for this file (or while viewing a huge file).
+        if sources.is_empty() {
+            if !self.agent_changes.hunks.is_empty() {
+                self.set_agent_hunks(Vec::new(), cx);
+            }
+            return;
+        }
         let buffer: Arc<str> = self.editor.read(cx).text().to_string().into();
         let inputs: Vec<(Arc<str>, Arc<str>)> = sources.iter().map(|source| (source.old.clone(), source.new.clone())).collect();
         let placing =
@@ -417,7 +426,7 @@ impl FilePanel {
             .iter()
             .enumerate()
             .map(|(ix, hunk)| {
-                let height = BAR_HEIGHT + hunk.placed.removed.len() as f32 * line_height;
+                let height = BAR_HEIGHT + inline_removed_rows(hunk.placed.removed.len()) as f32 * line_height;
                 let weak = weak.clone();
                 LineGap::new(hunk.placed.lines.start, px(height), move |_, cx| {
                     match weak.upgrade().and_then(|this| this.read(cx).agent_changes.hunks.get(ix).cloned()) {
@@ -533,7 +542,7 @@ impl FilePanel {
         let lines = rope.lines_len();
         let start = rope.line_start_offset(added.start.min(lines));
         let end = if added.end >= lines { rope.len() } else { rope.line_start_offset(added.end) };
-        let open_end = rope.len() > 0 && !rope.to_string().ends_with('\n');
+        let open_end = rope.len() > 0 && rope.chunks().last().is_none_or(|chunk| !chunk.ends_with('\n'));
         let text = lines_back(removed, open_end && added.end >= lines, open_end && added.start >= lines);
         self.editor.update(cx, |editor, cx| {
             editor.set_selected_range(start..end, cx);
@@ -543,6 +552,19 @@ impl FilePanel {
     }
 }
 
+/// Maximum removed lines rendered inline inside a single editor `LineGap`.
+/// Larger deletions (e.g. -2003 lines in a TSV) show a summary tail row instead
+/// of building thousands of DOM nodes on every frame.
+const MAX_INLINE_REMOVED: usize = 40;
+
+/// Maximum bytes of one removed line rendered inline before truncating.
+const MAX_INLINE_REMOVED_BYTES: usize = 1024;
+
+/// Number of visual rows occupied by `removed` inside an inline `LineGap`.
+fn inline_removed_rows(removed_count: usize) -> usize {
+    if removed_count <= MAX_INLINE_REMOVED { removed_count } else { MAX_INLINE_REMOVED + 1 }
+}
+
 /// The bar over change `ix` and its removed lines, the gap's element.
 fn render_hunk(ix: usize, hunk: &AgentHunk, panel: WeakEntity<FilePanel>, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
@@ -550,6 +572,9 @@ fn render_hunk(ix: usize, hunk: &AgentHunk, panel: WeakEntity<FilePanel>, cx: &m
     let undo = panel.clone();
     let keep = panel.clone();
     let line_height = t.editor_line_height;
+    let total_removed = hunk.placed.removed.len();
+    let shown_removed = total_removed.min(MAX_INLINE_REMOVED);
+    let omitted = total_removed.saturating_sub(shown_removed);
     v_flex_full()
         .id(("agent-hunk", ix))
         .occlude()
@@ -586,7 +611,29 @@ fn render_hunk(ix: usize, hunk: &AgentHunk, panel: WeakEntity<FilePanel>, cx: &m
                         }),
                 ),
         )
-        .children(hunk.placed.removed.iter().map(|line| removed_line(line, line_height, &t)))
+        .children(hunk.placed.removed.iter().take(shown_removed).map(|line| removed_line(line, line_height, &t)))
+        .when(omitted > 0, |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .w_full()
+                    .h(line_height)
+                    .bg(with_alpha(t.red, 0x12))
+                    .child(div().flex_none().w(px(44.)))
+                    .child(div().flex_none().w(px(3.)).h_full().bg(crate::theme::vivid(t.red)))
+                    .child(div().flex_none().w(px(10.)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(t.ui_font.clone())
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(format!("… {omitted} more removed lines")),
+                    ),
+            )
+        })
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
             let position = event.position;
@@ -603,6 +650,12 @@ fn v_flex_full() -> Div {
 /// One removed line: red tint, a red gutter bar where the agent's colour
 /// would be, the code struck through.
 pub(super) fn removed_line(line: &str, line_height: Pixels, t: &Tokens) -> Div {
+    let preview = if line.len() > MAX_INLINE_REMOVED_BYTES {
+        let end = line.floor_char_boundary(MAX_INLINE_REMOVED_BYTES);
+        format!("{}…", line[..end].replace('\t', "    "))
+    } else {
+        line.replace('\t', "    ")
+    };
     div()
         .flex()
         .flex_row()
@@ -621,7 +674,7 @@ pub(super) fn removed_line(line: &str, line_height: Pixels, t: &Tokens) -> Div {
                 .text_size(t.mono_size)
                 .text_color(t.struck_text)
                 .line_through()
-                .child(SharedString::from(line.replace('\t', "    "))),
+                .child(SharedString::from(preview)),
         )
 }
 

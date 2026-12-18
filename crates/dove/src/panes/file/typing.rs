@@ -139,8 +139,8 @@ impl FilePanel {
             return;
         };
         // Ctrl+I's change writes lines itself; lines added or taken away
-        // aren't a rename.
-        if self.ai.has_change() || prev.lines_len() != rope.lines_len() {
+        // aren't a rename. Skip multi-megabyte buffers to avoid full `to_string()`.
+        if self.ai.has_change() || prev.lines_len() != rope.lines_len() || rope.len() > 2 * 1024 * 1024 {
             self.ai.typing.editing = None;
             self.set_rename(None, cx);
             return;

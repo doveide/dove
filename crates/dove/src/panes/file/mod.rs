@@ -108,6 +108,22 @@ actions!(
     ]
 );
 
+/// Compare a `Rope` against a `&str` without allocating a contiguous `String`.
+fn rope_eq_str(rope: &input::Rope, other: &str) -> bool {
+    if rope.len() != other.len() {
+        return false;
+    }
+    let mut offset = 0;
+    for chunk in rope.chunks() {
+        let end = offset + chunk.len();
+        if other.as_bytes().get(offset..end) != Some(chunk.as_bytes()) {
+            return false;
+        }
+        offset = end;
+    }
+    true
+}
+
 /// The editor's own keys (the menus show them).
 pub fn init(cx: &mut App) {
     let editor = Some("DoveFile > Input");
@@ -603,7 +619,7 @@ impl FilePanel {
             editor.set_tab_size(TabSize { tab_size: indent.size, hard_tabs: indent.tabs }, cx);
             editor.set_auto_close(prefs.close_brackets, window, cx);
             if wrap {
-                editor.set_soft_wrap(prefs.wrap, window, cx);
+                editor.set_soft_wrap(!self.view_only && prefs.wrap, window, cx);
             }
             editor.set_line_number(prefs.line_numbers != prefs::LineNumbers::Off, window, cx);
             editor.set_relative_line_numbers(prefs.line_numbers == prefs::LineNumbers::Relative, cx);
@@ -785,8 +801,7 @@ impl FilePanel {
     }
 
     fn on_edit(&mut self, cx: &mut Context<Self>) {
-        let text = self.editor.read(cx).text().to_string();
-        let dirty = text != self.saved;
+        let dirty = if self.view_only { false } else { !rope_eq_str(self.editor.read(cx).text(), &self.saved) };
         if dirty != self.dirty {
             self.dirty = dirty;
             cx.emit(PanelEvent::LayoutChanged);
@@ -794,6 +809,7 @@ impl FilePanel {
         if self.rendered
             && let Some(view) = &self.rendered_view
         {
+            let text = self.editor.read(cx).text().to_string();
             view.update(cx, |view, cx| view.set_text(&text, cx));
         }
         // Settings › Editor › Change markers: after a pause in typing, or
@@ -812,17 +828,31 @@ impl FilePanel {
 
     /// Recompute the gutter against the git index after `delay`.
     fn schedule_diff(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        if self.view_only || self.editor.read(cx).text().len() > states::LOAD_IN_BACKGROUND as usize {
+            self.set_hunks(Vec::new(), false, cx);
+            return;
+        }
         let project = self.deps.project.read(cx);
         let (Some(root), Some(relative)) = (project.git_root().map(Path::to_path_buf), project.git_relative(&self.path)) else {
             self.set_hunks(Vec::new(), false, cx);
             self.refresh_blame(cx);
             return;
         };
-        let text = self.editor.read(cx).text().to_string();
+        // Materialize the rope only after the debounce window fires so rapid
+        // typing never clones a multi-megabyte buffer for cancelled timers.
         self.diff_task = Some(cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
+            let Ok(text) = this.read_with(cx, |this, cx| {
+                let rope = this.editor.read(cx).text();
+                (rope.len() <= states::LOAD_IN_BACKGROUND as usize).then(|| rope.to_string())
+            }) else {
+                return;
+            };
+            let Some(text) = text else {
+                return;
+            };
             let result = cx.background_executor().spawn(async move { dove_git::diff_against_index(&root, &relative, &text) }).await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Some(hunks)) => this.set_hunks(hunks, true, cx),

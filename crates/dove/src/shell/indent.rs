@@ -213,7 +213,16 @@ pub fn indent_of(file: &FilePanel, cx: &App) -> Indent {
         {
             return *indent;
         }
-        let indent = detect(&text.to_string());
+        // Sample only the leading 64 KiB so multi-megabyte files never allocate
+        // or scan their entire text on the UI thread just to detect indent style.
+        const INDENT_SAMPLE_BYTES: usize = 64 * 1024;
+        let sample = if len <= INDENT_SAMPLE_BYTES {
+            text.to_string()
+        } else {
+            let end = text.floor_char_boundary(INDENT_SAMPLE_BYTES);
+            text.slice(0..end).to_string()
+        };
+        let indent = detect(&sample);
         detected.insert(file.path().to_path_buf(), (len, indent));
         indent
     });

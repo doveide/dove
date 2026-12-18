@@ -172,8 +172,17 @@ impl Lines {
         let hash = |line: usize| {
             key.syntax.is_none().then(|| {
                 let mut hasher = std::hash::DefaultHasher::new();
+                // Hash only up to REACH bytes (matching the overview width) so
+                // multi-KB/MB TSV or minified lines are not hashed whole every frame.
+                let mut remaining = REACH;
                 for chunk in rope.slice_line(line).chunks() {
-                    hasher.write(chunk.as_bytes());
+                    let bytes = chunk.as_bytes();
+                    let take = bytes.len().min(remaining);
+                    hasher.write(&bytes[..take]);
+                    remaining -= take;
+                    if remaining == 0 {
+                        break;
+                    }
                 }
                 hasher.finish()
             })
