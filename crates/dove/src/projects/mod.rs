@@ -768,32 +768,34 @@ impl ProjectShell {
             cx.spawn_in(window, async move |shell, cx| {
                 for (orig_ix, root) in deferred_roots {
                     cx.background_executor().timer(Duration::from_millis(16)).await;
-                    let ok = shell.update_in(cx, |this, window, cx| {
-                        this.pending_hydration.retain(|(_, pending)| !dove_os::paths::same_path(pending, &root));
-                        if this.set.position(&root).is_some() || this.open_elsewhere(&root, window, cx).is_some() {
-                            return;
-                        }
-                        let open = Self::build(root.clone(), window, cx);
-                        let (pos, inserted) = this.set.insert_inactive(orig_ix, root);
-                        if !inserted {
-                            return;
-                        }
-                        let was_empty = this.projects.is_empty();
-                        if pos <= this.projects.len() {
-                            this.projects.insert(pos, open);
-                        } else {
-                            this.projects.push(open);
-                        }
-                        if was_empty {
-                            this.blank = None;
-                            this.shown_workspace().clone().update(cx, |workspace, cx| workspace.activate(window, cx));
-                            this.set_title(window, cx);
-                        }
-                        this.install_deps_in_front(window, cx);
-                        this.refresh(cx);
-                        cx.notify();
+                    let ok = cx.update(|window, cx| {
+                        shell.update(cx, |this, cx| {
+                            this.pending_hydration.retain(|(_, pending)| !dove_os::paths::same_path(pending, &root));
+                            if this.set.position(&root).is_some() || this.open_elsewhere(&root, window, cx).is_some() {
+                                return;
+                            }
+                            let open = Self::build(root.clone(), window, cx);
+                            let (pos, inserted) = this.set.insert_inactive(orig_ix, root);
+                            if !inserted {
+                                return;
+                            }
+                            let was_empty = this.projects.is_empty();
+                            if pos <= this.projects.len() {
+                                this.projects.insert(pos, open);
+                            } else {
+                                this.projects.push(open);
+                            }
+                            if was_empty {
+                                this.blank = None;
+                                this.shown_workspace().clone().update(cx, |workspace, cx| workspace.activate(window, cx));
+                                this.set_title(window, cx);
+                            }
+                            this.install_deps_in_front(window, cx);
+                            this.refresh(cx);
+                            cx.notify();
+                        })
                     });
-                    if ok.is_err() {
+                    if !matches!(ok, Ok(Ok(()))) {
                         return;
                     }
                 }
@@ -1508,13 +1510,16 @@ impl ProjectShell {
     /// The window where `root` is open (or awaiting hydration), when it isn't this one.
     fn open_elsewhere(&self, root: &Path, window: &Window, cx: &App) -> Option<AnyWindowHandle> {
         let here = window.window_handle();
-        cx.try_global::<Shells>()?.0.iter().filter(|(handle, _)| *handle != here).find_map(|(handle, shell)| {
-            let shell = shell.upgrade()?;
-            let shell = shell.read(cx);
-            let present = shell.set.position(root).is_some()
-                || shell.pending_hydration.iter().any(|(_, pending)| dove_os::paths::same_path(pending, root));
-            present.then_some(*handle)
-        })
+        let this = self.weak.entity_id();
+        cx.try_global::<Shells>()?.0.iter().filter(|(handle, shell)| *handle != here && shell.entity_id() != this).find_map(
+            |(handle, shell)| {
+                let shell = shell.upgrade()?;
+                let shell = shell.read(cx);
+                let present = shell.set.position(root).is_some()
+                    || shell.pending_hydration.iter().any(|(_, pending)| dove_os::paths::same_path(pending, root));
+                present.then_some(*handle)
+            },
+        )
     }
 
     /// The projects open in dove's other windows, in window order.
@@ -2624,6 +2629,68 @@ mod close_tests {
         cx.run_until_parked();
         assert!(cx.update(|cx| *asked.read(cx)), "the window the quit came from was asked");
         assert!(!quit.get(), "its open question holds the quit");
+    }
+
+    #[test]
+    fn open_elsewhere_never_double_leases_self_across_windows() {
+        use gpui_kit::{px, size};
+        const CHILD: &str = "DOVE_OPEN_ELSEWHERE_DOUBLE_LEASE_TEST_CHILD";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-open-elsewhere-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "projects::close_tests::open_elsewhere_never_double_leases_self_across_windows", "--nocapture"])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+        let root_a = std::path::PathBuf::from(&home).join("project-a");
+        let root_b = std::path::PathBuf::from(&home).join("project-b");
+        let root_c = std::path::PathBuf::from(&home).join("project-c");
+        for root in [&root_a, &root_b, &root_c] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let cx = gpui_test::TestAppContext::single();
+        let (first, second) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::chrome::confirm::init(cx);
+            crate::agents::AgentStore::init(cx);
+            crate::panes::register(cx);
+            let mut set_a = super::OpenSet::new(root_a.clone());
+            set_a.open(root_c.clone());
+            set_a.activate(0);
+            let first = super::open_window(set_a, false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows");
+            let second =
+                super::open_window(super::OpenSet::new(root_b.clone()), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                    .expect("the test platform opens windows");
+            (first, second)
+        });
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        let shell_a = cx
+            .update(|cx| cx.global::<super::Shells>().0.iter().find(|(known, _)| *known == first).and_then(|(_, shell)| shell.upgrade()))
+            .expect("first window has a shell");
+        // Even if `open_elsewhere` is invoked while updating `shell_a` with another window's handle,
+        // it must skip `shell_a` by entity ID rather than trying to read itself and panicking.
+        let found = cx.update(|cx| {
+            second
+                .update(cx, |_, window_b, cx| shell_a.update(cx, |this, cx| this.open_elsewhere(&root_a, window_b, cx)))
+                .expect("second window is open")
+        });
+        assert_eq!(found, None, "a shell must never read itself as another window");
+        assert!(
+            cx.update(|cx| shell_a.read(cx).set.position(&root_c).is_some()),
+            "deferred hydration should complete in the owning window"
+        );
     }
 }
 
