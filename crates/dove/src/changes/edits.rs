@@ -9,6 +9,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use dove_agents::{Item, ToolCall, ToolCard, ToolKind, ToolStatus};
@@ -145,7 +146,7 @@ pub(crate) fn folded_edits(edits: &[Edit<'_>], cwd: &Path) -> Vec<FileChanges> {
                         path,
                         before: call.diff.as_ref().and_then(|diff| diff.old_text.clone()),
                         restorable: true,
-                        after: call.diff.as_ref().and_then(|diff| diff.old_text.clone()),
+                        after: None,
                         added: 0,
                         removed: 0,
                         agents: Vec::new(),
@@ -253,12 +254,24 @@ pub(crate) fn turn_changes(items: &[Item], range: Range<usize>, workers: &[Worke
 /// the chat asks again for each edit on every frame, and diffing a big
 /// file takes milliseconds where hashing it takes a fraction of one.
 pub(crate) fn line_counts(old: Option<&str>, new: &str) -> (usize, usize) {
+    const EXACT_HASH_LIMIT: usize = 512 * 1024;
+    const SAMPLE_BYTES: usize = 4096;
+    const COUNT_DEADLINE: Duration = Duration::from_millis(250);
     std::thread_local! {
         static COUNTED: std::cell::RefCell<std::collections::HashMap<(u64, u64), (usize, usize)>> = Default::default();
     }
     let text_hash = |text: &str| {
         let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
+        text.len().hash(&mut hasher);
+        let bytes = text.as_bytes();
+        if bytes.len() <= EXACT_HASH_LIMIT {
+            bytes.hash(&mut hasher);
+        } else {
+            bytes[..SAMPLE_BYTES].hash(&mut hasher);
+            let mid = bytes.len() / 2;
+            bytes[mid - SAMPLE_BYTES / 2..mid + SAMPLE_BYTES / 2].hash(&mut hasher);
+            bytes[bytes.len() - SAMPLE_BYTES..].hash(&mut hasher);
+        }
         hasher.finish()
     };
     let key = (text_hash(old.unwrap_or_default()), text_hash(new));
@@ -267,7 +280,8 @@ pub(crate) fn line_counts(old: Option<&str>, new: &str) -> (usize, usize) {
     }
     #[cfg(test)]
     DIFFED.with(|diffed| diffed.set(diffed.get() + 1));
-    let summary = Diff::new(old.unwrap_or_default(), new, &DiffOptions::default()).summary();
+    let options = DiffOptions { deadline: Some(Instant::now() + COUNT_DEADLINE), ..DiffOptions::default() };
+    let summary = Diff::counts(old.unwrap_or_default(), new, &options);
     let counts = (summary.added, summary.removed);
     COUNTED.with(|counted| {
         let mut counted = counted.borrow_mut();
@@ -289,7 +303,8 @@ std::thread_local! {
 /// [`line_counts`], and the 0-based new line the change ends on: the last
 /// line added, or the new line that follows the last removal.
 pub(crate) fn edit_counts(old: Option<&str>, new: &str) -> (usize, usize, Option<usize>) {
-    let diff = Diff::new(old.unwrap_or_default(), new, &DiffOptions::default());
+    let options = DiffOptions { deadline: Some(Instant::now() + Duration::from_millis(250)), ..DiffOptions::default() };
+    let diff = Diff::new_unpaired(old.unwrap_or_default(), new, &options);
     let summary = diff.summary();
     let last = diff
         .blocks()

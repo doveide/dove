@@ -98,6 +98,8 @@ const COLLAPSE_EASE: Duration = Duration::from_millis(180);
 const FRESH_FADE: Duration = Duration::from_millis(600);
 /// Sides whose syntax colours are kept, beyond the files on screen.
 const COLOURED_FILES: usize = 48;
+/// Soft memory budget for cached file diffs/texts across off-screen files.
+const DATA_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// The rows of the other layout fading in.
 const LAYOUT_FADE: Duration = Duration::from_millis(160);
 /// A host's row opening: what is below it slides down.
@@ -1222,14 +1224,20 @@ impl DiffSurface {
             let visible = self.in_view.clone().find(|&place| self.files.get(place).is_some_and(|state| state.want));
             let id = match visible {
                 Some(place) => self.files[place].id,
-                None => loop {
-                    let Some(id) = self.wanted.pop_front() else {
+                None => {
+                    // Don't prefetch off-screen files once we're already at the memory budget.
+                    if self.cached_data_bytes() >= DATA_BUDGET_BYTES {
                         return;
-                    };
-                    if self.state(id).is_some_and(|state| state.want) {
-                        break id;
                     }
-                },
+                    loop {
+                        let Some(id) = self.wanted.pop_front() else {
+                            return;
+                        };
+                        if self.state(id).is_some_and(|state| state.want) {
+                            break id;
+                        }
+                    }
+                }
             };
             let Some(place) = self.place(id) else {
                 continue;
@@ -1325,7 +1333,57 @@ impl DiffSurface {
         if self.reveal.is_some_and(|(file, ..)| file == id) {
             self.finish_reveal(cx);
         }
+        self.forget_data(cx);
         cx.notify();
+    }
+
+    /// Total text bytes currently held in `FileData` across loaded files.
+    fn cached_data_bytes(&self) -> usize {
+        self.files.iter().filter_map(|state| state.data.as_ref()).map(|data| data.old.len() + data.new.len()).sum()
+    }
+
+    /// Evict least-recently-seen off-screen file diffs and their cached texts
+    /// when total retained text exceeds [`DATA_BUDGET_BYTES`].
+    fn forget_data(&mut self, cx: &mut Context<Self>) {
+        let mut total = self.cached_data_bytes();
+        if total <= DATA_BUDGET_BYTES {
+            return;
+        }
+        let editing = self.editing.as_ref().map(|e| e.file);
+        let in_view = self.in_view.clone();
+        let mut candidates: Vec<(u64, usize, usize)> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(place, state)| !in_view.contains(place) && Some(state.id) != editing && !state.reading && state.data.is_some())
+            .map(|(place, state)| {
+                let bytes = state.data.as_ref().map_or(0, |d| d.old.len() + d.new.len());
+                (state.seen, place, bytes)
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&(seen, _, _)| seen);
+        let mut evicted = Vec::new();
+        for (_, place, bytes) in candidates {
+            if total <= DATA_BUDGET_BYTES {
+                break;
+            }
+            let state = &mut self.files[place];
+            state.data = None;
+            state.colors = None;
+            state.wrapped = None;
+            state.open.clear();
+            state.found = None;
+            state.want = false;
+            evicted.push(state.id);
+            total = total.saturating_sub(bytes);
+        }
+        if !evicted.is_empty() {
+            self.set.update(cx, |set, _| {
+                for id in evicted {
+                    set.forget_texts(id);
+                }
+            });
+        }
     }
 
     /// Colour both sides of file `place` off the UI thread, once per diff.
@@ -1473,6 +1531,15 @@ impl DiffSurface {
         }
         for place in first..end {
             self.files[place].seen = self.frame;
+            if self.files[place].data.is_none()
+                && !self.files[place].reading
+                && !self.files[place].want
+                && matches!(self.files[place].body, BodyKind::Rows | BodyKind::Skeleton | BodyKind::Empty)
+            {
+                self.files[place].want = true;
+                self.wanted.push_front(self.files[place].id);
+                self.pump(cx);
+            }
             if self.files[place].body == BodyKind::Rows {
                 self.color(place, cx);
             }
@@ -1483,6 +1550,7 @@ impl DiffSurface {
         }
         if self.frame.is_multiple_of(256) {
             self.forget_colors();
+            self.forget_data(cx);
         }
         if !self.first_rows && self.files[first..end].iter().any(|state| state.body == BodyKind::Rows) {
             self.first_rows = true;

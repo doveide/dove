@@ -41,6 +41,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use dove_diff::{Diff, DiffOptions};
@@ -520,13 +521,17 @@ fn read_side(source: &TextSource, readers: &mut Readers) -> Result<SideText, Str
     if let Some(side) = source.ready() {
         return Ok(side);
     }
+    let git = |result: anyhow::Result<Option<Content>>| result.map_err(|err| format!("{err:#}"));
     let content = match source {
-        // A large binary file on disk is not read whole to learn that.
+        // A large binary file on disk or in git is not copied whole to learn that.
         TextSource::Disk(path) => match compare::file_content(path) {
             Ok(content) => Some(content),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(format!("{}: {err}", path.display())),
         },
+        TextSource::Blob { root, id } => git(readers.of(root)?.blob_content(id).map(Some))?,
+        TextSource::Index { root, path } => git(readers.of(root)?.index_content(path))?,
+        TextSource::Revision { root, revision, path } => git(readers.of(root)?.revision_content(revision, path))?,
         _ => read_bytes(source, readers)?.map(Content::from_bytes),
     };
     Ok(match content {
@@ -575,7 +580,8 @@ fn measure(job: &MeasureJob, readers: &mut Readers) -> Measured {
     };
     let counts = match (text(&old), text(&new)) {
         (Some(old), Some(new)) => {
-            let summary = Diff::new(&old, &new, &DiffOptions::default()).summary();
+            let options = DiffOptions { deadline: Some(Instant::now() + Duration::from_millis(250)), ..DiffOptions::default() };
+            let summary = Diff::counts(&old, &new, &options);
             Some(LineCounts { added: summary.added, removed: summary.removed })
         }
         _ => None,

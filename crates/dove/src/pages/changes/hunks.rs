@@ -4,7 +4,11 @@
 //! line acts on. Pure: the view computes it off the UI thread from the two
 //! texts and draws it.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dove_diff::{Diff, DiffOptions, Picks, RowKind, Side};
 
@@ -71,7 +75,14 @@ pub struct FileDiff {
 
 impl FileDiff {
     pub fn new(old: Arc<str>, new: Arc<str>) -> Self {
-        let diff = Diff::new(&old, &new, &DiffOptions::default());
+        const DIFF_DEADLINE: Duration = Duration::from_millis(500);
+        const UNPAIRED_THRESHOLD: usize = 4 * 1024 * 1024;
+        let options = DiffOptions { deadline: Some(Instant::now() + DIFF_DEADLINE), ..DiffOptions::default() };
+        let diff = if old.len() + new.len() > UNPAIRED_THRESHOLD {
+            Diff::new_unpaired(&old, &new, &options)
+        } else {
+            Diff::new(&old, &new, &options)
+        };
         let hunks = hunks(&diff, &old, &new);
         let summary = diff.summary();
         Self { added: summary.added, removed: summary.removed, old, new, diff, hunks }
@@ -199,19 +210,36 @@ impl BlockStart for dove_diff::Block {
 pub fn hunks(diff: &Diff, old: &str, new: &str) -> Vec<Hunk> {
     // The code a hunk is in is read from the side that has it.
     let (text, side) = if new.is_empty() { (old, Side::Old) } else { (new, Side::New) };
+    let raw_hunks = diff.hunks(CONTEXT);
+    if raw_hunks.is_empty() {
+        return Vec::new();
+    }
     let lines: Vec<&str> = text.lines().collect();
-    diff.hunks(CONTEXT)
-        .into_iter()
+    let changed_ranges: Vec<Range<usize>> = raw_hunks
+        .iter()
         .map(|hunk| {
             let blocks = &diff.blocks()[hunk.blocks.clone()];
             let first = &blocks[0];
             let last = &blocks[blocks.len() - 1];
+            match side {
+                Side::Old => first.old.start..last.old.end,
+                Side::New => first.new.start..last.new.end,
+            }
+        })
+        .collect();
+    let scopes = scopes_for_hunks(&lines, &changed_ranges);
+    raw_hunks
+        .into_iter()
+        .zip(scopes)
+        .map(|(hunk, scope)| {
+            let blocks = &diff.blocks()[hunk.blocks.clone()];
+            let first = &blocks[0];
+            let last = &blocks[blocks.len() - 1];
             let part = Part { old: first.old.start..last.old.end, new: first.new.start..last.new.end };
-            let (shown, changed) = match side {
-                Side::Old => (hunk.old.clone(), part.old.clone()),
-                Side::New => (hunk.new.clone(), part.new.clone()),
+            let shown = match side {
+                Side::Old => hunk.old.clone(),
+                Side::New => hunk.new.clone(),
             };
-            let scope = scope_of(&lines, changed);
             let lines = (shown.start + 1, shown.end.max(shown.start + 1));
             Hunk {
                 rows: hunk.rows,
@@ -226,10 +254,151 @@ pub fn hunks(diff: &Diff, old: &str, new: &str) -> Vec<Hunk> {
         .collect()
 }
 
+/// Active declaration tracked during the single forward pass in [`scopes_for_hunks`].
+struct ActiveScope {
+    at: usize,
+    name: String,
+    kind: ScopeKind,
+}
+
+enum ScopeKind {
+    Heading(usize),
+    Indent(usize),
+    Braces { open_line: usize, open: usize },
+    FixedEnd(usize),
+}
+
+/// Compute [`scope_of`] for every monotonically-ordered hunk in one O(N) forward pass
+/// over `lines`, avoiding O(H * N^2) rescans on files with many hunks.
+fn scopes_for_hunks(lines: &[&str], changed_ranges: &[Range<usize>]) -> Vec<Option<String>> {
+    const SIGNATURE: usize = 16;
+    let mut results = vec![None; changed_ranges.len()];
+    let mut queries: Vec<(usize, usize, usize)> = Vec::new();
+    for (idx, changed) in changed_ranges.iter().enumerate() {
+        let first = changed.clone().find(|&at| lines.get(at).is_some_and(|line| !line.trim().is_empty())).unwrap_or(changed.start);
+        if first < changed.end
+            && let Some(name) = lines.get(first).and_then(|line| declaration(line))
+        {
+            results[idx] = Some(name);
+            continue;
+        }
+        if changed.start > 0 && first < lines.len() {
+            queries.push((first, changed.start, idx));
+        }
+    }
+    if queries.is_empty() {
+        return results;
+    }
+    queries.sort_by_key(|&(first, _, _)| first);
+    let max_first = queries.last().map_or(0, |&(first, _, _)| first);
+    let scan_len = max_first.saturating_add(1).min(lines.len());
+    let mut active: Vec<ActiveScope> = Vec::new();
+    let mut next_q = 0usize;
+
+    for (line_ix, &line) in lines.iter().enumerate().take(scan_len) {
+        // Close headings, indent blocks, and fixed-end scopes that ended on or before `line_ix`.
+        let trimmed = line.trim();
+        let line_heading = heading_level(line);
+        let line_indent = if !trimmed.is_empty() { Some(indent(line)) } else { None };
+        active.retain(|scope| match scope.kind {
+            ScopeKind::Heading(level) => line_heading.is_none_or(|other| other > level),
+            ScopeKind::Indent(depth) => line_indent.is_none_or(|d| d > depth),
+            ScopeKind::FixedEnd(end_exclusive) => line_ix < end_exclusive,
+            ScopeKind::Braces { .. } => true,
+        });
+
+        // Answer any queries whose `first` is `line_ix` (before braces on `line_ix` close,
+        // because `extent` returns `next + 1 > line_ix` for a brace closing on `line_ix`).
+        while next_q < queries.len() && queries[next_q].0 == line_ix {
+            let (_, changed_start, idx) = queries[next_q];
+            results[idx] = active.iter().rev().find(|scope| scope.at < changed_start).map(|scope| scope.name.clone());
+            next_q += 1;
+        }
+        if next_q >= queries.len() {
+            break;
+        }
+
+        // Update active brace-delimited scopes whose opening `{` was on an earlier line.
+        if active.iter().any(|s| matches!(s.kind, ScopeKind::Braces { open_line, .. } if line_ix > open_line)) {
+            let mut has_braces = false;
+            for b in line.as_bytes() {
+                if *b == b'{' || *b == b'}' {
+                    has_braces = true;
+                    break;
+                }
+            }
+            if has_braces {
+                for scope in &mut active {
+                    if let ScopeKind::Braces { open_line, open } = &mut scope.kind
+                        && line_ix > *open_line
+                    {
+                        for &b in line.as_bytes() {
+                            if b == b'{' {
+                                *open += 1;
+                            } else if b == b'}' {
+                                *open = open.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                active.retain(|scope| !matches!(scope.kind, ScopeKind::Braces { open: 0, .. }));
+            }
+        }
+
+        // Check if `line_ix` itself opens a new declaration that could enclose later lines.
+        if let Some(name) = declaration(line) {
+            if let Some(level) = line_heading {
+                active.push(ActiveScope { at: line_ix, name, kind: ScopeKind::Heading(level) });
+            } else if line.trim_end().ends_with(':') && !line.contains('{') {
+                active.push(ActiveScope { at: line_ix, name, kind: ScopeKind::Indent(indent(line)) });
+            } else {
+                let depth = indent(line);
+                let mut open = 0usize;
+                let mut opened = false;
+                let end_scan = (line_ix + SIGNATURE + 1).min(lines.len());
+                let mut kind = None;
+                for (next, text) in lines.iter().enumerate().take(end_scan).skip(line_ix) {
+                    for &b in text.as_bytes() {
+                        if b == b'{' {
+                            open += 1;
+                            opened = true;
+                        } else if b == b'}' {
+                            open = open.saturating_sub(1);
+                        }
+                    }
+                    if opened {
+                        if open == 0 {
+                            if next > line_ix {
+                                kind = Some(ScopeKind::FixedEnd(next + 1));
+                            }
+                        } else {
+                            kind = Some(ScopeKind::Braces { open_line: next, open });
+                        }
+                        break;
+                    }
+                    let t = text.trim();
+                    if t.ends_with(';') || (next > line_ix && indent(text) == depth && t.starts_with("end")) {
+                        if next > line_ix {
+                            kind = Some(ScopeKind::FixedEnd(next + 1));
+                        }
+                        break;
+                    }
+                }
+                if let Some(kind) = kind {
+                    active.push(ActiveScope { at: line_ix, name, kind });
+                }
+            }
+        }
+    }
+
+    results
+}
+
 /// The code the change `changed` (lines of `lines`; empty where lines were
 /// only removed) is in, as git's funcname names a hunk but read from the
 /// change rather than from the context above it: the declaration the change
 /// starts with, else the nearest declaration above it that still spans it.
+#[cfg(test)]
 pub fn scope_of(lines: &[&str], changed: Range<usize>) -> Option<String> {
     // Blank lines the change starts with don't count.
     let first = changed.clone().find(|&at| lines.get(at).is_some_and(|line| !line.trim().is_empty())).unwrap_or(changed.start);
@@ -253,6 +422,7 @@ fn indent(line: &str) -> usize {
 /// close on, the next line indented no deeper for a block opened by `:`
 /// (Python), the `end` at its depth (Ruby, Lua), the next heading as deep or
 /// deeper for a Markdown heading, else just its own line (`mod name;`).
+#[cfg(test)]
 fn extent(lines: &[&str], at: usize) -> usize {
     /// Lines a signature may run over before its body opens.
     const SIGNATURE: usize = 16;
@@ -526,5 +696,60 @@ impl GutterWatcher {
             assert_eq!(file.row_of_line(500, split).map(|(hunk, _)| hunk), Some(2));
         }
         assert_eq!(FileDiff::new("a\n".into(), "a\n".into()).row_of_line(1, false), None);
+    }
+
+    #[test]
+    fn linear_scope_pass_matches_scope_of_across_languages_and_many_hunks() {
+        let sample = "\
+# Heading One
+intro
+## Heading Two
+body
+
+pub struct Foo {
+    x: usize,
+}
+
+impl Foo {
+    pub fn multi_line(
+        a: usize,
+        b: usize,
+    ) -> usize {
+        let one = a;
+        let two = b;
+        one + two
+    }
+
+    fn one_liner() { 1 }
+
+    fn trailing() {
+        done();
+    }
+}
+
+class Pane:
+    def draw(self):
+        a = 1
+        b = 2
+
+    def hide(self):
+        pass
+
+def ruby_fn
+    work()
+end
+";
+        let lines: Vec<&str> = sample.lines().collect();
+        let ranges: Vec<Range<usize>> = (0..lines.len()).map(|i| i..(i + 1).min(lines.len())).collect();
+        let linear = scopes_for_hunks(&lines, &ranges);
+        for (range, got) in ranges.iter().zip(linear.iter()) {
+            assert_eq!(got, &scope_of(&lines, range.clone()), "mismatch for range {range:?}");
+        }
+        // Pure removals (empty changed ranges) including EOF.
+        let empty_ranges: Vec<Range<usize>> = (0..=lines.len()).map(|i| i..i).collect();
+        let linear_empty = scopes_for_hunks(&lines, &empty_ranges);
+        for (range, got) in empty_ranges.iter().zip(linear_empty.iter()) {
+            assert_eq!(got, &scope_of(&lines, range.clone()), "mismatch for empty range {range:?}");
+        }
     }
 }

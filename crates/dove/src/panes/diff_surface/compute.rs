@@ -2,7 +2,11 @@
 //! widths of its lines and its folds, once per file revision; and the syntax
 //! colours of each side, from that side's own whole text.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dove_diff::{Diff, DiffOptions, LineChange, Pair, Side, Summary, Whitespace};
 use gpui_kit::HighlightStyle;
@@ -32,9 +36,18 @@ impl FileData {
     /// Diff `old` with `new`. With `hide_whitespace`, lines that differ only
     /// in whitespace count as unchanged.
     pub fn new(revision: u64, old: Arc<str>, new: Arc<str>, hide_whitespace: bool) -> Self {
-        let options =
-            DiffOptions { whitespace: if hide_whitespace { Whitespace::IgnoreAll } else { Whitespace::Exact }, ..DiffOptions::default() };
-        let diff = Diff::new(&old, &new, &options);
+        const DIFF_DEADLINE: Duration = Duration::from_millis(500);
+        const UNPAIRED_THRESHOLD: usize = 8 * 1024 * 1024;
+        let options = DiffOptions {
+            whitespace: if hide_whitespace { Whitespace::IgnoreAll } else { Whitespace::Exact },
+            deadline: Some(Instant::now() + DIFF_DEADLINE),
+            ..DiffOptions::default()
+        };
+        let diff = if old.len() + new.len() > UNPAIRED_THRESHOLD {
+            Diff::new_unpaired(&old, &new, &options)
+        } else {
+            Diff::new(&old, &new, &options)
+        };
         let old_widths = line_widths(&old, diff.old_lines());
         let new_widths = line_widths(&new, diff.new_lines());
         let columns = old_widths.iter().chain(&new_widths).copied().max().unwrap_or(0);
@@ -88,11 +101,14 @@ pub struct Highlights {
     spans: Vec<(Range<u32>, HighlightStyle)>,
 }
 
+/// Maximum file byte length for whole-file tree-sitter highlighting.
+const MAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
+
 impl Highlights {
     /// Colour `text` as `language`. The whole text is parsed, so a line is
     /// coloured by what surrounds it in its own file.
     pub fn new(text: &str, language: &str, theme: &HighlightTheme) -> Self {
-        if language == "text" || text.is_empty() || text.len() > u32::MAX as usize {
+        if language == "text" || text.is_empty() || text.len() > MAX_HIGHLIGHT_BYTES {
             return Self::default();
         }
         let mut highlighter = SyntaxHighlighter::new(language);

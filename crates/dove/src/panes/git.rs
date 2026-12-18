@@ -1,6 +1,7 @@
 //! The git panel: branch, staged and unstaged files with per-file stage and
 //! unstage, and a commit box.
 
+use std::ops::Range;
 use std::path::PathBuf;
 
 use dove_git::{ChangeKind, FileStatus, LineStat};
@@ -12,7 +13,7 @@ use gpui_kit::component::{
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
     h_flex,
     input::{Textarea, TextareaState},
-    scroll::ScrollableElement as _,
+    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,13 +29,9 @@ use crate::{
 
 pub const PANEL_NAME: &str = "dove.git";
 
-/// Height of a file row.
+/// Height of a file row (30px row + 2px bottom gap inside `uniform_list`).
 const ROW_HEIGHT: Pixels = px(30.);
-/// Height of the first section header ("Staged"): 6px above and below the
-/// 15px label line.
-const HEADER_HEIGHT: Pixels = px(27.);
-/// Extra space above a later section header ("Changes").
-const HEADER_GAP: Pixels = px(4.);
+const ITEM_HEIGHT: Pixels = px(32.);
 
 pub struct GitPanel {
     deps: PaneDeps,
@@ -46,7 +43,9 @@ pub struct GitPanel {
     hovered: Option<(bool, usize)>,
     /// The section header under the pointer, which shows its bulk action.
     hovered_header: Option<&'static str>,
+    scroll: UniformListScrollHandle,
     task: Option<Task<()>>,
+    amend_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,7 +61,9 @@ impl GitPanel {
             busy: false,
             hovered: None,
             hovered_header: None,
+            scroll: UniformListScrollHandle::new(),
             task: None,
+            amend_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -119,13 +120,22 @@ impl GitPanel {
 
     fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.amend = amend;
-        // Amending starts from the message being replaced.
+        self.amend_task = None;
+        // Amending starts from the message being replaced, read off the UI thread.
         if amend
             && self.message.read(cx).value().trim().is_empty()
             && let Some(root) = self.git_root(cx)
-            && let Ok(Some(previous)) = dove_git::head_message(&root)
         {
-            self.message.update(cx, |message, cx| message.set_value(previous.trim_end().to_string(), window, cx));
+            let work = cx.background_executor().spawn(async move { dove_git::head_message(&root) });
+            self.amend_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let Ok(Some(previous)) = work.await else { return };
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.amend_task = None;
+                    if this.amend && this.message.read(cx).value().trim().is_empty() {
+                        this.message.update(cx, |message, cx| message.set_value(previous.trim_end().to_string(), window, cx));
+                    }
+                });
+            }));
         }
         cx.notify();
     }
@@ -198,8 +208,9 @@ impl GitPanel {
         h_flex()
             .id(label)
             .flex_none()
-            .h(if first { HEADER_HEIGHT } else { HEADER_HEIGHT + HEADER_GAP })
-            .when(!first, |this| this.pt(HEADER_GAP))
+            .h(ITEM_HEIGHT)
+            .items_center()
+            .when(!first, |this| this.pt(px(4.)))
             .px(px(4.))
             .gap(px(6.))
             .text_size(px(12.))
@@ -409,7 +420,7 @@ impl Panel for GitPanel {
 }
 
 impl Render for GitPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let project = self.deps.project.read(cx);
         let Some(git) = project.git().cloned() else {
@@ -435,8 +446,18 @@ impl Render for GitPanel {
                 .into_any_element();
         };
 
-        let staged_count = git.staged().count();
-        let unstaged_count = git.unstaged().count();
+        let staged: Vec<FileStatus> = git.staged().cloned().collect();
+        let unstaged: Vec<FileStatus> = git.unstaged().cloned().collect();
+        let staged_count = staged.len();
+        let unstaged_count = unstaged.len();
+        let clean = staged_count == 0 && unstaged_count == 0;
+        // Virtualized row layout:
+        // 0: "Staged" header
+        // 1..=staged_count: staged files
+        // staged_count + 1: "Changes" header
+        // staged_count + 2 .. staged_count + 2 + unstaged_count: unstaged files
+        // + 1 trailing row if clean ("Working tree clean")
+        let total_items = 2 + staged_count + unstaged_count + usize::from(clean);
         let busy = self.busy;
         let commit_label = match (self.amend, staged_count) {
             (true, _) => SharedString::new_static("Amend last commit"),
@@ -444,6 +465,8 @@ impl Render for GitPanel {
             (false, n) => format!("Commit {n} files").into(),
         };
         let can_commit = !busy && (self.amend || staged_count > 0);
+        let staged_items = std::rc::Rc::new(staged);
+        let unstaged_items = std::rc::Rc::new(unstaged);
 
         v_flex()
             .id("git-panel")
@@ -452,37 +475,75 @@ impl Render for GitPanel {
             .on_action(cx.listener(|this, _: &CommitStaged, window, cx| this.commit(window, cx)))
             .size_full()
             .child(
-                v_flex()
-                    .id("git-files")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .px(px(10.))
                     .py(px(6.))
-                    .gap(px(2.))
-                    .overflow_y_scrollbar()
-                    .child(self.render_section_header(
-                        "Staged",
-                        staged_count,
-                        true,
-                        ("unstage-all", "Unstage all"),
-                        |this, window, cx| this.unstage_all(window, cx),
-                        cx,
-                    ))
-                    .children(git.staged().enumerate().map(|(ix, file)| self.render_file(file, true, ix, window, cx)).collect::<Vec<_>>())
-                    .child(self.render_section_header(
-                        "Changes",
-                        unstaged_count,
-                        false,
-                        ("stage-all", "Stage all"),
-                        |this, window, cx| this.stage_all(window, cx),
-                        cx,
-                    ))
-                    .children(
-                        git.unstaged().enumerate().map(|(ix, file)| self.render_file(file, false, ix, window, cx)).collect::<Vec<_>>(),
+                    .child(
+                        uniform_list(
+                            "git-files",
+                            total_items,
+                            cx.processor(move |this, range: Range<usize>, window, cx| {
+                                let t = tokens(cx);
+                                let changes_header = 1 + staged_count;
+                                let mut out = Vec::with_capacity(range.len());
+                                for row_ix in range {
+                                    let item: AnyElement = if row_ix == 0 {
+                                        this.render_section_header(
+                                            "Staged",
+                                            staged_count,
+                                            true,
+                                            ("unstage-all", "Unstage all"),
+                                            |this, window, cx| this.unstage_all(window, cx),
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    } else if row_ix <= staged_count {
+                                        let ix = row_ix - 1;
+                                        div()
+                                            .h(ITEM_HEIGHT)
+                                            .pb(px(2.))
+                                            .child(this.render_file(&staged_items[ix], true, ix, window, cx))
+                                            .into_any_element()
+                                    } else if row_ix == changes_header {
+                                        this.render_section_header(
+                                            "Changes",
+                                            unstaged_count,
+                                            false,
+                                            ("stage-all", "Stage all"),
+                                            |this, window, cx| this.stage_all(window, cx),
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    } else if row_ix <= changes_header + unstaged_count {
+                                        let ix = row_ix - changes_header - 1;
+                                        div()
+                                            .h(ITEM_HEIGHT)
+                                            .pb(px(2.))
+                                            .child(this.render_file(&unstaged_items[ix], false, ix, window, cx))
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .h(ITEM_HEIGHT)
+                                            .flex()
+                                            .items_center()
+                                            .px(px(4.))
+                                            .text_size(t.row_size)
+                                            .text_color(t.text_muted)
+                                            .child("Working tree clean")
+                                            .into_any_element()
+                                    };
+                                    out.push(item);
+                                }
+                                out
+                            }),
+                        )
+                        .track_scroll(&self.scroll)
+                        .size_full(),
                     )
-                    .when(staged_count == 0 && unstaged_count == 0, |this| {
-                        this.child(div().px(px(4.)).py(px(8.)).text_size(t.row_size).text_color(t.text_muted).child("Working tree clean"))
-                    }),
+                    .child(Scrollbar::vertical(&self.scroll)),
             )
             .child(
                 // The composer: a sunken card holding the message, Amend and

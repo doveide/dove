@@ -3,7 +3,14 @@
 //! (removed lines in red, added in green, a few at a time), "Show full"
 //! and, while the change waits for you, Undo and Keep ("An edit, opened").
 
-use std::path::PathBuf;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dove_agents::{ToolCall, ToolCard, ToolKind};
 use dove_diff::{Diff, DiffOptions};
@@ -21,6 +28,12 @@ use crate::{
 
 /// The diff lines an opened edit shows; "Show full" has the rest.
 const ROWS: usize = 12;
+/// Maximum bytes shown for a single preview row (wide minified/TSV lines).
+const MAX_PREVIEW_LINE_BYTES: usize = 512;
+/// Maximum time spent diffing an edit preview on the UI thread.
+const PREVIEW_DIFF_DEADLINE: Duration = Duration::from_millis(200);
+/// Maximum cached edit previews per thread before clearing.
+const PREVIEW_CACHE_CAP: usize = 1024;
 
 pub(super) struct Edit;
 
@@ -47,14 +60,12 @@ impl Kind for Edit {
 
     fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let t = body.t;
-        let mut rows = diff_rows(call);
-        if rows.is_empty() {
+        let preview = cached_preview(call);
+        if preview.rows.is_empty() {
             return None;
         }
-        let first_line = rows.iter().find_map(|row| row.line).unwrap_or(1);
-        rows.truncate(ROWS);
-        dedent(&mut rows);
-        let lines = rows.into_iter().map(|row| {
+        let first_line = preview.first_line;
+        let lines = preview.rows.iter().map(|row| {
             let (sign, color, text) = if row.added { ("+", t.green, t.text) } else { ("−", t.red, t.removed_text) };
             h_flex()
                 .w_full()
@@ -63,7 +74,15 @@ impl Kind for Edit {
                 .font_family(t.mono_font.clone())
                 .text_size(px(11.))
                 .child(div().flex_none().w(px(14.)).flex().justify_center().text_color(color).child(sign))
-                .child(div().min_w_0().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(SharedString::from(row.text)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(text)
+                        .child(SharedString::from(row.text.clone())),
+                )
         });
         let diff = v_flex().w_full().rounded(px(6.)).bg(t.shade(0x47)).overflow_hidden().children(lines);
         let mut column = v_flex().w_full().gap(px(5.)).child(diff);
@@ -95,30 +114,183 @@ impl Kind for Edit {
 
 /// A line of an edit's diff: added or removed, its text, and (added) its
 /// 1-based line in the new text.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::panes::agents_panel) struct DiffRow {
     pub added: bool,
     pub text: String,
     pub line: Option<u32>,
 }
 
+struct EditPreview {
+    rows: Vec<DiffRow>,
+    first_line: u32,
+}
+
+fn truncate_preview_line(line: &str) -> String {
+    if line.len() <= MAX_PREVIEW_LINE_BYTES {
+        return line.to_string();
+    }
+    let mut end = MAX_PREVIEW_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + '…'.len_utf8());
+    out.push_str(&line[..end]);
+    out.push('…');
+    out
+}
+
+fn sample_hash(text: &str, hasher: &mut DefaultHasher) {
+    const EXACT_LIMIT: usize = 64 * 1024;
+    const SAMPLE: usize = 2048;
+    text.len().hash(hasher);
+    let bytes = text.as_bytes();
+    if bytes.len() <= EXACT_LIMIT {
+        bytes.hash(hasher);
+    } else {
+        bytes[..SAMPLE].hash(hasher);
+        let mid = bytes.len() / 2;
+        bytes[mid - SAMPLE / 2..mid + SAMPLE / 2].hash(hasher);
+        bytes[bytes.len() - SAMPLE..].hash(hasher);
+    }
+}
+
+fn preview_cache_key(call: &ToolCall) -> (u64, u64) {
+    let mut h1 = DefaultHasher::new();
+    let mut h2 = DefaultHasher::new();
+    call.id.hash(&mut h1);
+    if let Some(change) = &call.diff {
+        0u8.hash(&mut h1);
+        change.path.hash(&mut h1);
+        if let Some(old) = &change.old_text {
+            1u8.hash(&mut h1);
+            sample_hash(old, &mut h1);
+        } else {
+            0u8.hash(&mut h1);
+        }
+        sample_hash(&change.new_text, &mut h2);
+    } else if let Some(ToolCard::Edit(card)) = &call.card {
+        1u8.hash(&mut h1);
+        card.files.len().hash(&mut h1);
+        let mut hunks = 0usize;
+        for file in &card.files {
+            file.path.hash(&mut h1);
+            file.hunks.len().hash(&mut h2);
+            for hunk in &file.hunks {
+                hunks += 1;
+                hunk.removed.len().hash(&mut h2);
+                hunk.added.len().hash(&mut h2);
+                if hunks <= 4 {
+                    for line in hunk.removed.iter().take(ROWS) {
+                        sample_hash(line, &mut h2);
+                    }
+                    for line in hunk.added.iter().take(ROWS) {
+                        sample_hash(line, &mut h2);
+                    }
+                }
+            }
+        }
+    }
+    (h1.finish(), h2.finish())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PREVIEW_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn cached_preview(call: &ToolCall) -> Arc<EditPreview> {
+    std::thread_local! {
+        static CACHE: RefCell<HashMap<(u64, u64), Arc<EditPreview>>> = Default::default();
+    }
+    let key = preview_cache_key(call);
+    if let Some(hit) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    #[cfg(test)]
+    PREVIEW_COMPUTED.with(|count| count.set(count.get() + 1));
+    let preview = Arc::new(build_preview(call));
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= PREVIEW_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, preview.clone());
+    });
+    preview
+}
+
+fn build_preview(call: &ToolCall) -> EditPreview {
+    let mut rows = Vec::with_capacity(ROWS);
+    let mut first_line = None;
+    if let Some(change) = &call.diff {
+        let old = change.old_text.as_deref().unwrap_or_default();
+        let options = DiffOptions { deadline: Some(Instant::now() + PREVIEW_DIFF_DEADLINE), ..DiffOptions::default() };
+        let diff = Diff::new_unpaired(old, &change.new_text, &options);
+        for block in diff.blocks() {
+            if rows.len() < ROWS {
+                for ix in block.old.clone() {
+                    if rows.len() >= ROWS {
+                        break;
+                    }
+                    rows.push(DiffRow { added: false, text: truncate_preview_line(diff.old_lines().line(old, ix)), line: None });
+                }
+            }
+            if first_line.is_none()
+                && let Some(ix) = block.new.clone().next()
+            {
+                first_line = Some(ix as u32 + 1);
+            }
+            if rows.len() < ROWS {
+                for ix in block.new.clone() {
+                    if rows.len() >= ROWS {
+                        break;
+                    }
+                    rows.push(DiffRow {
+                        added: true,
+                        text: truncate_preview_line(diff.new_lines().line(&change.new_text, ix)),
+                        line: Some(ix as u32 + 1),
+                    });
+                }
+            }
+            if rows.len() >= ROWS && first_line.is_some() {
+                break;
+            }
+        }
+    } else if let Some(ToolCard::Edit(card)) = &call.card {
+        'outer: for hunk in card.files.iter().flat_map(|file| &file.hunks) {
+            for text in &hunk.removed {
+                rows.push(DiffRow { added: false, text: truncate_preview_line(text), line: None });
+                if rows.len() >= ROWS {
+                    break 'outer;
+                }
+            }
+            for text in &hunk.added {
+                rows.push(DiffRow { added: true, text: truncate_preview_line(text), line: None });
+                if rows.len() >= ROWS {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    dedent(&mut rows);
+    EditPreview { rows, first_line: first_line.unwrap_or(1) }
+}
+
 /// An edit's changed lines, each block's removed lines before its added
 /// ones: from its diff, else (read back) its card's hunks.
+#[cfg(test)]
 pub(in crate::panes::agents_panel) fn diff_rows(call: &ToolCall) -> Vec<DiffRow> {
     let mut rows = Vec::new();
     if let Some(change) = &call.diff {
         let old = change.old_text.as_deref().unwrap_or_default();
-        let (old_lines, new_lines): (Vec<&str>, Vec<&str>) = (old.lines().collect(), change.new_text.lines().collect());
-        let diff = Diff::new(old, &change.new_text, &DiffOptions::default());
+        let options = DiffOptions { deadline: Some(Instant::now() + PREVIEW_DIFF_DEADLINE), ..DiffOptions::default() };
+        let diff = Diff::new_unpaired(old, &change.new_text, &options);
         for block in diff.blocks() {
-            rows.extend(block.old.clone().map(|ix| DiffRow {
-                added: false,
-                text: old_lines.get(ix).copied().unwrap_or_default().to_string(),
-                line: None,
-            }));
+            rows.extend(block.old.clone().map(|ix| DiffRow { added: false, text: diff.old_lines().line(old, ix).to_string(), line: None }));
             rows.extend(block.new.clone().map(|ix| DiffRow {
                 added: true,
-                text: new_lines.get(ix).copied().unwrap_or_default().to_string(),
+                text: diff.new_lines().line(&change.new_text, ix).to_string(),
                 line: Some(ix as u32 + 1),
             }));
         }
@@ -194,4 +366,29 @@ fn undo(set: &Entity<ChangeSet>, file: crate::changes::FileId, window: &mut Wind
             }
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn edit_preview_caches_across_frames_and_truncates_wide_lines() {
+        let wide_old = format!("    {}\n", "a".repeat(50_000));
+        let wide_new = format!("    {}\n", "b".repeat(50_000));
+        let call = crate::changes::edits::tests::edit("cache-wide-1", "sweep.tsv", Some(&wide_old), &wide_new);
+        let before = PREVIEW_COMPUTED.with(std::cell::Cell::get);
+        let first = cached_preview(&call);
+        for _ in 0..30 {
+            let again = cached_preview(&call);
+            assert!(Arc::ptr_eq(&first, &again));
+        }
+        assert_eq!(PREVIEW_COMPUTED.with(std::cell::Cell::get) - before, 1);
+        assert_eq!(first.rows.len(), 2);
+        assert_eq!(first.first_line, 1);
+        assert!(first.rows[0].text.len() <= MAX_PREVIEW_LINE_BYTES + '…'.len_utf8());
+        assert!(first.rows[0].text.ends_with('…'));
+        assert!(first.rows[1].text.ends_with('…'));
+    }
 }

@@ -5,7 +5,11 @@
 //! how much of each partly staged file is staged. Read off the UI thread
 //! whenever git's state changes.
 
-use std::{collections::HashMap, path::Path, time::SystemTime};
+use std::{
+    collections::HashMap,
+    path::Path,
+    time::{Duration, Instant, SystemTime},
+};
 
 use dove_diff::{Diff, DiffOptions};
 use dove_git::{
@@ -97,15 +101,22 @@ pub fn read(root: &Path, partly: &[String], file: Option<(&str, Option<u32>)>, h
 /// How many of a file's changed blocks are staged, of how many it has
 /// against `HEAD`.
 fn staged_blocks(root: &Path, path: &str) -> Option<(usize, usize)> {
+    const STAGED_BLOCKS_LIMIT: u64 = 2 * 1024 * 1024;
+    const STAGED_BLOCKS_DEADLINE: Duration = Duration::from_millis(200);
+    let file_path = root.join(path);
+    if std::fs::metadata(&file_path).ok()?.len() > STAGED_BLOCKS_LIMIT {
+        return None;
+    }
     let text = |content: Option<Content>| match content {
-        Some(Content::Text(text)) => Some(text),
+        Some(Content::Text(text)) => (text.len() as u64 <= STAGED_BLOCKS_LIMIT).then_some(text),
         None => Some(String::new()),
         Some(Content::Binary { .. }) => None,
     };
     let head = text(compare::revision_content(root, "HEAD", path).ok()?)?;
     let index = text(compare::index_content(root, path).ok()?)?;
-    let disk = std::fs::read_to_string(root.join(path)).ok()?;
-    let blocks = |old: &str, new: &str| Diff::new(old, new, &DiffOptions::default()).blocks().len();
+    let disk = std::fs::read_to_string(&file_path).ok()?;
+    let options = DiffOptions { deadline: Some(Instant::now() + STAGED_BLOCKS_DEADLINE), ..DiffOptions::default() };
+    let blocks = |old: &str, new: &str| Diff::new_unpaired(old, new, &options).blocks().len();
     Some((blocks(&head, &index), blocks(&head, &disk)))
 }
 

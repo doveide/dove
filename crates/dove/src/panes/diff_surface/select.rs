@@ -3,7 +3,7 @@
 //! are rows like any other here, so a selection across a fold copies the
 //! folded lines and a search reaches them.
 
-use std::{borrow::Cow, ops::Range};
+use std::ops::Range;
 
 use dove_diff::{Diff, RowKind, Side};
 
@@ -192,6 +192,48 @@ pub struct Match {
     pub range: Range<usize>,
 }
 
+/// Maximum search matches reported per file, preventing memory blowups when
+/// searching a single common letter across a huge file.
+const MAX_FIND_MATCHES: usize = 50_000;
+
+/// Find every non-overlapping occurrence of `needle` inside `haystack`.
+/// When `!exact`, performs zero-allocation ASCII case-insensitive matching.
+fn find_in_slice(haystack: &str, needle: &str, exact: bool, mut on_match: impl FnMut(usize) -> bool) {
+    if exact {
+        for (at, _) in haystack.match_indices(needle) {
+            if !on_match(at) {
+                break;
+            }
+        }
+        return;
+    }
+    let hay = haystack.as_bytes();
+    let needle_lower: Vec<u8> = needle.as_bytes().iter().map(u8::to_ascii_lowercase).collect();
+    let nlen = needle_lower.len();
+    if nlen == 0 || hay.len() < nlen {
+        return;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let mut i = 0;
+    let last = hay.len() - nlen;
+    while i <= last {
+        let b = hay[i];
+        if (b == first_lo || b == first_hi)
+            && hay[i..i + nlen].iter().zip(&needle_lower).all(|(h, &n)| h.to_ascii_lowercase() == n)
+            && haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + nlen)
+        {
+            if !on_match(i) {
+                break;
+            }
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Every place `needle` occurs in the diff, in row order: in the new text,
 /// and in the old text on removed lines (an unchanged line is one row and
 /// is found once). Letters match whatever their case unless `needle` has a
@@ -202,32 +244,36 @@ pub fn find_matches(diff: &Diff, old: &str, new: &str, needle: &str) -> Vec<Matc
     }
     let exact = needle.chars().any(char::is_uppercase);
     let mut matches = Vec::new();
-    let mut search = |text: &str, side: Side| {
-        let lines = diff.lines(side);
-        // ASCII folding keeps every byte where it was.
-        let folded;
-        let (haystack, needle) = if exact {
-            (text, Cow::Borrowed(needle))
-        } else {
-            folded = text.to_ascii_lowercase();
-            (folded.as_str(), Cow::Owned(needle.to_ascii_lowercase()))
-        };
-        for (at, found) in haystack.match_indices(needle.as_ref()) {
-            let line = lines.line_at(at);
-            let range = lines.range(line);
-            // Not a match that runs into the line's ending.
-            if at + found.len() > range.end {
-                continue;
-            }
-            let row = diff.row_of(side, line);
-            if side == Side::Old && diff.row(row).kind != RowKind::Removed {
-                continue;
-            }
-            matches.push(Match { row, side, line, range: at - range.start..at - range.start + found.len() });
+    let new_lines = diff.lines(Side::New);
+    find_in_slice(new, needle, exact, |at| {
+        let line = new_lines.line_at(at);
+        let range = new_lines.range(line);
+        if at + needle.len() > range.end {
+            return true;
         }
-    };
-    search(new, Side::New);
-    search(old, Side::Old);
+        let row = diff.row_of(Side::New, line);
+        matches.push(Match { row, side: Side::New, line, range: at - range.start..at - range.start + needle.len() });
+        matches.len() < MAX_FIND_MATCHES
+    });
+    // On Side::Old, only removed lines (inside changed blocks) can match;
+    // scanning blocks directly avoids scanning the whole unchanged old text.
+    let old_lines = diff.lines(Side::Old);
+    'blocks: for block in diff.blocks() {
+        for line in block.old.clone() {
+            if matches.len() >= MAX_FIND_MATCHES {
+                break 'blocks;
+            }
+            let row = diff.row_of(Side::Old, line);
+            if diff.row(row).kind != RowKind::Removed {
+                continue;
+            }
+            let text = old_lines.line(old, line);
+            find_in_slice(text, needle, exact, |at| {
+                matches.push(Match { row, side: Side::Old, line, range: at..at + needle.len() });
+                matches.len() < MAX_FIND_MATCHES
+            });
+        }
+    }
     matches.sort_by_key(|a| (a.row, a.range.start));
     matches
 }
