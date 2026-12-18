@@ -845,12 +845,14 @@ pub enum CompactionEvent {
     },
 }
 
-/// Metadata for a `/btw` forked side thread.
+/// Metadata for a `/btw` forked side thread (retained as fork-boundary
+/// provenance after promotion into a standalone task).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SideThread {
-    /// Root main task session id (1-hop anchor even when `/btw` is run
-    /// inside another `/btw` thread).
-    pub root_session_id: Arc<str>,
+    /// Active 1-hop anchor to the root main task while this `/btw` thread is
+    /// unpromoted; `None` once promoted into a standalone task (or if the root
+    /// session was deleted).
+    pub root_session_id: Option<Arc<str>>,
     /// Number of replayed transcript items copied from the parent before the
     /// fork boundary (collapsed behind the fork divider by default).
     pub forked_items: usize,
@@ -858,6 +860,14 @@ pub struct SideThread {
     pub forked_messages: usize,
     /// True once the side thread has been promoted into a standalone task.
     pub promoted: bool,
+}
+
+impl SideThread {
+    /// Active 1-hop parent session id while this `/btw` thread is unpromoted;
+    /// `None` once promoted into a standalone task (or if its root was deleted).
+    pub fn active_root(&self) -> Option<&Arc<str>> {
+        (!self.promoted).then_some(self.root_session_id.as_ref()).flatten()
+    }
 }
 
 /// Options for starting a session.

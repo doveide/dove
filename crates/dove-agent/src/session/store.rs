@@ -478,14 +478,16 @@ impl SessionStore {
     /// same flow, approval mode, and per-session grants as `session`.
     ///
     /// Anchors `root_session_id` (and `parent_session_id`) to the root main
-    /// task in 1 hop—so running `/btw` inside an existing `/btw` thread copies
-    /// the inner thread's context while staying a sibling under the main task.
+    /// task in 1 hop—so running `/btw` inside an unpromoted `/btw` thread
+    /// copies the inner thread's context while staying a sibling under the main
+    /// task. A promoted side thread is a standalone root task, so `/btw` inside
+    /// it anchors to the promoted task itself.
     pub fn fork_side_thread(&self, session: &str) -> anyhow::Result<(SessionInfo, SideThreadRecord)> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let source = session_info(&tx, session)?;
         let root_id: String = tx
-            .query_row("SELECT root_session_id FROM session_side_threads WHERE session_id = ?1", [session], |row| {
+            .query_row("SELECT root_session_id FROM session_side_threads WHERE session_id = ?1 AND promoted_at IS NULL", [session], |row| {
                 row.get::<_, Option<String>>(0)
             })
             .optional()?
@@ -578,14 +580,23 @@ impl SessionStore {
         Ok(rows)
     }
 
-    /// Graduate a `/btw` side thread into a standalone task. Returns true
-    /// when a side-thread row was updated.
+    /// Graduate a `/btw` side thread into a standalone task: clears its parent
+    /// tether (`root_session_id` and `sessions.parent_session_id`) while
+    /// keeping `forked_messages` and `forked_entry_id` for the fork divider.
+    /// Returns true when a side-thread row was updated.
     pub fn promote_side_thread(&self, session: &str) -> anyhow::Result<bool> {
-        let db = self.db();
-        let updated = db.execute(
-            "UPDATE session_side_threads SET read_only = 0, promoted_at = ?2 WHERE session_id = ?1 AND promoted_at IS NULL",
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let updated = tx.execute(
+            "UPDATE session_side_threads
+             SET read_only = 0, promoted_at = ?2, root_session_id = NULL
+             WHERE session_id = ?1 AND promoted_at IS NULL",
             params![session, now_ms()],
         )?;
+        if updated > 0 {
+            tx.execute("UPDATE sessions SET parent_session_id = NULL WHERE id = ?1", [session])?;
+        }
+        tx.commit()?;
         Ok(updated > 0)
     }
 
@@ -1645,12 +1656,15 @@ mod tests {
         let active = store.side_threads_of(&root).unwrap();
         assert_eq!(active.len(), 2);
 
-        // Promote btw1: promoted_at is set and it leaves unpromoted side_threads_of.
+        // Promote btw1: promoted_at is set, parent tether is cleared, and it
+        // leaves unpromoted side_threads_of.
         assert!(store.promote_side_thread(&btw1.id).unwrap());
         assert!(!store.promote_side_thread(&btw1.id).unwrap(), "second promote is a no-op");
         let after_promote = store.side_thread(&btw1.id).unwrap().unwrap();
         assert!(!after_promote.is_unpromoted());
         assert!(after_promote.promoted_at.is_some());
+        assert_eq!(after_promote.root_session_id, None, "promotion detaches root_session_id");
+        assert_eq!(store.open_session(&btw1.id).unwrap().parent_session, None, "promotion detaches parent_session_id");
         let remaining = store.side_threads_of(&root).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].session_id, btw2.id);
@@ -1659,6 +1673,58 @@ mod tests {
         store.delete(&root).unwrap();
         assert_eq!(store.branch(&btw2.id).unwrap().len(), 6);
         assert_eq!(store.side_thread(&btw2.id).unwrap().unwrap().root_session_id, None);
+    }
+
+    #[test]
+    fn promoted_side_thread_is_a_standalone_root_for_new_btw_and_spending() {
+        let store = memory();
+        let task1 = store.create(Path::new("/work")).unwrap().id;
+        store.set_title(&task1, "main task", false).unwrap();
+        store.append(&task1, message(user("main question"))).unwrap();
+        store.append(&task1, message(assistant("main answer"))).unwrap();
+
+        // Fork task1 into btw1, then promote btw1 into standalone task2.
+        let (task2, rec1) = store.fork_side_thread(&task1).unwrap();
+        assert_eq!(rec1.root_session_id.as_deref(), Some(&*task1));
+        assert!(store.promote_side_thread(&task2.id).unwrap());
+
+        // Add task2's own exchange (with usage cost) and verify Spending
+        // attributes it to task2, not task1.
+        store.append(&task2.id, message(user("task2 prompt"))).unwrap();
+        let mut task2_reply = assistant("task2 answer");
+        if let dove_llm::Message::Assistant(msg) = &mut task2_reply {
+            msg.provider = "anthropic".into();
+            msg.model = "claude".into();
+            msg.usage.input = 100;
+            msg.usage.output = 50;
+            msg.usage.cost.total = 0.05;
+        }
+        store.append(&task2.id, message(task2_reply)).unwrap();
+        let usage = store.usage_since(0).unwrap();
+        let task2_usage = usage.iter().find(|u| u.task == *task2.id);
+        assert!(task2_usage.is_some(), "promoted task's own spend must attribute to task2, got {usage:?}");
+
+        // Forking /btw from promoted task2 must anchor to task2, NOT task1.
+        let (btw_of_task2, rec_of_task2) = store.fork_side_thread(&task2.id).unwrap();
+        assert_eq!(btw_of_task2.parent_session.as_deref(), Some(&*task2.id), "/btw on promoted task2 must parent to task2");
+        assert_eq!(rec_of_task2.root_session_id.as_deref(), Some(&*task2.id), "/btw on promoted task2 must anchor to task2");
+        assert!(store.side_threads_of(&task1).unwrap().is_empty(), "task1 must not inherit task2's /btw threads");
+        let task2_sides = store.side_threads_of(&task2.id).unwrap();
+        assert_eq!(task2_sides.len(), 1);
+        assert_eq!(task2_sides[0].session_id, btw_of_task2.id);
+
+        // Nested /btw inside btw_of_task2 must stay 1-hop under task2 (not task1).
+        let (btw_nested, rec_nested) = store.fork_side_thread(&btw_of_task2.id).unwrap();
+        assert_eq!(btw_nested.parent_session.as_deref(), Some(&*task2.id));
+        assert_eq!(rec_nested.root_session_id.as_deref(), Some(&*task2.id));
+        assert_eq!(store.side_threads_of(&task2.id).unwrap().len(), 2);
+
+        // Backwards compatibility: even an already-promoted DB row whose
+        // root_session_id was not cleared before this fix must anchor to task2.
+        store.db().execute("UPDATE session_side_threads SET root_session_id = ?2 WHERE session_id = ?1", [&*task2.id, &*task1]).unwrap();
+        let (btw_legacy, rec_legacy) = store.fork_side_thread(&task2.id).unwrap();
+        assert_eq!(btw_legacy.parent_session.as_deref(), Some(&*task2.id));
+        assert_eq!(rec_legacy.root_session_id.as_deref(), Some(&*task2.id));
     }
 
     #[test]

@@ -180,8 +180,7 @@ impl Render for TaskPanel {
         let t = tokens(cx);
         let btw_header = self.view.as_ref().and_then(|view| {
             let session = view.read(cx).session().clone();
-            let side = session.read(cx).side_thread()?.clone();
-            let root_id = side.root_session_id.clone();
+            let root_id = session.read(cx).side_thread_root()?.clone();
             let (parent_title, dot_color, pill_bg, pill_border, pill_text) = super::parent_tether_style(&root_id, &t, cx);
             let title = crate::tasks::title_of(&session, cx);
             let panel_id = PanelId::from(cx.entity_id());
@@ -239,21 +238,19 @@ impl Render for TaskPanel {
                             .min_w_0()
                             .gap(px(5.))
                             .items_center()
-                            .when(!side.promoted, |this| {
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .whitespace_nowrap()
-                                        .py(px(1.))
-                                        .px(px(5.))
-                                        .rounded(px(4.))
-                                        .bg(with_alpha(t.purple, 0x24))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.purple)
-                                        .child("btw"),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .py(px(1.))
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .bg(with_alpha(t.purple, 0x24))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.purple)
+                                    .child("btw"),
+                            )
                             .child(
                                 div()
                                     .min_w_0()

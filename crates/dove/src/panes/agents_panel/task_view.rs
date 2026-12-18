@@ -211,7 +211,7 @@ impl TaskView {
         // Keep a `/btw` side thread's live parent-needs-you alert strip in sync.
         let store = crate::agents::AgentStore::global(cx);
         subscriptions.push(cx.observe(&store, |this, _, cx| {
-            if this.session.read(cx).side_thread().is_some() {
+            if this.session.read(cx).side_thread_root().is_some() {
                 cx.notify();
             }
         }));
@@ -2118,7 +2118,7 @@ impl TaskView {
     /// Slim amber alert strip shown at the top of a `/btw` side thread whenever
     /// its parent main task hits `Needs you` (an approval or question).
     fn render_parent_alert(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let root_id = self.session.read(cx).side_thread()?.root_session_id.clone();
+        let root_id = self.session.read(cx).side_thread_root()?.clone();
         let parent = crate::agents::AgentStore::read_global(cx).session_of_chat(&root_id, cx)?;
         let summary = tasks::summarize(&parent, cx);
         if summary.column != tasks::Column::NeedsYou {

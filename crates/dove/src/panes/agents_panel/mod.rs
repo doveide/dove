@@ -390,7 +390,7 @@ impl AgentsPanel {
                         if let Some(view) = &this.task
                             && !AgentStore::read_global(cx).sessions().contains(view.read(cx).session())
                         {
-                            let parent = view.read(cx).session().read(cx).side_thread().map(|s| s.root_session_id.clone());
+                            let parent = view.read(cx).session().read(cx).side_thread_root().cloned();
                             if let Some(root_id) = parent {
                                 this.jump_to_parent(root_id, window, cx);
                             } else {
@@ -534,12 +534,12 @@ impl AgentsPanel {
                 let result = fork_job.await;
                 let _ = cx.update(|window, cx| match result {
                     Ok((forked_info, record)) => {
-                        let root_id = record.root_session_id.unwrap_or_else(|| forked_info.id.clone());
+                        let promoted = !record.is_unpromoted();
                         let initial_side = dove_agents::SideThread {
-                            root_session_id: root_id,
+                            root_session_id: (!promoted).then_some(record.root_session_id).flatten(),
                             forked_items: 0,
                             forked_messages: record.forked_messages,
-                            promoted: record.promoted_at.is_some(),
+                            promoted,
                         };
                         let session = AgentStore::global(cx)
                             .update(cx, |store, cx| store.start_side_thread(&info, cwd, forked_info.id, initial_side, initial_prompt, cx));
@@ -589,7 +589,7 @@ impl AgentsPanel {
     /// Agents panel to its parent task.
     fn pop_out_btw(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         self.btw_menu = false;
-        let root_id = session.read(cx).side_thread().map(|side| side.root_session_id.clone());
+        let root_id = session.read(cx).side_thread_root().cloned();
         let workspace = self.deps.workspace.clone();
         let _ = workspace.update(cx, |ws, cx| ws.open_btw_in_split(session, window, cx));
         if let Some(root_id) = root_id {
@@ -601,7 +601,7 @@ impl AgentsPanel {
     /// immediately while keeping SQLite history in `/resume`).
     fn dismiss_btw(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         let viewing_it = self.task.as_ref().is_some_and(|view| view.read(cx).session() == &session);
-        let root_id = session.read(cx).side_thread().map(|side| side.root_session_id.clone());
+        let root_id = session.read(cx).side_thread_root().cloned();
         AgentStore::global(cx).update(cx, |store, cx| store.close(&session, cx));
         if viewing_it {
             if let Some(root_id) = root_id {
@@ -680,7 +680,7 @@ impl AgentsPanel {
         saved.shown = self.task.as_ref().and_then(|view| {
             let s = view.read(cx).session().read(cx);
             if s.is_unpromoted_side_thread() {
-                s.side_thread().map(|side| side.root_session_id.to_string())
+                s.side_thread_root().map(|root| root.to_string())
             } else {
                 s.session_id().map(|id| id.to_string())
             }
@@ -866,10 +866,8 @@ impl AgentsPanel {
         // switcher + Split pop-out button.
         let open_session = view.read(cx).session().clone();
         if view.read(cx).agent().is_none()
-            && let Some(side) = open_session.read(cx).side_thread().cloned()
-            && !side.promoted
+            && let Some(root_id) = open_session.read(cx).side_thread_root().cloned()
         {
-            let root_id = side.root_session_id.clone();
             let (parent_title, dot_color, pill_bg, pill_border, pill_text) = parent_tether_style(&root_id, &t, cx);
             let title = tasks::title_of(&open_session, cx);
             let siblings = AgentStore::read_global(cx).side_threads_of(&root_id, cx).len();
@@ -1084,8 +1082,8 @@ impl AgentsPanel {
             return None;
         }
         let current = self.task.as_ref()?.read(cx).session().clone();
-        let root_id: Arc<str> = match current.read(cx).side_thread() {
-            Some(side) => side.root_session_id.clone(),
+        let root_id: Arc<str> = match current.read(cx).side_thread_root() {
+            Some(root) => root.clone(),
             None => current.read(cx).session_id()?.clone(),
         };
         let store = AgentStore::read_global(cx);
@@ -1342,10 +1340,7 @@ impl Render for AgentsPanel {
                     && !key.modifiers.control
                     && !key.modifiers.platform
                     && !key.modifiers.shift
-                    && let Some(root_id) = this
-                        .task
-                        .as_ref()
-                        .and_then(|view| view.read(cx).session().read(cx).side_thread().map(|side| side.root_session_id.clone()))
+                    && let Some(root_id) = this.task.as_ref().and_then(|view| view.read(cx).session().read(cx).side_thread_root().cloned())
                 {
                     cx.stop_propagation();
                     this.jump_to_parent(root_id, window, cx);

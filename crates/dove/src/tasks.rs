@@ -686,7 +686,7 @@ pub fn title(session: &AgentSession) -> SharedString {
         if let Some(pending) = session.initial_prompt_preview().map(first_line).filter(|line| !line.is_empty()) {
             return SharedString::from(pending);
         }
-        return SharedString::new_static("Side thread");
+        return if side.promoted { session.title() } else { SharedString::new_static("Side thread") };
     }
     session
         .items()
