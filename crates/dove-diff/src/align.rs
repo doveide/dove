@@ -93,6 +93,19 @@ pub(crate) fn key(line: &str, whitespace: Whitespace) -> Cow<'_, str> {
     }
 }
 
+/// Whether two lines compare equal under `whitespace` without allocating when
+/// they are already byte-identical.
+fn lines_equal(a: &str, b: &str, whitespace: Whitespace) -> bool {
+    if a == b {
+        return true;
+    }
+    match whitespace {
+        Whitespace::Exact => false,
+        Whitespace::IgnoreTrailing => a.trim_end() == b.trim_end(),
+        Whitespace::IgnoreAmount | Whitespace::IgnoreAll => key(a, whitespace) == key(b, whitespace),
+    }
+}
+
 /// Align the lines of `old` with the lines of `new`.
 pub(crate) fn align(
     old: &str,
@@ -109,13 +122,40 @@ pub(crate) fn align(
         return Alignment { changes, approximate: true };
     }
 
-    let mut interner = Interner::new(old_lines.len() + new_lines.len());
+    // Strip common prefix and suffix before interning so large files with
+    // localized edits never hash or allocate for unchanged outer regions.
+    let old_total = old_lines.len();
+    let new_total = new_lines.len();
+    let common_min = old_total.min(new_total);
+    let mut head = 0usize;
+    while head < common_min && lines_equal(old_lines.line(old, head), new_lines.line(new, head), whitespace) {
+        head += 1;
+    }
+    let remaining = common_min - head;
+    let mut tail = 0usize;
+    while tail < remaining && lines_equal(old_lines.line(old, old_total - 1 - tail), new_lines.line(new, new_total - 1 - tail), whitespace)
+    {
+        tail += 1;
+    }
+    if head + tail == old_total && head + tail == new_total {
+        return Alignment { changes: Vec::new(), approximate: false };
+    }
+    // Keep up to two unchanged context lines on each boundary so the indent
+    // heuristic sees the same neighbours as it would on the whole file.
+    let lead = head.min(2);
+    let trail = tail.min(2);
+    let old_base = head - lead;
+    let new_base = head - lead;
+    let old_slice_end = old_total - tail + trail;
+    let new_slice_end = new_total - tail + trail;
+
+    let mut interner = Interner::new((old_slice_end - old_base) + (new_slice_end - new_base));
     // The indentation of the first line that produced each token. Under the
     // whitespace options lines that compare equal can be indented
     // differently; the first one stands for all of them.
     let mut indents: Vec<IndentLevel> = Vec::new();
-    let mut intern = |text, lines: &LineIndex| -> Vec<Token> {
-        (0..lines.len())
+    let mut intern = |text, lines: &LineIndex, range: Range<usize>| -> Vec<Token> {
+        range
             .map(|line| {
                 let content = lines.line(text, line);
                 let token = interner.intern(key(content, whitespace));
@@ -126,8 +166,8 @@ pub(crate) fn align(
             })
             .collect()
     };
-    let old_tokens = intern(old, old_lines);
-    let new_tokens = intern(new, new_lines);
+    let old_tokens = intern(old, old_lines, old_base..old_slice_end);
+    let new_tokens = intern(new, new_lines, new_base..new_slice_end);
 
     let cuts = cuts(&old_tokens, &new_tokens, &indents);
     let ends = cuts.iter().map(|&(old, new)| (old + 2, new + 2)).chain([(old_tokens.len(), new_tokens.len())]);
@@ -149,7 +189,12 @@ pub(crate) fn align(
         // cut as it would in the whole text.
         (old_from, new_from) = (old_to.saturating_sub(2), new_to.saturating_sub(2));
     }
-    Alignment { changes: aligner.changes, approximate }
+    let changes = aligner
+        .changes
+        .into_iter()
+        .map(|(old_r, new_r)| (old_r.start + old_base..old_r.end + old_base, new_r.start + new_base..new_r.end + new_base))
+        .collect();
+    Alignment { changes, approximate }
 }
 
 /// Where to cut two large token lists into pieces: `(old, new)` positions of
@@ -325,10 +370,15 @@ impl<'a> Aligner<'a> {
         let head = old_tokens.iter().zip(new_tokens).take_while(|(a, b)| a == b).count();
         let tail = old_tokens[head..].iter().rev().zip(new_tokens[head..].iter().rev()).take_while(|(a, b)| a == b).count();
         let inner = (old.start + head..old.end - tail, new.start + head..new.end - tail);
-        if inner.0.len().max(inner.1.len()) > PIECE_CAP {
-            return self.windows(inner.0, inner.1, head.min(2), tail.min(2));
+        if inner.0.is_empty() && inner.1.is_empty() {
+            return true;
         }
-        self.run(old, new);
+        let lead = head.min(2);
+        let trail = tail.min(2);
+        if inner.0.len().max(inner.1.len()) > PIECE_CAP {
+            return self.windows(inner.0, inner.1, lead, trail);
+        }
+        self.run(inner.0.start - lead..inner.0.end + trail, inner.1.start - lead..inner.1.end + trail);
         for (old, new) in std::mem::take(&mut self.found) {
             self.push(old, new);
         }

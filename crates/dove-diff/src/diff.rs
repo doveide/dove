@@ -371,6 +371,47 @@ impl Diff {
     /// text for its size; with a deadline in `options` the result may be
     /// coarser, see [`Diff::is_approximate`].
     pub fn new(old: &str, new: &str, options: &DiffOptions) -> Self {
+        Self::build(old, new, options, true)
+    }
+
+    /// Compare `old` with `new` without intra-block line pairing. Useful for
+    /// unified views, hunk/block extraction, or counting where side-by-side
+    /// line pairs are not needed.
+    pub fn new_unpaired(old: &str, new: &str, options: &DiffOptions) -> Self {
+        Self::build(old, new, options, false)
+    }
+
+    /// Count added/removed lines and line-ending metadata without computing
+    /// line pairs, block content hashes, or row segments.
+    pub fn counts(old: &str, new: &str, options: &DiffOptions) -> Summary {
+        let old_lines = LineIndex::new(old);
+        let new_lines = LineIndex::new(new);
+        let Alignment { changes, .. } = align(old, &old_lines, new, &new_lines, options.whitespace, options.deadline);
+        let is_blank =
+            |text: &str, lines: &LineIndex, range: &Range<usize>| range.clone().all(|line| lines.line(text, line).trim().is_empty());
+        let (mut added, mut removed) = (0usize, 0usize);
+        for (old_range, new_range) in changes {
+            if options.ignore_blank_lines && is_blank(old, &old_lines, &old_range) && is_blank(new, &new_lines, &new_range) {
+                continue;
+            }
+            removed += old_range.len();
+            added += new_range.len();
+        }
+        let missing = |lines: &LineIndex| !lines.is_empty() && !lines.has_final_newline();
+        let line_endings_changed = match (old_lines.ending_style(), new_lines.ending_style()) {
+            (Some(old_end), Some(new_end)) if old_end != new_end => Some((old_end, new_end)),
+            _ => None,
+        };
+        Summary {
+            added,
+            removed,
+            old_missing_final_newline: missing(&old_lines),
+            new_missing_final_newline: missing(&new_lines),
+            line_endings_changed,
+        }
+    }
+
+    fn build(old: &str, new: &str, options: &DiffOptions, enable_pairing: bool) -> Self {
         let old_lines = LineIndex::new(old);
         let new_lines = LineIndex::new(new);
         let Alignment { changes, approximate } = align(old, &old_lines, new, &new_lines, options.whitespace, options.deadline);
@@ -388,7 +429,7 @@ impl Diff {
         let is_blank =
             |text: &str, lines: &LineIndex, range: &Range<usize>| range.clone().all(|line| lines.line(text, line).trim().is_empty());
         let mut occurrences: HashMap<u64, u32> = HashMap::new();
-        let mut pairing = true;
+        let mut pairing = enable_pairing;
         let (mut old_at, mut new_at) = (0, 0);
         for (old_range, new_range) in changes {
             diff.push_context(old, new, old_at, new_at, old_range.start - old_at, options.whitespace);

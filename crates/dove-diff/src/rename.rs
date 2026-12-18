@@ -76,12 +76,13 @@ pub fn find_renames(deleted: &[FileText<'_>], added: &[FileText<'_>], threshold:
         taken[to] = true;
     }
 
-    // The rest, by the lines they share.
+    // The rest, by the lines they share. Hash each file lazily so when
+    // `!exhaustive`, files with no same-name partner are never hashed.
     let old_left: Vec<usize> = (0..deleted.len()).filter(|&from| to_of[from].is_none()).collect();
     let new_left: Vec<usize> = (0..added.len()).filter(|&to| !taken[to]).collect();
     let exhaustive = old_left.len().saturating_mul(new_left.len()) <= COMPARE_LIMIT;
-    let old_lines: Vec<Vec<u64>> = old_left.iter().map(|&from| line_set(deleted[from].text)).collect();
-    let new_lines: Vec<Vec<u64>> = new_left.iter().map(|&to| line_set(added[to].text)).collect();
+    let mut old_lines: Vec<Option<Vec<u64>>> = vec![None; old_left.len()];
+    let mut new_lines: Vec<Option<Vec<u64>>> = vec![None; new_left.len()];
     let mut candidates: Vec<(f32, bool, usize, usize)> = Vec::new();
     for (old_at, &from) in old_left.iter().enumerate() {
         for (new_at, &to) in new_left.iter().enumerate() {
@@ -89,7 +90,8 @@ pub fn find_renames(deleted: &[FileText<'_>], added: &[FileText<'_>], threshold:
             if !exhaustive && !same_name {
                 continue;
             }
-            let (a, b) = (&old_lines[old_at], &new_lines[new_at]);
+            let a = old_lines[old_at].get_or_insert_with(|| line_set(deleted[from].text));
+            let b = new_lines[new_at].get_or_insert_with(|| line_set(added[to].text));
             let longer = a.len().max(b.len());
             // The shorter file cannot share more lines than it has.
             if longer == 0 || (a.len().min(b.len()) as f32) < threshold * longer as f32 {

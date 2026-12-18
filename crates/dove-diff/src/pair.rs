@@ -25,6 +25,15 @@ const MIN_REACH: usize = 4;
 /// with nothing in common still pair when no better partner exists.
 const PAIRING_BONUS: f64 = 1e-6;
 
+/// Maximum non-whitespace tokens hashed per line when scoring line pairing.
+/// Wide lines (e.g. 32 KB–1 MB TSV rows or minified JS) are sampled from their
+/// leading tokens so `Signatures` stays bounded in time and memory.
+const MAX_LINE_TOKENS: usize = 256;
+
+/// Maximum total signature tokens stored for one side of a single block.
+/// Blocks larger than this skip weighted-LCS pairing to prevent multi-GB OOM.
+const MAX_BLOCK_TOKENS: usize = 200_000;
+
 /// The words and punctuation of a run of lines as sorted `(hash, length)`
 /// lists, one per line.
 struct Signatures {
@@ -36,7 +45,7 @@ struct Signatures {
 }
 
 impl Signatures {
-    fn new(text: &str, lines: &LineIndex, range: Range<usize>) -> Self {
+    fn new(text: &str, lines: &LineIndex, range: Range<usize>) -> Option<Self> {
         let mut signatures = Self { tokens: Vec::new(), starts: vec![0], weights: Vec::with_capacity(range.len()) };
         for line in range {
             let content = lines.line(text, line);
@@ -44,13 +53,18 @@ impl Signatures {
             signatures.tokens.extend(
                 tokens(content)
                     .filter(|(kind, _)| *kind != TokenKind::Space)
-                    .map(|(_, token)| (fnv1a(0, content[token.clone()].as_bytes()), token.len() as u32)),
+                    .take(MAX_LINE_TOKENS)
+                    .map(|(_, token)| (fnv1a(0, content[token.clone()].as_bytes()), token.len().min(u32::MAX as usize) as u32)),
             );
+            if signatures.tokens.len() > MAX_BLOCK_TOKENS {
+                return None;
+            }
             signatures.tokens[start..].sort_unstable();
-            signatures.weights.push(signatures.tokens[start..].iter().map(|&(_, length)| length).sum());
+            let weight: u32 = signatures.tokens[start..].iter().fold(0u32, |acc, &(_, length)| acc.saturating_add(length));
+            signatures.weights.push(weight);
             signatures.starts.push(signatures.tokens.len());
         }
-        signatures
+        Some(signatures)
     }
 
     fn line(&self, line: usize) -> &[(u64, u32)] {
@@ -95,9 +109,21 @@ pub(crate) fn pair_lines(
     if old_range.is_empty() || new_range.is_empty() {
         return Vec::new();
     }
-    let old_signatures = Signatures::new(old, old_lines, old_range.clone());
-    let new_signatures = Signatures::new(new, new_lines, new_range.clone());
-    let matched = best_matching(old_range.len(), new_range.len(), |i, j| resemblance(&old_signatures, i, &new_signatures, j));
+    // Skip lopsided huge blocks where the diagonal band cannot connect adjacent
+    // rows anyway, avoiding massive wasted tokenization of the longer side.
+    let (rows, columns) = (old_range.len(), new_range.len());
+    if rows.saturating_mul(columns) > PAIR_CELLS {
+        let reach = (PAIR_CELLS / rows / 2).max(MIN_REACH);
+        if columns / rows > reach.saturating_mul(2) + 1 {
+            return Vec::new();
+        }
+    }
+    let (Some(old_signatures), Some(new_signatures)) =
+        (Signatures::new(old, old_lines, old_range.clone()), Signatures::new(new, new_lines, new_range.clone()))
+    else {
+        return Vec::new();
+    };
+    let matched = best_matching(rows, columns, |i, j| resemblance(&old_signatures, i, &new_signatures, j));
     matched
         .into_iter()
         .map(|(i, j)| {

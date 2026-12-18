@@ -109,13 +109,34 @@ pub(crate) fn git_within(root: &Path, args: &[&str], limit: Duration) -> Result<
 }
 
 /// Run `git args` in `root` with `input` on stdin.
+///
+/// Writes `input` on a scoped thread while draining stdout and stderr so large
+/// payloads cannot deadlock when git writes output before EOF on stdin.
 pub(crate) fn git_stdin(root: &Path, args: &[&str], input: &[u8]) -> Result<String> {
     let mut child = command("git", root).args(args).stdin(Stdio::piped()).spawn().context("running git (is it installed and on PATH?)")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).context("writing to git")?;
+    let stdin = child.stdin.take();
+    let (write_result, output) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            if let Some(mut stdin) = stdin {
+                stdin.write_all(input)?;
+            }
+            Ok(())
+        });
+        let output = child.wait_with_output();
+        let write_result = writer.join().unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
+        (write_result, output)
+    });
+    let output = output.context("waiting for git")?;
+    // Prefer git's own error message when the child rejected the input early
+    // (closing stdin with EPIPE) over a generic broken-pipe write error.
+    let result = finish("git", args, output).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    match result {
+        Ok(stdout) => {
+            write_result.context("writing to git")?;
+            Ok(stdout)
+        }
+        Err(err) => Err(err),
     }
-    let output = child.wait_with_output().context("waiting for git")?;
-    finish("git", args, output).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Run `gh args` in `root`, returning stdout as text.
@@ -147,5 +168,28 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "it waited {:?}", started.elapsed());
         assert!(error.starts_with("git hang: stopped after 1 minute"), "{error}");
         assert_eq!(git_within(&root, &["--version"], Duration::from_secs(30)).unwrap().split_whitespace().next(), Some("git"));
+    }
+}
+
+#[cfg(test)]
+mod stdin_tests {
+    use super::*;
+
+    #[test]
+    fn git_stdin_handles_large_payloads_without_deadlocking() {
+        let root = std::env::temp_dir().join(format!("dove-git-stdin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        git(&root, &["add", "a.txt"]).unwrap();
+        git(&root, &["-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"]).unwrap();
+        let head = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        // Repeat HEAD enough times (> 128 KiB) to exceed OS pipe buffers while git writes stdout.
+        let payload = head.repeat(4000);
+        assert!(payload.len() > 128 * 1024);
+        let out = git_stdin(&root, &["cat-file", "--batch-check"], payload.as_bytes()).unwrap();
+        assert_eq!(out.lines().count(), 4000);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

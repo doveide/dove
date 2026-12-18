@@ -848,3 +848,25 @@ fn block_ids_survive_edits_elsewhere_in_the_file() {
     let crlf = diff("a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\n");
     assert_eq!(crlf.blocks()[0].id, diff("a\nb\nc\n", "a\nB\nc\n").blocks()[0].id);
 }
+
+#[test]
+fn counts_and_unpaired_match_full_diff_summary_and_bounds_wide_lines() {
+    let old = "alpha\nbeta\ngamma\ndelta\n";
+    let new = "alpha\nBETA\ngamma\ndelta\nepsilon\n";
+    let opts = DiffOptions::default();
+    let full = Diff::new(old, new, &opts);
+    let unpaired = Diff::new_unpaired(old, new, &opts);
+    let summary = Diff::counts(old, new, &opts);
+    assert_eq!(summary, full.summary());
+    assert_eq!(unpaired.summary(), full.summary());
+    assert!(unpaired.blocks().iter().all(|b| b.pairs.is_empty()));
+
+    // Wide lines past the word-diff cap return Whole without hanging Myers.
+    let wide_old = format!("{}\n", "a,".repeat(12_000));
+    let wide_new = format!("{}\n", "b,".repeat(12_000));
+    let wide_diff = Diff::new(&wide_old, &wide_new, &opts);
+    assert_eq!(wide_diff.blocks().len(), 1);
+    let em = crate::emphasize(&wide_old, &wide_new);
+    assert_eq!(em.change, crate::LineChange::Whole);
+    assert!(em.old.is_empty() && em.new.is_empty());
+}

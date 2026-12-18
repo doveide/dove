@@ -113,10 +113,12 @@ impl Review {
         if let Some(&taken) = ids.iter().find(|&&id| self.thread(id).is_some()) {
             return Err(Refused::DuplicateThread(taken));
         }
+        let mut line_cache: std::collections::HashMap<&str, Option<(&'a str, dove_diff::LineIndex)>> = std::collections::HashMap::new();
         for (issue, &id) in issues.iter().zip(&ids) {
             let (path, range) = issue.location();
-            let anchor = match file(path) {
-                Some(text) => Anchor::capture(path, Side::New, range, text, edit),
+            let entry = line_cache.entry(path).or_insert_with(|| file(path).map(|text| (text, dove_diff::LineIndex::new(text))));
+            let anchor = match entry {
+                Some((text, lines)) => Anchor::capture_with(path, Side::New, range, text, lines, edit),
                 None => Anchor {
                     path: path.to_owned(),
                     side: Side::New,
