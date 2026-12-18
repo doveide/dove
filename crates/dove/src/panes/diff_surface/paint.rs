@@ -1081,7 +1081,23 @@ impl Shaper<'_> {
         }
 
         let (emphasis, whitespace_only) = match pair {
-            Some(pair) if source.len() <= EMPHASIS_LIMIT => {
+            Some(pair)
+                if source.len() <= EMPHASIS_LIMIT
+                    && self
+                        .data
+                        .line(
+                            match side {
+                                Side::Old => Side::New,
+                                Side::New => Side::Old,
+                            },
+                            match side {
+                                Side::Old => pair.new,
+                                Side::New => pair.old,
+                            },
+                        )
+                        .len()
+                        <= EMPHASIS_LIMIT =>
+            {
                 let (ranges, whitespace_only) = self.data.emphasis(side, &pair);
                 (
                     ranges

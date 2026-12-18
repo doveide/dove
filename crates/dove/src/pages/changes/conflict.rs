@@ -48,7 +48,10 @@ pub struct ConflictState {
 /// A conflicted file as the view shows it.
 struct Shown {
     path: String,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    readable: bool,
     source: String,
+    regions: Vec<Region>,
     lines: Vec<Option<ShownLine>>,
     /// Each conflict's first line number.
     firsts: Vec<usize>,
@@ -420,17 +423,25 @@ impl ChangesPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // A file that isn't text (or can't be read) shows no conflict.
-        let read = std::fs::read_to_string(root.join(path));
-        let readable = read.is_ok();
-        let text = read.unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        let regions = conflict_regions(&text);
-        if self.conflict.shown.as_ref().is_none_or(|shown| shown.path != path || shown.source != text) {
+        // Cache the read, regions, and syntax colours by `(modified, len)` so
+        // renders (hover, scroll, keystrokes) don't re-read disk every frame.
+        let file_path = root.join(path);
+        let stamp = std::fs::metadata(&file_path).ok().map(|meta| (meta.modified().ok(), meta.len()));
+        if self.conflict.shown.as_ref().is_none_or(|shown| shown.path != path || shown.stamp != stamp || stamp.is_none()) {
+            let read = std::fs::read_to_string(&file_path);
+            let readable = read.is_ok();
+            let text = read.unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            let regions = conflict_regions(&text);
             let (colored, shown_lines, firsts) = without_markers(&lines, &regions);
             let colors = Highlights::new(&colored, language_for(Path::new(path)), &cx.theme().highlight_theme);
-            self.conflict.shown = Some(Rc::new(Shown { path: path.to_string(), source: text.clone(), lines: shown_lines, firsts, colors }));
+            self.conflict.shown =
+                Some(Rc::new(Shown { path: path.to_string(), stamp, readable, source: text, regions, lines: shown_lines, firsts, colors }));
         }
         let Some(shown) = self.conflict.shown.clone() else { return div().into_any_element() };
+        let readable = shown.readable;
+        let lines: Vec<&str> = shown.source.lines().collect();
+        let regions = &shown.regions;
         let left = regions.iter().filter(|region| matches!(region, Region::Conflict { .. })).count();
         let (name, _) = model::name_and_folder(path);
         let open = root.join(path);
@@ -474,7 +485,7 @@ impl ChangesPage {
             body = body.child(self.render_unmarked(path, merge, readable, t, cx));
         }
         let mut first = true;
-        for region in &regions {
+        for region in regions {
             match region {
                 Region::Clean(range) => {
                     // Only the lines near a conflict: the six before the

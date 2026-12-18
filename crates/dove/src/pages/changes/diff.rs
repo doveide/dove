@@ -61,6 +61,10 @@ const MORE: f32 = 20. + 12. * 1.21;
 /// How far past the list's visible part rows are built: a wheel turn eases
 /// the list along before the next build.
 const OVERSCAN: f32 = 600.;
+/// Maximum bytes of a single code line shaped in the Changes diff view.
+const MAX_DISPLAY_LINE_BYTES: usize = 2048;
+/// Skip whole-file tree-sitter highlighting above this combined size.
+const MAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
 
 /// What can be done to a part of the shown file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +228,7 @@ impl ChangesPage {
                             let path = changed.new_path.clone().or_else(|| changed.old_path.clone()).unwrap_or_default();
                             let language = language_for(Path::new(&*changed.display));
                             let diff = FileDiff::new(old, new);
-                            let colors = if diff.too_big() {
+                            let colors = if diff.too_big() || diff.old.len() + diff.new.len() > MAX_HIGHLIGHT_BYTES {
                                 [Highlights::default(), Highlights::default()]
                             } else {
                                 [Highlights::new(&diff.old, language, &theme), Highlights::new(&diff.new, language, &theme)]
@@ -867,12 +871,17 @@ impl ChangesPage {
             .when_some(bg, |this, bg| this.bg(bg))
             .when(hovered && !picked, |this| this.bg(t.veil(0x0d)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.diff.hovered = Some((section, row));
+                let next = if *hovered {
+                    Some((section, row))
                 } else if this.diff.hovered == Some((section, row)) {
-                    this.diff.hovered = None;
+                    None
+                } else {
+                    this.diff.hovered
+                };
+                if next != this.diff.hovered {
+                    this.diff.hovered = next;
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 if this.diff.dragging
@@ -925,7 +934,8 @@ impl ChangesPage {
             .child(code)
             .when(hovered && changed && kind != SectionKind::View && self.diff.picked.is_none(), |this| {
                 // Clear of the line's end, out of the way of the pointer on it.
-                let width = file.line(side, line).chars().count() as f32 * ADVANCE;
+                let (shown, _) = truncate_line(file.line(side, line));
+                let width = shown.chars().count() as f32 * ADVANCE;
                 this.child(self.render_line_actions(section, row, kind, CODE_X + width + 69., t, cx))
             })
             .when(picked_first, |this| {
@@ -1443,12 +1453,17 @@ impl ChangesPage {
             .h(px(ROW))
             .when(hovered, |this| this.bg(t.veil(0x0d)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.diff.hovered = Some((section, row));
+                let next = if *hovered {
+                    Some((section, row))
                 } else if this.diff.hovered == Some((section, row)) {
-                    this.diff.hovered = None;
+                    None
+                } else {
+                    this.diff.hovered
+                };
+                if next != this.diff.hovered {
+                    this.diff.hovered = next;
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .child(half(at.old, Side::Old, cx))
             .child(div().flex_none().w(px(1.)).h_full().bg(t.veil(0x0f)))
@@ -1461,32 +1476,66 @@ impl ChangesPage {
 /// removed-line ink.
 fn code_text(file: &FileDiff, colors: &[Highlights; 2], side: Side, line: usize, removed: bool, t: &Tokens) -> Div {
     let range = file.range(side, line);
-    let text = &file.line(side, line);
+    let full = file.line(side, line);
+    let (text, truncated) = truncate_line(full);
     let body = div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().font_family(t.mono_font.clone()).text_size(px(12.5));
     if removed {
-        return body.text_color(t.removed_text).child(expand_tabs(text));
+        return body.text_color(t.removed_text).child(expand_tabs(text, truncated));
     }
     let highlights = match side {
         Side::Old => &colors[0],
         Side::New => &colors[1],
     };
     if text.contains('\t') || highlights.is_empty() {
-        return body.text_color(t.code_text).child(expand_tabs(text));
+        return body.text_color(t.code_text).child(expand_tabs(text, truncated));
     }
+    let shown_range = range.start..range.start + text.len();
     let spans: Vec<(Range<usize>, HighlightStyle)> = highlights
-        .within(&range)
+        .within(&shown_range)
         .iter()
         .filter_map(|(span, style)| {
-            let start = (span.start as usize).max(range.start) - range.start;
-            let end = (span.end as usize).min(range.end) - range.start;
+            let start = (span.start as usize).max(shown_range.start) - shown_range.start;
+            let end = (span.end as usize).min(shown_range.end) - shown_range.start;
             (start < end && text.is_char_boundary(start) && text.is_char_boundary(end)).then_some((start..end, *style))
         })
         .collect();
-    body.text_color(t.code_text).child(StyledText::new(SharedString::from(text.to_string())).with_highlights(spans))
+    let label = if truncated {
+        let mut s = String::with_capacity(text.len() + '…'.len_utf8());
+        s.push_str(text);
+        s.push('…');
+        SharedString::from(s)
+    } else {
+        SharedString::from(text.to_string())
+    };
+    body.text_color(t.code_text).child(StyledText::new(label).with_highlights(spans))
 }
 
-fn expand_tabs(text: &str) -> SharedString {
-    if text.contains('\t') { text.replace('\t', "    ").into() } else { SharedString::from(text.to_string()) }
+fn truncate_line(text: &str) -> (&str, bool) {
+    if text.len() <= MAX_DISPLAY_LINE_BYTES {
+        return (text, false);
+    }
+    let mut end = MAX_DISPLAY_LINE_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn expand_tabs(text: &str, truncated: bool) -> SharedString {
+    if text.contains('\t') {
+        let mut expanded = text.replace('\t', "    ");
+        if truncated {
+            expanded.push('…');
+        }
+        expanded.into()
+    } else if truncated {
+        let mut out = String::with_capacity(text.len() + '…'.len_utf8());
+        out.push_str(text);
+        out.push('…');
+        out.into()
+    } else {
+        SharedString::from(text.to_string())
+    }
 }
 
 /// "Before · last commit | After · now" over a side-by-side diff.
