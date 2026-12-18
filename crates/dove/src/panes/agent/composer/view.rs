@@ -18,13 +18,13 @@ use gpui_kit::*;
 
 #[cfg(feature = "voice")]
 use super::voice;
-use super::{COMPOSER_CONTEXT, Chip, Composer, SteerBox, keys, slash};
+use super::{COMPOSER_CONTEXT, Chip, Composer, SteerBox, attach, keys, slash};
 #[cfg(feature = "voice")]
 use crate::motion;
 use crate::{
     kit::Control as _,
-    panes::file_icon,
-    theme::{Tokens, tokens},
+    panes::{explorer::DraggedEntries, file_icon},
+    theme::{Tokens, tokens, with_alpha},
 };
 
 /// One breath of the recording dot.
@@ -176,8 +176,8 @@ impl Composer {
         let row = row.child(mic);
         let row = row.child(send);
         let accent = t.accent;
-        // No drop target of its own: the view around it (the chat) takes
-        // drops anywhere and shows the one highlight.
+        let (drop_border, drop_tint) = (t.blue, with_alpha(t.blue, 0x14));
+        let framed = look.framed;
         v_flex()
             .id("composer-card")
             .w_full()
@@ -201,6 +201,31 @@ impl Composer {
                         }
                     })
                     .when(top.is_some(), |card| card.pt(px(9. * k)))
+            })
+            .when(self.own_drop_target, |card| {
+                card.drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                    if attach::has_attachable_file(paths.paths()) {
+                        let style = style.border_color(drop_border).bg(drop_tint);
+                        if framed { style } else { style.rounded(px(8. * k)) }
+                    } else {
+                        style
+                    }
+                })
+                .drag_over::<DraggedEntries>(move |style, drag, _, _| {
+                    if attach::has_attachable_file(drag.paths()) {
+                        let style = style.border_color(drop_border).bg(drop_tint);
+                        if framed { style } else { style.rounded(px(8. * k)) }
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.attach_paths(paths.paths().to_vec(), window, cx);
+                }))
+                .on_drop(cx.listener(|this, drag: &DraggedEntries, window, cx| {
+                    drag.clear_tree(cx);
+                    this.attach_paths(drag.paths().to_vec(), window, cx);
+                }))
             })
             .on_mouse_down(
                 MouseButton::Left,

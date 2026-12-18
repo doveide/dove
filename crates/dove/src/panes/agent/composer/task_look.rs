@@ -21,11 +21,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    Chip, ChipSource, Composer, ComposerEvent, TaskLook,
+    Chip, ChipSource, Composer, ComposerEvent, TaskLook, attach,
     keys::{KeyState, TaskEscape, task_buttons, task_escape},
 };
 use crate::{
     kit::{Control as _, ring},
+    panes::explorer::DraggedEntries,
     tasks::Permission,
     theme::{Tokens, with_alpha},
 };
@@ -65,7 +66,10 @@ impl Composer {
             )
         });
         let border = if self.btw_active { with_alpha(t.purple, 0x66) } else { t.veil(0x1a) };
-        // No drop target of its own: the chat around it takes drops anywhere.
+        let (drop_border, drop_tint) = (t.blue, with_alpha(t.blue, 0x14));
+        // Standalone hosts (Agents board's new-task dock) let the card handle
+        // drops itself; panel hosts (TaskView, AgentsPanel) disable this and
+        // show one panel-wide "Drop to attach" target instead.
         let card = v_flex()
             .id("task-composer")
             .w_full()
@@ -78,6 +82,21 @@ impl Composer {
             .bg(t.raised_bg)
             .border_1()
             .border_color(border)
+            .when(self.own_drop_target, |card| {
+                card.drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                    if attach::has_attachable_file(paths.paths()) { style.border_color(drop_border).bg(drop_tint) } else { style }
+                })
+                .drag_over::<DraggedEntries>(move |style, drag, _, _| {
+                    if attach::has_attachable_file(drag.paths()) { style.border_color(drop_border).bg(drop_tint) } else { style }
+                })
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.attach_paths(paths.paths().to_vec(), window, cx);
+                }))
+                .on_drop(cx.listener(|this, drag: &DraggedEntries, window, cx| {
+                    drag.clear_tree(cx);
+                    this.attach_paths(drag.paths().to_vec(), window, cx);
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {

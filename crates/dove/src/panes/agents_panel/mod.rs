@@ -67,6 +67,7 @@ use crate::{
             code_context::{self, Quote, Source},
             history::{Chat, ChatHistory, ChatHistoryEvent},
         },
+        explorer::DraggedEntries,
         panel_state,
     },
     project::NoticeLevel,
@@ -371,7 +372,11 @@ impl AgentsPanel {
         tasks::load_models(cx);
         let this = cx.weak_entity();
         let list = cx.new(|cx| list::TasksList::new(this.clone(), window, cx));
-        let new_task = cx.new(|cx| NewTask::new(deps.project.clone(), window, cx));
+        let new_task = cx.new(|cx| {
+            let mut new_task = NewTask::new(deps.project.clone(), window, cx);
+            new_task.set_own_drop_target(false, cx);
+            new_task
+        });
         let store = AgentStore::global(cx);
         let subscriptions = vec![
             cx.subscribe_in(&new_task, window, |this, _, event: &NewTaskEvent, window, cx| match event {
@@ -1370,9 +1375,20 @@ impl Render for AgentsPanel {
                     div().flex_1().min_h_0().w_full().child(self.list.clone()).into_any_element()
                 };
                 v_flex()
+                    .id("agents-panel-list-body")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    // Files dropped anywhere on the panel before a task is open
+                    // attach to the new-task composer, matching TaskView.
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.new_task.update(cx, |new_task, cx| new_task.attach_paths(paths.paths().to_vec(), window, cx));
+                    }))
+                    .on_drop(cx.listener(|this, drag: &DraggedEntries, window, cx| {
+                        drag.clear_tree(cx);
+                        this.new_task.update(cx, |new_task, cx| new_task.attach_paths(drag.paths().to_vec(), window, cx));
+                    }))
                     .child(top)
                     .child(
                         div()
@@ -1383,6 +1399,7 @@ impl Render for AgentsPanel {
                             .when(overflows, |this| this.pt(px(8.)).border_t_1().border_color(t.veil(0x0f)))
                             .child(self.new_task.clone()),
                     )
+                    .child(task_view::drop_target(&t))
                     .into_any_element()
             }
         };

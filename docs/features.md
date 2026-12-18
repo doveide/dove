@@ -541,8 +541,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     agents panel's chat (the task's, or an agent's own), the orchestration view's steer input
     (`@worker` offered as you type) and its
     answers to a worker's question, the desktop dock's "Steer …" field and the field under a
-    review thread. Each takes files by the paperclip, a drop or a paste (the chat takes a drop
-    anywhere on its panel, outlined "Drop to attach" while files are dragged over it), pasted images (as
+    review thread. Each takes files by the paperclip, a drop (from the OS file manager or the
+    Files tree) or a paste (the agents panel takes a drop anywhere on its panel—whether a task
+    is open or on the new-task view—outlined "Drop to attach" while files are dragged over it),
+    pasted images (as
     thumbnails), and, in builds with the default `voice` feature, dictation (the mic, or
     Ctrl+Space held), with the chat's keys. Building `dove` with `--no-default-features`
     leaves out dictation and its microphone controls. The approval mode, model pill, queue and

@@ -105,6 +105,12 @@ pub(super) fn accept(path: &Path, is_dir: bool, attached: &[Attachment]) -> Opti
     Some(Attachment::from_path(path))
 }
 
+/// Whether `paths` contains at least one file (not a directory) that the
+/// composer can attach.
+pub(crate) fn has_attachable_file(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| !path.is_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use dove_agents::AttachmentKind;
@@ -149,6 +155,19 @@ mod tests {
         assert_eq!((notes.kind, &*notes.mime), (AttachmentKind::File, "text/markdown"));
         assert!(accept(Path::new("C:/shots/Mockup.PNG"), false, &[shot]).is_none(), "already attached");
         assert!(accept(Path::new("C:/code/dove"), true, &[]).is_none(), "folders don't attach");
+    }
+
+    #[test]
+    fn has_attachable_file_ignores_folder_only_drags() {
+        let dir = std::env::temp_dir().join(format!("dove-attach-check-{}", std::process::id()));
+        let file = dir.join("sample.dll");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, b"mz").unwrap();
+        assert!(!has_attachable_file(&[]));
+        assert!(!has_attachable_file(std::slice::from_ref(&dir)), "folders alone cannot attach");
+        assert!(has_attachable_file(std::slice::from_ref(&file)));
+        assert!(has_attachable_file(&[dir.clone(), file.clone()]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
