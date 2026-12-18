@@ -111,7 +111,7 @@ impl Review {
                         (RemapOutcome::Displaced, None)
                     } else if named {
                         thread.anchor.range = if replaced_by.is_empty() { sits } else { replaced_by };
-                        thread.anchor.recapture(new_text);
+                        thread.anchor.recapture_with(new_text, new_lines);
                         let answered = matches!(thread.state, ThreadState::Open | ThreadState::Working);
                         (RemapOutcome::Followed, answered.then(|| set_state(thread, ThreadState::ToCheck)))
                     } else {

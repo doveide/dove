@@ -136,18 +136,29 @@ impl Anchor {
     /// Anchor `range` of `text`, the content of `path` on `side` after edit
     /// number `edit`. The range is clamped to the lines the text has.
     pub fn capture(path: impl Into<String>, side: Side, range: Range<usize>, text: &str, edit: u32) -> Self {
+        let lines = LineIndex::new(text);
+        Self::capture_with(path, side, range, text, &lines, edit)
+    }
+
+    /// Anchor `range` of `text` using a pre-built [`LineIndex`].
+    pub(crate) fn capture_with(path: impl Into<String>, side: Side, range: Range<usize>, text: &str, lines: &LineIndex, edit: u32) -> Self {
         let mut anchor = Self { path: path.into(), side, range, text: String::new(), before: Vec::new(), after: Vec::new(), edit };
-        anchor.recapture(text);
+        anchor.recapture_with(text, lines);
         anchor
     }
 
     /// Read the anchored text and its context again from `text`.
     pub(crate) fn recapture(&mut self, text: &str) {
         let lines = LineIndex::new(text);
+        self.recapture_with(text, &lines);
+    }
+
+    /// Read the anchored text and its context again using a pre-built [`LineIndex`].
+    pub(crate) fn recapture_with(&mut self, text: &str, lines: &LineIndex) {
         let end = self.range.end.min(lines.len());
         self.range = self.range.start.min(end)..end;
         self.text = self.range.clone().map(|line| lines.line(text, line)).collect::<Vec<_>>().join("\n");
-        self.recapture_context(text, &lines);
+        self.recapture_context(text, lines);
     }
 
     /// Read only the context again, leaving the anchored text as it is.

@@ -341,6 +341,15 @@ fn file_statuses(repo: &Repository) -> Result<Vec<FileStatus>> {
 /// binary files) the count is 0, as git's own diffstat shows binaries.
 const UNTRACKED_COUNT_LIMIT: u64 = 1 << 20;
 
+/// Largest tracked file whose lines are diffed during periodic status polling;
+/// libgit2's default is 512 MiB, which causes multi-second CPU/RAM spikes on
+/// every 2-second poll when a large file (e.g. a 60 MB TSV) is modified.
+const LINE_STAT_LIMIT: u64 = 2 << 20;
+
+/// Largest file (bytes, either buffer or index blob) diffed for live editor
+/// gutter hunks.
+const GUTTER_DIFF_LIMIT: usize = 8 << 20;
+
 /// Lines in an untracked file, read directly: diffing every untracked file's
 /// content through libgit2 took seconds in a repository with big untracked
 /// assets.
@@ -361,7 +370,7 @@ fn untracked_lines(path: &Path) -> usize {
 fn line_stats(repo: &Repository, staged: bool) -> Result<HashMap<String, LineStat>> {
     // Untracked files are counted by `untracked_lines`, not diffed here.
     let mut options = DiffOptions::new();
-    options.context_lines(0);
+    options.context_lines(0).max_size(LINE_STAT_LIMIT as i64);
     let diff = if staged {
         let head_tree = match repo.head() {
             Ok(head) => Some(head.peel_to_tree()?),
@@ -381,6 +390,9 @@ fn line_stats(repo: &Repository, staged: bool) -> Result<HashMap<String, LineSta
         let Some(delta) = diff.get_delta(ix) else {
             continue;
         };
+        if delta.old_file().size() > LINE_STAT_LIMIT || delta.new_file().size() > LINE_STAT_LIMIT {
+            continue;
+        }
         let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()).map(|path| path.to_string_lossy().replace('\\', "/"))
         else {
             continue;
@@ -558,7 +570,13 @@ pub fn diff_against_index(root: &Path, relative: &str, content: &str) -> Result<
     let Some(entry) = index.get_path(Path::new(relative), 0) else {
         return Ok(None);
     };
+    if content.len() > GUTTER_DIFF_LIMIT || entry.file_size as usize > GUTTER_DIFF_LIMIT {
+        return Ok(Some(Vec::new()));
+    }
     let blob = repo.find_blob(entry.id)?;
+    if blob.size() > GUTTER_DIFF_LIMIT {
+        return Ok(Some(Vec::new()));
+    }
     let mut options = DiffOptions::new();
     options.context_lines(0);
     let patch =
@@ -758,6 +776,26 @@ mod tests {
         fs::remove_file(&hook).unwrap();
         commit(&root, "first", false).unwrap();
         assert_eq!(cli::git(&root, &["log", "-1", "--format=%s"]).unwrap().trim(), "first");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_tracked_files_skip_poll_line_stats_and_gutter_diff() {
+        let root = scratch_repo("large-caps");
+        let big = "x".repeat((LINE_STAT_LIMIT as usize) + 4096) + "\n";
+        fs::write(root.join("big.tsv"), &big).unwrap();
+        stage(&root, &["big.tsv".into()]).unwrap();
+        commit(&root, "add big", false).unwrap();
+
+        let modified = format!("{big}extra\n");
+        fs::write(root.join("big.tsv"), &modified).unwrap();
+        let state = read_state(&root).unwrap();
+        let file = state.files.iter().find(|f| f.path == "big.tsv").expect("big.tsv listed");
+        assert_eq!(file.unstaged, Some(ChangeKind::Modified));
+        assert_eq!(file.unstaged_stat, LineStat::default(), "files above LINE_STAT_LIMIT skip Patch::from_diff");
+
+        let huge_buf = "y".repeat(GUTTER_DIFF_LIMIT + 1024);
+        assert_eq!(diff_against_index(&root, "big.tsv", &huge_buf).unwrap(), Some(Vec::new()));
         let _ = fs::remove_dir_all(&root);
     }
 }

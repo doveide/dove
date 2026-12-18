@@ -47,14 +47,23 @@ impl LineIndex {
     /// Index `text`. One pass over the bytes.
     pub fn new(text: &str) -> Self {
         let bytes = text.as_bytes();
-        let mut starts = Vec::with_capacity(bytes.len() / 32 + 2);
+        // Cap initial capacity so wide-line files (e.g. TSVs or minified JS)
+        // don't pre-allocate tens of megabytes for a handful of lines.
+        let mut starts = Vec::with_capacity((bytes.len() / 64).min(1 << 16) + 2);
         starts.push(0);
-        let mut crlf_lines = Vec::new();
+        let mut crlf: Vec<u64> = Vec::new();
+        let mut crlf_count = 0usize;
         let mut at = 0;
         while let Some(found) = text[at..].find('\n') {
             let newline = at + found;
             if newline > at && bytes[newline - 1] == b'\r' {
-                crlf_lines.push(starts.len() - 1);
+                let line = starts.len() - 1;
+                let word = line / 64;
+                if word >= crlf.len() {
+                    crlf.resize(word + 1, 0);
+                }
+                crlf[word] |= 1u64 << (line % 64);
+                crlf_count += 1;
             }
             at = newline + 1;
             starts.push(at);
@@ -63,14 +72,10 @@ impl LineIndex {
         if !final_newline {
             starts.push(bytes.len());
         }
-        let mut crlf = Vec::new();
-        if !crlf_lines.is_empty() {
-            crlf.resize((starts.len() - 1).div_ceil(64), 0u64);
-            for &line in &crlf_lines {
-                crlf[line / 64] |= 1 << (line % 64);
-            }
+        if starts.capacity() > starts.len().saturating_mul(4) + 256 {
+            starts.shrink_to_fit();
         }
-        Self { starts, crlf, crlf_count: crlf_lines.len(), final_newline }
+        Self { starts, crlf, crlf_count, final_newline }
     }
 
     /// The number of lines.

@@ -9,6 +9,14 @@ use imara_diff::{Algorithm, Interner, NoSliderHeuristic, Token};
 /// different lines, not two versions of one, and marks would only add noise.
 const EMPHASIS_MIN: f64 = 0.4;
 
+/// Maximum byte length of either line for word-level Myers diffing; wider lines
+/// (e.g. multi-KB TSV rows or minified files) are marked as a whole-line change
+/// so Myers cannot stall the UI thread.
+const MAX_EMPHASIS_BYTES: usize = 16 * 1024;
+
+/// Maximum non-whitespace tokens on either side for word-level Myers diffing.
+const MAX_EMPHASIS_TOKENS: usize = 2048;
+
 /// What kind of change a pair of lines is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LineChange {
@@ -100,6 +108,10 @@ pub fn emphasize(old: &str, new: &str) -> Emphasis {
     if old == new {
         return Emphasis { change: LineChange::Identical, old: Vec::new(), new: Vec::new() };
     }
+    if old.len() > MAX_EMPHASIS_BYTES || new.len() > MAX_EMPHASIS_BYTES {
+        let change = if same_ignoring_whitespace(old, new) { LineChange::WhitespaceOnly } else { LineChange::Whole };
+        return Emphasis { change, old: Vec::new(), new: Vec::new() };
+    }
     let old_tokens: Vec<Range<usize>> = solid(old);
     let new_tokens: Vec<Range<usize>> = solid(new);
     let same_tokens =
@@ -107,6 +119,9 @@ pub fn emphasize(old: &str, new: &str) -> Emphasis {
     if same_tokens {
         let (old_ranges, new_ranges) = whitespace_changes(old, &old_tokens, new, &new_tokens);
         return Emphasis { change: LineChange::WhitespaceOnly, old: old_ranges, new: new_ranges };
+    }
+    if old_tokens.len() > MAX_EMPHASIS_TOKENS || new_tokens.len() > MAX_EMPHASIS_TOKENS {
+        return Emphasis { change: LineChange::Whole, old: Vec::new(), new: Vec::new() };
     }
 
     let mut interner = Interner::new(old_tokens.len() + new_tokens.len());

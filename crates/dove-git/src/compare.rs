@@ -90,12 +90,33 @@ pub enum Content {
 impl Content {
     /// `bytes` as text when they are text.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        if dove_diff::is_binary(&bytes) {
+        let probe_len = bytes.len().min(FILE_PROBE);
+        let whole = match std::str::from_utf8(&bytes[..probe_len]) {
+            Err(err) if err.error_len().is_none() => err.valid_up_to(),
+            _ => probe_len,
+        };
+        if dove_diff::is_binary(&bytes[..whole]) || bytes.contains(&0) {
             return Content::Binary { size: bytes.len() as u64 };
         }
         match String::from_utf8(bytes) {
             Ok(text) => Content::Text(text),
             Err(err) => Content::Binary { size: err.as_bytes().len() as u64 },
+        }
+    }
+
+    /// Borrowed blob bytes as text without allocating a `Vec<u8>` for binary blobs.
+    fn from_slice(bytes: &[u8]) -> Self {
+        let probe_len = bytes.len().min(FILE_PROBE);
+        let whole = match std::str::from_utf8(&bytes[..probe_len]) {
+            Err(err) if err.error_len().is_none() => err.valid_up_to(),
+            _ => probe_len,
+        };
+        if dove_diff::is_binary(&bytes[..whole]) || bytes.contains(&0) {
+            return Content::Binary { size: bytes.len() as u64 };
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Content::Text(text.to_owned()),
+            Err(_) => Content::Binary { size: bytes.len() as u64 },
         }
     }
 }
@@ -370,21 +391,50 @@ impl Reader {
         let object = entry.to_object(&self.repo)?;
         Ok(object.as_blob().map(|blob| blob.content().to_vec()))
     }
+    /// The content of blob `id`, classifying binary blobs without copying them.
+    pub fn blob_content(&self, id: &str) -> Result<Content> {
+        let blob = self.repo.find_blob(Oid::from_str(id)?)?;
+        Ok(Content::from_slice(blob.content()))
+    }
+
+    /// The content of `path`'s index entry without copying binary blobs.
+    pub fn index_content(&self, path: &str) -> Result<Option<Content>> {
+        let mut index = self.repo.index()?;
+        index.read(false)?;
+        let path = Path::new(path);
+        let Some(entry) = index.get_path(path, 0).or_else(|| index.get_path(path, 2)) else {
+            return Ok(None);
+        };
+        let blob = self.repo.find_blob(entry.id)?;
+        Ok(Some(Content::from_slice(blob.content())))
+    }
+
+    /// The content of `path` in `revision`'s tree without copying binary blobs.
+    pub fn revision_content(&self, revision: &str, path: &str) -> Result<Option<Content>> {
+        let tree = self.repo.revparse_single(revision).with_context(|| format!("resolving {revision}"))?.peel_to_tree()?;
+        let entry = match tree.get_path(Path::new(path)) {
+            Ok(entry) => entry,
+            Err(err) if err.code() == ErrorCode::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let object = entry.to_object(&self.repo)?;
+        Ok(object.as_blob().map(|blob| Content::from_slice(blob.content())))
+    }
 }
 
 /// The content of blob `id`.
 pub fn blob_content(root: &Path, id: &str) -> Result<Content> {
-    Reader::open(root)?.blob(id).map(Content::from_bytes)
+    Reader::open(root)?.blob_content(id)
 }
 
 /// The content of `path`'s index entry (see [`Reader::index`]).
 pub fn index_content(root: &Path, path: &str) -> Result<Option<Content>> {
-    Ok(Reader::open(root)?.index(path)?.map(Content::from_bytes))
+    Reader::open(root)?.index_content(path)
 }
 
 /// The content of `path` in `revision`'s tree (see [`Reader::revision`]).
 pub fn revision_content(root: &Path, revision: &str, path: &str) -> Result<Option<Content>> {
-    Ok(Reader::open(root)?.revision(revision, path)?.map(Content::from_bytes))
+    Reader::open(root)?.revision_content(revision, path)
 }
 
 #[cfg(test)]
