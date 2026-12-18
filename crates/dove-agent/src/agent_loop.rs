@@ -1168,8 +1168,12 @@ impl Agent {
                         let unfinished = unfinished_calls(&branch);
                         // A side thread forked while its parent was mid-turn
                         // closes the inherited calls so the next request is
-                        // valid, without showing an "interrupted" warning.
-                        if side.is_none() {
+                        // valid, without showing an "interrupted" warning. A
+                        // side thread's or promoted task's own cut-off turn
+                        // (after `forked_entry_id`) still reports interrupted.
+                        let inherited_cut =
+                            side.as_ref().is_some_and(|s| s.forked_entry_id.as_deref() == branch.last().map(|entry| &*entry.id));
+                        if !inherited_cut {
                             cut_turn = Some(unfinished.iter().map(|call| call.shown.clone()).collect::<Vec<String>>());
                         }
                         // Each call gets its result, so the next request is
@@ -1190,14 +1194,12 @@ impl Agent {
                 }
                 Err(error) => self.notice(NoticeLevel::Error, format!("Can't read the session: {error:#}")),
             }
-            if let Some(side) = &side
-                && let Some(root) = &side.root_session_id
-            {
+            if let Some(side) = &side {
                 (self.emit)(Event::SideThread(dove_agent_model::SideThread {
-                    root_session_id: root.clone(),
+                    root_session_id: side.is_unpromoted().then(|| side.root_session_id.clone()).flatten(),
                     forked_items,
                     forked_messages: side.forked_messages,
-                    promoted: side.promoted_at.is_some(),
+                    promoted: !side.is_unpromoted(),
                 }));
             }
             // The run's agents as the bus kept them (a running one is

@@ -1827,15 +1827,14 @@ impl TaskView {
         let parent = self
             .session
             .read(cx)
-            .side_thread()
-            .and_then(|side| {
-                crate::agents::AgentStore::read_global(cx)
-                    .session_of_chat(&side.root_session_id, cx)
-                    .map(|parent| crate::tasks::title_of(&parent, cx))
-            })
-            .unwrap_or_else(|| SharedString::new_static("main task"));
+            .side_thread_root()
+            .and_then(|root| crate::agents::AgentStore::read_global(cx).session_of_chat(root, cx))
+            .map(|parent| crate::tasks::title_of(&parent, cx));
         let count = if messages == 1 { "· 1 msg".to_owned() } else { format!("· {messages} msgs") };
-        let prefix = SharedString::from(format!("Forked from {parent}"));
+        let prefix = match parent {
+            Some(title) => SharedString::from(format!("Forked from {title}")),
+            None => SharedString::new_static("Forked context"),
+        };
         let action = if expanded { "Hide" } else { "Show" };
         let hover = t.veil(0x12);
         h_flex()

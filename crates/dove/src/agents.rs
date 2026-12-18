@@ -395,9 +395,7 @@ impl AgentStore {
         let mut threads: Vec<Entity<AgentSession>> = self
             .sessions
             .iter()
-            .filter(|session| {
-                session.read(cx).side_thread().is_some_and(|side| !side.promoted && &*side.root_session_id == root_session_id)
-            })
+            .filter(|session| session.read(cx).side_thread_root().is_some_and(|root| &**root == root_session_id))
             .cloned()
             .collect();
         threads.sort_by_key(|session| Reverse(session.read(cx).last_activity()));
@@ -1322,6 +1320,12 @@ impl AgentSession {
     /// Side-thread metadata when this session was forked via `/btw`.
     pub fn side_thread(&self) -> Option<&SideThread> {
         self.side_thread.as_ref()
+    }
+
+    /// Active 1-hop parent session id while this session is an unpromoted
+    /// `/btw` side thread; `None` for normal or promoted standalone tasks.
+    pub fn side_thread_root(&self) -> Option<&Arc<str>> {
+        self.side_thread.as_ref().and_then(SideThread::active_root)
     }
 
     /// True while this session is an unpromoted `/btw` side thread.
@@ -4520,5 +4524,68 @@ pub(crate) mod tests {
         assert!(!is_stream_delta(&Event::Status(Status::Done)));
         assert!(!is_stream_delta(&Event::Exited { code: Some(0), error: None }));
         assert!(!is_stream_delta(&Event::Worker { agent: "worker".into(), event: Box::new(Event::Status(Status::NeedsYou)) }));
+    }
+
+    #[test]
+    fn promoted_side_thread_detaches_root_and_owns_its_own_btw_threads() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let task1 = cx.new(|_| session());
+            feed(&task1, vec![Event::SessionId("task1".into())], cx);
+
+            let task2 = cx.new(|_| session());
+            feed(
+                &task2,
+                vec![
+                    Event::SessionId("task2".into()),
+                    Event::SideThread(SideThread {
+                        root_session_id: Some("task1".into()),
+                        forked_items: 2,
+                        forked_messages: 2,
+                        promoted: true,
+                    }),
+                ],
+                cx,
+            );
+            assert!(!task2.read(cx).is_unpromoted_side_thread());
+            assert_eq!(task2.read(cx).side_thread_root(), None, "promoted task must have no active parent tether");
+            assert_eq!(task2.read(cx).side_thread().map(|s| s.forked_messages), Some(2), "fork provenance kept");
+
+            let btw_of_task2 = cx.new(|_| session());
+            feed(
+                &btw_of_task2,
+                vec![
+                    Event::SessionId("btw2".into()),
+                    Event::SideThread(SideThread {
+                        root_session_id: Some("task2".into()),
+                        forked_items: 4,
+                        forked_messages: 4,
+                        promoted: false,
+                    }),
+                ],
+                cx,
+            );
+            assert!(btw_of_task2.read(cx).is_unpromoted_side_thread());
+            assert_eq!(btw_of_task2.read(cx).side_thread_root().map(Arc::as_ref), Some("task2"));
+
+            let store = cx.new(|_| AgentStore {
+                flock: None,
+                acp_agents: Vec::new(),
+                loading: false,
+                sessions: vec![task1, task2, btw_of_task2.clone()],
+                session_subscriptions: HashMap::new(),
+                mcp_servers: Vec::new(),
+                project: None,
+                mcp_task: None,
+                capture: CaptureTarget::new(),
+                panes: RefCell::new(Vec::new()),
+                _load: Task::ready(()),
+                _subscriptions: Vec::new(),
+            });
+            assert!(store.read(cx).side_threads_of("task1", cx).is_empty());
+            let task2_sides = store.read(cx).side_threads_of("task2", cx);
+            assert_eq!(task2_sides.len(), 1);
+            assert_eq!(task2_sides[0], btw_of_task2);
+        });
     }
 }

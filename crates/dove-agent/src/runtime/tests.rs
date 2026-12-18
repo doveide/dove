@@ -6188,7 +6188,8 @@ fn side_thread_inherits_main_session_access_and_mid_turn_fork_starts_idle() {
         }
     }
     let side = saw_side.expect("resumed side thread must emit Event::SideThread");
-    assert_eq!(&*side.root_session_id, &*root);
+    assert_eq!(side.root_session_id.as_deref(), Some(&*root));
+    assert_eq!(side.active_root().map(Arc::as_ref), Some(&*root));
     assert_eq!(side.forked_items, 3, "1 user + 1 assistant text + 1 tool call");
     assert_eq!(side.forked_messages, 2);
     assert!(!side.promoted);
@@ -6316,6 +6317,167 @@ fn unpromoted_side_thread_skips_parent_plan_and_preserves_approval_modes() {
     let (_, default_approval) = collect_until_idle(&default_fork.id);
     assert_eq!(default_approval, Some(None));
     assert_eq!(store.approval_mode(&default_fork.id).unwrap(), None);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn promoted_side_thread_detaches_root_anchors_own_btw_and_reports_own_interrupted_turn() {
+    let n = DIRS.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("dove-promoted-btw-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agent_dir = dir.join("agent");
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let task1 = store.create(&cwd).unwrap().id;
+    store
+        .append(
+            &task1,
+            EntryBody::Message {
+                message: Message::User(dove_llm::UserMessage {
+                    content: vec![Content::Text { text: "task 1 prompt".into(), text_signature: None }],
+                    timestamp: 1,
+                }),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &task1,
+            EntryBody::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![Content::Text { text: "task 1 reply".into(), text_signature: None }],
+                    api: Api::AnthropicMessages,
+                    provider: "fake".into(),
+                    model: "m1".into(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 2,
+                }),
+            },
+        )
+        .unwrap();
+
+    // Fork task1 into btw1, then promote btw1 into standalone task2.
+    let (task2, _) = store.fork_side_thread(&task1).unwrap();
+    assert!(store.promote_side_thread(&task2.id).unwrap());
+
+    let make_deps = || {
+        let mut providers = Providers::default();
+        providers.register(Arc::new(FakeProvider::new(Box::new(|ctx, _opts, sink| {
+            if !title_reply(ctx, sink) {
+                reply(sink, vec![text("ok")], StopReason::Stop);
+            }
+        }))));
+        RuntimeDeps {
+            providers: Arc::new(providers),
+            catalog: Arc::new(Catalog::from_models(vec![model()])),
+            creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+            sessions: store.clone(),
+            mcp: None,
+            agent_dir: agent_dir.clone(),
+            overrides: Overrides::default(),
+        }
+    };
+
+    let collect_startup = |id: &str| {
+        let session =
+            start_with(make_deps(), StartOptions { cwd: cwd.clone(), model: None, resume: Some(id.into()), flow: None }, Hooks::default())
+                .unwrap();
+        let events = session.events();
+        let mut saw_side = None;
+        let mut saw_interrupted = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking() {
+                Ok(Event::SideThread(side)) => saw_side = Some(side),
+                Ok(Event::Status(Status::Interrupted)) => {
+                    saw_interrupted = true;
+                    break;
+                }
+                Ok(Event::Status(Status::Idle)) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = session.send(Command::Close);
+        while Instant::now() < deadline {
+            match events.recv_blocking() {
+                Ok(Event::Exited { .. }) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        (saw_side, saw_interrupted)
+    };
+
+    // Promoted task2 keeps fork-divider counts but has no active root tether.
+    let (task2_side, task2_interrupted) = collect_startup(&task2.id);
+    let task2_side = task2_side.expect("promoted task keeps fork-boundary metadata for the divider");
+    assert!(task2_side.promoted);
+    assert_eq!(task2_side.root_session_id, None, "promoted task must have no root tether");
+    assert_eq!(task2_side.active_root(), None);
+    assert_eq!(task2_side.forked_items, 2);
+    assert_eq!(task2_side.forked_messages, 2);
+    assert!(!task2_interrupted);
+
+    // Forking /btw off promoted task2 anchors to task2, not task1.
+    let (btw_of_task2, _) = store.fork_side_thread(&task2.id).unwrap();
+    let (btw_side, btw_interrupted) = collect_startup(&btw_of_task2.id);
+    let btw_side = btw_side.expect("new /btw off task2 must emit Event::SideThread");
+    assert!(!btw_side.promoted);
+    assert_eq!(btw_side.root_session_id.as_deref(), Some(&*task2.id), "/btw off promoted task2 must anchor to task2");
+    assert_eq!(btw_side.active_root().map(Arc::as_ref), Some(&*task2.id));
+    assert!(!btw_interrupted);
+
+    // If promoted task2 itself is cut off mid-turn (post-fork TURN_START +
+    // unfinished call), reopening it must enter Status::Interrupted so the
+    // user sees Resume—while a /btw forked mid-turn off task2 closes the
+    // inherited call silently and starts Idle.
+    store.append(&task2.id, EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) }).unwrap();
+    store
+        .append(
+            &task2.id,
+            EntryBody::Message {
+                message: Message::User(dove_llm::UserMessage {
+                    content: vec![Content::Text { text: "edit file".into(), text_signature: None }],
+                    timestamp: 3,
+                }),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &task2.id,
+            EntryBody::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![Content::ToolCall {
+                        id: "task2-call-1".into(),
+                        name: "bash".into(),
+                        arguments: json!({ "command": "cargo test" }),
+                        thought_signature: None,
+                    }],
+                    api: Api::AnthropicMessages,
+                    provider: "fake".into(),
+                    model: "m1".into(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 4,
+                }),
+            },
+        )
+        .unwrap();
+    let (mid_turn_btw, _) = store.fork_side_thread(&task2.id).unwrap();
+    let (mid_turn_side, mid_turn_interrupted) = collect_startup(&mid_turn_btw.id);
+    assert_eq!(mid_turn_side.expect("side metadata").root_session_id.as_deref(), Some(&*task2.id));
+    assert!(!mid_turn_interrupted, "mid-turn /btw fork off task2 must close inherited calls silently and stay Idle");
+
+    let (_, task2_cut_interrupted) = collect_startup(&task2.id);
+    assert!(task2_cut_interrupted, "promoted task's own cut-off turn must enter Status::Interrupted");
 
     let _ = std::fs::remove_dir_all(dir);
 }
