@@ -53,9 +53,9 @@ impl GutterGeometry {
 }
 
 /// The digits a column of numbers up to `widest` reserves: at least two, at
-/// most seven (larger numbers are clipped as they are without a geometry).
+/// most nine (dove patch (large file perf): supports multi-million-line files).
 pub(crate) fn number_digits(widest: usize) -> usize {
-    (widest.max(1).ilog10() as usize + 1).clamp(2, 7)
+    (widest.max(1).ilog10() as usize + 1).clamp(2, 9)
 }
 
 /// No strip: the text follows the numbers' column after the gap alone.
@@ -103,6 +103,7 @@ mod tests {
         assert_eq!(number_digits(9), 2);
         assert_eq!(number_digits(99), 2);
         assert_eq!(number_digits(100), 3);
-        assert_eq!(number_digits(123_456_789), 7);
+        assert_eq!(number_digits(123_456_789), 9);
+        assert_eq!(number_digits(1_234_567_890), 9);
     }
 }

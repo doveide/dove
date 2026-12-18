@@ -159,7 +159,9 @@ pub use mask_pattern::MaskPattern;
 pub use native::set_text_content_type;
 pub use native::{NativeMenu, NativeMenuItem};
 pub use rope_ext::{InputEdit, Point, RopeExt, RopeLines};
-pub use ropey::Rope;
+// dove patch (large file perf): expose `RopeBuilder` so large files stream
+// directly into a `Rope` off the UI thread without a contiguous `String` copy.
+pub use ropey::{Rope, RopeBuilder};
 pub use search::{SearchMatcher, SearchSession};
 pub use state::*;
 pub use textarea::{Textarea, TextareaState};

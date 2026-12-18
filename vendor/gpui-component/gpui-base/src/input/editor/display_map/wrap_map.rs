@@ -47,7 +47,7 @@ impl WrapMap {
 
         // Clamp to valid range
         let line = line.min(self.buffer_line_count().saturating_sub(1));
-        let line_item = self.wrapper.line(line);
+        let line_item = self.wrapper.line_cow(line);
 
         let col = if let Some(line_item) = line_item {
             col.min(line_item.len())
@@ -161,9 +161,32 @@ impl WrapMap {
     }
 
     /// Get the line item by buffer row index.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn line(&self, row: usize) -> Option<&LineItem> {
         self.wrapper.line(row)
+    }
+
+    /// dove patch (large file perf): get the line item by buffer row index,
+    /// supporting unwrapped direct mode without a `SumTree`.
+    #[inline]
+    pub(crate) fn line_cow(&self, row: usize) -> Option<std::borrow::Cow<'_, LineItem>> {
+        self.wrapper.line_cow(row)
+    }
+
+    /// dove patch (large file perf): whether the wrapper has been prepared.
+    #[inline]
+    pub(crate) fn is_prepared(&self) -> bool {
+        self.wrapper.is_prepared()
+    }
+
+    /// dove patch (large file perf): replace the underlying rope without
+    /// rebuilding the `SumTree` when unprepared or in unwrapped direct mode.
+    pub(super) fn replace_rope(&mut self, text: &Rope, cx: &mut App) {
+        self.wrapper.set_default_text(text);
+        if self.wrapper.is_prepared() {
+            self.wrapper.update(text, &(0..text.len()), text, cx);
+        }
     }
 
     /// Get the rope text

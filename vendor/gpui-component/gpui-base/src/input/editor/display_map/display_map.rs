@@ -279,6 +279,19 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
+    /// dove patch (large file perf): whether the wrap map has run its first layout prep.
+    #[inline]
+    pub fn is_prepared(&self) -> bool {
+        self.wrap_map.is_prepared()
+    }
+
+    /// dove patch (large file perf): install a full `Rope` without copying or
+    /// re-parsing through a `String`.
+    pub fn replace_rope(&mut self, text: &Rope, cx: &mut App) {
+        self.wrap_map.replace_rope(text, cx);
+        self.rebuild_fold_projection();
+    }
+
     // ==================== Internal Helpers ====================
 
     /// Rebuild fold projection after wrap_map or fold state changes
@@ -372,9 +385,17 @@ impl DisplayMap {
     // ==================== Access Methods ====================
 
     /// Get the line item by buffer row index.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn line(&self, row: usize) -> Option<&LineItem> {
         self.wrap_map.line(row)
+    }
+
+    /// dove patch (large file perf): get the line item by buffer row index,
+    /// supporting unwrapped direct mode for large files.
+    #[inline]
+    pub(crate) fn line_cow(&self, row: usize) -> Option<std::borrow::Cow<'_, LineItem>> {
+        self.wrap_map.line_cow(row)
     }
 
     /// Get the rope text

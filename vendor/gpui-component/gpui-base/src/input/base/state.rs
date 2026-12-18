@@ -1490,6 +1490,41 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// dove patch (large file perf): replace the entire document from a
+    /// pre-built [`Rope`] (e.g. streamed off the UI thread) without copying it
+    /// into a contiguous `String` or building a duplicate `Rope`.
+    pub fn set_rope(
+        &mut self,
+        rope: Rope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inline_tokens = None;
+        self.undo_manager.set_ignoring(true);
+        self.emit_events = false;
+        self.ime_original_text = None;
+        self.ime_marked_range = None;
+        self.text = rope;
+        self.document_revision = self.document_revision.wrapping_add(1);
+        self.longest_line_width.set(None);
+        self.display_map.clear_folds();
+        self.display_map.replace_rope(&self.text, cx);
+        self.reset_highlighter(cx);
+        if let Some(diagnostics) = self.mode.diagnostics_mut() {
+            diagnostics.reset(&self.text);
+        }
+        M::refresh_language_features(self, window, cx);
+        self.undo_manager.set_ignoring(false);
+        self.emit_events = true;
+
+        self.reset_selection();
+        self.reset_lsp_state();
+        self.reset_scroll_to_start();
+
+        self.undo_manager.clear();
+        cx.notify();
+    }
+
     /// Replace the entire text content while preserving undo history.
     ///
     /// Unlike [`set_value`](Self::set_value), this method records the
@@ -1570,7 +1605,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         let text: SharedString = text.into();
         self.with_edits_allowed(|this| {
             this.undo_manager.set_pending_intent(EditIntent::Atomic);
-            let range = 0..this.text.chars().map(|c| c.len_utf16()).sum();
+            // dove patch (large file perf): O(1) Rope UTF-16 length instead of O(N) char scan.
+            let range = 0..this.text.len_utf16();
             this.replace_text_in_range_silent(Some(range), &text, window, cx);
             this.reset_highlighter(cx);
         });
@@ -2109,13 +2145,28 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         let offset = self.offset_from_utf16(self.offset_to_utf16(offset));
-        // FIXME: Avoid to_string
-        let left_part = self.text.slice(0..offset).to_string();
-
-        let target = UnicodeSegmentation::split_word_bound_indices(left_part.as_str())
-            .rfind(|(_, s)| !s.trim_start().is_empty())
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        // dove patch (large file perf): slice a bounded local window before
+        // `offset` instead of copying `0..offset` into a multi-MB `String`.
+        const MAX_WORD_WINDOW: usize = 64 * 1024;
+        let mut window_bytes = 4 * 1024;
+        let target = loop {
+            let start = if offset <= window_bytes {
+                0
+            } else {
+                self.text.floor_char_boundary(offset - window_bytes)
+            };
+            let left_part = self.text.slice(start..offset).to_string();
+            if let Some((i, _)) = UnicodeSegmentation::split_word_bound_indices(left_part.as_str())
+                .rfind(|(_, s)| !s.trim_start().is_empty())
+            {
+                if i > 0 || start == 0 || window_bytes >= MAX_WORD_WINDOW {
+                    break start + i;
+                }
+            } else if start == 0 || window_bytes >= MAX_WORD_WINDOW {
+                break start;
+            }
+            window_bytes = (window_bytes * 4).min(MAX_WORD_WINDOW);
+        };
         self.token_boundary(target, Bias::Left)
     }
 
@@ -2127,12 +2178,30 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         let offset = self.offset_from_utf16(self.offset_to_utf16(offset));
-        let right_part = self.text.slice(offset..self.text.len()).to_string();
-
-        let target = UnicodeSegmentation::split_word_bound_indices(right_part.as_str())
-            .find(|(_, s)| !s.trim_start().is_empty())
-            .map(|(i, s)| offset + i + s.len())
-            .unwrap_or(self.text.len());
+        // dove patch (large file perf): slice a bounded local window after
+        // `offset` instead of copying `offset..len` into a multi-MB `String`.
+        const MAX_WORD_WINDOW: usize = 64 * 1024;
+        let total = self.text.len();
+        let mut window_bytes = 4 * 1024;
+        let target = loop {
+            let end = if total.saturating_sub(offset) <= window_bytes {
+                total
+            } else {
+                self.text.floor_char_boundary(offset + window_bytes)
+            };
+            let right_part = self.text.slice(offset..end).to_string();
+            if let Some((i, s)) = UnicodeSegmentation::split_word_bound_indices(right_part.as_str())
+                .find(|(_, s)| !s.trim_start().is_empty())
+            {
+                let hit_end = i + s.len();
+                if hit_end < right_part.len() || end == total || window_bytes >= MAX_WORD_WINDOW {
+                    break offset + hit_end;
+                }
+            } else if end == total || window_bytes >= MAX_WORD_WINDOW {
+                break end;
+            }
+            window_bytes = (window_bytes * 4).min(MAX_WORD_WINDOW);
+        };
         self.token_boundary(target, Bias::Right)
     }
 
@@ -2152,7 +2221,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             let wrap_point = self
                 .display_map
                 .offset_to_wrap_display_point_with_affinity(offset, line_end_affinity);
-            if let Some(line) = self.display_map.line(row)
+            if let Some(line) = self.display_map.line_cow(row)
                 && let Some(range) = line.wrapped_lines.get(wrap_point.local_row)
             {
                 let visual_start = logical_start + range.start;
@@ -2185,7 +2254,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             let wrap_point = self
                 .display_map
                 .offset_to_wrap_display_point_with_affinity(offset, line_end_affinity);
-            if let Some(line) = self.display_map.line(row)
+            if let Some(line) = self.display_map.line_cow(row)
                 && let Some(range) = line.wrapped_lines.get(wrap_point.local_row)
             {
                 let visual_end = logical_start + range.end;
@@ -4769,8 +4838,14 @@ impl<M: InputModeKind> InputBaseState<M> {
             // Incremental, single-range updates must run per edit.
             self.display_map
                 .adjust_folds_for_edit(&old_text, range, new_text);
-            self.display_map
-                .on_text_changed(&self.text, range, &Rope::from(*new_text), cx);
+            // dove patch (large file perf): when replacing the entire buffer or
+            // before the first layout prep, avoid allocating a duplicate full `Rope`.
+            if !self.display_map.is_prepared() || (range.start == 0 && new_text.len() == self.text.len()) {
+                self.display_map.replace_rope(&self.text, cx);
+            } else {
+                self.display_map
+                    .on_text_changed(&self.text, range, &Rope::from(*new_text), cx);
+            }
 
             let edit = super::mode::replacement_input_edit(&old_text, &self.text, range, new_text);
             if self.emit_events || self.replaying_history {
@@ -5569,6 +5644,9 @@ impl<M: InputModeKind> Render for InputBaseState<M> {
                     .when(
                         accessibility.value_exposed
                             && !self.masked
+                            // dove patch (large file perf): avoid materializing multi-MB
+                            // buffers to a contiguous `String` every frame when UIA is active.
+                            && self.text.len() <= 64 * 1024
                             && (window.is_a11y_active() || cfg!(feature = "test-support")),
                         |this| this.aria_value(self.text.to_string()),
                     )

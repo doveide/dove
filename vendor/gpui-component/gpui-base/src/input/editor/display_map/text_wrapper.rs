@@ -360,8 +360,21 @@ pub(crate) struct TextWrapper {
     _initialized: bool,
 }
 
+/// dove patch (large file perf): buffer line count above which an unwrapped
+/// `TextWrapper` (`wrap_width.is_none()`) answers every coordinate query
+/// directly from `Rope` in O(1) with zero `SumTree<LineItem>` memory, allowing
+/// multi-million-line files (e.g. 35M LOC) to open instantly without OOM.
+const UNWRAPPED_DIRECT_THRESHOLD: usize = 4096;
+
 #[allow(unused)]
 impl TextWrapper {
+    /// dove patch (large file perf): whether this wrapper operates in O(1)
+    /// direct mode over `self.text` without building a `SumTree<LineItem>`.
+    #[inline]
+    pub(crate) fn is_unwrapped_direct(&self) -> bool {
+        self.wrap_width.is_none() && self.text.lines_len() > UNWRAPPED_DIRECT_THRESHOLD
+    }
+
     pub(crate) fn new(font: Font, font_size: Pixels, wrap_width: Option<Pixels>) -> Self {
         Self {
             text: Rope::new(),
@@ -397,18 +410,27 @@ impl TextWrapper {
     /// Get the total number of lines including wrapped lines.
     #[inline]
     pub(crate) fn len(&self) -> usize {
+        if self.is_unwrapped_direct() {
+            return self.text.lines_len();
+        }
         self.lines.summary().wrap_rows
     }
 
     /// Get the total number of buffer lines.
     #[inline]
     pub(crate) fn lines_count(&self) -> usize {
+        if self.is_unwrapped_direct() {
+            return self.text.lines_len();
+        }
         self.lines.summary().buffer_rows
     }
 
     /// Get the 0-based row index of the longest line (by byte length).
     #[inline]
     pub(crate) fn longest_row(&self) -> usize {
+        if self.is_unwrapped_direct() {
+            return 0;
+        }
         self.lines.summary().longest_row
     }
 
@@ -420,6 +442,26 @@ impl TextWrapper {
         cursor.item()
     }
 
+    /// dove patch (large file perf): get the line item by buffer row index,
+    /// synthesizing an unwrapped `LineItem` directly from `Rope` in O(log N)
+    /// when `is_unwrapped_direct()` is active.
+    #[inline]
+    pub(crate) fn line_cow(&self, row: usize) -> Option<Cow<'_, LineItem>> {
+        if self.is_unwrapped_direct() {
+            if row >= self.text.lines_len() {
+                return None;
+            }
+            let len = self.text.slice_line(row).len();
+            return Some(Cow::Owned(LineItem {
+                len,
+                indent: 0,
+                wrapped_lines: smallvec::smallvec![0..len],
+                valid_widths: WidthRange::all(),
+            }));
+        }
+        self.line(row).map(Cow::Borrowed)
+    }
+
     /// Iterate buffer lines in order.
     #[inline]
     pub(crate) fn iter_lines(&self) -> impl Iterator<Item = &LineItem> {
@@ -429,6 +471,9 @@ impl TextWrapper {
     /// First wrap row of buffer line `row`. Returns the total wrap row count if `row` is
     /// out of range.
     pub(crate) fn buffer_line_to_first_wrap_row(&self, row: usize) -> usize {
+        if self.is_unwrapped_direct() {
+            return row.min(self.text.lines_len());
+        }
         let mut cursor = self.lines.cursor::<Dimensions<BufferRows, WrapRows>>(&());
         cursor.seek(&BufferRows(row), Bias::Right);
         cursor.start().1.0
@@ -436,6 +481,14 @@ impl TextWrapper {
 
     /// Wrap row range of buffer line `row`.
     pub(crate) fn buffer_line_to_wrap_row_range(&self, row: usize) -> Range<usize> {
+        if self.is_unwrapped_direct() {
+            let total = self.text.lines_len();
+            return if row < total {
+                row..row + 1
+            } else {
+                total..total
+            };
+        }
         let mut cursor = self.lines.cursor::<Dimensions<BufferRows, WrapRows>>(&());
         cursor.seek(&BufferRows(row), Bias::Right);
         let start = cursor.start().1.0;
@@ -445,6 +498,9 @@ impl TextWrapper {
 
     /// Buffer line containing wrap row `wrap_row`, clamped to the last line.
     pub(crate) fn wrap_row_to_buffer_line(&self, wrap_row: usize) -> usize {
+        if self.is_unwrapped_direct() {
+            return wrap_row.min(self.text.lines_len().saturating_sub(1));
+        }
         let mut cursor = self.lines.cursor::<Dimensions<WrapRows, BufferRows>>(&());
         cursor.seek(&WrapRows(wrap_row), Bias::Right);
         match cursor.item() {
@@ -454,12 +510,22 @@ impl TextWrapper {
     }
 
     pub(crate) fn set_wrap_width(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
+        // dove patch (large file perf): ignore non-positive widths (e.g. 0px before
+        // first layout) so soft-wrap never measures every character of a huge file at 0px.
+        let wrap_width = wrap_width.filter(|w| *w > px(0.));
         if wrap_width == self.wrap_width {
             return;
         }
 
         let width_only = self.wrap_width.is_some() && wrap_width.is_some();
         self.wrap_width = wrap_width;
+        if !self._initialized {
+            return;
+        }
+        if self.is_unwrapped_direct() {
+            self.lines = SumTree::new(&());
+            return;
+        }
         if width_only
             && self
                 .lines
@@ -479,6 +545,11 @@ impl TextWrapper {
         }
 
         self.wrapping_indent = wrapping_indent;
+        // dove patch (large file perf): defer rebuild until `prepare_if_need`, and
+        // skip completely when unwrapped direct mode is active.
+        if !self._initialized || self.is_unwrapped_direct() {
+            return;
+        }
         self.update_all(&self.text.clone(), cx);
     }
 
@@ -489,6 +560,11 @@ impl TextWrapper {
         }
 
         self.tab_size = tab_size;
+        // dove patch (large file perf): defer rebuild until `prepare_if_need`, and
+        // skip completely when unwrapped direct mode is active.
+        if !self._initialized || self.is_unwrapped_direct() {
+            return true;
+        }
         self.update_all(&self.text.clone(), cx);
         true
     }
@@ -500,6 +576,11 @@ impl TextWrapper {
 
         self.font = font;
         self.font_size = font_size;
+        // dove patch (large file perf): defer rebuild until `prepare_if_need`, and
+        // skip completely when unwrapped direct mode is active.
+        if !self._initialized || self.is_unwrapped_direct() {
+            return;
+        }
         self.update_all(&self.text.clone(), cx);
     }
 
@@ -508,6 +589,11 @@ impl TextWrapper {
             return false;
         }
         self._initialized = true;
+        self.text = text.clone();
+        if self.is_unwrapped_direct() {
+            self.lines = SumTree::new(&());
+            return true;
+        }
         self.update_all(text, cx);
         true
     }
@@ -540,6 +626,19 @@ impl TextWrapper {
         reuse_widths: bool,
         cx: &mut App,
     ) {
+        // dove patch (large file perf): unwrapped large files bypass SumTree building entirely.
+        if self.wrap_width.is_none() && changed_text.lines_len() > UNWRAPPED_DIRECT_THRESHOLD {
+            self.lines = SumTree::new(&());
+            self.text = changed_text.clone();
+            return;
+        }
+        // If transitioning back from direct mode to SumTree (e.g. wrap enabled or file shrank),
+        // rebuild from scratch so `self.lines` is complete.
+        let (range, new_text, reuse_widths) = if self.lines.is_empty() && changed_text.lines_len() > 0 {
+            (&(0..self.text.len()), changed_text, false)
+        } else {
+            (range, new_text, reuse_widths)
+        };
         let mut line_wrapper = cx
             .text_system()
             .line_wrapper(self.font.clone(), self.font_size);
@@ -857,6 +956,9 @@ impl TextWrapper {
     ) -> WrapDisplayPoint {
         let row = self.text.offset_to_point(offset).row;
         let start = self.text.line_start_offset(row);
+        if self.is_unwrapped_direct() {
+            return WrapDisplayPoint::new(row, 0, offset.saturating_sub(start));
+        }
 
         // Seek to buffer row
         let mut cursor = self.lines.cursor::<Dimensions<BufferRows, WrapRows>>(&());
@@ -891,6 +993,15 @@ impl TextWrapper {
     ///
     /// Panics if the `point.row` is out of bounds.
     pub(crate) fn display_point_to_offset(&self, point: WrapDisplayPoint) -> usize {
+        if self.is_unwrapped_direct() {
+            let total = self.text.lines_len();
+            if point.row >= total {
+                return self.text.len();
+            }
+            let line_start = self.text.line_start_offset(point.row);
+            let line_len = self.text.slice_line(point.row).len();
+            return line_start + point.column.min(line_len);
+        }
         // Seek to wrap row `point.row`
         let mut cursor = self.lines.cursor::<Dimensions<WrapRows, BufferRows>>(&());
         cursor.seek(&WrapRows(point.row), Bias::Right);

@@ -232,12 +232,19 @@ impl FoldMap {
 
     /// Check if a line is currently folded
     pub(super) fn is_folded_at(&self, start_line: usize) -> bool {
-        self.folded.iter().any(|f| f.start_line == start_line)
+        // dove patch (large file perf): `folded` is kept sorted by `start_line`.
+        self.folded
+            .binary_search_by_key(&start_line, |f| f.start_line)
+            .is_ok()
     }
 
     /// Check if a line is a fold candidate
     pub(super) fn is_fold_candidate(&self, start_line: usize) -> bool {
-        self.candidates.iter().any(|c| c.start_line == start_line)
+        // dove patch (large file perf): `candidates` is kept sorted by `start_line`;
+        // binary search turns O(visible * candidates) per frame into O(visible * log C).
+        self.candidates
+            .binary_search_by_key(&start_line, |c| c.start_line)
+            .is_ok()
     }
 
     /// Get all fold candidates

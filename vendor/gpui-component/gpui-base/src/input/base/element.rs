@@ -67,8 +67,10 @@ const GUTTER_BOUNDARY_MARK_HEIGHT: Pixels = px(8.);
 const MIN_OVERVIEW_RULER_MARK_HEIGHT: Pixels = px(6.);
 const MAX_HIGHLIGHT_LINE_LENGTH: usize = 10_000;
 const MIN_LINE_NUMBER_DIGITS: usize = 3;
-const MAX_LINE_NUMBER_DIGITS: usize = 7;
-const MAX_DISPLAYED_LINE_NUMBER: usize = 9_999_999;
+// dove patch (large file perf): allow up to 9 digits (999,999,999 lines) so
+// multi-million-line files display their real line numbers instead of clamping at 9999999.
+const MAX_LINE_NUMBER_DIGITS: usize = 9;
+const MAX_DISPLAYED_LINE_NUMBER: usize = 999_999_999;
 
 fn line_number_len(total_lines: usize) -> usize {
     (total_lines.max(1).ilog10() as usize + 1).clamp(MIN_LINE_NUMBER_DIGITS, MAX_LINE_NUMBER_DIGITS)
@@ -3495,7 +3497,7 @@ impl<M: InputModeKind> TextElement<M> {
                 } else {
                     state
                         .display_map
-                        .line(row)
+                        .line_cow(row)
                         .expect("prepared line")
                         .wrapped_lines
                         .clone()
@@ -3557,7 +3559,7 @@ impl<M: InputModeKind> TextElement<M> {
                     }
                     lines.push(InputLine::inline(text[range].to_owned().into(), fragments));
                 }
-                let indent = state.display_map.line(row).map_or(0, |line| line.indent);
+                let indent = state.display_map.line_cow(row).map_or(0, |line| line.indent);
                 let wrap_indent = if indent > 0 && lines.len() > 1 {
                     let bytes = text
                         .char_indices()
@@ -3883,19 +3885,50 @@ impl<M: InputModeKind> TextElement<M> {
                 .collect()
         });
 
+        // dove patch (large file perf): cap unwrapped visible-line shaping to a
+        // generous window past the horizontal scroll viewport so wide TSV/minified
+        // lines (32 KB - 1 MB+) never shape hundreds of thousands of off-screen glyphs.
+        const MIN_SHAPED_LINE_BYTES: usize = 2048;
+        let max_unwrapped_bytes = if !state.soft_wrap {
+            let visible_right_px = (-f32::from(state.scroll_handle.offset().x)).max(0.)
+                + f32::from(state.input_bounds.size.width).max(1600.);
+            ((visible_right_px / 4.0) as usize + 1024).max(MIN_SHAPED_LINE_BYTES)
+        } else {
+            usize::MAX
+        };
+
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
-            let line_text: String = display_text.slice_line(buffer_line).into();
+            let line_start = display_text.line_start_offset(buffer_line);
+            let full_line_len = display_text.line_end_offset(buffer_line).saturating_sub(line_start);
+            let capped_len = if !state.soft_wrap && full_line_len > max_unwrapped_bytes {
+                let mut end = max_unwrapped_bytes.min(full_line_len);
+                let byte_end = display_text.floor_char_boundary(line_start + end);
+                end = byte_end.saturating_sub(line_start);
+                end
+            } else {
+                full_line_len
+            };
+            let line_text: String = if capped_len < full_line_len {
+                display_text.slice(line_start..line_start + capped_len).into()
+            } else {
+                display_text.slice_line(buffer_line).into()
+            };
             let line_item = state
                 .display_map
-                .line(buffer_line)
+                .line_cow(buffer_line)
                 .expect("line should exists in wrapper");
 
-            debug_assert_eq!(line_item.len(), line_text.len());
+            debug_assert!(line_item.len() == full_line_len);
 
             let mut wrapped_lines: SmallVec<[ShapedLine; 1]> = SmallVec::with_capacity(1);
             let mut line_has_background = false;
 
             for range in &line_item.wrapped_lines {
+                let range = if capped_len < full_line_len {
+                    range.start.min(capped_len)..range.end.min(capped_len)
+                } else {
+                    range.clone()
+                };
                 let line_runs = runs_for_range(runs, run_offset, &range);
                 let line_runs = if bg_segments.is_empty() {
                     line_runs
@@ -3946,7 +3979,7 @@ impl<M: InputModeKind> TextElement<M> {
             lines.push(line_layout);
 
             // +1 for the `\n`
-            run_offset += line_text.len() + 1;
+            run_offset += full_line_len + 1;
         }
 
         lines
@@ -4431,7 +4464,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
             state.viewport_clip = viewport_clip.filter(|_| state.is_multi_line());
             let tab_size = state.mode.tab_size().tab_size;
             state.display_map.set_tab_size(tab_size, cx);
-            state.display_map.ensure_text_prepared(&state.text, cx);
+            // dove patch (large file perf): `ensure_text_prepared` runs after
+            // `wrap_width` and `wrapping_indent` are applied below so first-frame
+            // layout builds the wrapper at most once with the real viewport width.
             if cx.reduce_motion() {
                 state.overscroll.reset();
             } else if state.overscroll.step(cx.background_executor().now()) {
@@ -4499,10 +4534,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
             .map(|l| l.wrapping_indent != wrapping_indent)
             .unwrap_or(true);
 
-        if wrap_width_changed || wrapping_indent_changed {
+        if wrap_width_changed || wrapping_indent_changed || !state.display_map.is_prepared() {
             self.state.update(cx, |state, cx| {
                 state.display_map.on_layout_changed(wrap_width, cx);
                 state.display_map.set_wrapping_indent(wrapping_indent, cx);
+                state.display_map.ensure_text_prepared(&state.text, cx);
             });
         }
 
@@ -4743,23 +4779,31 @@ impl<M: InputModeKind> Element for TextElement<M> {
             longest_line_width = match cached {
                 Some((_, width)) => width.max(widest_laid_out_line),
                 None => {
-                    let longest_line: SharedString = longest_line.to_string().into();
+                    // dove patch (large file perf): avoid shaping multi-KB/MB single
+                    // lines synchronously just to estimate horizontal scroll width.
+                    const MAX_SHAPED_LONGEST_LINE: usize = 4096;
                     let tab_stop =
                         tab_stop_width(window.text_system(), &key.font, text_size, key.tab_size);
-                    let shaped = window.text_system().shape_line(
-                        longest_line.clone(),
-                        text_size,
-                        &[TextRun {
-                            len: longest_line.len(),
-                            font: key.font.clone(),
-                            color: gpui::black(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        wrap_width,
-                    );
-                    expanded_width(&shaped, &longest_line, tab_stop).max(widest_laid_out_line)
+                    if longest_line.len() > MAX_SHAPED_LONGEST_LINE {
+                        let cell = (tab_stop / key.tab_size.max(1) as f32).max(px(6.));
+                        (cell * longest_line.len() as f32).max(widest_laid_out_line)
+                    } else {
+                        let longest_line: SharedString = longest_line.to_string().into();
+                        let shaped = window.text_system().shape_line(
+                            longest_line.clone(),
+                            text_size,
+                            &[TextRun {
+                                len: longest_line.len(),
+                                font: key.font.clone(),
+                                color: gpui::black(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }],
+                            wrap_width,
+                        );
+                        expanded_width(&shaped, &longest_line, tab_stop).max(widest_laid_out_line)
+                    }
                 }
             };
             state
@@ -5290,6 +5334,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
         let origin = bounds.origin;
 
         let invisible_top_padding = prepaint.last_layout.visible_top;
+        // dove patch (large file perf): compute the first visible line's screen Y
+        // once before accumulating per-line offsets, so files with millions of lines
+        // (>2^23 px) never lose f32 precision when adding line_height to a huge visible_top.
+        let first_line_y = origin.y + invisible_top_padding;
         let active_line_color = editor_style
             .editor_active_line
             .map(|color| if disabled { color.opacity(0.5) } else { color });
@@ -5313,9 +5361,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
         };
 
         // Paint active line
-        let mut offset_y = px(0.);
         if let Some(line_numbers) = prepaint.line_numbers.as_ref() {
-            offset_y += invisible_top_padding;
+            let mut rel_y = px(0.);
 
             // Each item is the normal lines.
             for (lines, &buffer_line) in line_numbers
@@ -5323,9 +5370,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
             {
                 // dove patch (line gaps)
-                offset_y += prepaint.last_layout.line(buffer_line).map_or(px(0.), |line| line.gap);
+                rel_y += prepaint.last_layout.line(buffer_line).map_or(px(0.), |line| line.gap);
                 let is_active = prepaint.current_row == Some(buffer_line);
-                let p = point(input_bounds.origin.x, origin.y + offset_y);
+                let p = point(input_bounds.origin.x, first_line_y + rel_y);
                 let height = line_height * lines.len() as f32;
                 // dove patch (line backgrounds)
                 if let Some(color) = line_background_fill(&line_fills, buffer_line) {
@@ -5340,7 +5387,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                         ));
                     }
                 }
-                offset_y += height;
+                rel_y += height;
             }
         }
 
@@ -5360,7 +5407,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         // gpui's `paint` only draws glyphs, underlines, and strikethroughs, so decoration
         // backgrounds need their own pass. It runs ahead of the indent guides, selections,
         // and text so a highlighted range sits under them instead of covering them.
-        let mut offset_y = invisible_top_padding;
+        let mut rel_y = px(0.);
         for (line, &buffer_line) in prepaint
             .last_layout
             .lines
@@ -5369,7 +5416,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         {
             let p = point(
                 origin.x + prepaint.last_layout.line_number_width + scroll_offset,
-                origin.y + offset_y,
+                first_line_y + rel_y,
             );
 
             line.paint_background(
@@ -5381,11 +5428,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 cx,
             );
 
-            offset_y += line.size(line_height).height;
+            rel_y += line.size(line_height).height;
 
             // Ghost lines shift every later line down.
             if Some(buffer_line) == prepaint.current_row {
-                offset_y += prepaint.ghost_lines_height;
+                rel_y += prepaint.ghost_lines_height;
             }
         }
 
@@ -5433,7 +5480,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         }
 
         // Paint text with inline completion ghost line support
-        let mut offset_y = invisible_top_padding;
+        let mut rel_y = px(0.);
         let ghost_lines = &prepaint.ghost_lines;
         let has_ghost_lines = !ghost_lines.is_empty();
 
@@ -5447,7 +5494,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             .zip(prepaint.last_layout.visible_buffer_lines.iter())
         {
             let row = buffer_line;
-            let line_y = origin.y + offset_y;
+            let line_y = first_line_y + rel_y;
             let p = point(
                 origin.x + prepaint.last_layout.line_number_width + (scroll_offset),
                 line_y,
@@ -5480,7 +5527,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     }
                 }
             }
-            offset_y += line.size(line_height).height;
+            rel_y += line.size(line_height).height;
 
             if Some(row) == prepaint.current_row {
                 cursor_row_y = Some(line_y);
@@ -5491,7 +5538,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 let ghost_x = origin.x + prepaint.last_layout.line_number_width;
 
                 for ghost_line in ghost_lines {
-                    let ghost_p = point(ghost_x, origin.y + offset_y);
+                    let ghost_p = point(ghost_x, first_line_y + rel_y);
 
                     // Paint semi-transparent background for ghost line
                     let ghost_bounds = Bounds::new(
@@ -5512,7 +5559,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                         window,
                         cx,
                     );
-                    offset_y += line_height;
+                    rel_y += line_height;
                 }
             }
         }
@@ -5637,9 +5684,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
         }
 
         // Paint line numbers
-        let mut offset_y = px(0.);
         if let Some(line_numbers) = prepaint.line_numbers.as_ref() {
-            offset_y += invisible_top_padding;
+            let mut rel_y = px(0.);
 
             // The gutter is a fixed overlay above horizontally scrolling text.
             // Always give it an opaque editor background when the theme does not
@@ -5662,8 +5708,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
             {
                 // dove patch (line gaps)
-                offset_y += prepaint.last_layout.line(buffer_line).map_or(px(0.), |line| line.gap);
-                let p = point(input_bounds.origin.x, origin.y + offset_y);
+                rel_y += prepaint.last_layout.line(buffer_line).map_or(px(0.), |line| line.gap);
+                let p = point(input_bounds.origin.x, first_line_y + rel_y);
                 let is_active = prepaint.current_row == Some(buffer_line);
 
                 let height = line_height * lines.len() as f32;
@@ -5700,12 +5746,12 @@ impl<M: InputModeKind> Element for TextElement<M> {
                         None => p,
                     };
                     _ = line.paint(p, line_height, TextAlign::Left, None, window, cx);
-                    offset_y += line_height;
+                    rel_y += line_height;
                 }
 
                 // Add ghost line height after cursor row for line numbers alignment
                 if !prepaint.ghost_lines.is_empty() && prepaint.current_row == Some(buffer_line) {
-                    offset_y += prepaint.ghost_lines_height;
+                    rel_y += prepaint.ghost_lines_height;
                 }
             }
         }
@@ -6115,14 +6161,17 @@ mod tests {
         assert_eq!(line_number_len(1_000), 4);
         assert_eq!(line_number_len(999_999), 6);
         assert_eq!(line_number_len(9_999_999), 7);
-        assert_eq!(line_number_len(10_000_000), 7);
+        assert_eq!(line_number_len(10_000_000), 8);
+        assert_eq!(line_number_len(999_999_999), 9);
+        assert_eq!(line_number_len(1_000_000_000), 9);
     }
 
     #[test]
-    fn displayed_line_number_stays_within_seven_digits() {
+    fn displayed_line_number_stays_within_nine_digits() {
         assert_eq!(displayed_line_number(42), 42);
         assert_eq!(displayed_line_number(9_999_999), 9_999_999);
-        assert_eq!(displayed_line_number(10_000_000), 9_999_999);
+        assert_eq!(displayed_line_number(35_000_000), 35_000_000);
+        assert_eq!(displayed_line_number(1_000_000_000), 999_999_999);
     }
 
     // dove patch (editor settings)

@@ -27,7 +27,7 @@ pub(super) const LOAD_IN_BACKGROUND: u64 = 8 * 1024 * 1024;
 /// Files larger than this open read-only, without colours.
 pub(super) const PLAIN_ABOVE: u64 = 50 * 1024 * 1024;
 /// Files larger than this are not opened.
-pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 /// How much of a binary file "Show as hex" shows.
 const HEX_LIMIT: usize = 16 * 1024 * 1024;
 /// What `read_text` says of a file that isn't UTF-8 text.
@@ -62,25 +62,93 @@ pub(super) fn file_size(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|metadata| metadata.len())
 }
 
-/// Read `path` counting the bytes into `read`; the text with `\n` line
-/// endings, or why it can't be shown.
-fn read_counting(path: &Path, read: &AtomicU64, cancelled: &AtomicBool) -> Result<(String, LineEnding), SharedString> {
+/// Stream `path` directly into a [`gpui_kit::component::input::Rope`] off the
+/// UI thread, counting bytes into `read` and normalizing `\r\n` to `\n` per
+/// chunk so huge files (e.g. 60–500+ MB / 35M lines) never allocate a
+/// contiguous `String` or double-buffer in RAM.
+fn read_counting(
+    path: &Path,
+    read: &AtomicU64,
+    cancelled: &AtomicBool,
+) -> Result<(gpui_kit::component::input::Rope, LineEnding), SharedString> {
     let mut file = std::fs::File::open(path).map_err(|err| SharedString::from(err.to_string()))?;
-    let mut bytes = Vec::with_capacity(file.metadata().map_or(0, |metadata| metadata.len() as usize));
+    let mut builder = gpui_kit::component::input::RopeBuilder::new();
     let mut chunk = vec![0u8; 1024 * 1024];
+    let mut carry = Vec::<u8>::with_capacity(8);
+    let mut trailing_cr = false;
+    let mut saw_crlf = false;
+    let mut normalized = String::new();
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
         let n = file.read(&mut chunk).map_err(|err| SharedString::from(err.to_string()))?;
         if n == 0 {
+            if !carry.is_empty() {
+                return Err(SharedString::from(NOT_TEXT));
+            }
+            if trailing_cr {
+                builder.append("\r");
+            }
             break;
         }
-        bytes.extend_from_slice(&chunk[..n]);
         read.fetch_add(n as u64, Ordering::Relaxed);
+        let data: &[u8] = if carry.is_empty() {
+            &chunk[..n]
+        } else {
+            carry.extend_from_slice(&chunk[..n]);
+            &carry
+        };
+        let valid_len = match std::str::from_utf8(data) {
+            Ok(_) => data.len(),
+            Err(err) => match err.error_len() {
+                None => err.valid_up_to(),
+                Some(_) => return Err(SharedString::from(NOT_TEXT)),
+            },
+        };
+        let text = std::str::from_utf8(&data[..valid_len]).map_err(|_| SharedString::from(NOT_TEXT))?;
+        let mut slice = text;
+        if trailing_cr {
+            if let Some(rest) = slice.strip_prefix('\n') {
+                saw_crlf = true;
+                builder.append("\n");
+                slice = rest;
+            } else {
+                builder.append("\r");
+            }
+            trailing_cr = false;
+        }
+        if let Some(without_cr) = slice.strip_suffix('\r') {
+            trailing_cr = true;
+            slice = without_cr;
+        }
+        if slice.contains("\r\n") {
+            saw_crlf = true;
+            normalized.clear();
+            normalized.reserve(slice.len());
+            let mut rest = slice;
+            while let Some(at) = rest.find("\r\n") {
+                normalized.push_str(&rest[..at]);
+                normalized.push('\n');
+                rest = &rest[at + 2..];
+            }
+            normalized.push_str(rest);
+            builder.append(&normalized);
+        } else if !slice.is_empty() {
+            builder.append(slice);
+        }
+        let leftover = data.len() - valid_len;
+        if carry.is_empty() {
+            if leftover > 0 {
+                carry.extend_from_slice(&chunk[valid_len..n]);
+            }
+        } else if leftover > 0 {
+            carry.drain(..valid_len);
+        } else {
+            carry.clear();
+        }
     }
-    let text = String::from_utf8(bytes).map_err(|_| SharedString::from(NOT_TEXT))?;
-    Ok(if text.contains("\r\n") { (text.replace("\r\n", "\n"), LineEnding::Crlf) } else { (text, LineEnding::Lf) })
+    Ok((builder.finish(), if saw_crlf { LineEnding::Crlf } else { LineEnding::Lf }))
 }
 
 /// "63 of 180 MB".
@@ -158,19 +226,37 @@ impl FilePanel {
         self.loading = Some(Loading { read, total, cancelled, _task: task });
     }
 
-    fn loaded(&mut self, text: Result<(String, LineEnding), SharedString>, total: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn loaded(
+        &mut self,
+        text: Result<(gpui_kit::component::input::Rope, LineEnding), SharedString>,
+        total: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.loading = None;
         match text {
-            Ok((text, line_ending)) => {
+            Ok((rope, line_ending)) => {
                 self.line_ending = line_ending;
-                self.saved = text.clone();
                 if total > PLAIN_ABOVE {
                     self.view_only = true;
-                    self.editor.update(cx, |editor, cx| editor.set_highlighter("text", cx));
+                    // Read-only large files are never saved, so skip cloning
+                    // into `self.saved` and keep soft-wrap off so `TextWrapper`
+                    // uses its O(1) zero-allocation unwrapped fast path.
+                    self.saved.clear();
+                    self.saved.shrink_to_fit();
+                    self.editor.update(cx, |editor, cx| {
+                        editor.set_highlighter("text", cx);
+                        editor.set_soft_wrap(false, window, cx);
+                        editor.set_rope(rope, window, cx);
+                    });
+                } else {
+                    self.saved = rope.to_string();
+                    self.editor.update(cx, |editor, cx| editor.set_rope(rope, window, cx));
                 }
-                self.editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
                 self.disk.remember(&self.path);
-                self.schedule_diff(Duration::ZERO, cx);
+                if !self.view_only {
+                    self.schedule_diff(Duration::ZERO, cx);
+                }
             }
             Err(error) => {
                 self.binary = (error.as_ref() == NOT_TEXT).then_some(total);
@@ -420,5 +506,30 @@ mod tests {
         assert_eq!(lines[0], "00000000  50 4e 47 00 01 20 64 6f  76 65 0a 6d 6f 72 65 20  PNG.. dove.more ");
         assert_eq!(lines[1], "00000010  62 79 74 65 73 20 68 65  72 65 21                 bytes here!");
         assert_eq!(lines[0].len(), lines[1].len() + 5);
+    }
+
+    #[test]
+    fn streaming_read_counting_handles_crlf_and_utf8_across_1mb_boundary() {
+        let dir = std::env::temp_dir().join(format!("dove-stream-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("boundary.txt");
+        // Place a CRLF sequence right across the 1 MiB chunk boundary (1024*1024 - 1 = '\r', next = '\n')
+        // and a 4-byte emoji right across the 2 MiB boundary.
+        let mut bytes = vec![b'a'; 1024 * 1024 - 1];
+        bytes.extend_from_slice(b"\r\n");
+        let pad_to_2mb = 2 * 1024 * 1024 - bytes.len() - 2;
+        bytes.extend(std::iter::repeat_n(b'b', pad_to_2mb));
+        bytes.extend_from_slice("🚀\r\nend".as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let read = AtomicU64::new(0);
+        let cancelled = AtomicBool::new(false);
+        let (rope, ending) = read_counting(&path, &read, &cancelled).expect("valid utf-8");
+        assert_eq!(ending, LineEnding::Crlf);
+        assert_eq!(read.load(Ordering::Relaxed), bytes.len() as u64);
+        let text = rope.to_string();
+        assert!(!text.contains("\r\n"), "CRLF normalized to LF");
+        assert!(text.ends_with("🚀\nend"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

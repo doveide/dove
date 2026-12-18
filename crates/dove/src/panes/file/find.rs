@@ -209,9 +209,15 @@ impl FilePanel {
             let row = rope.offset_to_point(range.start).row;
             LineBackground::new(rope.line_start_offset(row)..rope.line_end_offset(row).max(range.end), with_alpha(t.yellow, 0x1f))
         });
+        // Cap scrollbar overview marks so thousands of find hits do not stall
+        // `layout_overview_ruler` with O(M log N) rope lookups per frame.
+        const MAX_RULER_MARKS: usize = 1000;
+        let step = (find.matches.len() / MAX_RULER_MARKS).max(1);
         let ruler = find
             .matches
             .iter()
+            .step_by(step)
+            .take(MAX_RULER_MARKS)
             .map(|range| OverviewRulerDecoration::new(range.clone()).with_lane(OverviewRulerLane::Full).with_color(t.yellow))
             .collect();
         find.marks.set(marks, cx);
@@ -578,9 +584,13 @@ fn outline_button(id: &'static str, label: SharedString, enabled: bool, t: &Toke
         .child(label)
 }
 
-/// Every non-empty match of `pattern` in `text`, as byte ranges.
+/// Maximum matches collected per find pass so typing a common character in a
+/// 60+ MB file never allocates millions of range decorations and stalls the UI.
+const MAX_FIND_MATCHES: usize = 10_000;
+
+/// Every non-empty match of `pattern` in `text`, as byte ranges (up to [`MAX_FIND_MATCHES`]).
 fn find_all(pattern: &Regex, text: &str) -> Vec<Range<usize>> {
-    pattern.find_iter(text).filter(|found| !found.is_empty()).map(|found| found.range()).collect()
+    pattern.find_iter(text).filter(|found| !found.is_empty()).take(MAX_FIND_MATCHES).map(|found| found.range()).collect()
 }
 
 /// The first match at or after `offset`, else the first (the search wraps).

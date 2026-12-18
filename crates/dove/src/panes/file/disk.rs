@@ -117,7 +117,7 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
 impl FilePanel {
     /// Look whether the file changed on disk, and take the change in.
     pub(super) fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.load_error.is_some() || self.disk.stamp.is_none() || self.disk.merging() {
+        if self.load_error.is_some() || self.view_only || self.is_loading() || self.disk.stamp.is_none() || self.disk.merging() {
             return;
         }
         let path = self.path.clone();
