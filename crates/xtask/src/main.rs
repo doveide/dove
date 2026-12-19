@@ -1789,7 +1789,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_instance_socket_detection_checks_liveness() {
-        use std::os::unix::net::UnixListener;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::{Duration, Instant};
 
         let tmp = env::temp_dir().join(format!("dove-xtask-sock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -1801,6 +1802,16 @@ mod tests {
         assert!(has_live_instance_socket_in(&tmp));
 
         drop(listener);
+        // Parallel tests spawn subprocesses (`git`, etc.): a child between `fork()` and
+        // `execve()` briefly holds a duplicate of the listener fd, keeping the socket live
+        // until it execs. Wait for the OS to finish tearing down the listener before testing
+        // that the leftover stale socket file does not count as a running instance (#642).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(&sock).is_ok() {
+            assert!(Instant::now() < deadline, "dropped listener socket stayed connectable");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sock.exists(), "stale socket file should still exist on disk");
         assert!(!has_live_instance_socket_in(&tmp), "stale socket must not count as running");
         let _ = fs::remove_dir_all(&tmp);
     }
