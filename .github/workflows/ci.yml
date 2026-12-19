@@ -248,7 +248,8 @@ jobs:
 
   # The one check main's ruleset requires (#423). A skipped job posts a check that counts as passed,
   # and a skipped matrix job posts one under the job's name instead of each target's, so the ruleset
-  # can't require the targets themselves. always(): a cancelled run fails here instead of skipping.
+  # can't require the targets themselves. always(): a cancelled or abandoned run fails here instead
+  # of skipping (#642).
   ci:
     name: CI
     needs: [changes, check, clean-room]
@@ -261,6 +262,11 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "$RESULTS"
-          if [[ " $RESULTS " == *" failure "* || " $RESULTS " == *" cancelled "* ]]; then
+          if [[ -z "$RESULTS" ]]; then
             exit 1
           fi
+          for result in $RESULTS; do
+            if [[ "$result" != success && "$result" != skipped ]]; then
+              exit 1
+            fi
+          done
