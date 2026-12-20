@@ -216,21 +216,17 @@ pub fn register(cx: &mut App) {
     register_panel(cx, file::PANEL_NAME, |context, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         let state = read_info::<FileState>(context.info()).unwrap_or(FileState { path: PathBuf::new(), rendered: false });
-        panel_handle(cx.new(|cx| file::FilePanel::new(deps, state.path, state.rendered, window, cx)))
+        panel_handle(cx.new(|cx| file::FilePanel::restored(deps, state.path, state.rendered, window, cx)))
     });
-    register_panel(cx, terminal::PANEL_NAME, |context, window, cx| {
+    register_panel(cx, terminal::PANEL_NAME, |context, _window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         let state = read_info::<TerminalState>(context.info()).unwrap_or_default();
         let cwd = state
             .cwd
             .filter(|cwd| cwd.is_dir() || crate::remote::is_remote(cwd))
             .unwrap_or_else(|| deps.project.read(cx).root().to_path_buf());
-        panel_handle(cx.new(|cx| match state.shell {
-            Some((name, program, args)) => {
-                terminal::TerminalPanel::with_shell(deps, cwd, terminal::Shell { name: name.into(), program, args }, window, cx)
-            }
-            None => terminal::TerminalPanel::resume(deps, cwd, state.session, state.daemon, state.size, window, cx),
-        }))
+        let shell = state.shell.map(|(name, program, args)| terminal::Shell { name: name.into(), program, args });
+        panel_handle(cx.new(|cx| terminal::TerminalPanel::restored(deps, cwd, state.session, state.daemon, state.size, shell, cx)))
     });
     register_panel(cx, problems::PANEL_NAME, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();

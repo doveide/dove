@@ -179,6 +179,10 @@ pub struct TerminalPanel {
     owner_watch: Option<Subscription>,
     /// A shell other than the default, chosen from +.
     shell: Option<Shell>,
+    /// Deferred restore state: while `Some(size)`, the shell or daemon
+    /// session has not been spawned or attached yet and hydrates on first
+    /// `render`.
+    pending_restore: Option<Option<(u16, u16)>>,
     /// Redraws while the shell starts, so its notice can say how long.
     _ticker: Option<Task<()>>,
     /// A daemon block's program and when it started (Unix ms), to find its
@@ -204,6 +208,90 @@ fn style(cx: &App) -> dove_terminal::TerminalStyle {
 impl TerminalPanel {
     pub fn new(deps: PaneDeps, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::resume(deps, cwd, None, None, None, window, cx)
+    }
+
+    /// A dormant restored terminal tab: keeps the persisted state for the tab
+    /// bar and layout dumps, and spawns or reattaches the shell only when the
+    /// tab is actually rendered.
+    pub(crate) fn restored(
+        deps: PaneDeps,
+        cwd: PathBuf,
+        session: Option<u64>,
+        daemon: Option<String>,
+        size: Option<(u16, u16)>,
+        shell: Option<Shell>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let group = deps.project.read(cx).root().to_path_buf();
+        Self {
+            deps,
+            cwd,
+            view: Err(SharedString::default()),
+            session,
+            daemon,
+            group,
+            focus_handle: cx.focus_handle(),
+            service: None,
+            command: None,
+            owner: RefCell::new(None),
+            watch: Watch::Watching,
+            request_shown: None,
+            exit_shown: false,
+            owner_watch: None,
+            shell,
+            pending_restore: Some(size),
+            _ticker: None,
+            block: None,
+            _closing: None,
+            _subscriptions: Vec::new(),
+        }
+    }
+
+    /// Spawn or reattach a dormant restored terminal on first display.
+    fn ensure_hydrated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(size) = self.pending_restore.take() else {
+            return;
+        };
+        let was_focused = self.focus_handle.is_focused(window);
+        let view = match self.shell.clone() {
+            Some(shell) => TerminalView::spawn_program_with_env(
+                shell.program,
+                shell.args,
+                self.cwd.is_dir().then(|| self.cwd.clone()),
+                prefs::env(),
+                style(cx),
+                cx,
+            )
+            .map_err(|err| SharedString::from(format!("{err:#}"))),
+            None => {
+                let opened = crate::remote::terminal::open(
+                    &self.cwd,
+                    &self.group,
+                    self.session,
+                    self.daemon.as_deref(),
+                    size,
+                    style(cx),
+                    window,
+                    cx,
+                )
+                .map_err(|err| SharedString::from(format!("{err:#}")));
+                if let Ok(opened) = &opened {
+                    self.session = opened.session;
+                    self.daemon = opened.daemon.clone();
+                    self.block = opened.shell.clone();
+                }
+                opened.map(|opened| opened.view)
+            }
+        };
+        self.set_view(view, cx);
+        if was_focused && let Ok(view) = &self.view {
+            view.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dormant(&self) -> bool {
+        self.pending_restore.is_some()
     }
 
     /// A pane for block `session` of the daemon of build `daemon` (with
@@ -333,6 +421,7 @@ impl TerminalPanel {
             exit_shown: false,
             owner_watch: None,
             shell: None,
+            pending_restore: None,
             _ticker: None,
             block: None,
             _closing: None,
@@ -464,6 +553,9 @@ impl TerminalPanel {
     }
 
     pub(crate) fn shell_state(&self, cx: &App) -> ShellState {
+        if self.pending_restore.is_some() {
+            return ShellState::Running;
+        }
         match self.terminal().map(|view| view.read(cx)) {
             Some(view) => match view.exit_status() {
                 Some(code) => ShellState::Exited(code),
@@ -765,7 +857,7 @@ impl TerminalPanel {
     /// Terminal › Ask before closing a terminal that is still running);
     /// `true`: close now.
     fn ask_to_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.is_agent() || !prefs::ask_before_close() || !self.is_running(cx) {
+        if self.pending_restore.is_some() || self.is_agent() || !prefs::ask_before_close() || !self.is_running(cx) {
             return true;
         }
         // A command the shell started, else a built-in keeping the shell
@@ -1361,7 +1453,8 @@ impl BasePanel for TerminalPanel {
     fn dump(&self, cx: &App) -> PanelState {
         let view = self.terminal().map(|view| view.read(cx));
         let cwd = view.and_then(|view| view.working_directory().cloned()).unwrap_or_else(|| self.cwd.clone());
-        let size = view.map(|view| view.grid_size()).map(|(cols, rows)| (cols as u16, rows as u16));
+        let size =
+            view.map(|view| view.grid_size()).map(|(cols, rows)| (cols as u16, rows as u16)).or_else(|| self.pending_restore.flatten());
         let shell = self.shell.as_ref().map(|shell| (shell.name.to_string(), shell.program.clone(), shell.args.clone()));
         let state = TerminalState { cwd: Some(cwd), session: self.session, daemon: self.daemon.clone(), size, shell };
         panel_state(PANEL_NAME, &state)
@@ -1397,6 +1490,7 @@ impl Panel for TerminalPanel {
 
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_hydrated(window, cx);
         let t = tokens(cx);
         let entity = cx.entity();
         match &self.view {
@@ -1682,5 +1776,40 @@ mod tests {
         cx.background_executor.run_until_parked();
         assert_eq!(link.written(), "manual");
         drop(tx);
+    }
+
+    #[test]
+    fn restored_terminal_tab_stays_dormant_without_spawning_shell() {
+        let dir = std::env::temp_dir().join(format!("dove-lazy-term-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            let project = cx.new(|cx| crate::project::Project::new(dir.clone(), cx));
+            let deps = PaneDeps { project, workspace: WeakEntity::new_invalid() };
+            let shell = Shell { name: "Custom".into(), program: "nonexistent-shell-bin".into(), args: vec!["--flag".into()] };
+            let panel =
+                cx.new(|cx| TerminalPanel::restored(deps, dir.clone(), Some(42), Some("build-1".into()), Some((120, 32)), Some(shell), cx));
+            let term = panel.read(cx);
+            assert!(term.is_dormant(), "restored terminal tab must start dormant");
+            assert!(term.terminal().is_none(), "dormant terminal tab must not spawn a shell or TerminalView");
+            assert_eq!(term.shell_state(cx), ShellState::Running);
+            assert_eq!(term.tab_name(cx).as_deref(), Some("Custom"));
+            let dumped = term.dump(cx);
+            let state: crate::panes::TerminalState = match dumped.info {
+                gpui_kit::component::dock::PanelInfo::Panel(v) => serde_json::from_value(v).unwrap(),
+                _ => panic!("expected panel info"),
+            };
+            assert_eq!(state.cwd.as_deref(), Some(dir.as_path()));
+            assert_eq!(state.session, Some(42));
+            assert_eq!(state.daemon.as_deref(), Some("build-1"));
+            assert_eq!(state.size, Some((120, 32)));
+            assert_eq!(state.shell, Some(("Custom".into(), "nonexistent-shell-bin".into(), vec!["--flag".into()])));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
