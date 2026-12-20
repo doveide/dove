@@ -319,6 +319,20 @@ impl Session {
         lock(&self.state).exit_code.is_some()
     }
 
+    /// Whether the session has no attached client and has been both detached
+    /// and silent for at least `ttl`. A session spawned without ever attaching
+    /// uses `started_ms` as its detached timestamp.
+    pub(crate) fn is_abandoned(&self, ttl: Duration) -> bool {
+        let st = lock(&self.state);
+        if st.slot.is_some() {
+            return false;
+        }
+        let ttl_ms = ttl.as_millis().min(u64::MAX as u128) as u64;
+        let now = now_ms();
+        let detached_at = st.detached_ms.unwrap_or(self.started_ms);
+        now.saturating_sub(detached_at) >= ttl_ms && now.saturating_sub(st.last_output_ms) >= ttl_ms
+    }
+
     pub(crate) fn info(&self) -> SessionInfo {
         self.info_locked(&lock(&self.state))
     }

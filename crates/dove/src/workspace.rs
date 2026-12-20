@@ -1214,7 +1214,7 @@ impl Workspace {
         }));
     }
 
-    fn save_layout_now(&mut self, cx: &mut App) {
+    pub(crate) fn save_layout_now(&mut self, cx: &mut App) {
         // No project, no layout of its own.
         if self.blank {
             return;
@@ -1230,6 +1230,17 @@ impl Workspace {
             Ok(()) => self.last_saved = Some(state),
             Err(err) => log::error!("could not save layout: {err:#}"),
         }
+    }
+
+    /// Whether this workspace can be dehydrated safely while hidden in the
+    /// background: no unsaved editor buffers and no build running for its
+    /// project.
+    pub(crate) fn can_dehydrate(&self, cx: &App) -> bool {
+        if self.blank || !self.unsaved_files(cx).is_empty() {
+            return false;
+        }
+        let root = self.project.read(cx).root();
+        !build::run_status(cx).is_some_and(|run| same_path(&run.root, root))
     }
 
     // Blocks, chips and focus.

@@ -21,6 +21,11 @@ use super::{IO_TIMEOUT, StateFile, build_of, lock, now_ms, remove_state, write_s
 /// How often the idle monitor looks.
 const IDLE_TICK: Duration = Duration::from_secs(1);
 
+/// How long a detached, silent session may stay alive without any attached
+/// client before the daemon reaps it so orphaned shells cannot accumulate
+/// across restarts, crashes, or project switches.
+const DETACHED_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+
 struct Server {
     token: String,
     /// The build this daemon serves: its state dir's name.
@@ -60,6 +65,10 @@ impl ServerHandle {
     }
 
     pub(crate) fn start_with(state_dir: &Path, idle_timeout: Duration) -> io::Result<ServerHandle> {
+        Self::start_with_timeouts(state_dir, idle_timeout, DETACHED_SESSION_TTL)
+    }
+
+    pub(crate) fn start_with_timeouts(state_dir: &Path, idle_timeout: Duration, detached_ttl: Duration) -> io::Result<ServerHandle> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let mut token = [0u8; 32];
@@ -96,8 +105,9 @@ impl ServerHandle {
             let accept = thread::Builder::new().name("dove-daemon-accept".into()).spawn(move || for_accept.accept_loop(listener))?;
             let (monitor_stop, stop_rx) = mpsc::channel();
             let for_monitor = server.clone();
-            let monitor =
-                thread::Builder::new().name("dove-daemon-idle".into()).spawn(move || for_monitor.idle_monitor(stop_rx, idle_timeout));
+            let monitor = thread::Builder::new()
+                .name("dove-daemon-idle".into())
+                .spawn(move || for_monitor.idle_monitor(stop_rx, idle_timeout, detached_ttl));
             match monitor {
                 Ok(monitor) => Ok((accept, monitor, monitor_stop)),
                 Err(err) => {
@@ -176,11 +186,27 @@ impl Server {
         }
     }
 
-    /// Stops the daemon once it has had no running shell (sessions whose
-    /// program exited don't count) and no connections for `timeout`.
-    fn idle_monitor(&self, stop: mpsc::Receiver<()>, timeout: Duration) {
+    /// Reaps detached sessions that have been both unattached and silent for
+    /// `detached_ttl`, then stops the daemon once it has had no running shell
+    /// (sessions whose program exited don't count) and no connections for
+    /// `timeout`.
+    fn idle_monitor(&self, stop: mpsc::Receiver<()>, timeout: Duration, detached_ttl: Duration) {
         let mut idle_since: Option<Instant> = None;
         while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(IDLE_TICK) {
+            let abandoned: Vec<Arc<Session>> = {
+                let mut sessions = lock(&self.sessions);
+                let stale_ids: Vec<u64> = sessions
+                    .iter()
+                    .filter(|(_, session)| !session.exited() && session.is_abandoned(detached_ttl))
+                    .map(|(&id, _)| id)
+                    .collect();
+                stale_ids.into_iter().filter_map(|id| sessions.remove(&id)).collect()
+            };
+            for session in abandoned {
+                log::info!("daemon: reaping abandoned detached session {} after {:?}", session.id, detached_ttl);
+                session.kill();
+            }
+
             let idle = lock(&self.sessions).values().all(|session| session.exited()) && lock(&self.conns).is_empty();
             if !idle {
                 idle_since = None;

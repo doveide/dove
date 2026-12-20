@@ -516,3 +516,17 @@ fn a_running_daemon_of_another_protocol_keeps_its_dir() {
     std::fs::write(gone.join("daemon-v.json.1.tmp"), format!(r#"{{"pid":{}}}"#, std::process::id())).unwrap();
     assert!(!daemon_alive(&gone));
 }
+
+#[test]
+fn abandoned_detached_session_is_reaped_after_ttl() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start_with_timeouts(&dir.0, Duration::from_millis(200), Duration::from_millis(600)).unwrap();
+    let mut client = Client::connect(&dir.0).unwrap();
+    let _id = client.create(&shell_spec()).unwrap();
+    // Disconnect without killing the shell so it becomes detached and idle.
+    drop(client);
+    // After the detached TTL + idle timeout, the session is reaped and the daemon exits cleanly.
+    let stopping = thread::spawn(move || server.finish());
+    wait_for("the abandoned detached session to be reaped and daemon to exit", || stopping.is_finished());
+    assert!(!state_path(&dir.0).exists());
+}

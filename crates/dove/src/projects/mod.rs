@@ -563,10 +563,17 @@ pub fn open_window(
     Ok(handle)
 }
 
+/// Maximum number of hydrated project workspaces kept resident in a window
+/// (the shown project plus the 2 most-recently-used background projects).
+/// Older clean background projects save their layouts and dehydrate so their
+/// editors, dock trees, and watchers do not accumulate indefinitely in RAM.
+const MAX_HYDRATED_PROJECTS: usize = 3;
+
 /// One open project of a window.
 struct OpenProject {
     workspace: Entity<Workspace>,
     project: Entity<Project>,
+    last_shown: Instant,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -793,7 +800,7 @@ impl ProjectShell {
                 }
             }),
         ];
-        OpenProject { workspace, project, _subscriptions: subscriptions }
+        OpenProject { workspace, project, last_shown: Instant::now(), _subscriptions: subscriptions }
     }
 
     /// The empty window's workspace, shown while no project is open.
@@ -804,7 +811,7 @@ impl ProjectShell {
             cx.set_global(front);
         }
         let project = workspace.read(cx).project().clone();
-        OpenProject { workspace, project, _subscriptions: Vec::new() }
+        OpenProject { workspace, project, last_shown: Instant::now(), _subscriptions: Vec::new() }
     }
 
     fn index_of(&self, workspace: EntityId) -> Option<usize> {
@@ -822,6 +829,37 @@ impl ProjectShell {
         };
         if ix < self.projects.len() {
             self.projects[ix] = Some(Self::build(root, window, cx));
+        }
+    }
+
+    /// Dehydrate the least-recently-shown clean background projects whenever
+    /// more than [`MAX_HYDRATED_PROJECTS`] workspaces are live in this window.
+    fn dehydrate_lru(&mut self, cx: &mut Context<Self>) {
+        let active = self.set.active();
+        loop {
+            let hydrated = self.projects.iter().filter(|slot| slot.is_some()).count();
+            if hydrated <= MAX_HYDRATED_PROJECTS {
+                break;
+            }
+            let victim = self
+                .projects
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, slot)| {
+                    if ix == active {
+                        return None;
+                    }
+                    let open = slot.as_ref()?;
+                    open.workspace.read(cx).can_dehydrate(cx).then_some((ix, open.last_shown))
+                })
+                .min_by_key(|&(_, last_shown)| last_shown)
+                .map(|(ix, _)| ix);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(open) = self.projects[victim].take() {
+                open.workspace.update(cx, |workspace, cx| workspace.save_layout_now(cx));
+            }
         }
     }
 
@@ -1070,6 +1108,10 @@ impl ProjectShell {
         let Some(root) = self.set.active_root().map(Path::to_path_buf) else {
             return;
         };
+        if let Some(Some(open)) = self.projects.get_mut(self.set.active()) {
+            open.last_shown = Instant::now();
+        }
+        self.dehydrate_lru(cx);
         self.unseen.remove(&key(&root));
         self.toasts.retain(|toast| !dove_os::paths::same_path(&toast.root, &root));
         self.touch(&root);
