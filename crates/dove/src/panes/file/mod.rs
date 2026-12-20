@@ -797,20 +797,7 @@ impl FilePanel {
         }
         self.pending_target = None;
         self.set_rendered(false, window, cx);
-        let target = self.editor.update(cx, |editor, cx| {
-            let (start_row, end_row, range) = line_range_offsets(editor.text(), start_line, end_line)?;
-            editor.focus(window, cx);
-            // Put the active caret at the start of the range so layout_cursors
-            // keeps the opening line in view even when a read spans more lines
-            // than the editor viewport.
-            editor.set_selected_range_with_direction(range, true, cx);
-            Some((start_row, end_row))
-        });
-        if let Some((start_row, end_row)) = target {
-            // A newly opened pane has not been laid out yet, so wait until
-            // `line_height()` and viewport bounds are known before framing.
-            frame_range_once_laid_out(self.editor.clone(), start_row, end_row, 6, window, cx);
-        }
+        select_and_frame_editor_range(self.editor.clone(), start_line, end_line, window, cx);
     }
 
     pub(super) fn apply_pending_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1961,34 +1948,91 @@ enum PendingTarget {
     Range { start_line: u32, end_line: u32 },
 }
 
+/// Unfold, select (with caret at the start), and frame 1-based inclusive
+/// lines `start_line..=end_line` in `editor`.
+fn select_and_frame_editor_range(editor: Entity<EditorState>, start_line: u32, end_line: u32, window: &mut Window, cx: &mut App) {
+    let target = editor.update(cx, |editor, cx| {
+        let (start_row, end_row, range) = line_range_offsets(editor.text(), start_line, end_line)?;
+        editor.unfold_at(input::Position::new(start_row as u32, 0), cx);
+        if end_row != start_row {
+            editor.unfold_at(input::Position::new(end_row as u32, 0), cx);
+        }
+        editor.focus(window, cx);
+        // Put the active caret at the start of the range so layout_cursors
+        // keeps the opening line in view even when a read spans more lines
+        // than the editor viewport.
+        editor.set_selected_range_with_direction(range, true, cx);
+        Some((start_row, end_row, editor.selected_range()))
+    });
+    if let Some((start_row, end_row, selected)) = target {
+        // A newly opened pane has not been laid out yet, so wait until
+        // `line_height()`, viewport bounds, and soft-wrap rows are known
+        // before framing.
+        frame_range_once_laid_out(editor, start_row, end_row, selected, 6, window, cx);
+    }
+}
+
+/// Target scroll top (px) for 0-based `start_row..=end_row` using the editor's
+/// display map so soft-wrapped lines, folds, and inline gaps are accounted for.
+fn editor_range_scroll_top(editor: &EditorState, start_row: usize, end_row: usize) -> Option<f32> {
+    let line_height = editor.line_height()?;
+    let (_, bounds) = editor.scroll_geometry();
+    let viewport_width = f32::from(bounds.size.width);
+    let viewport_height = f32::from(bounds.size.height);
+    let lh = f32::from(line_height);
+    if viewport_width <= 0. || viewport_height <= 0. || lh <= 0. {
+        return None;
+    }
+    let start_y = f32::from(editor.y_of_buffer_line(start_row as f32, line_height));
+    let end_y = f32::from(editor.y_of_buffer_line(end_row.saturating_add(1) as f32, line_height));
+    Some(range_scroll_top(start_y, end_y, lh, viewport_height))
+}
+
 /// Scroll `editor` to frame 0-based `start_row..=end_row` once its first
-/// layout has populated `line_height()` and viewport bounds.
+/// layout has populated `line_height()`, viewport bounds, and wrap rows.
 fn frame_range_once_laid_out(
     editor: Entity<EditorState>,
     start_row: usize,
     end_row: usize,
+    expected_selection: std::ops::Range<usize>,
     attempts: u8,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let framed = editor.update(cx, |editor, cx| {
-        let Some(line_height) = editor.line_height() else {
-            return false;
-        };
-        let (_, bounds) = editor.scroll_geometry();
-        let viewport_height = f32::from(bounds.size.height);
-        let lh = f32::from(line_height);
-        if viewport_height <= 0. || lh <= 0. {
-            return false;
+    let applied = editor.update(cx, |editor, cx| {
+        if editor.selected_range() != expected_selection {
+            return Err(());
         }
-        let top = range_scroll_top(start_row, end_row, lh, viewport_height);
+        let Some(top) = editor_range_scroll_top(editor, start_row, end_row) else {
+            return Ok(None);
+        };
         editor.set_scroll_offset(point(px(0.), px(-top)), cx);
-        true
+        Ok(Some(top))
     });
-    if !framed && attempts > 0 {
-        window.on_next_frame(move |window, cx| {
-            frame_range_once_laid_out(editor, start_row, end_row, attempts - 1, window, cx);
-        });
+    match applied {
+        Err(()) => {}
+        Ok(Some(applied_top)) => {
+            // Re-check once after the next frame in case a background tab or
+            // rendered-markdown toggle just laid out at a different wrap width.
+            window.on_next_frame(move |_, cx| {
+                editor.update(cx, |editor, cx| {
+                    if editor.selected_range() != expected_selection {
+                        return;
+                    }
+                    if let Some(top) = editor_range_scroll_top(editor, start_row, end_row)
+                        && (top - applied_top).abs() > 0.5
+                    {
+                        editor.set_scroll_offset(point(px(0.), px(-top)), cx);
+                    }
+                });
+            });
+        }
+        Ok(None) if attempts > 0 => {
+            window.on_next_frame(move |window, cx| {
+                frame_range_once_laid_out(editor, start_row, end_row, expected_selection, attempts - 1, window, cx);
+            });
+        }
+        Ok(None) => {}
     }
 }
 
@@ -2013,19 +2057,25 @@ pub(crate) fn line_range_offsets(rope: &input::Rope, start_line: u32, end_line: 
     Some((start_row, end_row, start_offset..end_offset.max(start_offset)))
 }
 
-/// Target non-negative scroll top (px) that frames 0-based `start_row..=end_row`
-/// inside a viewport `viewport_height` px tall with `line_height` px rows.
+/// Target non-negative scroll top (px) that frames a visual content-y span
+/// `start_y..end_y` inside a viewport `viewport_height` px tall with
+/// `line_height` px rows.
 ///
 /// Ranges that fit in the viewport are centered with breathing room above and
 /// below; taller ranges start near the top with ~3 lines of context above so
 /// the opening lines and the selection toolbar stay in view.
-pub(crate) fn range_scroll_top(start_row: usize, end_row: usize, line_height: f32, viewport_height: f32) -> f32 {
-    if !line_height.is_finite() || !viewport_height.is_finite() || line_height <= 0. || viewport_height <= 0. {
+pub(crate) fn range_scroll_top(start_y: f32, end_y: f32, line_height: f32, viewport_height: f32) -> f32 {
+    if !start_y.is_finite()
+        || !end_y.is_finite()
+        || !line_height.is_finite()
+        || !viewport_height.is_finite()
+        || line_height <= 0.
+        || viewport_height <= 0.
+    {
         return 0.;
     }
-    let span_rows = end_row.saturating_sub(start_row) + 1;
-    let span_height = span_rows as f32 * line_height;
-    let start_y = start_row as f32 * line_height;
+    let start_y = start_y.max(0.);
+    let span_height = (end_y - start_y).max(line_height);
     let context = (3. * line_height).min(viewport_height * 0.2);
     if span_height + context * 2. <= viewport_height {
         let center_y = start_y + span_height * 0.5;
@@ -2039,6 +2089,16 @@ pub(crate) fn range_scroll_top(start_row: usize, end_row: usize, line_height: f3
 mod range_tests {
     use super::*;
     use core::prelude::v1::test;
+
+    struct EditorHost {
+        editor: Entity<EditorState>,
+    }
+
+    impl Render for EditorHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(Editor::new(&self.editor).bordered(false).h_full())
+        }
+    }
 
     #[test]
     fn line_range_offsets_selects_full_lines_and_handles_blank_end_lines() {
@@ -2072,15 +2132,145 @@ mod range_tests {
 
     #[test]
     fn range_scroll_top_centers_short_ranges_and_pins_tall_ranges_with_context() {
-        // 35-line range (rows 119..=153) in a 60-line viewport (line height 20, viewport 1200):
-        // fits with 3-line context on each side -> centered around row 136.5 -> top at 106.5 * 20 = 2130.
-        assert_eq!(range_scroll_top(119, 153, 20., 1200.), 2130.);
+        // 35-row span (y 2380..3080) in a 60-row viewport (line height 20, viewport 1200):
+        // fits with 3-line context on each side -> centered at 2730 -> top at 2130.
+        assert_eq!(range_scroll_top(119. * 20., 154. * 20., 20., 1200.), 2130.);
 
-        // 100-line range (rows 119..=218) taller than 60-line viewport -> top is 3 lines above row 119.
-        assert_eq!(range_scroll_top(119, 218, 20., 1200.), 116. * 20.);
+        // 100-row span (y 2380..4380) taller than 60-row viewport -> top is 3 lines above start_y.
+        assert_eq!(range_scroll_top(119. * 20., 219. * 20., 20., 1200.), 116. * 20.);
+
+        // Wrapped lines above shift start_y down; scroll top follows visual y rather than buffer row.
+        assert_eq!(range_scroll_top(500. * 20., 560. * 20., 20., 600.), 497. * 20.);
 
         // Range near start of file never scrolls negative.
-        assert_eq!(range_scroll_top(1, 5, 20., 1200.), 0.);
-        assert_eq!(range_scroll_top(0, 100, 20., 1200.), 0.);
+        assert_eq!(range_scroll_top(1. * 20., 6. * 20., 20., 1200.), 0.);
+        assert_eq!(range_scroll_top(0., 101. * 20., 20., 1200.), 0.);
+    }
+
+    #[test]
+    fn select_and_frame_editor_range_scrolls_to_target_in_soft_wrapped_file() {
+        let mut text = String::new();
+        for i in 1..=500 {
+            // Long enough to wrap onto multiple visual rows in a narrow viewport.
+            text.push_str(&format!(
+                "int line_{i:04} = check(copy_page({i}, PAGE_READWRITE) && executable_copy[marker_index] == 0x11223344 && query_view(views[2], copy_size));\n"
+            ));
+        }
+
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(420.), px(320.))))),
+                ..WindowOptions::default()
+            };
+            cx.open_window(options, |window, cx| {
+                let editor =
+                    cx.new(|cx| EditorState::new(window, cx).language("cpp").line_number(true).soft_wrap(true).default_value(text.clone()));
+                cx.new(|_| EditorHost { editor })
+            })
+            .expect("the test platform opens windows")
+        });
+
+        let editor = cx.update(|cx| window.read(cx).expect("window open").editor.clone());
+
+        // First draw populates layout and soft-wrap rows.
+        cx.update(|cx| {
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    select_and_frame_editor_range(editor.clone(), 420, 460, window, cx);
+                })
+                .expect("window open");
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .expect("window open");
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .expect("window open");
+        });
+
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            let lh = state.line_height().expect("editor laid out");
+            let unwrapped_y = f32::from(lh) * 419.;
+            let wrapped_y = f32::from(state.y_of_buffer_line(419., lh));
+            assert!(
+                wrapped_y > unwrapped_y + f32::from(lh) * 100.,
+                "test fixture should wrap substantially above line 420 (wrapped_y={wrapped_y}, unwrapped_y={unwrapped_y})"
+            );
+
+            let (_, _, expected_range) = line_range_offsets(state.text(), 420, 460).unwrap();
+            assert_eq!(state.selected_range(), expected_range);
+
+            let visible = state.visible_row_range().expect("visible rows after draw");
+            assert!(
+                visible.contains(&419),
+                "expected 0-based start row 419 (line 420) to be visible in {visible:?} after framing soft-wrapped file"
+            );
+        });
+    }
+
+    #[test]
+    fn select_and_frame_editor_range_waits_for_first_layout_in_newly_opened_wrapped_file() {
+        let mut text = String::new();
+        for i in 1..=500 {
+            text.push_str(&format!(
+                "int line_{i:04} = check(copy_page({i}, PAGE_READWRITE) && executable_copy[marker_index] == 0x11223344 && query_view(views[2], copy_size));\n"
+            ));
+        }
+
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(420.), px(320.))))),
+                ..WindowOptions::default()
+            };
+            cx.open_window(options, |window, cx| {
+                let editor =
+                    cx.new(|cx| EditorState::new(window, cx).language("cpp").line_number(true).soft_wrap(true).default_value(text.clone()));
+                // Called before the first frame lays out `editor` (same timing as opening a new tab).
+                select_and_frame_editor_range(editor.clone(), 420, 460, window, cx);
+                cx.new(|_| EditorHost { editor })
+            })
+            .expect("the test platform opens windows")
+        });
+
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update(|cx| {
+                AnyWindowHandle::from(window)
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                    })
+                    .expect("window open");
+            });
+            cx.run_until_parked();
+        }
+
+        cx.update(|cx| {
+            let editor = window.read(cx).expect("window open").editor.clone();
+            let state = editor.read(cx);
+            let (_, _, expected_range) = line_range_offsets(state.text(), 420, 460).unwrap();
+            assert_eq!(state.selected_range(), expected_range);
+            let visible = state.visible_row_range().expect("visible rows after layout");
+            assert!(
+                visible.contains(&419),
+                "expected newly opened soft-wrapped file to frame 0-based start row 419 (line 420) in {visible:?}"
+            );
+        });
     }
 }
