@@ -94,7 +94,18 @@ impl Language {
     /// `lsp::SPECS` has them).
     fn programs(self) -> &'static [Program] {
         match self {
-            Self::C => &[("clangd", "clangd", &["--background-index", "--clang-tidy", "--header-insertion=never", "--log=error"])],
+            Self::C => &[(
+                "clangd",
+                "clangd",
+                &[
+                    "--background-index",
+                    "--background-index-priority=low",
+                    "--pch-storage=disk",
+                    "--clang-tidy",
+                    "--header-insertion=never",
+                    "--log=error",
+                ],
+            )],
             Self::Rust => &[("rust-analyzer", "rust-analyzer", &[])],
             Self::Go => &[("gopls", "gopls", &[])],
             Self::TypeScript => &[("tsserver", "typescript-language-server", &["--stdio"])],
@@ -458,10 +469,14 @@ impl Standalone {
         };
         let mut args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         // Without the build's database clangd indexes only the open files.
-        if language == Language::C
-            && let Some(dir) = compile_commands_dir(root).or_else(|| dove_lsp::compile_db::synthesize(root))
-        {
-            args.push(format!("--compile-commands-dir={}", dir.display()));
+        if language == Language::C {
+            let jobs = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4));
+            args.push(format!("-j={jobs}"));
+            #[cfg(target_os = "linux")]
+            args.push("--malloc-trim".to_owned());
+            if let Some(dir) = compile_commands_dir(root).or_else(|| dove_lsp::compile_db::synthesize(root)) {
+                args.push(format!("--compile-commands-dir={}", dir.display()));
+            }
         }
         let config = ServerConfig {
             name: (*name).to_owned(),

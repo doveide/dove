@@ -1120,7 +1120,7 @@ fn uri_to_path(uri: &lsp::Uri) -> Option<PathBuf> {
 /// The workspace a file belongs to: the working directory when it is in
 /// it, else the nearest folder above it that looks like a project root.
 pub(crate) fn workspace_root(cwd: &Path, path: &Path) -> PathBuf {
-    if path.starts_with(cwd) {
+    if dove_os::paths::within(cwd, path) || dove_os::paths::same_path(cwd, path) {
         return cwd.to_path_buf();
     }
     const MARKERS: [&str; 7] =

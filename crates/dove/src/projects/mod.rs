@@ -1117,6 +1117,10 @@ impl ProjectShell {
         self.touch(&root);
         self.refresh_start(cx);
         self.install_deps_in_front(window, cx);
+        // Defer so the `ProjectShell` mutable lease is released before
+        // `refresh_visibility` queries `projects::is_shown`, and so any
+        // workspaces dehydrated above are dropped first.
+        cx.defer(crate::lsp::refresh_visibility);
         self.shown_workspace().clone().update(cx, |workspace, cx| workspace.activate(window, cx));
         self.set_title(window, cx);
         self.save(cx);
@@ -1403,6 +1407,7 @@ impl ProjectShell {
             } else {
                 self.sync_active_projects(cx);
                 self.install_deps_in_front(window, cx);
+                cx.defer(crate::lsp::refresh_visibility);
                 if let Some(root) = self.set.active_root() {
                     build::load_targets(root.to_path_buf(), cx);
                 }

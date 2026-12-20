@@ -201,6 +201,23 @@ impl Entry {
         self.docs.values().any(|doc| doc.held.is_some() || doc.editors.iter().any(|editor| editor.editor.upgrade().is_some()))
     }
 
+    /// Whether any live document for this server is held (diff/agent) or open
+    /// in a currently shown workspace. Editors kept alive inside hidden
+    /// background projects do not prevent idle hibernation.
+    fn has_foreground_docs(&self, cx: &App) -> bool {
+        self.docs.values().any(|doc| {
+            doc.held.is_some()
+                || doc
+                    .editors
+                    .iter()
+                    .any(|editor| editor.editor.upgrade().is_some() && crate::projects::is_shown(editor.workspace.entity_id(), cx))
+        })
+    }
+
+    fn is_needed(&self, cx: &App) -> bool {
+        self.has_foreground_docs(cx) || crate::notify::tray::has_active_agents_in(&self.root, cx)
+    }
+
     fn prune_dead_docs(&mut self) {
         self.docs.retain(|_, doc| {
             doc.editors.retain(|editor| editor.editor.upgrade().is_some());
@@ -295,6 +312,16 @@ pub fn shutdown_project(root: &Path, cx: &mut App) {
     store.update(cx, |store, cx| store.stop_project(root, cx));
 }
 
+/// Re-evaluate which language servers belong to a currently shown project:
+/// background-only servers start their idle shutdown timer, and hibernated
+/// servers whose project just came back into view restart transparently.
+pub fn refresh_visibility(cx: &mut App) {
+    let Some(store) = cx.try_global::<LspGlobal>().map(|global| global.0.clone()) else {
+        return;
+    };
+    store.update(cx, |store, cx| store.refresh_visibility(cx));
+}
+
 /// The state of `language`'s server, for the Toolchains page: running if
 /// any instance runs. `None` until a file needed it.
 pub fn language_status(language: &str, cx: &App) -> Option<ServerStatus> {
@@ -333,7 +360,7 @@ fn language_settings(language: &str) -> crate::settings::LanguageServerSettings 
 /// language's root markers (`Cargo.toml`, `package.json`), else the
 /// project's.
 fn server_root(language: &Language, path: &Path, project: &Path) -> PathBuf {
-    if path.starts_with(project) {
+    if dove_os::paths::within(project, path) || same_path(project, path) {
         return project.to_path_buf();
     }
     let markers: Vec<&str> = registry().servers_of(language).flat_map(|server| server.root_markers.iter().map(String::as_str)).collect();
@@ -907,14 +934,14 @@ impl LspStore {
         }
     }
 
-    /// Start (or reset) the idle shutdown timer when `key` has no live open
-    /// editors or holds.
+    /// Start (or reset) the idle shutdown timer when `key` has no active
+    /// foreground editors, holds, or running agents.
     fn schedule_idle_if_unused(&mut self, key: usize, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
         entry.prune_dead_docs();
-        if entry.has_live_docs() || !entry.is_active() {
+        if entry.is_needed(cx) || !entry.is_active() {
             entry.idle_shutdown = None;
             return;
         }
@@ -931,8 +958,29 @@ impl LspStore {
         };
         entry.idle_shutdown = None;
         entry.prune_dead_docs();
-        if !entry.has_live_docs() && entry.is_active() {
+        if !entry.is_needed(cx) && entry.is_active() {
             self.stop(key, ServerStatus::Stopped, cx);
+            cx.notify();
+        }
+    }
+
+    fn refresh_visibility(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for key in 0..self.entries.len() {
+            self.entries[key].prune_dead_docs();
+            let needed = self.entries[key].is_needed(cx);
+            if needed {
+                self.cancel_idle(key);
+                if self.entries[key].status == ServerStatus::Stopped && self.entries[key].has_live_docs() {
+                    self.entries[key].status = ServerStatus::Detecting;
+                    self.detect(key, cx);
+                    changed = true;
+                }
+            } else if self.entries[key].is_active() && self.entries[key].idle_shutdown.is_none() {
+                self.schedule_idle_if_unused(key, cx);
+            }
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1116,6 +1164,16 @@ impl LspStore {
         entry.spec = Some(spec);
         entry.offer = None;
         let mut args = found.args.clone();
+        if spec.id == "clangd" {
+            if !args.iter().any(|arg| arg == "-j" || arg.starts_with("-j=") || arg.starts_with("-j")) {
+                let jobs = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4));
+                args.push(format!("-j={jobs}"));
+            }
+            #[cfg(target_os = "linux")]
+            if !args.iter().any(|arg| arg == "--malloc-trim") {
+                args.push("--malloc-trim".to_owned());
+            }
+        }
         if let Some(dir) = compile_commands {
             args.push(format!("--compile-commands-dir={}", dir.display()));
         }
@@ -1419,6 +1477,11 @@ impl LspStore {
         };
         let open = entry.docs.get(&uri_key).and_then(|doc| doc.editors.first()).and_then(|editor| editor.editor.upgrade());
         let diagnostics = params.diagnostics;
+        if diagnostics.is_empty() {
+            entry.diagnostics.remove(&uri_key);
+            problems::store_for(&root, cx).update(cx, |problems, cx| problems.replace_file(origin, &path, Vec::new(), &root, cx));
+            return;
+        }
         match open {
             Some(editor) => {
                 let rope = editor.read(cx).text().clone();
@@ -3176,5 +3239,41 @@ mod tests {
             assert_eq!(store.entries[0].status, ServerStatus::Stopped, "stopped unused entry stays stopped on refresh");
             assert_eq!(store.entries[1].status, ServerStatus::Stopped, "active unused entry stops instead of restarting on refresh");
         });
+    }
+
+    #[test]
+    fn refresh_visibility_hibernates_unused_server_after_idle_timeout() {
+        let rust = registry().language("rust").unwrap();
+        let cx = gpui_test::TestAppContext::single();
+        let store = cx.update(|cx| {
+            cx.new(|_| LspStore {
+                entries: vec![test_entry(rust, "/tmp/bg-repo", ServerStatus::Running)],
+                agent_edits: HashMap::new(),
+                plain: HashMap::new(),
+                idle_timeout: Duration::from_secs(30),
+            })
+        });
+
+        cx.update(|cx| store.update(cx, |store, cx| store.refresh_visibility(cx)));
+        cx.executor().advance_clock(Duration::from_secs(15));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| store.read(cx).entries[0].status.clone()), ServerStatus::Running);
+
+        cx.executor().advance_clock(Duration::from_secs(15));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| store.read(cx).entries[0].status.clone()),
+            ServerStatus::Stopped,
+            "background-only server should stop after idle timeout"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn server_root_matches_windows_drive_case_insensitively() {
+        let rust = registry().language("rust").unwrap();
+        let project = Path::new(r"C:\Projects\dove");
+        let file = Path::new(r"c:\projects\dove\crates\dove\src\main.rs");
+        assert_eq!(server_root(rust, file, project), project);
     }
 }
