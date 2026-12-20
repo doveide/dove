@@ -259,9 +259,7 @@ impl Base {
             .collect();
         let index = top.join(git(&top, &["rev-parse", "--git-path", "index"]).ok()?.trim());
         let scratch = std::env::temp_dir().join(format!("dove-review-{}.index", uuid::Uuid::now_v7()));
-        if index.exists() {
-            std::fs::copy(&index, &scratch).ok()?;
-        }
+        dove_git::worktree::copy_index(&index, &scratch).ok()?;
         let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
         let bigs: Vec<String> = big.keys().map(|path| format!(":(top,exclude,literal){path}")).collect();
         let mut add = vec!["add", "-A", "--", ":/"];
