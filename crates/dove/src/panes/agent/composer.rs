@@ -373,9 +373,6 @@ impl Composer {
                     this.key(if *secondary { Key::CtrlEnter } else { Key::Enter }, window, cx);
                 }
                 InputEvent::Focus => {
-                    // Dictation may follow: load the speech model if it was used before.
-                    #[cfg(feature = "voice")]
-                    voice::service(cx).warm_up();
                     cx.emit(ComposerEvent::Focused(true));
                 }
                 // Dictating moves the keys to the composer's own handle.
