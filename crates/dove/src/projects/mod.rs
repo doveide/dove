@@ -270,7 +270,7 @@ pub fn open_roots(cx: &App) -> Vec<PathBuf> {
     for (_, shell) in &shells.0 {
         let Some(shell) = shell.upgrade() else { continue };
         let shell = shell.read(cx);
-        for root in shell.set.roots().iter().chain(shell.pending_hydration.iter().map(|(_, r)| r)) {
+        for root in shell.set.roots() {
             if !roots.iter().any(|known| dove_os::paths::same_path(known, root)) {
                 roots.push(root.clone());
             }
@@ -579,15 +579,13 @@ struct Toast {
     born: Instant,
 }
 
-/// A window's projects: one live workspace each, the one shown, and the
-/// views that span them.
+/// A window's projects: one slot per open project (hydrated lazily on first
+/// activation so inactive saved projects consume no workspace or LSP memory at
+/// startup), the one shown, and the views that span them.
 pub struct ProjectShell {
     weak: WeakEntity<Self>,
     set: OpenSet,
-    projects: Vec<OpenProject>,
-    /// Inactive saved projects awaiting post-first-paint hydration so `save()`,
-    /// `open_roots()`, and `open_elsewhere()` never drop them mid-hydration.
-    pending_hydration: Vec<(usize, PathBuf)>,
+    projects: Vec<Option<OpenProject>>,
     /// The empty window's workspace, while no project is open (`projects`
     /// is empty).
     blank: Option<OpenProject>,
@@ -628,29 +626,17 @@ impl ProjectShell {
         let weak = cx.weak_entity();
         let mut stored = state::read(|stored| stored.projects.clone());
         model::canonicalize(&mut stored, project_root);
-        // Build only the active project synchronously so the first window frame
-        // paints immediately; inactive saved projects hydrate right after first
-        // paint (#498).
+        // Build only the active project at startup; inactive saved projects
+        // stay dormant (no workspace, editors, or language servers) until the
+        // user activates them (#646).
         let shown_ix = set.active();
-        let mut deferred_roots: Vec<(usize, PathBuf)> = Vec::with_capacity(set.len().saturating_sub(1));
-        let (initial_set, projects) = if let Some(active_root) = set.active_root().map(Path::to_path_buf) {
-            for (ix, root) in set.roots().iter().enumerate() {
-                if ix != shown_ix {
-                    deferred_roots.push((ix, root.clone()));
-                }
-            }
-            let active_project = Self::build(active_root.clone(), window, cx);
-            (OpenSet::new(active_root), vec![active_project])
-        } else {
-            (set.clone(), Vec::new())
-        };
-        let all_roots_for_unopened: Vec<PathBuf> = set.roots().to_vec();
+        let projects: Vec<Option<OpenProject>> =
+            set.roots().iter().enumerate().map(|(ix, root)| (ix == shown_ix).then(|| Self::build(root.clone(), window, cx))).collect();
         // What waits on you in the projects not opened yet, counted as dove
         // starts.
-        unopened::init(&all_roots_for_unopened, cx);
+        unopened::init(set.roots(), cx);
         // No project open: the empty window.
-        let blank = initial_set.is_empty().then(|| Self::build_blank(window, cx));
-        let set = initial_set;
+        let blank = set.is_empty().then(|| Self::build_blank(window, cx));
 
         let dashboard = cx.new(|cx| dashboard::Dashboard::new(weak.clone(), window, cx));
         let start = cx.new(|cx| StartScreen::new(window, cx));
@@ -720,7 +706,6 @@ impl ProjectShell {
             weak,
             set,
             projects,
-            pending_hydration: deferred_roots.clone(),
             blank,
             persist,
             recent: stored.recent,
@@ -760,52 +745,7 @@ impl ProjectShell {
                 this.open(root, window, cx);
             }
         }
-        if deferred_roots.is_empty() {
-            this.save(cx);
-        } else {
-            // Hydrate inactive saved projects one frame at a time after the
-            // active workspace paints, preserving exact pill order (#498).
-            cx.spawn_in(window, async move |shell, cx| {
-                for (orig_ix, root) in deferred_roots {
-                    cx.background_executor().timer(Duration::from_millis(16)).await;
-                    let ok = cx.update(|window, cx| {
-                        shell.update(cx, |this, cx| {
-                            this.pending_hydration.retain(|(_, pending)| !dove_os::paths::same_path(pending, &root));
-                            if this.set.position(&root).is_some() || this.open_elsewhere(&root, window, cx).is_some() {
-                                return;
-                            }
-                            let open = Self::build(root.clone(), window, cx);
-                            let (pos, inserted) = this.set.insert_inactive(orig_ix, root);
-                            if !inserted {
-                                return;
-                            }
-                            let was_empty = this.projects.is_empty();
-                            if pos <= this.projects.len() {
-                                this.projects.insert(pos, open);
-                            } else {
-                                this.projects.push(open);
-                            }
-                            if was_empty {
-                                this.blank = None;
-                                this.shown_workspace().clone().update(cx, |workspace, cx| workspace.activate(window, cx));
-                                this.set_title(window, cx);
-                            }
-                            this.install_deps_in_front(window, cx);
-                            this.refresh(cx);
-                            cx.notify();
-                        })
-                    });
-                    if !matches!(ok, Ok(Ok(()))) {
-                        return;
-                    }
-                }
-                let _ = shell.update(cx, |this, cx| {
-                    this.save(cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        this.save(cx);
         // The window's ×, Alt+F4, the taskbar: agents at work ask first.
         let shell = this.weak.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -843,7 +783,7 @@ impl ProjectShell {
             cx.subscribe_in(&project, window, |this, project, event: &ProjectEvent, window, cx| {
                 // The host switcher moved the project to another folder.
                 if matches!(event, ProjectEvent::RootChanged)
-                    && let Some(ix) = this.projects.iter().position(|open| open.project == *project)
+                    && let Some(ix) = this.projects.iter().position(|slot| slot.as_ref().is_some_and(|open| open.project == *project))
                 {
                     let root = project.read(cx).root().to_path_buf();
                     this.set.set_root(ix, root);
@@ -868,13 +808,31 @@ impl ProjectShell {
     }
 
     fn index_of(&self, workspace: EntityId) -> Option<usize> {
-        self.projects.iter().position(|open| open.workspace.entity_id() == workspace)
+        self.projects.iter().position(|slot| slot.as_ref().is_some_and(|open| open.workspace.entity_id() == workspace))
+    }
+
+    /// Build the live workspace for dormant project slot `ix` if it has not
+    /// been hydrated yet.
+    fn ensure_hydrated(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.get(ix).is_some_and(Option::is_some) {
+            return;
+        }
+        let Some(root) = self.set.roots().get(ix).cloned() else {
+            return;
+        };
+        if ix < self.projects.len() {
+            self.projects[ix] = Some(Self::build(root, window, cx));
+        }
     }
 
     /// The shown project, or the empty window's workspace while none is
     /// open.
     fn current(&self) -> &OpenProject {
-        self.projects.get(self.set.active()).or(self.blank.as_ref()).expect("a window shows a project or its empty workspace")
+        self.projects
+            .get(self.set.active())
+            .and_then(Option::as_ref)
+            .or(self.blank.as_ref())
+            .expect("a window shows a project or its empty workspace")
     }
 
     fn shown_workspace(&self) -> &Entity<Workspace> {
@@ -913,15 +871,11 @@ impl ProjectShell {
         if cx.has_global::<Isolated>() {
             return;
         }
-        let mut effective = self.set.clone();
-        for (ix, root) in &self.pending_hydration {
-            let _ = effective.insert_inactive(*ix, root.clone());
-        }
         let me = self.weak.entity_id();
         let windows = cx.default_global::<WindowSets>();
         match windows.0.iter_mut().find(|(id, ..)| *id == me) {
-            Some(kept) => *kept = (me, self.persist, effective.window()),
-            None => windows.0.push((me, self.persist, effective.window())),
+            Some(kept) => *kept = (me, self.persist, self.set.window()),
+            None => windows.0.push((me, self.persist, self.set.window())),
         }
         let kept_windows = windows_to_keep(&windows.0);
         let persist = self.persist;
@@ -929,8 +883,9 @@ impl ProjectShell {
         // Its open projects are open until now: left open at a quit, the
         // next launch's picker reads "closed" from then.
         let mut recent = self.recent.clone();
-        model::mark_open(&mut recent, effective.roots(), status::now_secs());
+        model::mark_open(&mut recent, self.set.roots(), status::now_secs());
         let view = self.view;
+        let effective = self.set.clone();
         state::update(|stored| {
             if persist {
                 effective.store(&mut stored.projects);
@@ -1006,7 +961,7 @@ impl ProjectShell {
             .iter()
             .map(|(root, open, _)| status::Source {
                 root,
-                project: open.map(|ix| &self.projects[ix].project),
+                project: open.and_then(|ix| self.projects[ix].as_ref()).map(|open| &open.project),
                 open: *open,
                 unseen: self.unseen.get(&key(root)).copied().unwrap_or(0),
             })
@@ -1086,11 +1041,12 @@ impl ProjectShell {
 
     /// Show open project `ix` (leaving All projects).
     pub fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.projects.len() || (ix == self.set.active() && !self.dashboard_shown && !self.start_shown) {
+        if ix >= self.set.len() || (ix == self.set.active() && !self.dashboard_shown && !self.start_shown) {
             return;
         }
         self.shown_workspace().clone().update(cx, |workspace, cx| workspace.close_overlays(window, cx));
         self.set.activate(ix);
+        self.ensure_hydrated(ix, window, cx);
         self.shown(window, cx);
     }
 
@@ -1139,10 +1095,9 @@ impl ProjectShell {
             cx.notify();
             return;
         }
-        self.pending_hydration.retain(|(_, pending)| !dove_os::paths::same_path(pending, &root));
         self.shown_workspace().clone().update(cx, |workspace, cx| workspace.close_overlays(window, cx));
         let open = Self::build(root.clone(), window, cx);
-        self.projects.push(open);
+        self.projects.push(Some(open));
         self.set.open(root);
         // The empty window gives way to its first project.
         self.blank = None;
@@ -1163,7 +1118,11 @@ impl ProjectShell {
             return;
         }
         let root = self.set.roots()[ix].clone();
-        let unsaved = if unsaved_asked { Vec::new() } else { self.projects[ix].workspace.read(cx).unsaved_files(cx) };
+        let unsaved = if unsaved_asked {
+            Vec::new()
+        } else {
+            self.projects[ix].as_ref().map(|open| open.workspace.read(cx).unsaved_files(cx)).unwrap_or_default()
+        };
         let at_work = if self.projects.len() == 1 { at_work(std::slice::from_ref(&root), cx) } else { Vec::new() };
         match close_ask(unsaved.len(), at_work.len()) {
             CloseAsk::Unsaved => self.ask_unsaved(unsaved, Then::Project(root), window, cx),
@@ -1211,7 +1170,7 @@ impl ProjectShell {
 
     /// The window's file panes with unsaved changes, in every open project.
     fn unsaved_files(&self, cx: &App) -> Vec<Entity<FilePanel>> {
-        self.projects.iter().chain(&self.blank).flat_map(|open| open.workspace.read(cx).unsaved_files(cx)).collect()
+        self.projects.iter().flatten().chain(&self.blank).flat_map(|open| open.workspace.read(cx).unsaved_files(cx)).collect()
     }
 
     /// Ask once whether to save `files` (Save / Don't Save / Cancel), then
@@ -1365,8 +1324,10 @@ impl ProjectShell {
         }
         let closed = self.projects.remove(ix);
         self.set.close(ix);
-        closed.workspace.update(cx, |workspace, cx| workspace.close_overlays(window, cx));
-        drop(closed);
+        if let Some(closed) = closed {
+            closed.workspace.update(cx, |workspace, cx| workspace.close_overlays(window, cx));
+            drop(closed);
+        }
         if self.projects.is_empty() {
             // No project left: the empty window.
             self.dashboard_shown = false;
@@ -1377,16 +1338,19 @@ impl ProjectShell {
             self.save(cx);
             self.refresh(cx);
             self.refresh_start(cx);
-        } else if closing_shown && !self.dashboard_shown {
-            self.shown(window, cx);
         } else {
-            self.install_deps_in_front(window, cx);
-            if let Some(root) = self.set.active_root() {
-                build::load_targets(root.to_path_buf(), cx);
+            self.ensure_hydrated(self.set.active(), window, cx);
+            if closing_shown && !self.dashboard_shown {
+                self.shown(window, cx);
+            } else {
+                self.install_deps_in_front(window, cx);
+                if let Some(root) = self.set.active_root() {
+                    build::load_targets(root.to_path_buf(), cx);
+                }
+                self.set_title(window, cx);
+                self.save(cx);
+                self.refresh(cx);
             }
-            self.set_title(window, cx);
-            self.save(cx);
-            self.refresh(cx);
         }
     }
 
@@ -1404,7 +1368,7 @@ impl ProjectShell {
                 notify(window, cx, NoticeLevel::Info, "This is the window's only project");
                 return;
             }
-            let unsaved = self.projects[ix].workspace.read(cx).unsaved_files(cx);
+            let unsaved = self.projects[ix].as_ref().map(|open| open.workspace.read(cx).unsaved_files(cx)).unwrap_or_default();
             if !unsaved.is_empty() {
                 self.ask_unsaved(unsaved, Then::NewWindow(root), window, cx);
                 return;
@@ -1507,17 +1471,14 @@ impl ProjectShell {
         window.on_next_frame(move |window, cx| window.dispatch_action(action, cx));
     }
 
-    /// The window where `root` is open (or awaiting hydration), when it isn't this one.
+    /// The window where `root` is open, when it isn't this one.
     fn open_elsewhere(&self, root: &Path, window: &Window, cx: &App) -> Option<AnyWindowHandle> {
         let here = window.window_handle();
         let this = self.weak.entity_id();
         cx.try_global::<Shells>()?.0.iter().filter(|(handle, shell)| *handle != here && shell.entity_id() != this).find_map(
             |(handle, shell)| {
                 let shell = shell.upgrade()?;
-                let shell = shell.read(cx);
-                let present = shell.set.position(root).is_some()
-                    || shell.pending_hydration.iter().any(|(_, pending)| dove_os::paths::same_path(pending, root));
-                present.then_some(*handle)
+                shell.read(cx).set.position(root).map(|_| *handle)
             },
         )
     }
@@ -2689,7 +2650,40 @@ mod close_tests {
         assert_eq!(found, None, "a shell must never read itself as another window");
         assert!(
             cx.update(|cx| shell_a.read(cx).set.position(&root_c).is_some()),
-            "deferred hydration should complete in the owning window"
+            "inactive saved project should remain registered in the owning window"
+        );
+        assert!(
+            cx.update(|cx| shell_a.read(cx).projects[0].is_some() && shell_a.read(cx).projects[1].is_none()),
+            "inactive saved project stays dormant until activated"
+        );
+        cx.update(|cx| {
+            first.update(cx, |_, window, cx| shell_a.update(cx, |this, cx| this.activate(1, window, cx))).expect("first window is open");
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| shell_a.read(cx).projects[1].is_some()), "activating a dormant project hydrates its workspace on demand");
+        // Closing the active project while another dormant project remains
+        // hydrates the newly active project cleanly.
+        let root_d = std::path::PathBuf::from(&home).join("project-d");
+        std::fs::create_dir_all(&root_d).unwrap();
+        let third = cx.update(|cx| {
+            let mut set_d = super::OpenSet::new(root_d.clone());
+            set_d.open(root_c.clone());
+            set_d.activate(0);
+            super::open_window(set_d, false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows")
+        });
+        cx.run_until_parked();
+        let shell_d = cx
+            .update(|cx| cx.global::<super::Shells>().0.iter().find(|(known, _)| *known == third).and_then(|(_, shell)| shell.upgrade()))
+            .expect("third window has a shell");
+        assert!(cx.update(|cx| shell_d.read(cx).projects[0].is_some() && shell_d.read(cx).projects[1].is_none()));
+        cx.update(|cx| {
+            third.update(cx, |_, window, cx| shell_d.update(cx, |this, cx| this.close_now(0, window, cx))).expect("third window is open");
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| shell_d.read(cx).projects.len() == 1 && shell_d.read(cx).projects[0].is_some()),
+            "closing the active project hydrates the newly active dormant project"
         );
     }
 }
