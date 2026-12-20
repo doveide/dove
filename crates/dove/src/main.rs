@@ -38,6 +38,7 @@ mod github;
 mod guards;
 mod history;
 mod http_client;
+mod image_cache;
 mod keys;
 mod kit;
 mod lean;

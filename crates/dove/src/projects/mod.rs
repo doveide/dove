@@ -2340,65 +2340,69 @@ impl Render for ProjectShell {
             )
         });
         let drop = self.render_drop(cx).map(content_layer);
-        div()
-            .id("dove-projects")
-            .relative()
-            .size_full()
-            .on_action(cx.listener(|this, _: &ProjectSwitcher, window, cx| this.toggle_picker(window, cx)))
-            .on_action(cx.listener(|this, _: &AllProjects, window, cx| this.toggle_dashboard(window, cx)))
-            .on_action(cx.listener(|this, _: &NewWindow, window, cx| this.new_window(window, cx)))
-            .on_action(cx.listener(|this, _: &CloseDialog, window, cx| this.dismiss_modal(window, cx)))
-            .on_action(cx.listener(|this, _: &NewProject, window, cx| this.show_new_project(window, cx)))
-            .on_action(cx.listener(|this, _: &CloneFromGitHub, window, cx| this.show_clone(None, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowFirstRun, window, cx| this.show_first_run(window, cx)))
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                if this.may_close(window, cx) {
-                    this.closing_window(cx);
-                    window.remove_window();
-                }
-            }))
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                let folder = event.drag(cx).paths().iter().find(|path| path.is_dir()).cloned();
-                if this.drop_target != folder {
-                    this.drop_target = folder;
-                    cx.notify();
-                }
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.dropped(paths, window, cx)))
-            // Close reaches the window only when no pane group took it: no
-            // pane has focus. With no pane left, Cmd+W closes the window on
-            // macOS, as in other Mac apps.
-            .on_action(cx.listener(|this, _: &ClosePanel, window, cx| {
-                if cfg!(target_os = "macos") && !this.shown_workspace().read(cx).has_panes(cx) && this.may_close(window, cx) {
-                    this.closing_window(cx);
-                    window.remove_window();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
-                let ix = this.set.active();
-                this.close(ix, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ProjectSlot1, window, cx| this.slot(0, window, cx)))
-            .on_action(cx.listener(|this, _: &ProjectSlot2, window, cx| this.slot(1, window, cx)))
-            .on_action(cx.listener(|this, _: &ProjectSlot3, window, cx| this.slot(2, window, cx)))
-            .on_action(cx.listener(|this, _: &ProjectSlot4, window, cx| this.slot(3, window, cx)))
-            .on_action(cx.listener(|this, _: &ProjectSlot5, window, cx| this.slot(4, window, cx)))
-            .on_action(cx.listener(|this, _: &ProjectSlot6, window, cx| this.slot(5, window, cx)))
-            .on_action(cx.listener(|this, _: &ProjectSlot7, window, cx| this.slot(6, window, cx)))
-            .on_action(cx.listener(|this, _: &ProjectSlot8, window, cx| this.slot(7, window, cx)))
-            .on_action(cx.listener(|this, _: &ProjectSlot9, window, cx| this.slot(8, window, cx)))
-            // All projects has no palette or settings of its own: they open
-            // over the shown project.
-            .when(self.dashboard_shown, |el| {
-                el.on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.run_in_project(Box::new(CommandPalette), window, cx)))
+        crate::image_cache::element(cx).size_full().child(
+            div()
+                .id("dove-projects")
+                .relative()
+                .size_full()
+                .on_action(cx.listener(|this, _: &ProjectSwitcher, window, cx| this.toggle_picker(window, cx)))
+                .on_action(cx.listener(|this, _: &AllProjects, window, cx| this.toggle_dashboard(window, cx)))
+                .on_action(cx.listener(|this, _: &NewWindow, window, cx| this.new_window(window, cx)))
+                .on_action(cx.listener(|this, _: &CloseDialog, window, cx| this.dismiss_modal(window, cx)))
+                .on_action(cx.listener(|this, _: &NewProject, window, cx| this.show_new_project(window, cx)))
+                .on_action(cx.listener(|this, _: &CloneFromGitHub, window, cx| this.show_clone(None, window, cx)))
+                .on_action(cx.listener(|this, _: &ShowFirstRun, window, cx| this.show_first_run(window, cx)))
+                .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                    if this.may_close(window, cx) {
+                        this.closing_window(cx);
+                        window.remove_window();
+                    }
+                }))
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let folder = event.drag(cx).paths().iter().find(|path| path.is_dir()).cloned();
+                    if this.drop_target != folder {
+                        this.drop_target = folder;
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.dropped(paths, window, cx)))
+                // Close reaches the window only when no pane group took it: no
+                // pane has focus. With no pane left, Cmd+W closes the window on
+                // macOS, as in other Mac apps.
+                .on_action(cx.listener(|this, _: &ClosePanel, window, cx| {
+                    if cfg!(target_os = "macos") && !this.shown_workspace().read(cx).has_panes(cx) && this.may_close(window, cx) {
+                        this.closing_window(cx);
+                        window.remove_window();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
+                    let ix = this.set.active();
+                    this.close(ix, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &ProjectSlot1, window, cx| this.slot(0, window, cx)))
+                .on_action(cx.listener(|this, _: &ProjectSlot2, window, cx| this.slot(1, window, cx)))
+                .on_action(cx.listener(|this, _: &ProjectSlot3, window, cx| this.slot(2, window, cx)))
+                .on_action(cx.listener(|this, _: &ProjectSlot4, window, cx| this.slot(3, window, cx)))
+                .on_action(cx.listener(|this, _: &ProjectSlot5, window, cx| this.slot(4, window, cx)))
+                .on_action(cx.listener(|this, _: &ProjectSlot6, window, cx| this.slot(5, window, cx)))
+                .on_action(cx.listener(|this, _: &ProjectSlot7, window, cx| this.slot(6, window, cx)))
+                .on_action(cx.listener(|this, _: &ProjectSlot8, window, cx| this.slot(7, window, cx)))
+                .on_action(cx.listener(|this, _: &ProjectSlot9, window, cx| this.slot(8, window, cx)))
+                // All projects has no palette or settings of its own: they open
+                // over the shown project.
+                .when(self.dashboard_shown, |el| {
+                    el.on_action(
+                        cx.listener(|this, _: &CommandPalette, window, cx| this.run_in_project(Box::new(CommandPalette), window, cx)),
+                    )
                     .on_action(cx.listener(|this, _: &CommandList, window, cx| this.run_in_project(Box::new(CommandList), window, cx)))
                     .on_action(cx.listener(|this, _: &FileFinder, window, cx| this.run_in_project(Box::new(FileFinder), window, cx)))
                     .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.run_in_project(Box::new(OpenSettings), window, cx)))
-            })
-            .child(shown)
-            .children(drop)
-            .children(modal)
-            .children(self.render_notice(cx))
+                })
+                .child(shown)
+                .children(drop)
+                .children(modal)
+                .children(self.render_notice(cx)),
+        )
     }
 }
 
