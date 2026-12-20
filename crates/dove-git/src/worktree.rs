@@ -4,7 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -159,6 +159,32 @@ pub fn stage_only(top: &Path, paths: &[String]) -> Result<()> {
         let args: Vec<&str> = command.iter().chain(&from_stdin).copied().collect();
         let list: Vec<u8> = paths.iter().flat_map(|path| path.bytes().chain([0])).collect();
         crate::cli::git_stdin(top, &args, &list)?;
+    }
+    Ok(())
+}
+
+/// Copy git's `index` to `scratch` for a `GIT_INDEX_FILE` snapshot,
+/// preserving its modification time so git's racy-git check still sees
+/// entries written in the same tick as `index` and re-hashes them rather
+/// than trusting stale stat data. When `index` doesn't exist yet (an empty
+/// repository) nothing is written; if the timestamp can't be preserved,
+/// `scratch` is removed so git builds a fresh index from disk instead.
+pub fn copy_index(index: &Path, scratch: &Path) -> Result<()> {
+    let mut src = match fs::File::open(index) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let modified = src.metadata().and_then(|meta| meta.modified()).ok();
+    let mut dst = fs::File::create(scratch)?;
+    if let Err(err) = io::copy(&mut src, &mut dst) {
+        drop(dst);
+        let _ = fs::remove_file(scratch);
+        return Err(err.into());
+    }
+    if !modified.is_some_and(|modified| dst.set_modified(modified).is_ok()) {
+        drop(dst);
+        let _ = fs::remove_file(scratch);
     }
     Ok(())
 }
@@ -359,6 +385,63 @@ mod tests {
         stage_only(&root, &paths).unwrap();
         let staged = git(&root, &["diff", "--cached", "--name-status"]).unwrap();
         assert_eq!(staged, "M\ta.txt\nD\tb.txt\nA\thello c.c\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A scratch copy of `.git/index` keeps the index's modification time so
+    /// git's racy-git check still catches same-tick, same-size edits; a
+    /// missing index leaves `scratch` absent.
+    #[test]
+    fn copy_index_preserves_mtime_so_racy_git_edits_are_detected() {
+        use std::{
+            process::Command,
+            time::{Duration, SystemTime},
+        };
+
+        let dir = std::env::temp_dir().join(format!("dove-git-worktree-copy-index-{}", std::process::id()));
+        let root = repo(&dir);
+        git(&root, &["config", "core.trustctime", "false"]).unwrap();
+
+        let missing = dir.join("missing-scratch");
+        copy_index(&dir.join("no-such-index"), &missing).unwrap();
+        assert!(!missing.exists());
+
+        let file = root.join("a.txt");
+        let index = PathBuf::from(git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).unwrap().trim());
+        let past = SystemTime::now() - Duration::from_secs(10);
+
+        // Cache `past` as `a.txt`'s mtime in `.git/index`, then backdate the
+        // index file to `past` so the entry is racily clean.
+        fs::File::options().write(true).open(&file).unwrap().set_modified(past).unwrap();
+        git(&root, &["update-index", "--refresh"]).unwrap();
+        fs::File::options().write(true).open(&index).unwrap().set_modified(past).unwrap();
+        let index_mtime = fs::metadata(&index).unwrap().modified().unwrap();
+
+        // Overwrite `a.txt` with the same byte length ("b\n" vs "a\n") and
+        // keep the same mtime (as happens within one timestamp tick).
+        fs::write(&file, "b\n").unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(past).unwrap();
+
+        let run_with_index = |scratch: &Path, args: &[&str]| -> String {
+            let out = Command::new("git").args(args).current_dir(&root).env("GIT_INDEX_FILE", scratch).env("LC_ALL", "C").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // Control: copying the bytes with the current mtime defeats racy-git
+        // and misses the edit.
+        let stale = dir.join("stale.index");
+        fs::write(&stale, fs::read(&index).unwrap()).unwrap();
+        run_with_index(&stale, &["add", "-A"]);
+        assert_eq!(run_with_index(&stale, &["diff", "--cached", "--name-only"]), "");
+
+        // Fix: `copy_index` preserves `index`'s mtime so git hashes `a.txt`
+        // and stages the edit.
+        let scratch = dir.join("preserved.index");
+        copy_index(&index, &scratch).unwrap();
+        assert_eq!(fs::metadata(&scratch).unwrap().modified().unwrap(), index_mtime);
+        run_with_index(&scratch, &["add", "-A"]);
+        assert_eq!(run_with_index(&scratch, &["diff", "--cached", "--name-only"]), "a.txt\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }

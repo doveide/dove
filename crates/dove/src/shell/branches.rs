@@ -1259,6 +1259,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A same-size edit written in the same timestamp tick as the worktree's
+    /// index is still detected when the snapshot runs later: the scratch copy
+    /// of the index keeps the original index's mtime so git's racy-git check
+    /// still hashes the file.
+    #[test]
+    fn same_tick_same_size_edit_is_detected_by_merge_preview() {
+        use std::time::{Duration, SystemTime};
+
+        let (base, repo, trees) = task_repo("task-racy-edit");
+        git(&repo, &["config", "core.trustctime", "false"]).unwrap();
+        std::fs::create_dir_all(repo.join("build")).unwrap();
+        commit(&repo, "build/config.cmake", "set(A 1)\n");
+        let tree = create_worktree(&repo, "task/racy", &trees).unwrap().path;
+        let file = tree.join("build/config.cmake");
+        let index = PathBuf::from(git(&tree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).unwrap().trim());
+        let past = SystemTime::now() - Duration::from_secs(10);
+
+        // Record `past` as the cached stat mtime in the worktree's index, then
+        // backdate the index file to `past` so the entry is racily clean.
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(past).unwrap();
+        git(&tree, &["update-index", "--refresh"]).unwrap();
+        std::fs::File::options().write(true).open(&index).unwrap().set_modified(past).unwrap();
+
+        // Overwrite with the same byte length and keep the same mtime (as
+        // happens within one filesystem timestamp tick or second).
+        std::fs::write(&file, "set(A 2)\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(past).unwrap();
+
+        let preview = merge_preview(&tree).unwrap();
+        assert_eq!(preview.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["build/config.cmake"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn the_refusal_names_one_file_or_several() {
         let one = task_start::ChangedSince { base: "main".into(), files: vec!["word_freq.py".into()], recorded: true };

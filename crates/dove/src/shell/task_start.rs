@@ -170,10 +170,9 @@ pub fn snapshot(dir: &Path) -> Result<String> {
     static TAKEN: AtomicUsize = AtomicUsize::new(0);
     let index = PathBuf::from(git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim());
     let scratch = index.with_file_name(format!("dove-snapshot-{}-{}", std::process::id(), TAKEN.fetch_add(1, Ordering::Relaxed)));
-    // Starting from the worktree's index, only what changed is read again.
-    if index.exists() {
-        fs::copy(&index, &scratch)?;
-    }
+    // Starting from the worktree's index, only what changed is read again;
+    // preserving its mtime keeps git's racy-git check intact.
+    dove_git::worktree::copy_index(&index, &scratch)?;
     let caches = not_caches();
     let tree =
         with_index(dir, &scratch, &with_work_paths(&["add", "-A"], &caches)).and_then(|_| with_index(dir, &scratch, &["write-tree"]));
