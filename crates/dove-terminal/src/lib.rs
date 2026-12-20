@@ -409,6 +409,104 @@ struct Geometry {
     cursor_height: Pixels,
 }
 
+/// Minimum interval between `Wakeup`-driven repaints during high-throughput
+/// PTY output (~60 Hz). Interactive keystrokes notify immediately when the
+/// previous notify was more than one frame ago.
+const WAKEUP_COALESCE: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Two-generation cache of shaped terminal segments so unchanged rows do not
+/// re-invoke DirectWrite / CoreText / HarfBuzz on every frame.
+struct ShapedLineCache {
+    font_family: SharedString,
+    font_size_bits: u32,
+    cell_width_bits: u32,
+    current: HashMap<ShapedKey, gpui::ShapedLine>,
+    previous: HashMap<ShapedKey, gpui::ShapedLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ShapedKey {
+    text: String,
+    bold: bool,
+    italic: bool,
+    color_bits: u32,
+    underline: bool,
+    strikethrough: bool,
+}
+
+impl ShapedLineCache {
+    const MAX_ENTRIES: usize = 2048;
+
+    fn new() -> Self {
+        Self {
+            font_family: SharedString::default(),
+            font_size_bits: 0,
+            cell_width_bits: 0,
+            current: HashMap::new(),
+            previous: HashMap::new(),
+        }
+    }
+
+    fn begin_frame(&mut self, font_family: &SharedString, font_size: Pixels, cell_width: Pixels) {
+        let size_bits = f32::from(font_size).to_bits();
+        let width_bits = f32::from(cell_width).to_bits();
+        if self.font_family != *font_family || self.font_size_bits != size_bits || self.cell_width_bits != width_bits {
+            self.font_family = font_family.clone();
+            self.font_size_bits = size_bits;
+            self.cell_width_bits = width_bits;
+            self.current.clear();
+            self.previous.clear();
+        } else {
+            self.previous = std::mem::take(&mut self.current);
+            if self.previous.len() > Self::MAX_ENTRIES {
+                self.previous.clear();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_shape(
+        &mut self,
+        text: &str,
+        bold: bool,
+        italic: bool,
+        color: Hsla,
+        underline: bool,
+        strikethrough: bool,
+        run_font: &Font,
+        font_size: Pixels,
+        cell_width: Pixels,
+        window: &mut Window,
+    ) -> gpui::ShapedLine {
+        let rgba = color.to_rgb();
+        let color_bits = (((rgba.r * 255.0).round() as u32 & 0xff) << 24)
+            | (((rgba.g * 255.0).round() as u32 & 0xff) << 16)
+            | (((rgba.b * 255.0).round() as u32 & 0xff) << 8)
+            | ((rgba.a * 255.0).round() as u32 & 0xff);
+        let key = ShapedKey { text: text.to_owned(), bold, italic, color_bits, underline, strikethrough };
+        if let Some(shaped) = self.current.get(&key) {
+            return shaped.clone();
+        }
+        if let Some(shaped) = self.previous.remove(&key) {
+            self.current.insert(key, shaped.clone());
+            return shaped;
+        }
+        let run = TextRun {
+            len: text.len(),
+            font: run_font.clone(),
+            color,
+            background_color: None,
+            underline: underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
+            strikethrough: strikethrough.then(|| StrikethroughStyle { thickness: px(1.), color: Some(color) }),
+        };
+        let shaped = window.text_system().shape_line(SharedString::from(text.to_owned()), font_size, &[run], Some(cell_width));
+        if self.current.len() < Self::MAX_ENTRIES {
+            self.current.insert(key, shaped.clone());
+        }
+        shaped
+    }
+}
+
 pub struct TerminalView {
     term: Arc<FairMutex<Term<Listener>>>,
     pty: PtyLink,
@@ -461,6 +559,12 @@ pub struct TerminalView {
     /// An unrun command queued for typing once the shell is ready for input.
     pending_unrun: Option<PendingUnrun>,
     pending_unrun_task: Option<Task<()>>,
+    /// Coalesces rapid `AlacEvent::Wakeup` bursts to ~60 Hz while keeping
+    /// isolated interactive keystrokes zero-latency.
+    last_wakeup_notify: Option<std::time::Instant>,
+    wakeup_coalesce: Option<Task<()>>,
+    /// Cross-frame shaped segment cache shared with the paint closure.
+    shaped_cache: Rc<std::cell::RefCell<ShapedLineCache>>,
     _events: Task<()>,
 }
 
@@ -635,6 +739,9 @@ impl TerminalView {
                 resize_task: None,
                 pending_unrun: None,
                 pending_unrun_task: None,
+                last_wakeup_notify: None,
+                wakeup_coalesce: None,
+                shaped_cache: Rc::new(std::cell::RefCell::new(ShapedLineCache::new())),
                 _events: events,
             }
         })
@@ -979,7 +1086,26 @@ impl TerminalView {
                 if self.pending_unrun.is_some() {
                     self.schedule_pending_unrun(cx);
                 }
-                cx.notify()
+                let now = std::time::Instant::now();
+                let remaining = self.last_wakeup_notify.and_then(|last| WAKEUP_COALESCE.checked_sub(now.saturating_duration_since(last)));
+                match remaining {
+                    None => {
+                        self.last_wakeup_notify = Some(now);
+                        self.wakeup_coalesce = None;
+                        cx.notify();
+                    }
+                    Some(delay) if self.wakeup_coalesce.is_none() => {
+                        self.wakeup_coalesce = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(delay).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.wakeup_coalesce = None;
+                                this.last_wakeup_notify = Some(std::time::Instant::now());
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    Some(_) => {}
+                }
             }
             AlacEvent::MouseCursorDirty | AlacEvent::CursorBlinkingChange => cx.notify(),
             AlacEvent::Title(title) => {
@@ -1247,11 +1373,14 @@ impl Focusable for TerminalView {
 /// One run of same-styled cells, painted at a column offset.
 struct Segment {
     column: usize,
+    end_column: usize,
     text: String,
-    runs_font: Font,
+    bold: bool,
+    italic: bool,
     color: Hsla,
     underline: bool,
     strikethrough: bool,
+    has_wide: bool,
 }
 
 /// Everything paint needs, captured from the terminal under its lock.
@@ -1270,134 +1399,210 @@ struct CursorPaint {
     width_cells: usize,
     shape: CursorShape,
     color: Hsla,
-    text: Option<(String, Font, Hsla)>,
+    text: Option<(String, bool, bool, Hsla)>,
 }
 
 impl TerminalView {
     fn build_frame(&self, geometry: Geometry, focused: bool) -> Frame {
-        let palette = &self.style.palette;
-        let base_font = font(self.style.font_family.clone());
-        let term = self.term.lock();
-        let content = term.renderable_content();
-        let offset = content.display_offset as i32;
-        let selection = content.selection;
-        let lines = self.grid_size.lines;
+        build_frame_from_term(
+            &self.term,
+            &self.style.palette,
+            self.grid_size,
+            geometry,
+            focused,
+            self.read_only,
+            self.exit_status.is_none(),
+            self.fill_background,
+            self.failures,
+        )
+    }
+}
 
-        let mut rects: Vec<(usize, Range<usize>, Hsla)> = Vec::new();
-        let mut rows: Vec<Vec<Segment>> = (0..lines).map(|_| Vec::new()).collect();
-        let cursor_point = content.cursor.point;
-        let mut cursor_cell: Option<(String, Font, Hsla, bool)> = None;
+#[allow(clippy::too_many_arguments)]
+fn build_frame_from_term(
+    term: &Arc<FairMutex<Term<Listener>>>,
+    palette: &TerminalPalette,
+    grid_size: GridSize,
+    geometry: Geometry,
+    focused: bool,
+    read_only: bool,
+    running: bool,
+    fill_background: bool,
+    failures: Option<FailureColors>,
+) -> Frame {
+    let term = term.lock();
+    let content = term.renderable_content();
+    let offset = content.display_offset as i32;
+    let selection = content.selection;
+    let lines = grid_size.lines;
 
-        for indexed in content.display_iter {
-            let row = indexed.point.line.0 + offset;
-            if row < 0 || row as usize >= lines {
-                continue;
-            }
-            let row = row as usize;
-            let column = indexed.point.column.0;
-            let cell = indexed.cell;
-            let flags = cell.flags;
-            if flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
+    let mut rects: Vec<(usize, Range<usize>, Hsla)> = Vec::new();
+    let mut rows: Vec<Vec<Segment>> = (0..lines).map(|_| Vec::new()).collect();
+    let cursor_point = content.cursor.point;
+    let mut cursor_cell: Option<(String, bool, bool, Hsla, bool)> = None;
 
-            let mut fg = palette.resolve(cell.fg, content.colors);
-            let mut bg = palette.resolve(cell.bg, content.colors);
-            if flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if flags.contains(Flags::DIM) {
-                fg.a *= 0.7;
-            }
-            let selected = selection.is_some_and(|range| range.contains(indexed.point));
-            if selected {
-                bg = palette.selection;
-            }
-            let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+    for indexed in content.display_iter {
+        let row = indexed.point.line.0 + offset;
+        if row < 0 || row as usize >= lines {
+            continue;
+        }
+        let row = row as usize;
+        let column = indexed.point.column.0;
+        let cell = indexed.cell;
+        let flags = cell.flags;
+        if flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
 
-            if bg != palette.background {
-                match rects.last_mut() {
-                    Some((r, span, color)) if *r == row && span.end == column && *color == bg => {
-                        span.end = column + width;
-                    }
-                    _ => rects.push((row, column..column + width, bg)),
+        let mut fg = palette.resolve(cell.fg, content.colors);
+        let mut bg = palette.resolve(cell.bg, content.colors);
+        if flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if flags.contains(Flags::DIM) {
+            fg.a *= 0.7;
+        }
+        let selected = selection.is_some_and(|range| range.contains(indexed.point));
+        if selected {
+            bg = palette.selection;
+        }
+        let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+
+        if bg != palette.background {
+            match rects.last_mut() {
+                Some((r, span, color)) if *r == row && span.end == column && *color == bg => {
+                    span.end = column + width;
                 }
+                _ => rects.push((row, column..column + width, bg)),
             }
+        }
 
+        let hidden = flags.contains(Flags::HIDDEN);
+        let extra = cell.zerowidth();
+        let is_cursor = indexed.point == cursor_point;
+        let is_blank = hidden || (cell.c == ' ' && extra.is_none());
+        if is_blank && !is_cursor {
+            continue;
+        }
+
+        let bold = flags.contains(Flags::BOLD);
+        let italic = flags.contains(Flags::ITALIC);
+
+        if is_cursor {
             let mut text = String::new();
-            if !flags.contains(Flags::HIDDEN) {
+            if !hidden {
                 text.push(cell.c);
-                if let Some(extra) = cell.zerowidth() {
+                if let Some(extra) = extra {
                     text.extend(extra);
                 }
             }
-            let mut cell_font = base_font.clone();
-            if flags.contains(Flags::BOLD) {
-                cell_font.weight = FontWeight::BOLD;
-            }
-            if flags.contains(Flags::ITALIC) {
-                cell_font.style = FontStyle::Italic;
-            }
-
-            if indexed.point == cursor_point {
-                cursor_cell = Some((text.clone(), cell_font.clone(), bg, width == 2));
-            }
-
-            if text.is_empty() || text == " " {
+            cursor_cell = Some((text, bold, italic, bg, width == 2));
+            if is_blank {
                 continue;
             }
-            let underline = flags.intersects(Flags::ALL_UNDERLINES);
-            let strikethrough = flags.contains(Flags::STRIKEOUT);
-
-            let segments = &mut rows[row];
-            let extend = width == 1
-                && segments.last().is_some_and(|last| {
-                    last.color == fg
-                        && last.runs_font == cell_font
-                        && last.underline == underline
-                        && last.strikethrough == strikethrough
-                        && last.column + last.text.chars().count() == column
-                        && !last.text.chars().any(|ch| ch.len_utf8() > 1 && is_wide(ch))
-                });
-            if extend {
-                segments.last_mut().unwrap().text.push_str(&text);
-            } else {
-                segments.push(Segment { column, text, runs_font: cell_font, color: fg, underline, strikethrough });
-            }
         }
 
-        let cursor_row = cursor_point.line.0 + offset;
-        // Nothing typed lands anywhere once the program has exited.
-        let cursor = (!self.read_only
-            && self.exit_status.is_none()
-            && content.cursor.shape != CursorShape::Hidden
-            && cursor_row >= 0
-            && (cursor_row as usize) < lines)
-            .then(|| {
-                let (text, cell_font, _, wide) =
-                    cursor_cell.clone().unwrap_or_else(|| (String::new(), base_font.clone(), palette.background, false));
-                let shape = if focused { content.cursor.shape } else { CursorShape::HollowBlock };
-                CursorPaint {
-                    row: cursor_row as usize,
-                    column: cursor_point.column.0,
-                    width_cells: if wide { 2 } else { 1 },
-                    shape,
-                    color: palette.cursor,
-                    text: (shape == CursorShape::Block && !text.trim().is_empty()).then_some((text, cell_font, palette.background)),
-                }
+        let underline = flags.intersects(Flags::ALL_UNDERLINES);
+        let strikethrough = flags.contains(Flags::STRIKEOUT);
+        let cell_wide = width == 2 || (cell.c.len_utf8() > 1 && is_wide(cell.c));
+
+        let segments = &mut rows[row];
+        let extend = !cell_wide
+            && segments.last().is_some_and(|last| {
+                last.end_column == column
+                    && !last.has_wide
+                    && last.color == fg
+                    && last.bold == bold
+                    && last.italic == italic
+                    && last.underline == underline
+                    && last.strikethrough == strikethrough
             });
-        if let Some(colors) = self.failures {
-            for segments in &mut rows {
-                let line: String = segments.iter().map(|segment| segment.text.as_str()).collect();
-                let color = if is_failure_line(&line) { colors.failure } else { colors.rest };
-                for segment in segments.iter_mut() {
-                    segment.color = color;
-                }
+        if extend {
+            let last = segments.last_mut().unwrap();
+            last.text.push(cell.c);
+            if let Some(extra) = extra {
+                last.text.extend(extra);
+            }
+            last.end_column = column + 1;
+        } else {
+            let mut text = String::with_capacity(8);
+            text.push(cell.c);
+            if let Some(extra) = extra {
+                text.extend(extra);
+            }
+            segments.push(Segment {
+                column,
+                end_column: column + width,
+                text,
+                bold,
+                italic,
+                color: fg,
+                underline,
+                strikethrough,
+                has_wide: cell_wide,
+            });
+        }
+    }
+
+    let cursor_row = cursor_point.line.0 + offset;
+    // Nothing typed lands anywhere once the program has exited.
+    let cursor = (!read_only && running && content.cursor.shape != CursorShape::Hidden && cursor_row >= 0 && (cursor_row as usize) < lines)
+        .then(|| {
+            let (text, bold, italic, _, wide) = cursor_cell.unwrap_or_else(|| (String::new(), false, false, palette.background, false));
+            let shape = if focused { content.cursor.shape } else { CursorShape::HollowBlock };
+            CursorPaint {
+                row: cursor_row as usize,
+                column: cursor_point.column.0,
+                width_cells: if wide { 2 } else { 1 },
+                shape,
+                color: palette.cursor,
+                text: (shape == CursorShape::Block && !text.trim().is_empty()).then_some((text, bold, italic, palette.background)),
+            }
+        });
+    if let Some(colors) = failures {
+        for segments in &mut rows {
+            let line: String = segments.iter().map(|segment| segment.text.as_str()).collect();
+            let color = if is_failure_line(&line) { colors.failure } else { colors.rest };
+            for segment in segments.iter_mut() {
+                segment.color = color;
             }
         }
-
-        Frame { geometry, background: self.fill_background.then_some(palette.background), rects, rows, cursor }
     }
+
+    Frame { geometry, background: fill_background.then_some(palette.background), rects, rows, cursor }
+}
+
+fn bench_palette() -> TerminalPalette {
+    let mut ansi = [Hsla::white(); 16];
+    for (i, slot) in ansi.iter_mut().enumerate() {
+        *slot = Hsla { h: (i as f32) / 16.0, s: 0.7, l: 0.6, a: 1.0 };
+    }
+    TerminalPalette {
+        foreground: Hsla::white(),
+        background: Hsla::black(),
+        cursor: Hsla::white(),
+        selection: Hsla { h: 0.6, s: 0.5, l: 0.3, a: 0.5 },
+        ansi,
+    }
+}
+
+/// Benchmark helper for `examples/bench_terminal.rs`: feeds `ansi_stream` into a
+/// `cols`×`rows` terminal and builds `frames` frames, returning total segments.
+#[doc(hidden)]
+pub fn bench_build_frames(cols: usize, rows: usize, ansi_stream: &[u8], frames: usize) -> usize {
+    let grid_size = GridSize { columns: cols.max(2), lines: rows.max(1) };
+    let (events_tx, _events_rx) = smol::channel::unbounded();
+    let listener = Listener::new(events_tx);
+    let term = Arc::new(FairMutex::new(Term::new(Config::default(), &grid_size, listener)));
+    let mut parser: Processor = Processor::new();
+    parser.advance(&mut *term.lock(), ansi_stream);
+    let palette = bench_palette();
+    let mut total = 0usize;
+    for _ in 0..frames {
+        let frame = build_frame_from_term(&term, &palette, grid_size, Geometry::default(), true, false, true, false, None);
+        total += frame.rows.iter().map(Vec::len).sum::<usize>();
+    }
+    total
 }
 
 fn is_wide(ch: char) -> bool {
@@ -1429,8 +1634,18 @@ fn is_failure_line(line: &str) -> bool {
     line.contains("FAILED") || line.starts_with("error") || line.contains("panicked at")
 }
 
-fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: &mut Window, cx: &mut App) {
+fn paint_frame(
+    frame: Frame,
+    bounds: Bounds<Pixels>,
+    font_family: &SharedString,
+    font_size: Pixels,
+    cache: &mut ShapedLineCache,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let Geometry { origin, cell_width, line_height, cursor_height } = frame.geometry;
+    cache.begin_frame(font_family, font_size, cell_width);
+
     if let Some(background) = frame.background {
         window.paint_quad(fill(bounds, background));
     }
@@ -1443,40 +1658,37 @@ fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: 
         window.paint_quad(fill(rect, *color));
     }
 
-    let shape_and_paint = |text: &str,
-                           run_font: &Font,
-                           color: Hsla,
-                           underline: bool,
-                           strikethrough: bool,
-                           at: Point<Pixels>,
-                           window: &mut Window,
-                           cx: &mut App| {
-        let run = TextRun {
-            len: text.len(),
-            font: run_font.clone(),
-            color,
-            background_color: None,
-            underline: underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
-            strikethrough: strikethrough.then(|| StrikethroughStyle { thickness: px(1.), color: Some(color) }),
-        };
-        let shaped = window.text_system().shape_line(SharedString::from(text.to_string()), font_size, &[run], Some(cell_width));
-        let _ = shaped.paint(at, line_height, TextAlign::Left, None, window, cx);
+    let base_font = font(font_family.clone());
+    let mut bold_font = base_font.clone();
+    bold_font.weight = FontWeight::BOLD;
+    let mut italic_font = base_font.clone();
+    italic_font.style = FontStyle::Italic;
+    let mut bold_italic_font = bold_font.clone();
+    bold_italic_font.style = FontStyle::Italic;
+    let pick_font = |bold: bool, italic: bool| match (bold, italic) {
+        (false, false) => &base_font,
+        (true, false) => &bold_font,
+        (false, true) => &italic_font,
+        (true, true) => &bold_italic_font,
     };
 
     for (row, segments) in frame.rows.iter().enumerate() {
         let y = origin.y + line_height * row as f32;
         for segment in segments {
             let x = origin.x + cell_width * segment.column as f32;
-            shape_and_paint(
+            let shaped = cache.get_or_shape(
                 &segment.text,
-                &segment.runs_font,
+                segment.bold,
+                segment.italic,
                 segment.color,
                 segment.underline,
                 segment.strikethrough,
-                point(x, y),
+                pick_font(segment.bold, segment.italic),
+                font_size,
+                cell_width,
                 window,
-                cx,
             );
+            let _ = shaped.paint(point(x, y), line_height, TextAlign::Left, None, window, cx);
         }
     }
 
@@ -1488,8 +1700,20 @@ fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: 
         match cursor.shape {
             CursorShape::Block => {
                 window.paint_quad(fill(glyph_box, cursor.color).corner_radii(CURSOR_RADIUS));
-                if let Some((text, cursor_font, color)) = &cursor.text {
-                    shape_and_paint(text, cursor_font, *color, false, false, at, window, cx);
+                if let Some((text, bold, italic, color)) = &cursor.text {
+                    let shaped = cache.get_or_shape(
+                        text,
+                        *bold,
+                        *italic,
+                        *color,
+                        false,
+                        false,
+                        pick_font(*bold, *italic),
+                        font_size,
+                        cell_width,
+                        window,
+                    );
+                    let _ = shaped.paint(at, line_height, TextAlign::Left, None, window, cx);
                 }
             }
             CursorShape::Underline => {
@@ -1573,12 +1797,16 @@ impl Render for TerminalView {
                             })
                         }
                     },
-                    move |bounds, frame, window, cx| {
-                        // A grid still at its old size while a new one settles
-                        // stays inside the view.
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            paint_frame(frame, bounds, style.font_size, window, cx)
-                        })
+                    {
+                        let shaped_cache = self.shaped_cache.clone();
+                        move |bounds, frame, window, cx| {
+                            // A grid still at its old size while a new one settles
+                            // stays inside the view.
+                            let mut cache = shaped_cache.borrow_mut();
+                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                paint_frame(frame, bounds, &style.font_family, style.font_size, &mut cache, window, cx)
+                            })
+                        }
                     },
                 )
                 .size_full(),
@@ -1961,5 +2189,32 @@ mod tests {
             &["DOVE_PWSH_OK"],
             &[("DOVE_PWSH_OK", 0)],
         );
+    }
+
+    #[test]
+    fn build_frame_merges_contiguous_runs_and_isolates_wide_glyphs() {
+        use super::*;
+        let grid_size = GridSize { columns: 40, lines: 4 };
+        let (events_tx, _events_rx) = smol::channel::unbounded();
+        let listener = Listener::new(events_tx);
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &grid_size, listener)));
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term.lock(), b"hello \x1b[1mworld\x1b[0m \xe4\xb8\xadab");
+        let palette = bench_palette();
+        let frame = build_frame_from_term(&term, &palette, grid_size, Geometry::default(), true, false, true, false, None);
+        let row0 = &frame.rows[0];
+        let texts: Vec<&str> = row0.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["hello", "world", "中", "ab"]);
+        assert_eq!(row0[0].column, 0);
+        assert_eq!(row0[0].end_column, 5);
+        assert!(!row0[0].bold);
+        assert_eq!(row0[1].column, 6);
+        assert_eq!(row0[1].end_column, 11);
+        assert!(row0[1].bold);
+        assert_eq!(row0[2].column, 12);
+        assert_eq!(row0[2].end_column, 14);
+        assert!(row0[2].has_wide);
+        assert_eq!(row0[3].column, 14);
+        assert_eq!(row0[3].end_column, 16);
     }
 }

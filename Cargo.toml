@@ -202,6 +202,8 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 # dove-os (trash): the freedesktop.org Trash on Linux and other unix.
 trash = { version = "5.2", default-features = false, features = ["chrono", "freedesktop"] }
+# Fast cross-platform allocator for the dove binary (Windows/macOS/Linux x64 & arm64).
+mimalloc = { version = "0.1", default-features = false }
 
 # gpui-base and gpui-component at the same revision, patched for the code
 # editor's gutter (see vendor/README.md). Same names and versions, so every
@@ -223,6 +225,9 @@ gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # dove's functions and lines; the exe stays the same size.
 debug = "line-tables-only"
 strip = "symbols"
+# Cross-crate inlining across dove, dove-terminal, dove-git, gpui-pre, taffy,
+# and ropey without full-LTO link-time blowups.
+lto = "thin"
 
 [profile.dev]
 debug = "line-tables-only"
