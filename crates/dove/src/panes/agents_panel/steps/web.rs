@@ -987,6 +987,7 @@ mod tests {
             verb: "".into(),
             object: Object::Nothing,
             detail: None,
+            range: None,
             counts: None,
             badge: None,
             end,

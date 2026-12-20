@@ -20,9 +20,10 @@ use crate::{panes::PaneDeps, project::NoticeLevel, workspace::Workspace};
 /// Where a Markdown link points once parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LinkTarget {
-    /// A local (or SSH) file/folder path with optional 1-based line and column
-    /// (`0` means unspecified).
-    Local { path: PathBuf, line: u32, col: u32 },
+    /// A local (or SSH) file/folder path with optional 1-based line, optional
+    /// 1-based inclusive `end_line` (for ranges like `#L42-L50` or `:42-50`),
+    /// and optional 1-based column (`0` means unspecified).
+    Local { path: PathBuf, line: u32, end_line: u32, col: u32 },
     /// An external URL (`http://`, `https://`, `mailto:`, `tel:`, etc.).
     External(String),
 }
@@ -64,11 +65,19 @@ pub(crate) fn open_link(raw: &str, base_dir: Option<&Path>, workspace: Option<&W
 
     match target {
         LinkTarget::External(url) => crate::automation::open_url(&url, cx),
-        LinkTarget::Local { path, line, col } => {
+        LinkTarget::Local { path, line, end_line, col } => {
             if crate::remote::fs::is_ssh_path(&path) {
                 if let Some(workspace) = workspace.cloned() {
                     window.defer(cx, move |window, cx| {
-                        workspace.update(cx, |workspace, cx| workspace.open_file_at(path, line, col, window, cx)).ok();
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                if line > 0 && end_line >= line {
+                                    workspace.open_file_range(path, line, end_line, window, cx);
+                                } else {
+                                    workspace.open_file_at(path, line, col, window, cx);
+                                }
+                            })
+                            .ok();
                     });
                 }
                 return;
@@ -93,7 +102,15 @@ pub(crate) fn open_link(raw: &str, base_dir: Option<&Path>, workspace: Option<&W
             } else if let Some(workspace) = workspace.cloned() {
                 let open_path = workspace_root.as_deref().map_or(path.clone(), |root| align_to_root(&path, root));
                 window.defer(cx, move |window, cx| {
-                    workspace.update(cx, |workspace, cx| workspace.open_file_at(open_path, line, col, window, cx)).ok();
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            if line > 0 && end_line >= line {
+                                workspace.open_file_range(open_path, line, end_line, window, cx);
+                            } else {
+                                workspace.open_file_at(open_path, line, col, window, cx);
+                            }
+                        })
+                        .ok();
                 });
             } else {
                 crate::automation::reveal_path(&path, cx);
@@ -132,16 +149,18 @@ pub(crate) fn resolve_link(
         return None;
     }
 
-    let (mut line, mut col) = fragment.map_or((0, 0), parse_fragment_line_col);
+    let (mut line, mut end_line, mut col) = fragment.map_or((0, 0, 0), parse_fragment_line_col);
     let decoded = percent_decode_str(raw_path_part);
-    let (candidate_str, suffix_line, suffix_col) = if line == 0 { split_path_line_col(&decoded) } else { (decoded.as_str(), 0, 0) };
+    let (candidate_str, suffix_line, suffix_end_line, suffix_col) =
+        if line == 0 { split_path_line_col(&decoded) } else { (decoded.as_str(), 0, 0, 0) };
     if suffix_line > 0 {
         // Keep the literal path when a file with `:digits` in its name exists.
         let literal_exists = resolve_local_path(&decoded, base_dir, workspace_root, &exists);
         if exists(&literal_exists) {
-            return Some(LinkTarget::Local { path: literal_exists, line: 0, col: 0 });
+            return Some(LinkTarget::Local { path: literal_exists, line: 0, end_line: 0, col: 0 });
         }
         line = suffix_line;
+        end_line = suffix_end_line;
         col = suffix_col;
     }
 
@@ -149,11 +168,11 @@ pub(crate) fn resolve_link(
     if !exists(&path) && raw_path_part != decoded {
         let undecoded = resolve_local_path(raw_path_part, base_dir, workspace_root, &exists);
         if exists(&undecoded) {
-            return Some(LinkTarget::Local { path: undecoded, line, col });
+            return Some(LinkTarget::Local { path: undecoded, line, end_line, col });
         }
     }
 
-    Some(LinkTarget::Local { path, line, col })
+    Some(LinkTarget::Local { path, line, end_line, col })
 }
 
 fn is_file_url(raw: &str) -> bool {
@@ -205,15 +224,16 @@ fn parse_file_url(raw: &str, workspace_root: Option<&Path>) -> Option<LinkTarget
     if trimmed.is_empty() {
         return None;
     }
-    let (mut line, mut col) = fragment.map_or((0, 0), parse_fragment_line_col);
-    let (path_str, suffix_line, suffix_col) = if line == 0 { split_path_line_col(trimmed) } else { (trimmed, 0, 0) };
+    let (mut line, mut end_line, mut col) = fragment.map_or((0, 0, 0), parse_fragment_line_col);
+    let (path_str, suffix_line, suffix_end_line, suffix_col) = if line == 0 { split_path_line_col(trimmed) } else { (trimmed, 0, 0, 0) };
     if suffix_line > 0 {
         line = suffix_line;
+        end_line = suffix_end_line;
         col = suffix_col;
     }
     let cleaned = clean_path(Path::new(path_str));
     let path = workspace_root.map_or(cleaned.clone(), |root| align_to_root(&cleaned, root));
-    Some(LinkTarget::Local { path, line, col })
+    Some(LinkTarget::Local { path, line, end_line, col })
 }
 
 fn resolve_local_path(raw_path: &str, base_dir: Option<&Path>, workspace_root: Option<&Path>, exists: impl Fn(&Path) -> bool) -> PathBuf {
@@ -317,12 +337,13 @@ fn is_windows_drive_path(input: &str) -> bool {
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\')
 }
 
-/// Parse line/column targets from URL fragments: `#L42`, `#L42-L50`,
-/// `#L42C10`, `#L42:10`, `#42`, `#42:10`, `#line=42`.
-fn parse_fragment_line_col(fragment: &str) -> (u32, u32) {
+/// Parse line, optional inclusive end line, and optional column from URL
+/// fragments: `#L42`, `#L42-L50`, `#L42-50`, `#L42C10`, `#L42:10`, `#42`,
+/// `#42-50`, `#42:10`, `#line=42`, `#line=42-50`.
+fn parse_fragment_line_col(fragment: &str) -> (u32, u32, u32) {
     let fragment = fragment.trim();
     if fragment.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     if let Some(rest) = fragment.strip_prefix("line=").or_else(|| fragment.strip_prefix("LINE=")) {
         return parse_line_col_numbers(rest);
@@ -331,57 +352,75 @@ fn parse_fragment_line_col(fragment: &str) -> (u32, u32) {
     parse_line_col_numbers(rest)
 }
 
-fn parse_line_col_numbers(s: &str) -> (u32, u32) {
+fn parse_line_col_numbers(s: &str) -> (u32, u32, u32) {
     let line_end = s.bytes().take_while(u8::is_ascii_digit).count();
     if line_end == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let Ok(line) = s[..line_end].parse::<u32>() else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     if line == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let tail = &s[line_end..];
-    if tail.is_empty() || tail.starts_with('-') {
-        return (line, 0);
+    if tail.is_empty() {
+        return (line, 0, 0);
+    }
+    if let Some(range_tail) = tail.strip_prefix('-') {
+        let end_line = parse_range_end_line(range_tail, line);
+        return (line, end_line, 0);
     }
     let Some(col_part) = tail.strip_prefix(['C', 'c', ':']) else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let col_end = col_part.bytes().take_while(u8::is_ascii_digit).count();
     if col_end == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let after_col = &col_part[col_end..];
-    if !after_col.is_empty() && !after_col.starts_with('-') {
-        return (0, 0);
-    }
+    let end_line = if after_col.is_empty() {
+        0
+    } else if let Some(range_tail) = after_col.strip_prefix('-') {
+        parse_range_end_line(range_tail, line)
+    } else {
+        return (0, 0, 0);
+    };
     let col = col_part[..col_end].parse::<u32>().unwrap_or(0);
-    (line, col)
+    (line, end_line, col)
+}
+
+fn parse_range_end_line(range_tail: &str, start_line: u32) -> u32 {
+    let rest = range_tail.strip_prefix(['L', 'l']).unwrap_or(range_tail);
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return 0;
+    }
+    rest[..digits].parse::<u32>().ok().filter(|&n| n >= start_line).unwrap_or(0)
 }
 
 /// Strip a trailing `:line`, `:line-end`, or `:line:col` suffix from `path`,
 /// never splitting a Windows drive prefix like `C:`.
-fn split_path_line_col(path: &str) -> (&str, u32, u32) {
+fn split_path_line_col(path: &str) -> (&str, u32, u32, u32) {
     let Some((prefix, last)) = path.rsplit_once(':') else {
-        return (path, 0, 0);
+        return (path, 0, 0, 0);
     };
     if prefix.is_empty() || is_single_drive_letter(prefix) {
-        return (path, 0, 0);
+        return (path, 0, 0, 0);
     }
     // Check `:line-end` first (e.g. `src/main.rs:10-20`).
     if let Some((start, end)) = last.split_once('-')
-        && let (Ok(line), Ok(_)) = (start.parse::<u32>(), end.parse::<u32>())
+        && let (Ok(line), Ok(end_line)) = (start.parse::<u32>(), end.parse::<u32>())
         && line > 0
+        && end_line >= line
     {
-        return (prefix, line, 0);
+        return (prefix, line, end_line, 0);
     }
     let Ok(last_num) = last.parse::<u32>() else {
-        return (path, 0, 0);
+        return (path, 0, 0, 0);
     };
     if last_num == 0 {
-        return (path, 0, 0);
+        return (path, 0, 0, 0);
     }
     // Check `:line:col` (e.g. `src/main.rs:42:10`).
     if let Some((base, mid)) = prefix.rsplit_once(':')
@@ -390,9 +429,9 @@ fn split_path_line_col(path: &str) -> (&str, u32, u32) {
         && let Ok(line) = mid.parse::<u32>()
         && line > 0
     {
-        return (base, line, last_num);
+        return (base, line, 0, last_num);
     }
-    (prefix, last_num, 0)
+    (prefix, last_num, 0, 0)
 }
 
 fn is_single_drive_letter(s: &str) -> bool {
@@ -510,15 +549,15 @@ mod tests {
         let base = Path::new("/repo");
         assert_eq!(
             resolve_link("recovered/layout", Some(base), Some(base), |_| true),
-            Some(LinkTarget::Local { path: PathBuf::from("/repo/recovered/layout"), line: 0, col: 0 }),
+            Some(LinkTarget::Local { path: PathBuf::from("/repo/recovered/layout"), line: 0, end_line: 0, col: 0 }),
         );
         assert_eq!(
             resolve_link("recovered/layout/", Some(base), Some(base), |_| true),
-            Some(LinkTarget::Local { path: PathBuf::from("/repo/recovered/layout"), line: 0, col: 0 }),
+            Some(LinkTarget::Local { path: PathBuf::from("/repo/recovered/layout"), line: 0, end_line: 0, col: 0 }),
         );
         assert_eq!(
             resolve_link("./recovered/layout/indexes/functions.md", Some(base), Some(base), |_| true),
-            Some(LinkTarget::Local { path: PathBuf::from("/repo/recovered/layout/indexes/functions.md"), line: 0, col: 0 }),
+            Some(LinkTarget::Local { path: PathBuf::from("/repo/recovered/layout/indexes/functions.md"), line: 0, end_line: 0, col: 0 }),
         );
     }
 
@@ -529,7 +568,7 @@ mod tests {
         let target = PathBuf::from("/repo/recovered/layout");
         assert_eq!(
             resolve_link("recovered/layout", Some(base), Some(root), |p| p == target),
-            Some(LinkTarget::Local { path: target, line: 0, col: 0 }),
+            Some(LinkTarget::Local { path: target, line: 0, end_line: 0, col: 0 }),
         );
     }
 
@@ -539,53 +578,61 @@ mod tests {
         let target = PathBuf::from("/repo/recovered/layout");
         assert_eq!(
             resolve_link("/recovered/layout", Some(root), Some(root), |p| p == target),
-            Some(LinkTarget::Local { path: target, line: 0, col: 0 }),
+            Some(LinkTarget::Local { path: target, line: 0, end_line: 0, col: 0 }),
         );
     }
 
     #[test]
     fn parses_line_and_column_from_fragments_and_suffixes() {
         let base = Path::new("/repo");
-        let check = |raw: &str, expected_path: &str, line: u32, col: u32| {
+        let check = |raw: &str, expected_path: &str, line: u32, end_line: u32, col: u32| {
             assert_eq!(
                 resolve_link(raw, Some(base), Some(base), |_| false),
-                Some(LinkTarget::Local { path: PathBuf::from(expected_path), line, col }),
+                Some(LinkTarget::Local { path: PathBuf::from(expected_path), line, end_line, col }),
                 "input: {raw}",
             );
         };
-        check("src/main.rs#L42", "/repo/src/main.rs", 42, 0);
-        check("src/main.rs#L42-L50", "/repo/src/main.rs", 42, 0);
-        check("src/main.rs#L42C10", "/repo/src/main.rs", 42, 10);
-        check("src/main.rs#L42:10", "/repo/src/main.rs", 42, 10);
-        check("src/main.rs#line=18", "/repo/src/main.rs", 18, 0);
-        check("src/main.rs:42", "/repo/src/main.rs", 42, 0);
-        check("src/main.rs:42:10", "/repo/src/main.rs", 42, 10);
-        check("src/main.rs:42-50", "/repo/src/main.rs", 42, 0);
-        check("Makefile:12", "/repo/Makefile", 12, 0);
-        check("docs/guide.md#getting-started", "/repo/docs/guide.md", 0, 0);
+        check("src/main.rs#L42", "/repo/src/main.rs", 42, 0, 0);
+        check("src/main.rs#L42-L50", "/repo/src/main.rs", 42, 50, 0);
+        check("src/main.rs#L42-50", "/repo/src/main.rs", 42, 50, 0);
+        check("src/main.rs#42-50", "/repo/src/main.rs", 42, 50, 0);
+        check("src/main.rs#L42C10", "/repo/src/main.rs", 42, 0, 10);
+        check("src/main.rs#L42C10-L50C4", "/repo/src/main.rs", 42, 50, 10);
+        check("src/main.rs#L42:10", "/repo/src/main.rs", 42, 0, 10);
+        check("src/main.rs#line=18", "/repo/src/main.rs", 18, 0, 0);
+        check("src/main.rs#line=18-30", "/repo/src/main.rs", 18, 30, 0);
+        check("src/main.rs:42", "/repo/src/main.rs", 42, 0, 0);
+        check("src/main.rs:42:10", "/repo/src/main.rs", 42, 0, 10);
+        check("src/main.rs:42-50", "/repo/src/main.rs", 42, 50, 0);
+        check("Makefile:12", "/repo/Makefile", 12, 0, 0);
+        check("docs/guide.md#getting-started", "/repo/docs/guide.md", 0, 0, 0);
     }
 
     #[test]
     fn parses_file_urls_including_windows_drives_and_spaces() {
         assert_eq!(
             resolve_link("file:///C:/Users/King%20Julien/repo/recovered/layout", None, None, |_| false),
-            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/King Julien/repo/recovered/layout"), line: 0, col: 0 }),
+            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/King Julien/repo/recovered/layout"), line: 0, end_line: 0, col: 0 }),
         );
         assert_eq!(
             resolve_link("file:///C:/Users/KingJulien/repo/src/main.rs#L99C4", None, None, |_| false),
-            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/KingJulien/repo/src/main.rs"), line: 99, col: 4 }),
+            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/KingJulien/repo/src/main.rs"), line: 99, end_line: 0, col: 4 }),
+        );
+        assert_eq!(
+            resolve_link("file:///C:/Users/KingJulien/repo/src/tray.rs#L120-L154", None, None, |_| false),
+            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/KingJulien/repo/src/tray.rs"), line: 120, end_line: 154, col: 0 }),
         );
         assert_eq!(
             resolve_link("file:///tmp/notes%20file.md#L12", None, None, |_| false),
-            Some(LinkTarget::Local { path: PathBuf::from("/tmp/notes file.md"), line: 12, col: 0 }),
+            Some(LinkTarget::Local { path: PathBuf::from("/tmp/notes file.md"), line: 12, end_line: 0, col: 0 }),
         );
         assert_eq!(
             resolve_link("/C:/Users/KingJulien/repo/recovered/layout", None, None, |_| false),
-            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/KingJulien/repo/recovered/layout"), line: 0, col: 0 }),
+            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/KingJulien/repo/recovered/layout"), line: 0, end_line: 0, col: 0 }),
         );
         assert_eq!(
             resolve_link("C:/Users/KingJulien/repo/src/main.rs:42:5", None, None, |_| false),
-            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/KingJulien/repo/src/main.rs"), line: 42, col: 5 }),
+            Some(LinkTarget::Local { path: PathBuf::from("C:/Users/KingJulien/repo/src/main.rs"), line: 42, end_line: 0, col: 5 }),
         );
     }
 
@@ -611,7 +658,7 @@ mod tests {
         let root = Path::new("/repo");
         assert_eq!(
             resolve_link("../recovered/layout/", Some(base), Some(root), |_| true),
-            Some(LinkTarget::Local { path: PathBuf::from("/repo/recovered/layout"), line: 0, col: 0 }),
+            Some(LinkTarget::Local { path: PathBuf::from("/repo/recovered/layout"), line: 0, end_line: 0, col: 0 }),
         );
         assert!(is_within_root(Path::new("/repo/recovered/layout"), root));
         assert!(!is_within_root(Path::new("/other/layout"), root));
@@ -625,7 +672,12 @@ mod tests {
         let resolved = resolve_link("file:///c:/Users/KingJulien/source/repo/recovered/layout", None, Some(root), |_| false);
         assert_eq!(
             resolved,
-            Some(LinkTarget::Local { path: PathBuf::from(r"C:\Users\KingJulien\source\repo\recovered\layout"), line: 0, col: 0 }),
+            Some(LinkTarget::Local {
+                path: PathBuf::from(r"C:\Users\KingJulien\source\repo\recovered\layout"),
+                line: 0,
+                end_line: 0,
+                col: 0
+            }),
         );
         assert!(is_within_root(Path::new("c:/users/kingjulien/source/repo/recovered/layout"), root));
     }

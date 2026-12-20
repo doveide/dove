@@ -774,16 +774,19 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   without running it. The pane follows the call while it runs.
 - **Clickable Markdown links** — Markdown links in agent replies, user messages, thinking
   blocks, orchestration lead answers, rendered Markdown previews, and hover cards open local
-  files (relative paths, absolute paths, and `file://` URLs, with optional `#L42` / `:42:10`
-  line/column anchors) directly in the editor, reveal and expand workspace folders in the
-  Files sidebar (or reveal external folders in the OS file manager), and open external URLs in
-  the browser, with destination tooltips on hover.
-- **Clickable file chips in chat** — clicking a file chip on a work-log step (`Wrote`, `Edited`,
-  `Read`, `Moved`, whether live or expanded) opens that file in the editor (jumping to the first
-  line read when a single-file `Read` step shows a line range) without toggling the step's inline
-  diff or details; clicking elsewhere on the row still toggles it. Attached file and code-quote
-  chips in sent messages open their file on click, and attached folder chips reveal the folder in
-  the Files sidebar.
+  files (relative paths, absolute paths, and `file://` URLs, with optional `#L42`, `#L42-L50`,
+  `#L42-50`, `:42-50`, or `:42:10` line/range/column anchors) directly in the editor—framing and
+  highlighting the full line range when a link specifies one—reveal and expand workspace folders
+  in the Files sidebar (or reveal external folders in the OS file manager), and open external
+  URLs in the browser, with destination tooltips on hover.
+- **Clickable file chips and line ranges in chat** — clicking a file chip or line range on a
+  work-log step (`Read`, `Edited`, `Wrote`, `Moved`, whether live, folded, or expanded—including
+  each span of a multi-range read) opens that file in the editor, frames the read or changed
+  section in the viewport, and highlights/selects the exact line range (lighting the gutter band,
+  scrollbar mark, and selection toolbar) without toggling the step's inline diff or details;
+  clicking elsewhere on the row still toggles it. Attached file and code-quote chips in sent
+  messages open their file (highlighting the quoted line range) on click, and attached folder
+  chips reveal the folder in the Files sidebar.
 - **Collapsible long messages you send** — long messages sent in chat (past six visual lines) start
   collapsed to a five-line preview with a **Show more** toggle (and line count for multi-line
   pastes) to expand the full message and **Show less** to collapse it again; Copy and Edit still

@@ -3030,6 +3030,7 @@ mod tests {
             verb: "Read".into(),
             object: super::super::steps::Object::Nothing,
             detail: None,
+            range: None,
             counts: None,
             badge: None,
             end,

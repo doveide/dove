@@ -50,6 +50,9 @@ impl Kind for Edit {
         let running = step.end == End::Running;
         if !matches!(step.end, End::Failed(_) | End::NeverRan) {
             step.counts = call_counts(call);
+            if call.diff.is_some() {
+                step.range = cached_preview(call).first_range;
+            }
         }
         let has_change =
             call.diff.is_some() || matches!(&call.card, Some(ToolCard::Edit(card)) if card.files.iter().any(|file| !file.hunks.is_empty()));
@@ -65,6 +68,7 @@ impl Kind for Edit {
             return None;
         }
         let first_line = preview.first_line;
+        let first_range = preview.first_range;
         let lines = preview.rows.iter().map(|row| {
             let (sign, color, text) = if row.added { ("+", t.green, t.text) } else { ("−", t.red, t.removed_text) };
             h_flex()
@@ -89,7 +93,7 @@ impl Kind for Edit {
         if step.end != End::Running
             && let Some(path) = paths_of(call).into_iter().next()
         {
-            column = column.child(actions(path, first_line, body, cx));
+            column = column.child(actions(path, first_line, first_range, body, cx));
         }
         Some(column.into_any_element())
     }
@@ -124,6 +128,7 @@ pub(in crate::panes::agents_panel) struct DiffRow {
 struct EditPreview {
     rows: Vec<DiffRow>,
     first_line: u32,
+    first_range: Option<(u32, u32)>,
 }
 
 fn truncate_preview_line(line: &str) -> String {
@@ -223,6 +228,7 @@ fn cached_preview(call: &ToolCall) -> Arc<EditPreview> {
 fn build_preview(call: &ToolCall) -> EditPreview {
     let mut rows = Vec::with_capacity(ROWS);
     let mut first_line = None;
+    let mut first_range = None;
     if let Some(change) = &call.diff {
         let old = change.old_text.as_deref().unwrap_or_default();
         let options = DiffOptions { deadline: Some(Instant::now() + PREVIEW_DIFF_DEADLINE), ..DiffOptions::default() };
@@ -236,10 +242,13 @@ fn build_preview(call: &ToolCall) -> EditPreview {
                     rows.push(DiffRow { added: false, text: truncate_preview_line(diff.old_lines().line(old, ix)), line: None });
                 }
             }
-            if first_line.is_none()
-                && let Some(ix) = block.new.clone().next()
-            {
-                first_line = Some(ix as u32 + 1);
+            if first_line.is_none() && !block.new.is_empty() {
+                let start = block.new.start as u32 + 1;
+                let end = block.new.end as u32;
+                first_line = Some(start);
+                first_range = Some((start, end.max(start)));
+            } else if first_line.is_none() && !block.old.is_empty() {
+                first_line = Some(block.new.start as u32 + 1);
             }
             if rows.len() < ROWS {
                 for ix in block.new.clone() {
@@ -274,7 +283,7 @@ fn build_preview(call: &ToolCall) -> EditPreview {
         }
     }
     dedent(&mut rows);
-    EditPreview { rows, first_line: first_line.unwrap_or(1) }
+    EditPreview { rows, first_line: first_line.unwrap_or(1), first_range }
 }
 
 /// An edit's changed lines, each block's removed lines before its added
@@ -321,8 +330,9 @@ pub(in crate::panes::agents_panel) fn dedent(rows: &mut [DiffRow]) {
 }
 
 /// "Show full", and Undo and Keep while the change waits for you.
-fn actions(path: PathBuf, line: u32, body: &Body, cx: &mut Context<TaskView>) -> AnyElement {
+fn actions(path: PathBuf, line: u32, range: Option<(u32, u32)>, body: &Body, cx: &mut Context<TaskView>) -> AnyElement {
     let t = body.t;
+    let from = body.at.from;
     let pending = crate::changes::sessions::existing(&body.view.session, cx).and_then(|set| {
         set.read(cx).files().iter().find(|file| file.new_path.as_deref() == Some(path.as_path())).map(|file| (set.clone(), file.id))
     });
@@ -340,7 +350,10 @@ fn actions(path: PathBuf, line: u32, body: &Body, cx: &mut Context<TaskView>) ->
                 .cursor_pointer()
                 .hover(|this| this.underline())
                 .child("Show full")
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(open.clone(), line, window, cx))),
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match range {
+                    Some((start, end)) => this.open_file_range_from(from, open.clone(), Some((start, end)), window, cx),
+                    None => this.open_file_from(from, open.clone(), line, window, cx),
+                })),
         )
         .child(div().flex_1());
     if let Some((set, file)) = pending {

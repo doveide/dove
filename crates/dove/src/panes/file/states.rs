@@ -257,8 +257,10 @@ impl FilePanel {
                 if !self.view_only {
                     self.schedule_diff(Duration::ZERO, cx);
                 }
+                self.apply_pending_target(window, cx);
             }
             Err(error) => {
+                self.pending_target = None;
                 self.binary = (error.as_ref() == NOT_TEXT).then_some(total);
                 self.load_error = Some(error);
             }

@@ -590,6 +590,7 @@ mod tests {
             verb: "Used".into(),
             object: Object::Code("ask".into()),
             detail: None,
+            range: None,
             counts: None,
             badge: None,
             end,

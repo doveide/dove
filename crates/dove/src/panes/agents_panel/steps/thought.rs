@@ -29,6 +29,7 @@ pub(super) fn step(item: usize, text: &str, facts: &Facts) -> Step {
         verb: if thinking { "Thinking" } else { "Thought" }.into(),
         object: if thinking { Object::Nothing } else { Object::Note(first.to_string().into()) },
         detail: None,
+        range: None,
         counts: None,
         badge: None,
         end: if thinking { End::Running } else { End::Took(spent(item, facts)) },
