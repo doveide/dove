@@ -183,10 +183,7 @@ impl WrapMap {
     /// dove patch (large file perf): replace the underlying rope without
     /// rebuilding the `SumTree` when unprepared or in unwrapped direct mode.
     pub(super) fn replace_rope(&mut self, text: &Rope, cx: &mut App) {
-        self.wrapper.set_default_text(text);
-        if self.wrapper.is_prepared() {
-            self.wrapper.update(text, &(0..text.len()), text, cx);
-        }
+        self.wrapper.replace_text(text, cx);
     }
 
     /// Get the rope text
