@@ -688,6 +688,9 @@ impl FilePanel {
         if markers && before.is_some() {
             self.schedule_diff(Duration::ZERO, cx);
         }
+        if before.is_some() && !self.agent_changes.hunks().is_empty() {
+            self.set_line_gaps(cx);
+        }
         cx.notify();
     }
 
@@ -1789,7 +1792,8 @@ impl Render for FilePanel {
         self.ensure_hydrated(window, cx);
         // An agent started or stopped working on its lines here: the note
         // under them and the suggestions follow.
-        if self.sync_editing_lines(cx) {
+        let at_work = self.agent_at_work(cx);
+        if self.sync_editing_lines_with(at_work.as_ref().map(|at| &at.agent), cx) {
             self.sync_typing(cx);
         }
         let t = tokens(cx);
@@ -1998,7 +2002,7 @@ impl Render for FilePanel {
             .children(self.render_selection_gutter(window, cx))
             .children(self.render_menu_line_dot(cx))
             // The Worker's caret is part of the code: popovers cover it.
-            .children(self.render_agent_caret(cx))
+            .children(self.render_agent_caret(at_work, cx))
             .children(self.render_ai_chips(cx))
             .children(self.render_next_place(cx))
             .when_some(self.quick_fix.as_ref(), |this, (popover, _)| this.child(quick_fix::overlay(popover, cx)))

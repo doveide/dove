@@ -225,7 +225,7 @@ fn render_card(panel: &WeakEntity<FilePanel>, cx: &mut App) -> AnyElement {
         .w_full()
         .pt(px(8.))
         .pl(px(57.))
-        .occlude()
+        .block_mouse_except_scroll()
         .child(
             v_flex()
                 .w(px(WIDTH))

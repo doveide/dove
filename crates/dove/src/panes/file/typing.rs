@@ -394,7 +394,7 @@ fn render_jump(panel: &WeakEntity<FilePanel>, cx: &mut App) -> AnyElement {
                 .border_1()
                 .border_color(with_alpha(t.purple, 0x66))
                 .cursor_pointer()
-                .occlude()
+                .block_mouse_except_scroll()
                 .on_click(move |_, window, cx| {
                     let _ = tab.update(cx, |this, cx| this.tab_next_edit(window, cx));
                 })

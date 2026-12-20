@@ -400,11 +400,17 @@ impl FilePanel {
     /// again as it draws. Whether the lines changed.
     pub(super) fn sync_editing_lines(&mut self, cx: &mut Context<Self>) -> bool {
         let at_work = self.agent_at_work_name(cx);
+        self.sync_editing_lines_with(at_work.as_ref(), cx)
+    }
+
+    /// Same as [`Self::sync_editing_lines`], reusing an already-computed
+    /// active agent name so `FilePanel::render` does not scan sessions twice.
+    pub(super) fn sync_editing_lines_with(&mut self, at_work: Option<&Arc<str>>, cx: &mut Context<Self>) -> bool {
         let editing: Vec<(Range<usize>, Role)> = self
             .agent_changes
             .hunks
             .iter()
-            .filter(|hunk| hunk.editing || at_work.as_ref() == Some(&hunk.agent))
+            .filter(|hunk| hunk.editing || at_work == Some(&hunk.agent))
             .map(|hunk| (hunk.placed.lines.start..hunk.placed.lines.end.max(hunk.placed.lines.start + 1), hunk.role))
             .collect();
         let editing_lines = &mut cx.default_global::<EditingLines>().0;
@@ -424,6 +430,11 @@ impl FilePanel {
     pub(super) fn set_line_gaps(&mut self, cx: &mut Context<Self>) {
         let line_height = f32::from(tokens(cx).editor_line_height);
         let weak = cx.weak_entity();
+        let keep_kbd = if self.agent_changes.hunks.is_empty() {
+            SharedString::default()
+        } else {
+            crate::palette::keys_in(&crate::actions::KeepChanges, &[crate::actions::FILE_CONTEXT, "Input"], cx).unwrap_or_default()
+        };
         let mut gaps: Vec<LineGap> = self
             .agent_changes
             .hunks
@@ -432,9 +443,10 @@ impl FilePanel {
             .map(|(ix, hunk)| {
                 let height = BAR_HEIGHT + inline_removed_rows(hunk.placed.removed.len()) as f32 * line_height;
                 let weak = weak.clone();
+                let keep_kbd = keep_kbd.clone();
                 LineGap::new(hunk.placed.lines.start, px(height), move |_, cx| {
                     match weak.upgrade().and_then(|this| this.read(cx).agent_changes.hunks.get(ix).cloned()) {
-                        Some(hunk) => render_hunk(ix, &hunk, weak.clone(), cx),
+                        Some(hunk) => render_hunk(ix, &hunk, keep_kbd.clone(), weak.clone(), cx),
                         None => div().into_any_element(),
                     }
                 })
@@ -570,18 +582,32 @@ fn inline_removed_rows(removed_count: usize) -> usize {
 }
 
 /// The bar over change `ix` and its removed lines, the gap's element.
-fn render_hunk(ix: usize, hunk: &AgentHunk, panel: WeakEntity<FilePanel>, cx: &mut App) -> AnyElement {
+fn render_hunk(ix: usize, hunk: &AgentHunk, keep_kbd: SharedString, panel: WeakEntity<FilePanel>, cx: &mut App) -> AnyElement {
+    render_hunk_gap(ix, hunk.role, hunk.title(), hunk.status(), &hunk.placed.removed, keep_kbd, panel, cx)
+}
+
+#[allow(clippy::too_many_arguments)] // Renders a standalone inline hunk gap directly in production and visual tests.
+fn render_hunk_gap(
+    ix: usize,
+    role: Role,
+    title: String,
+    status: &'static str,
+    removed: &[String],
+    keep_kbd: SharedString,
+    panel: WeakEntity<FilePanel>,
+    cx: &mut App,
+) -> AnyElement {
     let t = tokens(cx);
-    let role_color = hunk.role.color(&t);
+    let role_color = role.color(&t);
     let undo = panel.clone();
     let keep = panel.clone();
     let line_height = t.editor_line_height;
-    let total_removed = hunk.placed.removed.len();
+    let total_removed = removed.len();
     let shown_removed = total_removed.min(MAX_INLINE_REMOVED);
     let omitted = total_removed.saturating_sub(shown_removed);
     v_flex_full()
         .id(("agent-hunk", ix))
-        .occlude()
+        .block_mouse_except_scroll()
         .child(
             div()
                 .flex()
@@ -595,27 +621,18 @@ fn render_hunk(ix: usize, hunk: &AgentHunk, panel: WeakEntity<FilePanel>, cx: &m
                 .bg(with_alpha(role_color, 0x1a))
                 .font_family(t.ui_font.clone())
                 .text_size(px(12.))
-                .child(role_icon(hunk.role, 13., &t).flex_none())
-                .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(t.text).child(hunk.title()))
-                .child(div().flex_none().text_color(t.text_muted).child(hunk.status()))
+                .child(role_icon(role, 13., &t).flex_none())
+                .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
+                .child(div().flex_none().text_color(t.text_muted).child(status))
                 .child(div().flex_1())
                 .child(Btn::new(("hunk-undo", ix), "Undo").small().on_click(move |_, window, cx| {
                     let _ = undo.update(cx, |this, cx| this.undo_agent_hunk(ix, window, cx));
                 }))
-                .child(
-                    Btn::new(("hunk-keep", ix), "Keep")
-                        .small()
-                        .primary()
-                        .kbd(
-                            crate::palette::keys_in(&crate::actions::KeepChanges, &[crate::actions::FILE_CONTEXT, "Input"], cx)
-                                .unwrap_or_default(),
-                        )
-                        .on_click(move |_, window, cx| {
-                            let _ = keep.update(cx, |this, cx| this.keep_agent_hunk(ix, window, cx));
-                        }),
-                ),
+                .child(Btn::new(("hunk-keep", ix), "Keep").small().primary().kbd(keep_kbd).on_click(move |_, window, cx| {
+                    let _ = keep.update(cx, |this, cx| this.keep_agent_hunk(ix, window, cx));
+                })),
         )
-        .children(hunk.placed.removed.iter().take(shown_removed).map(|line| removed_line(line, line_height, &t)))
+        .children(removed.iter().take(shown_removed).map(|line| removed_line(line, line_height, &t)))
         .when(omitted > 0, |this| {
             this.child(
                 div()
@@ -765,5 +782,95 @@ mod tests {
         assert_eq!(super::lines_back(&removed, true, true), "\nc");
         assert_eq!(super::lines_back(&removed, true, false), "c");
         assert_eq!(super::lines_back(&removed, false, false), "c\n");
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_over_an_inline_agent_diff_hunk_scrolls_the_editor(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{
+            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render, ScrollDelta, ScrollEvent, Styled as _,
+            VisualTestContext, WeakEntity, Window,
+            component::input::{Editor, EditorState, LineGap},
+            div, point, px, size,
+        };
+
+        struct Host(Entity<EditorState>);
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let lh = crate::theme::tokens(cx).editor_line_height;
+                div().size_full().child(Editor::new(&self.0).bordered(false).line_height(lh).h_full())
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init_for_test(cx);
+        });
+
+        let text: String = (0..60).map(|i| format!("let line_{i} = {i};\n")).collect();
+        let removed: Vec<String> = (0..4).map(|i| format!("let old_line_{i} = {i};")).collect();
+        let (window, editor) = {
+            let mut created = None;
+            let window = cx.open_window(size(px(480.), px(260.)), |window, cx| {
+                let lh = f32::from(crate::theme::tokens(cx).editor_line_height);
+                let gap_height = super::BAR_HEIGHT + removed.len() as f32 * lh;
+                let editor = cx.new(|cx| {
+                    let mut state = EditorState::new(window, cx).default_value(text.clone());
+                    state.set_scroll_bounce(false, cx);
+                    let removed = removed.clone();
+                    state.set_line_gaps(
+                        vec![LineGap::new(2, px(gap_height), move |_, cx| {
+                            super::render_hunk_gap(
+                                0,
+                                crate::kit::Role::Worker,
+                                "Worker changed 4 lines here".into(),
+                                "waiting for you",
+                                &removed,
+                                "Ctrl Y".into(),
+                                WeakEntity::new_invalid(),
+                                cx,
+                            )
+                        })],
+                        cx,
+                    );
+                    state
+                });
+                created = Some(editor.clone());
+                Host(editor)
+            });
+            (window, created.expect("editor created"))
+        };
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+
+        let lh = cx.read(|cx| f32::from(crate::theme::tokens(cx).editor_line_height));
+        let bar_pos = point(px(140.), px(2. * lh + super::BAR_HEIGHT * 0.5));
+        let removed_pos = point(px(140.), px(2. * lh + super::BAR_HEIGHT + lh));
+
+        // Clicking on the inline hunk bar must not move the editor caret behind it.
+        let cursor_before = cx.read(|cx| editor.read(cx).cursor());
+        cx.simulate_mouse_down(bar_pos, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(bar_pos, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| editor.read(cx).cursor()), cursor_before, "clicks on the hunk bar must stay off the editor");
+
+        // Scrolling over the hunk review bar must scroll the editor smoothly.
+        let scroll_before = cx.read(|cx| editor.read(cx).scroll_offset().y);
+        cx.simulate_event(ScrollEvent { position: bar_pos, delta: ScrollDelta::Pixels(point(px(0.), px(-40.))), ..Default::default() });
+        cx.run_until_parked();
+        let after_bar = cx.read(|cx| editor.read(cx).scroll_offset().y);
+        assert!(after_bar < scroll_before, "wheel over hunk bar should scroll editor: before={scroll_before:?}, after={after_bar:?}");
+
+        // Scrolling over the red removed lines must also scroll the editor.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.simulate_event(ScrollEvent { position: removed_pos, delta: ScrollDelta::Pixels(point(px(0.), px(-40.))), ..Default::default() });
+        cx.run_until_parked();
+        let after_removed = cx.read(|cx| editor.read(cx).scroll_offset().y);
+        assert!(after_removed < after_bar, "wheel over removed lines should scroll editor: before={after_bar:?}, after={after_removed:?}");
     }
 }

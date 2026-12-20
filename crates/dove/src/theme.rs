@@ -1292,6 +1292,12 @@ pub fn tokens(cx: &App) -> Rc<Tokens> {
     cx.global::<ActiveTokens>().0.clone()
 }
 
+/// Pure default dark tokens for GPUI tests, without reading user settings.
+#[cfg(test)]
+pub fn init_for_test(cx: &mut App) {
+    cx.set_global(ActiveTokens(Rc::new(ThemeId::Dark.tokens())));
+}
+
 pub fn active_theme(cx: &App) -> ThemeId {
     cx.global::<ActiveTokens>().0.id
 }

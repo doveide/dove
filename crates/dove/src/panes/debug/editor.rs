@@ -509,7 +509,7 @@ fn panic_card(card: &PanicCard, cx: &App) -> AnyElement {
                 // Rows 15, 16 and 15 tall, not the code's line height.
                 .line_height(px(15.))
                 .id("debug-panic-card")
-                .occlude()
+                .block_mouse_except_scroll()
                 .w(px(560.))
                 .h(px(76.))
                 .px(px(12.))
