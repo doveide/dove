@@ -1,7 +1,8 @@
 //! A read: "Read  gutter.rs  settings.rs  0.3s" (a chip a file, "Read 3
 //! files" from three on, "gutter.rs lines 38–52" for one file read in
 //! part); opened, each file with the lines it read ("lines 30–88", "whole
-//! file"), a click opening it there ("Read and Searched, opened").
+//! file"), a click opening and highlighting that section in the editor
+//! ("Read and Searched, opened").
 
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,7 @@ use dove_agents::{ToolCall, ToolKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
+use serde_json::Value;
 
 use super::{Body, End, GroupLine, Kind, Object, Step, count, file_name, group_end, paths_of};
 use crate::kit::Control as _;
@@ -31,12 +33,9 @@ impl Kind for Read {
         match files.len() {
             0 => {}
             1 => {
-                step.detail = lines_read(call)
-                    .into_iter()
-                    .next()
-                    .and_then(|(_, lines)| lines)
-                    .filter(|lines| lines.starts_with("line"))
-                    .map(SharedString::from);
+                let detail = lines_read(call).into_iter().next().and_then(|(_, lines)| lines).filter(|lines| lines.starts_with("line"));
+                step.range = detail.as_deref().and_then(line_span);
+                step.detail = detail.map(SharedString::from);
                 step.object = Object::Files(files);
             }
             // Opened, the files are listed under it: "Read 2 files".
@@ -51,27 +50,57 @@ impl Kind for Read {
 
     fn body(&self, call: &ToolCall, _: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let t = body.t;
-        let rows =
-            lines_read(call).into_iter().enumerate().map(|(ix, (path, lines))| {
-                let name = SharedString::from(file_name(&path));
-                let line = lines.as_deref().and_then(first_line).unwrap_or(0);
-                let label = format!("Open {name}{}", lines.as_deref().map(|lines| format!(", {lines}")).unwrap_or_default());
-                let hover = t.veil(0x0d);
-                h_flex()
-                    .id(body.at.id(&format!("read-{ix}")))
-                    .control(accesskit::Role::Link, label, t)
-                    .gap(px(6.))
-                    .h(px(14.))
-                    .rounded(px(3.))
-                    .cursor_pointer()
-                    .hover(move |this| this.bg(hover))
-                    .child(crate::panes::file_icon(&path, t.text_muted, t).size(px(14.)))
-                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text).child(name))
-                    .children(lines.map(|lines| {
-                        div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(lines))
-                    }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(path.clone(), line, window, cx)))
-            });
+        let from = body.at.from;
+        let rows = lines_read(call).into_iter().enumerate().map(|(ix, (path, lines))| {
+            let name = SharedString::from(file_name(&path));
+            let spans = lines.as_deref().map(line_spans).unwrap_or_default();
+            let primary = spans.first().copied();
+            let label = format!("Open {name}{}", lines.as_deref().map(|lines| format!(", {lines}")).unwrap_or_default());
+            let hover = t.veil(0x0d);
+            let pill_hover = t.veil(0x1a);
+            let row_path = path.clone();
+            let mut row = h_flex()
+                .id(body.at.id(&format!("read-{ix}")))
+                .control(accesskit::Role::Link, label, t)
+                .gap(px(6.))
+                .h(px(16.))
+                .rounded(px(3.))
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover))
+                .child(crate::panes::file_icon(&path, t.text_muted, t).size(px(14.)))
+                .child(div().flex_none().text_size(px(11.5)).text_color(t.text).child(name))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_file_range_from(from, row_path.clone(), primary, window, cx)
+                }));
+            if spans.len() > 1 {
+                row = row.child(h_flex().min_w_0().gap(px(4.)).overflow_hidden().children(spans.into_iter().enumerate().map(
+                    |(span_ix, span)| {
+                        let span_label = format_span(span);
+                        let span_path = path.clone();
+                        let aria = format!("Open {}, {span_label}", file_name(&span_path));
+                        div()
+                            .id(body.at.id(&format!("read-{ix}-span-{span_ix}")))
+                            .control(accesskit::Role::Link, aria, t)
+                            .flex_none()
+                            .px(px(4.))
+                            .rounded(px(3.))
+                            .bg(t.veil(0x0d))
+                            .hover(move |this| this.bg(pill_hover))
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(SharedString::from(span_label))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_file_range_from(from, span_path.clone(), Some(span), window, cx);
+                            }))
+                    },
+                )));
+            } else if let Some(lines) = lines {
+                row = row.child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(lines)));
+            }
+            row
+        });
         Some(v_flex().w_full().pl(px(body.indent)).gap(px(5.)).children(rows).into_any_element())
     }
 
@@ -102,8 +131,10 @@ fn files(calls: &[&ToolCall]) -> Vec<PathBuf> {
 }
 
 /// Each file a read read with the lines it read, as its result says them
-/// ("lines 30–88 of 120" under each file): "lines 30–88", "whole file";
-/// `None` when the result doesn't say (still running, or cut).
+/// ("lines 30–88 of 120" under each file), else from its input arguments
+/// (`offset`/`limit`, `start_line`/`end_line`, `ranges`, `paths`), else from
+/// its title selector (`read: src/a.rs:30-88`, `#L30-88`): "lines 30–88",
+/// "whole file"; `None` when none says.
 pub(in crate::panes::agents_panel) fn lines_read(call: &ToolCall) -> Vec<(PathBuf, Option<String>)> {
     let paths = paths_of(call);
     // `paths` reads put each file under "== src/a.rs ==".
@@ -127,12 +158,94 @@ pub(in crate::panes::agents_panel) fn lines_read(call: &ToolCall) -> Vec<(PathBu
         .map(|path| {
             let text = match sections.as_slice() {
                 [] => Some(call.output.as_str()),
-                found => found.iter().find(|(name, _)| path.ends_with(Path::new(name)) || file_name(&path) == *name).map(|(_, text)| *text),
+                found => found.iter().find(|(name, _)| path_matches(&path, name)).map(|(_, text)| *text),
             };
-            let lines = text.and_then(footer_lines).or_else(|| selector_lines(&call.title));
+            let lines = text
+                .and_then(footer_lines)
+                .or_else(|| call.input.as_ref().and_then(|input| input_lines(input, &path)))
+                .or_else(|| selector_lines(&call.title));
             (path, lines)
         })
         .collect()
+}
+
+fn path_matches(path: &Path, candidate: &str) -> bool {
+    let candidate = candidate.trim();
+    if candidate.is_empty() {
+        return false;
+    }
+    let normalized = candidate.replace('\\', "/");
+    path.ends_with(Path::new(candidate))
+        || path.ends_with(Path::new(&normalized))
+        || file_name(path) == Path::new(&normalized).file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+}
+
+/// Extract a human-readable line range ("lines 30–88", "line 42",
+/// "lines 10–40, 200–230") from a read tool's JSON input arguments.
+fn input_lines(input: &Value, path: &Path) -> Option<String> {
+    if let Some(entries) = input.get("paths").and_then(Value::as_array) {
+        let entry = entries.iter().find(|entry| {
+            entry
+                .get("path")
+                .or_else(|| entry.get("file_path"))
+                .and_then(Value::as_str)
+                .is_some_and(|candidate| path_matches(path, candidate))
+        })?;
+        return single_input_lines(entry);
+    }
+    single_input_lines(input)
+}
+
+fn single_input_lines(input: &Value) -> Option<String> {
+    if let Some(ranges) = input.get("ranges").and_then(Value::as_array) {
+        let mut parsed = Vec::new();
+        for item in ranges {
+            if let Some(pair) = item.as_array()
+                && pair.len() >= 2
+                && let (Some(start), Some(end)) = (as_line(pair.first()), as_line(pair.get(1)))
+            {
+                parsed.push((start, end.max(start)));
+            }
+        }
+        if !parsed.is_empty() {
+            return Some(format_spans(&parsed));
+        }
+    }
+
+    let start = as_line(input.get("start_line")).or_else(|| as_line(input.get("StartLine"))).or_else(|| as_line(input.get("startLine")));
+    let end = as_line(input.get("end_line")).or_else(|| as_line(input.get("EndLine"))).or_else(|| as_line(input.get("endLine")));
+    if let Some(start) = start {
+        return Some(format_spans(&[(start, end.map_or(start, |end| end.max(start)))]));
+    }
+
+    let offset = as_line(input.get("offset")).or_else(|| as_line(input.get("line")));
+    let limit = as_line(input.get("limit"));
+    match (offset, limit) {
+        (Some(start), Some(limit)) => {
+            let end = start.saturating_add(limit.saturating_sub(1));
+            Some(format_spans(&[(start, end)]))
+        }
+        (Some(start), None) if start > 1 => Some(format_spans(&[(start, start)])),
+        (None, Some(limit)) => Some(format_spans(&[(1, limit)])),
+        _ => None,
+    }
+}
+
+fn as_line(value: Option<&Value>) -> Option<u32> {
+    value.and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0)
+}
+
+fn format_spans(spans: &[(u32, u32)]) -> String {
+    if spans.len() == 1 && spans[0].0 == spans[0].1 {
+        return format!("line {}", spans[0].0);
+    }
+    let body = spans.iter().map(|&span| format_span(span)).collect::<Vec<_>>().join(", ");
+    format!("lines {body}")
+}
+
+/// Format a single 1-based span as "30–88" or "42".
+pub(super) fn format_span((start, end): (u32, u32)) -> String {
+    if end > start { format!("{start}–{end}") } else { start.to_string() }
 }
 
 /// "lines 30–88 of 120" (a read's last line, maybe with more after " · ")
@@ -148,16 +261,162 @@ fn footer_lines(text: &str) -> Option<String> {
     Some(if spans.contains(['–', ',']) { format!("lines {spans}") } else { format!("line {spans}") })
 }
 
-/// The lines a title's path selects: `read: src/a.rs:30-88`.
+/// The lines a title's path selects: `read: src/a.rs:30-88`,
+/// `Analyzed tray.rs #L120-154`, or `Read src/a.rs#L30-L88`.
 fn selector_lines(title: &str) -> Option<String> {
-    let (_, selector) = title.strip_prefix("read: ")?.rsplit_once(':')?;
+    let title = title.trim();
+    if let Some((_, fragment)) = title.rsplit_once('#') {
+        let token = fragment.split_whitespace().next().unwrap_or("");
+        if let Some(span) = parse_hash_span(token) {
+            return Some(format_spans(&[span]));
+        }
+    }
+    let body = title.strip_prefix("read: ").unwrap_or(title);
+    let (prefix, selector) = body.rsplit_once(':')?;
+    // Ignore Windows drive letters like `C:\foo` or bare tool prefixes like `read: foo.rs`.
+    if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
     let selector = selector.trim();
-    (!selector.is_empty() && selector.chars().all(|c| c.is_ascii_digit() || c == '-'))
-        .then(|| if selector.contains('-') { format!("lines {}", selector.replace('-', "–")) } else { format!("line {selector}") })
+    let span = parse_dash_span(selector)?;
+    Some(format_spans(&[span]))
 }
 
-/// The first line number of "lines 30–88".
+fn parse_hash_span(token: &str) -> Option<(u32, u32)> {
+    let rest = token.strip_prefix(['L', 'l'])?;
+    if let Some((start, end)) = rest.split_once(['-', '–']) {
+        let start = parse_positive_u32(start)?;
+        let end = parse_positive_u32(end.strip_prefix(['L', 'l']).unwrap_or(end))?;
+        Some((start, end.max(start)))
+    } else {
+        let line = parse_positive_u32(rest)?;
+        Some((line, line))
+    }
+}
+
+fn parse_dash_span(token: &str) -> Option<(u32, u32)> {
+    if let Some((start, end)) = token.split_once(['-', '–']) {
+        let start = parse_positive_u32(start)?;
+        let end = parse_positive_u32(end)?;
+        Some((start, end.max(start)))
+    } else {
+        let line = parse_positive_u32(token)?;
+        Some((line, line))
+    }
+}
+
+fn parse_positive_u32(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit() || c == ',') {
+        return None;
+    }
+    trimmed.replace(',', "").parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+/// Every 1-based inclusive `(start, end)` span in `"lines 30–88"`,
+/// `"lines 1,200–1,350"`, `"lines 2–3, 40–41"`, or `"line 42"`.
+/// Returns an empty list for `"whole file"` or non-line text.
+pub(super) fn line_spans(lines: &str) -> Vec<(u32, u32)> {
+    let trimmed = lines.trim();
+    let Some(rest) = trimmed.strip_prefix("lines ").or_else(|| trimmed.strip_prefix("line ")) else {
+        return Vec::new();
+    };
+    rest.split(", ").filter_map(parse_dash_span).collect()
+}
+
+/// The first 1-based inclusive `(start, end)` line span of `"lines 30–88"`.
+pub(super) fn line_span(lines: &str) -> Option<(u32, u32)> {
+    line_spans(lines).into_iter().next()
+}
+
+/// The first line number of `"lines 30–88"` (including thousands commas).
+#[cfg(test)]
 pub(super) fn first_line(lines: &str) -> Option<u32> {
-    let digits: String = lines.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+    line_span(lines).map(|(start, _)| start)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+    use dove_agents::{ToolCall, ToolKind, ToolStatus};
+    use serde_json::json;
+
+    use super::*;
+
+    fn read_call(title: &str, path: &str, output: &str, input: Option<Value>) -> ToolCall {
+        ToolCall {
+            id: "r1".into(),
+            kind: ToolKind::Read,
+            title: title.into(),
+            status: ToolStatus::Done,
+            output: output.into(),
+            locations: vec![path.into()],
+            diff: None,
+            duration: None,
+            card: None,
+            input,
+            exit: None,
+        }
+    }
+
+    #[test]
+    fn line_spans_parses_single_multi_and_comma_formatted_ranges() {
+        assert_eq!(line_spans("lines 30–88"), vec![(30, 88)]);
+        assert_eq!(line_spans("lines 30-88"), vec![(30, 88)]);
+        assert_eq!(line_spans("line 42"), vec![(42, 42)]);
+        assert_eq!(line_spans("lines 1,200–1,350"), vec![(1200, 1350)]);
+        assert_eq!(line_spans("lines 2–3, 40–41"), vec![(2, 3), (40, 41)]);
+        assert_eq!(line_spans("lines 1,000–1,020, 2,300–2,310"), vec![(1000, 1020), (2300, 2310)]);
+        assert_eq!(line_spans("whole file"), vec![]);
+        assert_eq!(first_line("lines 2,300–2,310"), Some(2300));
+    }
+
+    #[test]
+    fn lines_read_falls_back_to_tool_input_and_hash_title_selectors() {
+        // ACP / Claude Code style offset+limit without Flock footer.
+        let acp = read_call(
+            "Read tray.rs",
+            "crates/dove/src/notify/tray.rs",
+            "",
+            Some(json!({ "file_path": "tray.rs", "offset": 120, "limit": 35 })),
+        );
+        assert_eq!(lines_read(&acp), vec![("crates/dove/src/notify/tray.rs".into(), Some("lines 120–154".to_string()))]);
+
+        // StartLine / EndLine input (e.g. view_file / ACP agents).
+        let ranged = read_call("Read tray.rs", "src/tray.rs", "", Some(json!({ "StartLine": 120, "EndLine": 154 })));
+        assert_eq!(lines_read(&ranged), vec![("src/tray.rs".into(), Some("lines 120–154".to_string()))]);
+
+        // Multi-range input while still running.
+        let multi_range =
+            read_call("read: src/a.rs", "src/a.rs", "", Some(json!({ "path": "src/a.rs", "ranges": [[10, 40], [200, 230]] })));
+        assert_eq!(lines_read(&multi_range), vec![("src/a.rs".into(), Some("lines 10–40, 200–230".to_string()))]);
+
+        // Multi-file paths array input.
+        let mut batch = read_call(
+            "read",
+            "src/a.rs",
+            "",
+            Some(
+                json!({ "paths": [{ "path": "src/a.rs", "offset": 10, "limit": 20 }, { "path": "src/b.rs", "offset": 50, "limit": 10 }] }),
+            ),
+        );
+        batch.locations = vec!["src/a.rs".into(), "src/b.rs".into()];
+        assert_eq!(
+            lines_read(&batch),
+            vec![("src/a.rs".into(), Some("lines 10–29".to_string())), ("src/b.rs".into(), Some("lines 50–59".to_string()))]
+        );
+
+        // `#L730-860` title selector.
+        let hash = read_call("Analyzed lsp.rs #L730-860", "src/lsp.rs", "", None);
+        assert_eq!(lines_read(&hash), vec![("src/lsp.rs".into(), Some("lines 730–860".to_string()))]);
+
+        // Footer takes precedence over input (e.g. clamped to EOF).
+        let footer_wins = read_call(
+            "read: src/a.rs",
+            "src/a.rs",
+            "  120 | fn x() {}\nlines 120–130 of 130 · v1",
+            Some(json!({ "path": "src/a.rs", "offset": 120, "limit": 100 })),
+        );
+        assert_eq!(lines_read(&footer_wins), vec![("src/a.rs".into(), Some("lines 120–130".to_string()))]);
+    }
 }

@@ -38,7 +38,7 @@ use crate::{
 /// A chip under a folded log.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::panes::agents_panel) enum Chip {
-    File(PathBuf, Option<(usize, usize)>),
+    File(PathBuf, Option<(usize, usize)>, Option<(u32, u32)>),
     Command(SharedString, Option<Badge>, End),
     /// A guard's pause, by its guard's name, and how it was answered.
     Pause(SharedString, Badge),
@@ -638,6 +638,7 @@ impl TaskView {
             verb: line.verb.clone(),
             object: line.object.clone(),
             detail: None,
+            range: None,
             counts: line.counts,
             badge: None,
             end: line.end.clone(),
@@ -670,9 +671,9 @@ impl TaskView {
         for (ix, chip) in chips.iter().enumerate() {
             row_used |= !matches!(chip, Chip::Pause(..));
             match chip {
-                Chip::File(path, counts) => {
+                Chip::File(path, counts, range) => {
                     let id = SharedString::from(format!("chat-log-chip-{}-{}-{ix}", super::from_id(key.0), key.1));
-                    row = row.child(file_chip_link(id, key.0, path, 0, t, cx));
+                    row = row.child(file_chip_link(id, key.0, path, *range, t, cx));
                     if let Some(counts) = counts {
                         row = row.children(counts_view(*counts, t));
                     }
@@ -824,6 +825,26 @@ impl TaskView {
         open_path_at(path, &cwd, line, window, cx);
     }
 
+    /// Open `path` from `from`'s transcript and highlight 1-based inclusive
+    /// `range` when present (else open where the file was).
+    pub(in crate::panes::agents_panel) fn open_file_range_from(
+        &self,
+        from: From,
+        path: PathBuf,
+        range: Option<(u32, u32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self
+            .source(from, cx)
+            .map(|source| source.read(cx).cwd().to_path_buf())
+            .unwrap_or_else(|| self.shown().read(cx).cwd().to_path_buf());
+        match range {
+            Some((start, end)) if start > 0 => open_path_range(path, &cwd, start, end, window, cx),
+            _ => open_path_at(path, &cwd, 0, window, cx),
+        }
+    }
+
     /// Reveal folder `path` in the Files sidebar, resolving relative paths
     /// against the shown session's working directory.
     pub(in crate::panes::agents_panel) fn reveal_folder(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -875,7 +896,7 @@ pub(in crate::panes::agents_panel) fn last_of_turn(items: &[Item], end: usize) -
 fn chips(changed: Vec<(PathBuf, (usize, usize))>, steps: &[Step], items: &[Item], firings: &[GuardFiring]) -> Vec<Chip> {
     const FILES: usize = 4;
     let mut chips: Vec<Chip> =
-        changed.into_iter().take(FILES).map(|(path, counts)| Chip::File(path, (counts != (0, 0)).then_some(counts))).collect();
+        changed.into_iter().take(FILES).map(|(path, counts)| Chip::File(path, (counts != (0, 0)).then_some(counts), None)).collect();
     if let Some(step) = steps.iter().rev().find(|step| step.kind == console::ID) {
         let command = match &step.object {
             Object::Code(command) => command.clone(),
@@ -887,22 +908,27 @@ fn chips(changed: Vec<(PathBuf, (usize, usize))>, steps: &[Step], items: &[Item]
         chips.push(Chip::Command(command, step.badge.clone(), step.end.clone()));
     }
     if chips.is_empty() {
-        let mut read: Vec<PathBuf> = Vec::new();
-        for path in steps
+        let mut read: Vec<(PathBuf, Option<(u32, u32)>)> = Vec::new();
+        for (path, lines) in steps
             .iter()
             .filter(|step| step.kind == "read")
             .flat_map(|step| items.get(step.item))
             .filter_map(|item| match item {
-                Item::Tool(call) => Some(super::paths_of(call)),
+                Item::Tool(call) => Some(super::read::lines_read(call)),
                 _ => None,
             })
             .flatten()
         {
-            if !read.contains(&path) {
-                read.push(path);
+            let span = lines.as_deref().and_then(super::read::line_span);
+            if let Some((_, existing)) = read.iter_mut().find(|(known, _)| *known == path) {
+                if existing.is_none() {
+                    *existing = span;
+                }
+            } else {
+                read.push((path, span));
             }
         }
-        chips = read.into_iter().take(FILES).map(|path| Chip::File(path, None)).collect();
+        chips = read.into_iter().take(FILES).map(|(path, range)| Chip::File(path, None, range)).collect();
     }
     chips.extend(guard::answered_pauses(steps, items, firings).into_iter().map(|(name, badge)| Chip::Pause(name, badge)));
     chips
@@ -935,6 +961,7 @@ fn step_line(
     cx: &mut Context<TaskView>,
 ) -> Div {
     let running = step.end == End::Running;
+    let detail = detail_view(step, object_ref(object), at, t, cx);
     let object = object_view(step, object, at, t, cx);
     h_flex()
         .w_full()
@@ -968,7 +995,7 @@ fn step_line(
                 .overflow_hidden()
                 .gap(px(7.))
                 .children(object)
-                .children(step.detail.clone().map(|detail| div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(detail)))
+                .children(detail)
                 .children(step.counts.map(|counts| counts_view(counts, t)).into_iter().flatten()),
         )
         .children(step.badge.as_ref().map(|badge| badge_view(badge, t)))
@@ -989,12 +1016,12 @@ fn object_view(step: &Step, object: &Object, at: Option<At>, t: &Tokens, cx: &mu
     Some(match object {
         Object::Nothing => return None,
         Object::Files(paths) => {
-            let line = step_file_line(step, paths.len());
+            let range = step_file_range(step, paths.len());
             h_flex()
                 .flex_none()
                 .gap(px(7.))
                 .children(paths.iter().enumerate().map(|(ix, path)| match at {
-                    Some(at) => file_chip_link(at.id(&format!("step-file-{ix}")), at.from, path, line, t, cx).into_any_element(),
+                    Some(at) => file_chip_link(at.id(&format!("step-file-{ix}")), at.from, path, range, t, cx).into_any_element(),
                     None => file_chip(path, SharedString::from(super::file_name(path)), t).into_any_element(),
                 }))
                 .into_any_element()
@@ -1054,30 +1081,113 @@ fn file_chip(path: &std::path::Path, name: SharedString, t: &Tokens) -> Div {
         .child(div().text_size(px(11.5)).text_color(t.text).child(name))
 }
 
-/// A clickable file chip: opens `path` at 1-based `line` (0: where it was),
-/// stopping propagation so clicking a chip on an expandable step row opens the
-/// file instead of toggling the step.
+/// A clickable file chip: opens `path` and highlights 1-based inclusive
+/// `range` when given (else where it was), stopping propagation so clicking a
+/// chip on an expandable step row opens the file instead of toggling the step.
 fn file_chip_link(
     id: SharedString,
     from: From,
     path: &std::path::Path,
-    line: u32,
+    range: Option<(u32, u32)>,
     t: &Tokens,
     cx: &mut Context<TaskView>,
 ) -> Stateful<Div> {
     let name = SharedString::from(super::file_name(path));
     let hover = t.veil(0x1a);
     let open = path.to_path_buf();
-    file_chip(path, name.clone(), t)
+    let aria = match range {
+        Some((start, end)) if end > start => format!("Open {name}, lines {start}–{end}"),
+        Some((line, _)) => format!("Open {name}, line {line}"),
+        None => format!("Open {name}"),
+    };
+    file_chip(path, name, t)
         .id(id)
-        .control(accesskit::Role::Link, format!("Open {name}"), t)
+        .control(accesskit::Role::Link, aria, t)
         .cursor_pointer()
         .hover(move |this| this.bg(hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             cx.stop_propagation();
-            this.open_file_from(from, open.clone(), line, window, cx);
+            this.open_file_range_from(from, open.clone(), range, window, cx);
         }))
+}
+
+/// The single file path an [`Object`] names, when it names exactly one.
+fn object_ref(object: &Object) -> Option<&PathBuf> {
+    match object {
+        Object::Files(paths) if paths.len() == 1 => paths.first(),
+        _ => None,
+    }
+}
+
+/// The step's detail ("lines 38–52"). On a single-file step whose detail names
+/// one or more line spans, each span is clickable to open and highlight that
+/// section in the editor directly.
+fn detail_view(step: &Step, single_file: Option<&PathBuf>, at: Option<At>, t: &Tokens, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+    let detail = step.detail.as_ref()?;
+    let (Some(path), Some(at)) = (single_file, at) else {
+        return Some(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(detail.clone()).into_any_element());
+    };
+    let spans = super::read::line_spans(detail.as_ref());
+    if spans.is_empty() {
+        return Some(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(detail.clone()).into_any_element());
+    }
+    let name = super::file_name(path);
+    let hover = t.veil(0x14);
+    if spans.len() == 1 {
+        let span = spans[0];
+        let open = path.clone();
+        let from = at.from;
+        let aria = format!("Open {name}, {}", detail);
+        return Some(
+            div()
+                .id(at.id("step-detail"))
+                .control(accesskit::Role::Link, aria, t)
+                .flex_none()
+                .px(px(4.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover))
+                .text_size(px(11.5))
+                .text_color(t.text_muted)
+                .child(detail.clone())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_file_range_from(from, open.clone(), Some(span), window, cx);
+                }))
+                .into_any_element(),
+        );
+    }
+    let from = at.from;
+    Some(
+        h_flex()
+            .flex_none()
+            .gap(px(4.))
+            .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child("lines"))
+            .children(spans.into_iter().enumerate().map(|(ix, span)| {
+                let open = path.clone();
+                let label = super::read::format_span(span);
+                let aria = format!("Open {name}, lines {label}");
+                div()
+                    .id(at.id(&format!("step-detail-{ix}")))
+                    .control(accesskit::Role::Link, aria, t)
+                    .flex_none()
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover))
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .child(SharedString::from(label))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_file_range_from(from, open.clone(), Some(span), window, cx);
+                    }))
+            }))
+            .into_any_element(),
+    )
 }
 
 /// Open `path` in the workspace at 1-based `line` (0: where it was),
@@ -1090,16 +1200,42 @@ pub(in crate::panes::agents_panel) fn open_path_at(path: PathBuf, cwd: &std::pat
     });
 }
 
+/// Open `path` in the workspace, highlight 1-based inclusive
+/// `start_line..=end_line` when `start_line > 0`, and frame that section in
+/// the editor viewport.
+pub(in crate::panes::agents_panel) fn open_path_range(
+    path: PathBuf,
+    cwd: &std::path::Path,
+    start_line: u32,
+    end_line: u32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let path = resolve_path(path, cwd);
+    let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
+    window.defer(cx, move |window, cx| {
+        workspace
+            .update(cx, |workspace, cx| {
+                if start_line > 0 {
+                    workspace.open_file_range(path, start_line, end_line.max(start_line), window, cx);
+                } else {
+                    workspace.open_file_at(path, 0, 0, window, cx);
+                }
+            })
+            .ok();
+    });
+}
+
 /// Resolve `path` against `cwd` when it is relative.
 pub(in crate::panes::agents_panel) fn resolve_path(path: PathBuf, cwd: &std::path::Path) -> PathBuf {
     if path.is_absolute() || path.as_os_str().is_empty() || cwd.as_os_str().is_empty() { path } else { cwd.join(path) }
 }
 
-/// The 1-based line clicking a step's inline file chip opens at: the first
-/// line of `step.detail` ("lines 38–52") when the step names a single file,
-/// else 0 (open where the cursor was).
-fn step_file_line(step: &Step, file_count: usize) -> u32 {
-    if file_count == 1 { step.detail.as_deref().and_then(super::read::first_line).unwrap_or(0) } else { 0 }
+/// The 1-based inclusive line range clicking a step's inline file chip opens
+/// and highlights: `step.range`, else the first span of `step.detail`
+/// ("lines 38–52") when the step names a single file.
+fn step_file_range(step: &Step, file_count: usize) -> Option<(u32, u32)> {
+    if file_count == 1 { step.range.or_else(|| step.detail.as_deref().and_then(super::read::line_span)) } else { None }
 }
 
 /// "+4  −1".
@@ -1174,7 +1310,7 @@ mod tests {
 
     use gpui_kit::{SharedString, assets::IconName};
 
-    use super::{CachedLog, End, From, GroupLine, Object, Step, ViewRow, expand_log_rows, resolve_path, step_file_line};
+    use super::{CachedLog, End, From, GroupLine, Object, Step, ViewRow, expand_log_rows, resolve_path, step_file_range};
 
     fn dummy_step(detail: Option<&str>) -> Step {
         Step {
@@ -1184,6 +1320,7 @@ mod tests {
             verb: "Read".into(),
             object: Object::Files(vec![PathBuf::from("layout.py")]),
             detail: detail.map(|text| text.to_string().into()),
+            range: None,
             counts: None,
             badge: None,
             end: End::Took(None),
@@ -1260,13 +1397,19 @@ mod tests {
     }
 
     #[test]
-    fn step_file_line_uses_first_line_for_single_file_read_range() {
-        assert_eq!(step_file_line(&dummy_step(Some("lines 38\u{2013}52")), 1), 38);
-        assert_eq!(step_file_line(&dummy_step(Some("line 12")), 1), 12);
-        assert_eq!(step_file_line(&dummy_step(Some("whole file")), 1), 0);
-        assert_eq!(step_file_line(&dummy_step(None), 1), 0);
+    fn step_file_range_uses_full_line_span_for_single_file_read_or_edit() {
+        assert_eq!(step_file_range(&dummy_step(Some("lines 38\u{2013}52")), 1), Some((38, 52)));
+        assert_eq!(step_file_range(&dummy_step(Some("lines 1,200\u{2013}1,350")), 1), Some((1200, 1350)));
+        assert_eq!(step_file_range(&dummy_step(Some("line 12")), 1), Some((12, 12)));
+        assert_eq!(step_file_range(&dummy_step(Some("whole file")), 1), None);
+        assert_eq!(step_file_range(&dummy_step(None), 1), None);
+        // Explicit `step.range` (e.g. from an edit preview) applies when single-file.
+        let mut edited = dummy_step(None);
+        edited.range = Some((40, 55));
+        assert_eq!(step_file_range(&edited, 1), Some((40, 55)));
+        assert_eq!(step_file_range(&edited, 2), None);
         // Multi-file steps open each chip without applying another file's line range.
-        assert_eq!(step_file_line(&dummy_step(Some("lines 38\u{2013}52")), 2), 0);
+        assert_eq!(step_file_range(&dummy_step(Some("lines 38\u{2013}52")), 2), None);
     }
 
     #[test]

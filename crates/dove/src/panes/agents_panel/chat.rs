@@ -2515,21 +2515,23 @@ fn attached_files(attachments: &[dove_agents::Attachment]) -> Vec<&dove_agents::
     attachments.iter().filter(|attachment| !attachment.is_image()).collect()
 }
 
-/// The file path and 1-based line a sent code-quote chip opens, when it came
-/// from a file (`Source::File` or `Source::Symbol`).
-fn quote_target(quote: &Quote) -> Option<(PathBuf, u32)> {
+/// The file path and 1-based inclusive line range a sent code-quote chip
+/// opens, when it came from a file (`Source::File` or `Source::Symbol`).
+fn quote_target(quote: &Quote) -> Option<(PathBuf, u32, u32)> {
     match quote.source {
         Source::File | Source::Symbol(_) => {
             let path = quote.excerpt.path.trim();
-            (!path.is_empty()).then(|| (PathBuf::from(path), quote.excerpt.first as u32))
+            let first = quote.excerpt.first as u32;
+            let last = (quote.excerpt.last as u32).max(first);
+            (!path.is_empty()).then(|| (PathBuf::from(path), first, last))
         }
         Source::Output | Source::Problems | Source::Declaration => None,
     }
 }
 
 /// A quote a sent message carried, as the chat box's chip showed it: icon,
-/// name and lines in blue on a blue tint. Quotes from files open there on
-/// click.
+/// name and lines in blue on a blue tint. Quotes from files open and highlight
+/// that section on click.
 fn sent_chip(id: SharedString, quote: &Quote, session: Entity<AgentSession>, t: &Tokens) -> AnyElement {
     let (name, label, icon, _) = quote_chip(quote);
     let label = label.trim_start_matches('L').replace('-', "–");
@@ -2546,7 +2548,7 @@ fn sent_chip(id: SharedString, quote: &Quote, session: Entity<AgentSession>, t: 
         .child(Icon::new(icon.unwrap_or(IconName::FileText)).size(px(13.)).text_color(t.blue))
         .child(name.clone())
         .when(!label.is_empty(), |this| this.child(label.clone()));
-    let Some((path, line)) = quote_target(quote) else {
+    let Some((path, first, last)) = quote_target(quote) else {
         return chip.into_any_element();
     };
     let hover = with_alpha(t.blue, 0x38);
@@ -2557,7 +2559,7 @@ fn sent_chip(id: SharedString, quote: &Quote, session: Entity<AgentSession>, t: 
         .hover(move |this| this.bg(hover))
         .on_click(move |_, window, cx| {
             let cwd = session.read(cx).cwd().to_path_buf();
-            super::steps::open_path_at(path.clone(), &cwd, line, window, cx);
+            super::steps::open_path_range(path.clone(), &cwd, first, last, window, cx);
         })
         .into_any_element()
 }
@@ -3592,11 +3594,11 @@ mod tests {
         use crate::panes::agent::code_context::{Quote, Source};
 
         let file = Quote::of("src/layout.py", "a\nb\nc\nd\n", 1..3, false, "python").unwrap();
-        assert_eq!(super::quote_target(&file), Some((PathBuf::from("src/layout.py"), 2)));
+        assert_eq!(super::quote_target(&file), Some((PathBuf::from("src/layout.py"), 2, 3)));
 
         let mut symbol = file.clone();
         symbol.source = Source::Symbol("build_tree".into());
-        assert_eq!(super::quote_target(&symbol), Some((PathBuf::from("src/layout.py"), 2)));
+        assert_eq!(super::quote_target(&symbol), Some((PathBuf::from("src/layout.py"), 2, 3)));
 
         let output = Quote::text("cargo check", "ok", Source::Output);
         assert_eq!(super::quote_target(&output), None);

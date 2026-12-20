@@ -424,6 +424,7 @@ mod tests {
             verb: verb.to_string().into(),
             object: Object::Nothing,
             detail: None,
+            range: None,
             counts: None,
             badge: None,
             end,

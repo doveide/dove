@@ -332,6 +332,7 @@ mod tests {
             verb: "Used".into(),
             object: Object::Nothing,
             detail: None,
+            range: None,
             counts: None,
             badge: None,
             end,

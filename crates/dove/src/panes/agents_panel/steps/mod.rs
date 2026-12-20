@@ -176,6 +176,9 @@ pub(super) struct Step {
     pub object: Object,
     /// Muted, after the object: "lines 38–52".
     pub detail: Option<SharedString>,
+    /// 1-based inclusive line range to select when clicking this step's single
+    /// file chip (e.g. a partial read or an edit's first changed hunk).
+    pub range: Option<(u32, u32)>,
     /// Lines added and removed.
     pub counts: Option<(usize, usize)>,
     pub badge: Option<Badge>,
@@ -344,7 +347,7 @@ pub(super) fn stands_alone(call: &ToolCall) -> bool {
 }
 
 pub(super) use asks::pause_said_again;
-pub(super) use log::{CachedLog, ViewRow, expand_log_rows, last_of_turn, open_path_at};
+pub(super) use log::{CachedLog, ViewRow, expand_log_rows, last_of_turn, open_path_range};
 pub(super) use web::shows_image;
 
 /// The kind named `id`.
@@ -416,6 +419,7 @@ fn base(item: usize, call: &ToolCall, kind: &dyn Kind, facts: &Facts) -> Step {
         verb,
         object,
         detail: None,
+        range: None,
         counts: None,
         badge: None,
         end,

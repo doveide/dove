@@ -2541,6 +2541,17 @@ impl Workspace {
         }
     }
 
+    /// Open `path`, select and highlight 1-based inclusive lines
+    /// `start_line..=end_line`, and frame that section in the editor viewport.
+    pub fn open_file_range(&mut self, path: PathBuf, start_line: u32, end_line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file(path.clone(), window, cx);
+        if start_line > 0
+            && let Some(file) = self.open_file_panel(&path, cx)
+        {
+            file.update(cx, |file, cx| file.select_lines(start_line, end_line.max(start_line), window, cx));
+        }
+    }
+
     /// Build, check or test the project, with the build block in the
     /// bottom dock (added the first time, keeping focus where it was).
     fn run_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
@@ -3727,6 +3738,23 @@ impl Workspace {
             "open_views": self.views.iter().map(|(kind, _)| kind.name()).collect::<Vec<_>>(),
             "blocks": blocks,
             "active_file": self.active_file.as_ref().and_then(WeakEntity::upgrade).map(|file| file.read(cx).path().to_path_buf()),
+            "active_file_cursor": self.active_file.as_ref().and_then(WeakEntity::upgrade).map(|file| {
+                let (line, col) = file.read(cx).cursor(cx);
+                serde_json::json!({ "line": line, "col": col })
+            }),
+            "active_file_selection": self
+                .active_file
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .and_then(|file| file.read(cx).selection_ref(cx))
+                .and_then(|code| code.lines)
+                .map(|(start, end)| serde_json::json!({ "start": start, "end": end })),
+            "active_file_visible_lines": self
+                .active_file
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .and_then(|file| file.read(cx).visible_lines(cx))
+                .map(|(start, end)| serde_json::json!({ "start": start, "end": end })),
             // The sidebar: its tab, the tree's rows, selection and name
             // field, the search and the outline.
             "sidebar": self.panels_of::<SidebarPanel>(cx).first().map(|sidebar| sidebar.read(cx).automation_state(cx)),

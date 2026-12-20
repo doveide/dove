@@ -259,6 +259,8 @@ pub struct FilePanel {
     load_error: Option<SharedString>,
     /// A large file being read, with its progress.
     loading: Option<states::Loading>,
+    /// Where to jump once a large file finishes loading.
+    pending_target: Option<PendingTarget>,
     /// The size of a file that isn't text (it shows Open with system app
     /// and Show as hex).
     binary: Option<u64>,
@@ -513,6 +515,7 @@ impl FilePanel {
             references: None,
             load_error,
             loading: None,
+            pending_target: None,
             binary,
             view_only: false,
             image,
@@ -760,6 +763,13 @@ impl FilePanel {
         (position.line + 1, position.character + 1)
     }
 
+    /// The currently visible 1-based inclusive line range, `None` before layout.
+    #[cfg(automation)]
+    pub fn visible_lines(&self, cx: &App) -> Option<(u32, u32)> {
+        let range = self.editor.read(cx).visible_row_range()?;
+        (!range.is_empty()).then_some((range.start as u32 + 1, range.end as u32))
+    }
+
     /// Put the cursor on 1-based `line`:`col` (0: unknown) and scroll it
     /// into view, showing the source of a rendered markdown file.
     pub fn goto(&mut self, line: u32, col: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -773,10 +783,55 @@ impl FilePanel {
         self.place(line, col, false, window, cx);
     }
 
+    /// Select and highlight 1-based inclusive lines `start_line..=end_line`
+    /// and frame that section in the viewport, showing the source of a
+    /// rendered markdown file.
+    pub fn select_lines(&mut self, start_line: u32, end_line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load_error.is_some() || start_line == 0 {
+            return;
+        }
+        let end_line = end_line.max(start_line);
+        if self.is_loading() {
+            self.pending_target = Some(PendingTarget::Range { start_line, end_line });
+            return;
+        }
+        self.pending_target = None;
+        self.set_rendered(false, window, cx);
+        let target = self.editor.update(cx, |editor, cx| {
+            let (start_row, end_row, range) = line_range_offsets(editor.text(), start_line, end_line)?;
+            editor.focus(window, cx);
+            // Put the active caret at the start of the range so layout_cursors
+            // keeps the opening line in view even when a read spans more lines
+            // than the editor viewport.
+            editor.set_selected_range_with_direction(range, true, cx);
+            Some((start_row, end_row))
+        });
+        if let Some((start_row, end_row)) = target {
+            // A newly opened pane has not been laid out yet, so wait until
+            // `line_height()` and viewport bounds are known before framing.
+            frame_range_once_laid_out(self.editor.clone(), start_row, end_row, 6, window, cx);
+        }
+    }
+
+    pub(super) fn apply_pending_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.pending_target.take() else {
+            return;
+        };
+        match target {
+            PendingTarget::Place { line, col, focus } => self.place(line, col, focus, window, cx),
+            PendingTarget::Range { start_line, end_line } => self.select_lines(start_line, end_line, window, cx),
+        }
+    }
+
     fn place(&mut self, line: u32, col: u32, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.load_error.is_some() {
             return;
         }
+        if self.is_loading() {
+            self.pending_target = Some(PendingTarget::Place { line, col, focus });
+            return;
+        }
+        self.pending_target = None;
         self.set_rendered(false, window, cx);
         let position = input::Position::new(line.saturating_sub(1), col.saturating_sub(1));
         let place = move |editor: &mut EditorState, window: &mut Window, cx: &mut Context<EditorState>| {
@@ -1896,5 +1951,136 @@ impl Render for FilePanel {
                     .children(debugger::toolbar::for_file_pane(&self.path, cx.entity_id(), &self.deps.workspace, cx))
                     .children(self.debug.overlay(cx))
             })
+    }
+}
+
+/// Where to jump once a large file finishes loading asynchronously.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingTarget {
+    Place { line: u32, col: u32, focus: bool },
+    Range { start_line: u32, end_line: u32 },
+}
+
+/// Scroll `editor` to frame 0-based `start_row..=end_row` once its first
+/// layout has populated `line_height()` and viewport bounds.
+fn frame_range_once_laid_out(
+    editor: Entity<EditorState>,
+    start_row: usize,
+    end_row: usize,
+    attempts: u8,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let framed = editor.update(cx, |editor, cx| {
+        let Some(line_height) = editor.line_height() else {
+            return false;
+        };
+        let (_, bounds) = editor.scroll_geometry();
+        let viewport_height = f32::from(bounds.size.height);
+        let lh = f32::from(line_height);
+        if viewport_height <= 0. || lh <= 0. {
+            return false;
+        }
+        let top = range_scroll_top(start_row, end_row, lh, viewport_height);
+        editor.set_scroll_offset(point(px(0.), px(-top)), cx);
+        true
+    });
+    if !framed && attempts > 0 {
+        window.on_next_frame(move |window, cx| {
+            frame_range_once_laid_out(editor, start_row, end_row, attempts - 1, window, cx);
+        });
+    }
+}
+
+/// Clamp 1-based inclusive `start_line..=end_line` to 0-based rows and a
+/// byte selection range in `rope`.
+///
+/// Selects from the start of `start_row` through the end of `end_row`
+/// (including `end_row`'s line break when another line follows so Dove's
+/// whole-line selection paints a uniform full-width band across every line in
+/// the range, while `ask::lines_of` and the gutter band still report
+/// `start_line..=end_line`).
+pub(crate) fn line_range_offsets(rope: &input::Rope, start_line: u32, end_line: u32) -> Option<(usize, usize, std::ops::Range<usize>)> {
+    let lines = rope.lines_len();
+    if lines == 0 || start_line == 0 {
+        return None;
+    }
+    let max_row = lines.saturating_sub(1);
+    let start_row = (start_line.saturating_sub(1) as usize).min(max_row);
+    let end_row = (end_line.max(start_line).saturating_sub(1) as usize).max(start_row).min(max_row);
+    let start_offset = rope.line_start_offset(start_row);
+    let end_offset = if end_row + 1 < lines { rope.line_start_offset(end_row + 1) } else { rope.line_end_offset(end_row) };
+    Some((start_row, end_row, start_offset..end_offset.max(start_offset)))
+}
+
+/// Target non-negative scroll top (px) that frames 0-based `start_row..=end_row`
+/// inside a viewport `viewport_height` px tall with `line_height` px rows.
+///
+/// Ranges that fit in the viewport are centered with breathing room above and
+/// below; taller ranges start near the top with ~3 lines of context above so
+/// the opening lines and the selection toolbar stay in view.
+pub(crate) fn range_scroll_top(start_row: usize, end_row: usize, line_height: f32, viewport_height: f32) -> f32 {
+    if !line_height.is_finite() || !viewport_height.is_finite() || line_height <= 0. || viewport_height <= 0. {
+        return 0.;
+    }
+    let span_rows = end_row.saturating_sub(start_row) + 1;
+    let span_height = span_rows as f32 * line_height;
+    let start_y = start_row as f32 * line_height;
+    let context = (3. * line_height).min(viewport_height * 0.2);
+    if span_height + context * 2. <= viewport_height {
+        let center_y = start_y + span_height * 0.5;
+        (center_y - viewport_height * 0.5).max(0.)
+    } else {
+        (start_y - context).max(0.)
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn line_range_offsets_selects_full_lines_and_handles_blank_end_lines() {
+        let rope = input::Rope::from("one\ntwo\n\nfour");
+        let (s, e, range) = line_range_offsets(&rope, 1, 2).unwrap();
+        assert_eq!((s, e), (0, 1));
+        assert_eq!(rope.slice(range.clone()).to_string(), "one\ntwo\n");
+        let start_pt = rope.offset_to_point(range.start);
+        let end_pt = rope.offset_to_point(range.end);
+        assert_eq!(ask::lines_of(start_pt.row, end_pt.row, end_pt.column), (1, 2));
+
+        // Ending on a blank line (line 3) includes its newline so lines_of reports (2, 3).
+        let (s, e, range) = line_range_offsets(&rope, 2, 3).unwrap();
+        assert_eq!((s, e), (1, 2));
+        let start_pt = rope.offset_to_point(range.start);
+        let end_pt = rope.offset_to_point(range.end);
+        assert_eq!(ask::lines_of(start_pt.row, end_pt.row, end_pt.column), (2, 3));
+
+        // Out-of-bounds end line clamps to the last line; inverted end clamps to start.
+        let (s, e, range) = line_range_offsets(&rope, 4, 99).unwrap();
+        assert_eq!((s, e), (3, 3));
+        assert_eq!(rope.slice(range).to_string(), "four");
+        let (s, e, range) = line_range_offsets(&rope, 2, 1).unwrap();
+        assert_eq!((s, e), (1, 1));
+        assert_eq!(rope.slice(range.clone()).to_string(), "two\n");
+        let start_pt = rope.offset_to_point(range.start);
+        let end_pt = rope.offset_to_point(range.end);
+        assert_eq!(ask::lines_of(start_pt.row, end_pt.row, end_pt.column), (2, 2));
+        assert_eq!(line_range_offsets(&rope, 0, 2), None);
+    }
+
+    #[test]
+    fn range_scroll_top_centers_short_ranges_and_pins_tall_ranges_with_context() {
+        // 35-line range (rows 119..=153) in a 60-line viewport (line height 20, viewport 1200):
+        // fits with 3-line context on each side -> centered around row 136.5 -> top at 106.5 * 20 = 2130.
+        assert_eq!(range_scroll_top(119, 153, 20., 1200.), 2130.);
+
+        // 100-line range (rows 119..=218) taller than 60-line viewport -> top is 3 lines above row 119.
+        assert_eq!(range_scroll_top(119, 218, 20., 1200.), 116. * 20.);
+
+        // Range near start of file never scrolls negative.
+        assert_eq!(range_scroll_top(1, 5, 20., 1200.), 0.);
+        assert_eq!(range_scroll_top(0, 100, 20., 1200.), 0.);
     }
 }
