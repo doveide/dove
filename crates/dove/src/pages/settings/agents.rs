@@ -225,6 +225,16 @@ pub const SETTINGS: &[Setting] = &[
         .desc("A task cut off when Dove closed goes on by itself when Dove opens again.")
         .words("restart reopen continue crash")
         .legacy("/resume_interrupted_agents"),
+    Setting::new(
+        "agents.sessions.manage",
+        Page::Agents,
+        CONTEXT,
+        "External sessions & backups",
+        Def::Null,
+        Control::Custom(sessions_actions),
+    )
+    .desc("Import from Pi, Claude Code, Codex, or OpenCode, or back up Dove history.")
+    .words("import sessions pi claude codex opencode backup export restore migrate"),
     Setting::new("agents.guards", Page::Agents, "", "Guards", Def::Null, Control::Block(embedded::guards))
         .words("guards conflicts teammates protect files"),
     Setting::new("agents.dock", Page::Agents, "", "Desktop dock", Def::Null, Control::Block(embedded::dock))
@@ -253,6 +263,34 @@ fn hold_review(_: &crate::settings::store::RowCx, _: &mut gpui_kit::Window, cx: 
         cx.refresh_windows();
     })
     .into_any_element()
+}
+
+/// "Import…" and "Backup…" buttons in Settings › Agents.
+fn sessions_actions(_: &crate::settings::store::RowCx, _: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> gpui_kit::AnyElement {
+    use gpui_kit::component::h_flex;
+    use gpui_kit::*;
+    let t = crate::theme::tokens(cx);
+    let btn = |id: &'static str, label: &'static str, action: Box<dyn gpui_kit::Action>| {
+        div()
+            .id(id)
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.veil(0x22))
+            .bg(t.veil(0x0c))
+            .hover(|this| this.bg(t.veil(0x18)))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(t.text)
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            .child(label)
+    };
+    h_flex()
+        .gap(px(6.))
+        .child(btn("settings-sessions-import", "Import…", Box::new(crate::actions::ImportSessions)))
+        .child(btn("settings-sessions-backup", "Backup…", Box::new(crate::actions::BackupSessions)))
+        .into_any_element()
 }
 
 /// "Commands that never ask", and the way to every rule: "All permission

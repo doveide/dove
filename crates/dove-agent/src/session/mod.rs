@@ -5,6 +5,7 @@
 pub mod compaction;
 pub mod context;
 pub mod entries;
+pub mod import;
 pub(crate) mod owner;
 pub mod store;
 #[cfg(test)]
@@ -18,7 +19,10 @@ pub use compaction::{
 };
 pub use context::{SessionContext, build_context, interrupted_turn};
 pub use entries::{Entry, EntryBody};
-pub use store::{ChatSummary, SCHEMA, SearchHit, SessionInfo, SessionStore, SideThreadRecord, WorkerTranscript};
+pub use store::{
+    ChatSummary, ImportMode, ImportOutcome, ImportRecord, ImportSessionSpec, ImportedEntry, SCHEMA, SearchHit, SessionInfo, SessionStore,
+    SideThreadRecord, WorkerTranscript,
+};
 pub use title::{TITLE_PROMPT, parse_title, title_messages};
 
 use std::sync::Arc;

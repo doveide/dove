@@ -87,6 +87,24 @@ guards:
                          a model: where it would have fired, what it would have done, and the tokens
                          and dollars it would have saved (default: the last 30 chats; --project:
                          only this project's)
+
+sessions:
+  flock sessions scan [--source pi|claude|codex|opencode|all] [--path PATH]
+                      [--project] [--cwd DIR] [--json]
+                         discover sessions from Pi, Claude Code, Codex, OpenCode,
+                         DOVE_EXTRA_SESSION_DIRS, or a file/folder and show whether each is
+                         new, updated, or imported
+  flock sessions import [--source pi|claude|codex|opencode|all] [--path PATH]
+                        [--project] [--cwd DIR] [--id ID]... [--no-update] [--copy]
+                        [--no-backup] [--dry-run] [--json]
+                         import sessions into Dove (deduplicated, searchable, and resumable)
+  flock sessions list [--project] [--cwd DIR] [--source SOURCE] [--limit N] [--json]
+                         list sessions saved in Dove
+  flock sessions export OUTPUT [--project] [--cwd DIR] [--id ID]... [--exclude-imported] [--json]
+                         export Dove sessions to a portable .jsonl bundle or a .db SQLite snapshot
+  flock sessions restore INPUT [--project] [--cwd DIR] [--id ID]... [--copy] [--no-backup]
+                         [--dry-run] [--json]
+                         restore sessions from a Dove .jsonl backup or dove.db snapshot
 ";
 
 /// The runtime's log lines on stderr, when `FLOCK_LOG` names a level.
@@ -524,6 +542,10 @@ fn main() -> ExitCode {
         args.remove(0);
         return config_cli(args);
     }
+    if args.first().is_some_and(|first| first == "sessions") {
+        args.remove(0);
+        return sessions_cli(args);
+    }
     let cli = match parse_args(args) {
         Ok(Parsed::Run(cli)) => cli,
         Ok(Parsed::Help) => {
@@ -588,11 +610,11 @@ fn apply_global_config_flags(args: &mut Vec<String>) -> Result<(), String> {
                 let path = inline.or_else(|| iter.next()).ok_or("--config needs a file path")?;
                 configs.push(PathBuf::from(path));
             }
-            // Value-taking flags across `flock`, `flock guards`, and `flock config`:
+            // Value-taking flags across `flock`, `flock guards`, `flock config`, and `flock sessions`:
             // pass their argument(s) through verbatim without interpreting them as global flags.
             "-p" | "--print" | "--cwd" | "--model" | "--role-map" | "--flow" | "--routing" | "--approve" | "--resume" | "--max-turns"
             | "--compact-at" | "--keep-recent" | "--effort" | "--flock-thinking" | "--text" | "--file" | "--tool" | "--path" | "--role"
-            | "--sessions" | "--days" | "--stream"
+            | "--sessions" | "--days" | "--stream" | "--source" | "--id" | "--limit"
                 if inline.is_none() =>
             {
                 rest.push(arg);
@@ -768,6 +790,311 @@ fn config_cli(args: Vec<String>) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// `flock sessions scan|import|list|export|restore` flags.
+#[derive(Debug, Default)]
+struct SessionsCli {
+    command: String,
+    sources: Vec<dove_agents::sessions::SourceKind>,
+    path: Option<PathBuf>,
+    positional: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    project: bool,
+    ids: Vec<String>,
+    no_update: bool,
+    copy: bool,
+    no_backup: bool,
+    exclude_imported: bool,
+    dry_run: bool,
+    limit: Option<usize>,
+    json: bool,
+}
+
+fn parse_sources_arg(raw: &str) -> Result<Vec<dove_agents::sessions::SourceKind>, String> {
+    use dove_agents::sessions::SourceKind;
+    let mut out = Vec::new();
+    for piece in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if piece.eq_ignore_ascii_case("all") {
+            for kind in SourceKind::ALL_EXTERNAL {
+                if !out.contains(&kind) {
+                    out.push(kind);
+                }
+            }
+            continue;
+        }
+        let kind = SourceKind::parse(piece).ok_or_else(|| format!("unknown source `{piece}`; use pi, claude, codex, opencode, or all"))?;
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    if out.is_empty() {
+        return Err("--source needs at least one source (pi, claude, codex, opencode, or all)".into());
+    }
+    Ok(out)
+}
+
+fn parse_sessions_args(args: Vec<String>) -> Result<SessionsCli, String> {
+    let mut cli = SessionsCli::default();
+    let mut iter = args.into_iter();
+    let Some(cmd) = iter.next() else {
+        return Err("sessions needs `scan`, `import`, `list`, `export`, or `restore`".into());
+    };
+    if matches!(cmd.as_str(), "-h" | "--help") {
+        cli.command = "help".into();
+        return Ok(cli);
+    }
+    if !matches!(cmd.as_str(), "scan" | "import" | "list" | "export" | "restore") {
+        return Err(format!("sessions needs `scan`, `import`, `list`, `export`, or `restore`, not `{cmd}`"));
+    }
+    cli.command = cmd;
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = |name: &str| -> Result<String, String> {
+            inline.clone().or_else(|| iter.next()).ok_or_else(|| format!("{name} needs a value"))
+        };
+        match flag.as_str() {
+            "-h" | "--help" => {
+                cli.command = "help".into();
+                return Ok(cli);
+            }
+            "--source" => {
+                for s in parse_sources_arg(&value(&flag)?)? {
+                    if !cli.sources.contains(&s) {
+                        cli.sources.push(s);
+                    }
+                }
+            }
+            "--path" => cli.path = Some(PathBuf::from(value(&flag)?)),
+            "--cwd" => cli.cwd = Some(PathBuf::from(value(&flag)?)),
+            "--project" => cli.project = true,
+            "--id" => cli.ids.push(value(&flag)?),
+            "--no-update" => cli.no_update = true,
+            "--update" => cli.no_update = false,
+            "--copy" => cli.copy = true,
+            "--no-backup" => cli.no_backup = true,
+            "--exclude-imported" => cli.exclude_imported = true,
+            "--dry-run" => cli.dry_run = true,
+            "--json" => cli.json = true,
+            "--limit" => {
+                let raw = value(&flag)?;
+                let n: usize =
+                    raw.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--limit needs a positive number, not `{raw}`"))?;
+                cli.limit = Some(n);
+            }
+            other if other.starts_with('-') && other.len() > 1 => return Err(format!("unknown option `{other}`")),
+            _ if matches!(cli.command.as_str(), "export" | "restore") && cli.positional.is_none() => {
+                cli.positional = Some(PathBuf::from(arg));
+            }
+            _ => return Err(format!("unexpected `{arg}`")),
+        }
+    }
+    if cli.command == "export" && cli.positional.is_none() {
+        return Err("sessions export needs an output file path (.jsonl or .db)".into());
+    }
+    if cli.command == "restore" && cli.positional.is_none() && cli.path.is_none() {
+        return Err("sessions restore needs an input backup path (.jsonl or .db)".into());
+    }
+    Ok(cli)
+}
+
+fn sessions_cli(args: Vec<String>) -> ExitCode {
+    let cli = match parse_sessions_args(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            eprintln!("flock: {error}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if cli.command == "help" {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    match run_sessions(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("flock sessions {}: {error:#}", cli.command);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_sessions(cli: &SessionsCli) -> anyhow::Result<()> {
+    use dove_agents::sessions::{self, ExportOptions, ImportOptions, SourceKind, matches_project};
+
+    let project_roots = if cli.project {
+        let cwd = match &cli.cwd {
+            Some(dir) => std::path::absolute(dir)?,
+            None => std::env::current_dir()?,
+        };
+        vec![cwd]
+    } else {
+        Vec::new()
+    };
+
+    let sources: Vec<SourceKind> = if cli.sources.is_empty() { SourceKind::ALL_EXTERNAL.to_vec() } else { cli.sources.clone() };
+
+    match cli.command.as_str() {
+        "scan" => {
+            let mut report = match &cli.path {
+                Some(path) => sessions::scan_path(path)?,
+                None => sessions::scan_external(&sources)?,
+            };
+            if !project_roots.is_empty() {
+                report.sessions.retain(|s| matches_project(&s.cwd, &project_roots));
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            for warning in &report.warnings {
+                eprintln!("! {warning}");
+            }
+            if report.sessions.is_empty() {
+                println!("No external sessions found.");
+                return Ok(());
+            }
+            println!("Found {} session(s):", report.sessions.len());
+            for s in &report.sessions {
+                let status = s.sync_status.label();
+                println!(
+                    "  [{:<8}] [{:<17}] {:<12} {:>3} msg  {}  ({})",
+                    s.source.short_label(),
+                    status,
+                    s.source_id.chars().take(12).collect::<String>(),
+                    s.message_count,
+                    s.display_title(),
+                    s.cwd.display()
+                );
+            }
+            Ok(())
+        }
+        "import" | "restore" => {
+            let custom_path =
+                if cli.command == "restore" { cli.positional.as_deref().or(cli.path.as_deref()) } else { cli.path.as_deref() };
+            let mut report = match custom_path {
+                Some(path) => sessions::scan_path(path)?,
+                None => sessions::scan_external(&sources)?,
+            };
+            if !project_roots.is_empty() {
+                report.sessions.retain(|s| matches_project(&s.cwd, &project_roots));
+            }
+            if !cli.ids.is_empty() {
+                report.sessions.retain(|s| cli.ids.iter().any(|wanted| s.source_id.starts_with(wanted.as_str())));
+            }
+            let options = ImportOptions {
+                update_existing: !cli.no_update,
+                import_as_copy: cli.copy,
+                auto_backup: !cli.no_backup,
+                dry_run: cli.dry_run,
+            };
+            // Unless importing copies, only pass actionable sessions (or all when dry-run/ids specified so skips are reported).
+            let to_process: Vec<_> = if !cli.copy && cli.ids.is_empty() && !cli.dry_run {
+                report.sessions.into_iter().filter(|s| s.sync_status.is_actionable()).collect()
+            } else {
+                report.sessions
+            };
+            let result = sessions::import(&to_process, &options)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            if let Some(backup) = &result.backup_path {
+                println!("Backup saved to {}", backup.display());
+            }
+            let verb = if cli.dry_run {
+                "Dry run"
+            } else if cli.command == "restore" {
+                "Restore complete"
+            } else {
+                "Import complete"
+            };
+            println!(
+                "{verb}: {} imported, {} updated, {} skipped, {} diverged, {} failed",
+                result.imported, result.updated, result.skipped, result.diverged, result.failed
+            );
+            for item in &result.items {
+                if let Some(err) = &item.error {
+                    eprintln!("  ! [{}] {}: {err}", item.source.short_label(), item.title);
+                } else if matches!(item.action.as_str(), "imported" | "updated" | "would_import" | "would_update") {
+                    let id_note = item.session_id.as_deref().map(|id| format!(" -> {id}")).unwrap_or_default();
+                    println!("  + [{}] {} ({}){id_note}", item.source.short_label(), item.title, item.action);
+                }
+            }
+            if result.failed > 0 {
+                anyhow::bail!("{} session(s) failed to import", result.failed);
+            }
+            Ok(())
+        }
+        "list" => {
+            let store = native::sessions()?;
+            let mut chats = store.chats(cli.limit.unwrap_or(500))?;
+            if !project_roots.is_empty() {
+                chats.retain(|c| matches_project(&c.session.cwd, &project_roots));
+            }
+            if !cli.sources.is_empty() {
+                chats.retain(|c| c.source.as_deref().and_then(SourceKind::parse).is_some_and(|kind| cli.sources.contains(&kind)));
+            }
+            if cli.json {
+                let rows: Vec<Value> = chats
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "id": c.session.id,
+                            "title": c.session.title,
+                            "firstPrompt": c.first_prompt,
+                            "cwd": c.session.cwd.display().to_string(),
+                            "model": c.model,
+                            "messages": c.messages,
+                            "source": c.source,
+                            "createdAt": c.session.created_at,
+                            "updatedAt": c.session.updated_at,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            if chats.is_empty() {
+                println!("No saved Dove sessions.");
+                return Ok(());
+            }
+            for c in &chats {
+                let badge = c.source.as_deref().and_then(SourceKind::parse).map_or("Dove", SourceKind::short_label);
+                let title = c
+                    .session
+                    .title
+                    .as_deref()
+                    .or(c.first_prompt.as_deref())
+                    .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .unwrap_or("Untitled chat");
+                println!(
+                    "  {}  [{:<8}] {:>3} msg  {}  ({})",
+                    &c.session.id[..c.session.id.len().min(12)],
+                    badge,
+                    c.messages,
+                    title,
+                    c.session.cwd.display()
+                );
+            }
+            Ok(())
+        }
+        "export" => {
+            let dest = cli.positional.as_ref().context("missing export destination")?;
+            let options = ExportOptions { project_roots, session_ids: cli.ids.clone(), exclude_imported: cli.exclude_imported };
+            let report = sessions::export(dest, &options)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            println!("Exported {} session(s) ({}, {} bytes) to {}", report.sessions, report.format, report.bytes, report.path.display());
+            Ok(())
+        }
+        other => anyhow::bail!("unknown sessions subcommand `{other}`"),
+    }
 }
 
 /// The session's directory, overrides and start options from the flags.

@@ -474,6 +474,8 @@ pub struct Workspace {
     /// The top bar's and status bar's popups.
     shell_popups: Entity<ShellPopups>,
     agents_manager: Entity<AgentsManager>,
+    /// The Sessions import/backup sheet, over everything while open.
+    sessions_dialog: Option<Entity<crate::pages::settings::sessions::SessionsDialog>>,
     /// The Flock flow editor, over everything while open.
     flow_editor: Entity<FlowEditor>,
     code_layout: CodeLayout,
@@ -658,6 +660,7 @@ impl Workspace {
             nest,
             shell_popups,
             agents_manager,
+            sessions_dialog: None,
             flow_editor,
             code_layout: settings::code_layout(),
             blocks: Vec::new(),
@@ -1085,6 +1088,7 @@ impl Workspace {
         self.palette.read(cx).is_open()
             || self.nest.read(cx).is_visible()
             || self.agents_manager.read(cx).is_visible()
+            || self.sessions_dialog.is_some()
             || self.flow_editor.read(cx).is_visible()
             || self.shell_popups.read(cx).open_popup().is_some()
             || crate::remote::overlay(cx).is_some()
@@ -1452,6 +1456,7 @@ impl Workspace {
         self.close_transient(window, cx);
         self.palette.update(cx, |palette, cx| palette.close(window, cx));
         self.agents_manager.update(cx, |manager, cx| manager.hide(cx));
+        self.sessions_dialog = None;
         if self.nest.read(cx).is_visible() {
             self.nest_held = false;
             self.nest.update(cx, |nest, cx| nest.hide(cx));
@@ -1529,6 +1534,18 @@ impl Workspace {
     fn show_agents_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlays(window, cx);
         self.agents_manager.update(cx, |manager, cx| manager.show(window, cx));
+    }
+
+    fn open_sessions_dialog(&mut self, tab: crate::pages::settings::sessions::SessionsTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays(window, cx);
+        let root = (!self.blank).then(|| self.root(cx));
+        let dialog = cx.new(|cx| crate::pages::settings::sessions::SessionsDialog::new(tab, root, window, cx));
+        self._subscriptions.push(cx.subscribe(&dialog, |this, _, _: &crate::pages::settings::sessions::SessionsDialogDone, cx| {
+            this.sessions_dialog = None;
+            cx.notify();
+        }));
+        self.sessions_dialog = Some(dialog);
+        cx.notify();
     }
 
     // The Flock flow editor.
@@ -1941,6 +1958,7 @@ impl Workspace {
     fn nest_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !settings::store::get::<bool>("appearance.panes_overview", None)
             || self.agents_manager.read(cx).is_visible()
+            || self.sessions_dialog.is_some()
             || self.flow_editor.read(cx).is_visible()
         {
             return;
@@ -3530,6 +3548,12 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &CommitStaged, window, cx| this.commit_staged(window, cx)))
                     .on_action(cx.listener(|this, _: &NewAgent, window, cx| this.new_agent(window, cx)))
                     .on_action(cx.listener(|this, _: &ShowChatHistory, window, cx| this.show_chat_history(window, cx)))
+                    .on_action(cx.listener(|this, _: &ImportSessions, window, cx| {
+                        this.open_sessions_dialog(crate::pages::settings::sessions::SessionsTab::Import, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &BackupSessions, window, cx| {
+                        this.open_sessions_dialog(crate::pages::settings::sessions::SessionsTab::Backup, window, cx);
+                    }))
                     .on_action(cx.listener(|this, _: &ShowAgents, window, cx| {
                         let popups = this.shell_popups.clone();
                         window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Agents, window, cx)));
@@ -3700,6 +3724,7 @@ impl Render for Workspace {
             .children(crate::projects::overlays(false, window, cx))
             .child(self.nest.clone())
             .child(self.agents_manager.clone())
+            .children(self.sessions_dialog.clone())
             // F6's ring, Ctrl /, Ctrl Shift N and the read-out.
             .children(self.keyboard_layers(window, cx))
             // The Flows dialogs (Add a flow, Restore, a merge, a shared flow's first run).
@@ -3763,6 +3788,7 @@ impl Workspace {
                 "settings": self.views.current() == ViewKind::Settings,
                 "nest": self.nest.read(cx).is_visible(),
                 "agents_manager": self.agents_manager.read(cx).is_visible(),
+                "sessions_dialog": self.sessions_dialog.is_some(),
                 "flow_editor": self.flow_editor.read(cx).is_visible(),
                 "shell_popup": self.shell_popups.read(cx).open_popup().map(|popup| format!("{popup:?}")),
                 "whats_new": crate::shell::updates::any_dialog_open(cx),

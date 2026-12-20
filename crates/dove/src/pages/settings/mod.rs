@@ -26,6 +26,7 @@ mod picker;
 pub mod projects;
 pub mod restart;
 pub mod rules;
+pub mod sessions;
 pub mod spending;
 pub mod terminal;
 pub mod tools;
@@ -534,7 +535,12 @@ impl SettingsView {
                     this.import = Some(dialog);
                     cx.notify();
                 },
-            )));
+            )))
+            .child(foot_link("settings-import-sessions", IconName::MessagesSquare, "Import or back up sessions").on_click(
+                |_, window, cx| {
+                    window.dispatch_action(Box::new(crate::actions::ImportSessions), cx);
+                },
+            ));
         div()
             .flex()
             .flex_col()
