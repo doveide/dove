@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -16,12 +16,31 @@ use sha2::{Digest, Sha256};
 
 /// Maximum time allowed for downloading a release asset.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// Maximum time allowed to connect to GitHub / CDN.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time allowed for response headers or a stalled read chunk.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum size of `SHA256SUMS` we will read into memory (1 MiB).
 const MAX_SUMS_BYTES: usize = 1024 * 1024;
 /// Buffer size for streaming downloads and SHA-256 verification.
 const CHUNK_SIZE: usize = 64 * 1024;
 /// Minimum interval between progress UI callbacks during a download.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Monotonic counter so concurrent probes or retried downloads in the same
+/// process never collide on temporary file names.
+static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_nonce() -> u64 {
+    TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// POSIX shell wrapper that waits for the previous Dove PID (`$1`) to exit
+/// (up to ~20s, matching `pages::settings::restart::PATIENCE`) before exec'ing
+/// the updated binary or `/usr/bin/open`. Prevents the relaunched Dove from
+/// hitting the dying instance's single-instance IPC socket and exiting.
+#[cfg(unix)]
+const UNIX_WAIT_AND_EXEC: &str = r#"pid="$1"; shift; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 200 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done; exec "$@""#;
 
 /// One downloadable asset attached to a GitHub release.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,9 +113,13 @@ impl InstallEnv {
     pub fn current() -> Self {
         let os = TargetOs::current();
         let arch = TargetArch::current();
-        let current_exe = std::env::current_exe().unwrap_or_default();
-        let appimage =
-            if os == TargetOs::Linux { std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|path| path.is_file()) } else { None };
+        // Canonicalize so a PATH symlink (for example Homebrew's `/opt/homebrew/bin/dove`
+        // pointing into `/Applications/dove.app/Contents/MacOS/dove`) resolves to the real
+        // executable and bundle on macOS and Linux.
+        let current_exe = std::env::current_exe().map(|path| path.canonicalize().unwrap_or(path)).unwrap_or_default();
+        // `dove_os::process::leave_appimage_env()` removes `$APPIMAGE` at startup after caching
+        // the verified image path in `dove_os::process::appimage()`, so read it from there.
+        let appimage = if os == TargetOs::Linux { dove_os::process::appimage().map(Path::to_path_buf) } else { None };
         let in_target_dir = is_cargo_target_exe(&current_exe);
         let has_uninstaller = os == TargetOs::Windows
             && current_exe.parent().is_some_and(|dir| dir.join("unins000.exe").is_file() || dir.join("unins001.exe").is_file());
@@ -190,7 +213,7 @@ pub fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
 
 /// Check if `dir` allows creating and removing a probe file.
 fn dir_is_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".dove-update-probe-{}", std::process::id()));
+    let probe = dir.join(format!(".dove-update-probe-{}-{}", std::process::id(), next_nonce()));
     match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
@@ -198,6 +221,20 @@ fn dir_is_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Whether `bundle` lives inside a macOS App Translocation read-only mount.
+fn is_app_translocated(bundle: &Path) -> bool {
+    bundle.components().any(|c| c.as_os_str().to_str().is_some_and(|part| part.eq_ignore_ascii_case("AppTranslocation")))
+}
+
+/// Whether `name` is a single safe filename with no path separators or traversal.
+pub(crate) fn is_safe_asset_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 fn find_asset<'a>(assets: &'a [ReleaseAsset], name: &str) -> Option<&'a ReleaseAsset> {
@@ -248,7 +285,8 @@ pub fn plan_install(version: &str, assets: &[ReleaseAsset], env: &InstallEnv) ->
                 };
             };
             let in_dmg = app_bundle.starts_with("/Volumes/");
-            if in_dmg || !env.dir_writable {
+            let translocated = is_app_translocated(&app_bundle);
+            if in_dmg || translocated || !env.dir_writable {
                 return InstallPlan::Manual {
                     reason: "Dove.app is in a read-only location. Move it to Applications or update from GitHub Releases.".to_owned(),
                 };
@@ -337,17 +375,21 @@ pub fn parse_sha256sums(text: &str, filename: &str) -> Option<String> {
     None
 }
 
-/// Resolve the expected SHA-256 hex digest for `asset`, preferring `SHA256SUMS`
-/// and falling back to GitHub's `digest` field (`"sha256:..."`).
+/// Resolve the expected SHA-256 hex digest for `asset` from `SHA256SUMS` and/or
+/// GitHub's `digest` field (`"sha256:..."`). If both are present and disagree,
+/// returns `None` so mismatched releases are rejected.
 pub fn expected_sha256(asset: &ReleaseAsset, sums_text: Option<&str>) -> Option<String> {
-    if let Some(sums) = sums_text
-        && let Some(hash) = parse_sha256sums(sums, &asset.name)
-    {
-        return Some(hash);
+    let from_sums = sums_text.and_then(|sums| parse_sha256sums(sums, &asset.name));
+    let from_digest = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:").or_else(|| digest.strip_prefix("SHA256:")))
+        .and_then(normalize_sha256);
+    match (from_sums, from_digest) {
+        (Some(sums_hash), Some(digest_hash)) => (sums_hash == digest_hash).then_some(sums_hash),
+        (Some(hash), None) | (None, Some(hash)) => Some(hash),
+        (None, None) => None,
     }
-    let digest = asset.digest.as_deref()?;
-    let hex = digest.strip_prefix("sha256:").or_else(|| digest.strip_prefix("SHA256:"))?;
-    normalize_sha256(hex)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -382,7 +424,13 @@ fn updates_staging_dir(version: &str) -> PathBuf {
 }
 
 fn http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(DOWNLOAD_TIMEOUT)).build().into()
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(IO_TIMEOUT))
+        .timeout_per_read(Some(IO_TIMEOUT))
+        .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .build()
+        .into()
 }
 
 fn fetch_sums(asset: &ReleaseAsset) -> Result<String, String> {
@@ -412,21 +460,39 @@ pub fn download_and_stage(
     kind: &InstallKind,
     checksums: Option<&ReleaseAsset>,
     cancel: &AtomicBool,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<StagedUpdate, String> {
+    let dir = updates_staging_dir(version);
+    download_and_stage_into(&dir, version, kind, checksums, cancel, on_progress)
+}
+
+fn download_and_stage_into(
+    dir: &Path,
+    version: &str,
+    kind: &InstallKind,
+    checksums: Option<&ReleaseAsset>,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Update cancelled.".to_owned());
     }
     let asset = kind.asset();
+    if !is_safe_asset_filename(&asset.name) {
+        return Err(format!("Refusing to download release asset with unsafe filename: {}", asset.name));
+    }
     let sums_text = match checksums {
         Some(sums) => fetch_sums(sums).ok(),
         None => None,
     };
-    let expected = expected_sha256(asset, sums_text.as_deref())
-        .ok_or_else(|| format!("Release {version} has no SHA-256 checksum for {}; refusing to install unverified package.", asset.name))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Update cancelled.".to_owned());
+    }
+    let expected = expected_sha256(asset, sums_text.as_deref()).ok_or_else(|| {
+        format!("Release {version} has no valid matching SHA-256 checksum for {}; refusing to install unverified package.", asset.name)
+    })?;
 
-    let dir = updates_staging_dir(version);
-    fs::create_dir_all(&dir).map_err(|err| format!("Couldn't create update folder: {err}"))?;
+    fs::create_dir_all(dir).map_err(|err| format!("Couldn't create update folder: {err}"))?;
     let final_path = dir.join(&asset.name);
 
     // Reuse an already-downloaded file if its checksum matches.
@@ -436,7 +502,7 @@ pub fn download_and_stage(
         return Ok(StagedUpdate { version: version.to_owned(), kind: kind.clone(), staged_file: final_path });
     }
 
-    let part_path = dir.join(format!("{}.part.{}", asset.name, std::process::id()));
+    let part_path = dir.join(format!("{}.part.{}.{}", asset.name, std::process::id(), next_nonce()));
     let agent = http_agent();
     let mut response = agent
         .get(&asset.url)
@@ -610,17 +676,60 @@ pub fn atomic_swap_binary(replacement: &Path, target: &Path) -> Result<(), Strin
     }
 }
 
-/// Remove any leftover `dove.exe.old.*` backups created by an earlier in-place
-/// update beside `exe`. Safe to call on startup on any platform.
+/// Ensure every entry in `zip_path` is a safe relative path (no traversal,
+/// absolute paths, drive prefixes, or escaping symlinks) before handing the
+/// archive to `/usr/bin/ditto`.
+#[cfg(any(target_os = "macos", test))]
+pub fn verify_zip_entries_safe(zip_path: &Path) -> Result<(), String> {
+    let file = File::open(zip_path).map_err(|err| format!("Couldn't open {}: {err}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|err| format!("Couldn't read zip archive: {err}"))?;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|err| format!("Couldn't read zip entry: {err}"))?;
+        let Some(enclosed) = entry.enclosed_name() else {
+            return Err("Refusing to unpack archive with unsafe path.".to_owned());
+        };
+        if enclosed.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+            return Err("Refusing to unpack archive with unsafe path.".to_owned());
+        }
+        if entry.unix_mode().is_some_and(|mode| (mode & 0o170000) == 0o120000) {
+            let mut target = String::new();
+            let mut limited = entry.take(4096);
+            let _ = limited.read_to_string(&mut target);
+            let target_path = Path::new(target.trim());
+            if target_path.is_absolute()
+                || target_path.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            {
+                return Err("Refusing to unpack archive with unsafe symlink.".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove any leftover `dove.exe.old.*` or `.Dove.app.old.*` backups created by
+/// an earlier in-place update beside `exe` (and its enclosing `.app` bundle on
+/// macOS). Safe to call on startup on any platform.
 pub fn cleanup_old_backups_beside(exe: &Path) {
-    let Some(dir) = exe.parent() else { return };
-    let Some(base) = exe.file_name().and_then(|n| n.to_str()) else { return };
-    let prefix = format!("{base}.old.");
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_str().is_some_and(|s| s.starts_with(&prefix)) {
-            let _ = fs::remove_file(entry.path());
+    if let (Some(dir), Some(base)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) {
+        let prefix = format!("{base}.old.");
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_str().is_some_and(|s| s.starts_with(&prefix)) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    if let Some(bundle) = enclosing_app_bundle(exe)
+        && let (Some(parent), Some(bundle_name)) = (bundle.parent(), bundle.file_name().and_then(|n| n.to_str()))
+    {
+        let prefix = format!(".{bundle_name}.old.");
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_str().is_some_and(|s| s.starts_with(&prefix)) {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
         }
     }
 }
@@ -635,8 +744,11 @@ pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
         }
         InstallKind::WindowsZip { target_exe, .. } => {
             let parent = target_exe.parent().ok_or_else(|| "Couldn't locate install folder.".to_owned())?;
-            let temp = parent.join(format!("dove.exe.new.{}", std::process::id()));
-            extract_zip_binary(&staged.staged_file, "dove.exe", &temp)?;
+            let temp = parent.join(format!("dove.exe.new.{}.{}", std::process::id(), next_nonce()));
+            if let Err(err) = extract_zip_binary(&staged.staged_file, "dove.exe", &temp) {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
             if let Err(err) = atomic_swap_binary(&temp, target_exe) {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
@@ -646,8 +758,11 @@ pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
         InstallKind::MacAppZip { app_bundle, .. } => apply_macos_bundle(&staged.staged_file, app_bundle),
         InstallKind::LinuxAppImage { target, .. } => {
             let parent = target.parent().ok_or_else(|| "Couldn't locate AppImage folder.".to_owned())?;
-            let temp = parent.join(format!(".dove-update-{}.AppImage", std::process::id()));
-            fs::copy(&staged.staged_file, &temp).map_err(|err| format!("Couldn't stage AppImage: {err}"))?;
+            let temp = parent.join(format!(".dove-update-{}-{}.AppImage", std::process::id(), next_nonce()));
+            if let Err(err) = fs::copy(&staged.staged_file, &temp) {
+                let _ = fs::remove_file(&temp);
+                return Err(format!("Couldn't stage AppImage: {err}"));
+            }
             if let Err(err) = atomic_swap_binary(&temp, target) {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
@@ -656,8 +771,11 @@ pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
         }
         InstallKind::LinuxTarball { target_exe, .. } => {
             let parent = target_exe.parent().ok_or_else(|| "Couldn't locate install folder.".to_owned())?;
-            let temp = parent.join(format!(".dove-update-{}", std::process::id()));
-            extract_tarball_binary(&staged.staged_file, "dove", &temp)?;
+            let temp = parent.join(format!(".dove-update-{}-{}", std::process::id(), next_nonce()));
+            if let Err(err) = extract_tarball_binary(&staged.staged_file, "dove", &temp) {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
             if let Err(err) = atomic_swap_binary(&temp, target_exe) {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
@@ -668,9 +786,10 @@ pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_bundle(zip_path: &Path, app_bundle: &Path) -> Result<(), String> {
+fn replace_macos_bundle(zip_path: &Path, app_bundle: &Path) -> Result<(), String> {
+    verify_zip_entries_safe(zip_path)?;
     let parent = app_bundle.parent().ok_or_else(|| "Couldn't locate Applications folder.".to_owned())?;
-    let staging = parent.join(format!(".dove-update-stage-{}", std::process::id()));
+    let staging = parent.join(format!(".dove-update-stage-{}-{}", std::process::id(), next_nonce()));
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|err| format!("Couldn't create staging folder: {err}"))?;
 
@@ -689,13 +808,17 @@ fn apply_macos_bundle(zip_path: &Path, app_bundle: &Path) -> Result<(), String> 
         let _ = fs::remove_dir_all(&staging);
         "The macOS update archive did not contain Dove.app.".to_owned()
     })?;
-    if !extracted.join("Contents/MacOS/dove").is_file() {
+    if !extracted.join("Contents/MacOS/dove").is_file() || !extracted.join("Contents/Info.plist").is_file() {
         let _ = fs::remove_dir_all(&staging);
-        return Err("The unpacked Dove.app is missing its executable.".to_owned());
+        return Err("The unpacked Dove.app is missing its executable or Info.plist.".to_owned());
     }
 
-    let backup =
-        parent.join(format!(".{}.old.{}", app_bundle.file_name().and_then(|n| n.to_str()).unwrap_or("Dove.app"), std::process::id()));
+    let backup = parent.join(format!(
+        ".{}.old.{}.{}",
+        app_bundle.file_name().and_then(|n| n.to_str()).unwrap_or("Dove.app"),
+        std::process::id(),
+        next_nonce()
+    ));
     let _ = fs::remove_dir_all(&backup);
     fs::rename(app_bundle, &backup).map_err(|err| {
         let _ = fs::remove_dir_all(&staging);
@@ -708,14 +831,29 @@ fn apply_macos_bundle(zip_path: &Path, app_bundle: &Path) -> Result<(), String> 
     }
     let _ = fs::remove_dir_all(&backup);
     let _ = fs::remove_dir_all(&staging);
+    Ok(())
+}
 
+#[cfg(target_os = "macos")]
+fn apply_macos_bundle(zip_path: &Path, app_bundle: &Path) -> Result<(), String> {
+    replace_macos_bundle(zip_path, app_bundle)?;
+
+    let pid = std::process::id().to_string();
     let mut command = std::process::Command::new("/bin/sh");
     command
-        .args(["-c", r#"sleep 0.6; /usr/bin/open -n "$1""#, "_"])
-        .arg(app_bundle)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .args(["-c", UNIX_WAIT_AND_EXEC, "_", &pid, "/usr/bin/open", "-n"])
+        .args(["--env", &format!("{}={pid}", crate::pages::settings::restart::WAIT_FOR)]);
+    for var in ["DOVE_HOME", "DOVE_PROFILE"] {
+        if let Some(value) = std::env::var_os(var)
+            && !value.is_empty()
+        {
+            let mut pair = OsString::from(var);
+            pair.push("=");
+            pair.push(value);
+            command.arg("--env").arg(pair);
+        }
+    }
+    command.arg(app_bundle).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     dove_os::spawn::detached(&mut command).map_err(|err| format!("Updated Dove.app, but couldn't relaunch: {err}"))?;
     Ok(())
 }
@@ -740,10 +878,12 @@ fn apply_macos_bundle(_zip_path: &Path, _app_bundle: &Path) -> Result<(), String
 fn relaunch_executable(exe: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
+        let pid = std::process::id().to_string();
         let mut command = std::process::Command::new("/bin/sh");
         command
-            .args(["-c", r#"sleep 0.6; exec "$1""#, "_"])
+            .args(["-c", UNIX_WAIT_AND_EXEC, "_", &pid])
             .arg(exe)
+            .env(crate::pages::settings::restart::WAIT_FOR, &pid)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -756,7 +896,11 @@ fn relaunch_executable(exe: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         let mut command = std::process::Command::new(exe);
-        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        command
+            .env(crate::pages::settings::restart::WAIT_FOR, std::process::id().to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         dove_os::spawn::detached(&mut command).map_err(|err| format!("Updated Dove, but couldn't relaunch: {err}"))?;
         Ok(())
     }
@@ -867,6 +1011,15 @@ mod tests {
             InstallPlan::Manual { ref reason } if reason.contains("read-only")
         ));
 
+        let translocated = InstallEnv {
+            current_exe: PathBuf::from("/private/var/folders/xx/T/AppTranslocation/UUID/d/dove.app/Contents/MacOS/dove"),
+            ..writable_app.clone()
+        };
+        assert!(matches!(
+            plan_install("0.2.0", &assets, &translocated),
+            InstallPlan::Manual { ref reason } if reason.contains("read-only")
+        ));
+
         let intel_mac = InstallEnv { arch: TargetArch::X86_64, ..writable_app };
         assert!(matches!(
             plan_install("0.2.0", &assets, &intel_mac),
@@ -965,7 +1118,386 @@ mod tests {
             digest: Some(format!("sha256:{}", hash_b.to_ascii_uppercase())),
         };
         assert_eq!(expected_sha256(&asset_with_digest, Some(&sums)).as_deref(), Some(hash_b));
-        assert_eq!(expected_sha256(&ReleaseAsset { digest: Some("sha256:not-a-valid-hash".into()), ..asset_with_digest }, None), None);
+        assert_eq!(
+            expected_sha256(&ReleaseAsset { digest: Some("sha256:not-a-valid-hash".into()), ..asset_with_digest.clone() }, None),
+            None
+        );
+
+        // When both SHA256SUMS and GitHub's asset digest are present and agree, accept;
+        // when they disagree, reject.
+        let both_match = ReleaseAsset { name: "dove-0.2.0-x64.zip".to_owned(), ..asset_with_digest.clone() };
+        assert_eq!(expected_sha256(&both_match, Some(&sums)).as_deref(), Some(hash_b));
+        let both_mismatch =
+            ReleaseAsset { name: "dove-0.2.0-x64-setup.exe".to_owned(), digest: Some(format!("sha256:{hash_b}")), ..asset_with_digest };
+        assert_eq!(expected_sha256(&both_mismatch, Some(&sums)), None);
+    }
+
+    #[test]
+    fn rejects_unsafe_asset_filenames_and_zip_traversal() {
+        assert!(is_safe_asset_filename("dove-0.2.0-arm64.zip"));
+        assert!(!is_safe_asset_filename(""));
+        assert!(!is_safe_asset_filename(".."));
+        assert!(!is_safe_asset_filename("../evil.zip"));
+        assert!(!is_safe_asset_filename("dir/evil.zip"));
+        assert!(!is_safe_asset_filename(r"dir\evil.zip"));
+
+        let dir = std::env::temp_dir().join(format!("dove-zip-check-{}-{}", std::process::id(), next_nonce()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let bad_zip = dir.join("traversal.zip");
+        {
+            let file = File::create(&bad_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("../escape.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"evil").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(verify_zip_entries_safe(&bad_zip).is_err());
+
+        let good_zip = dir.join("good.zip");
+        {
+            let file = File::create(&good_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("dove.app/Contents/MacOS/dove", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"bin").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(verify_zip_entries_safe(&good_zip).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_removes_leftover_macos_bundle_backups() {
+        let dir = std::env::temp_dir().join(format!("dove-bundle-cleanup-{}-{}", std::process::id(), next_nonce()));
+        let bundle = dir.join("dove.app");
+        let exe = bundle.join("Contents/MacOS/dove");
+        let backup = dir.join(".dove.app.old.99999.1");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(backup.join("Contents/MacOS")).unwrap();
+        fs::write(&exe, b"new").unwrap();
+        fs::write(backup.join("Contents/MacOS/dove"), b"old").unwrap();
+
+        cleanup_old_backups_beside(&exe);
+        assert!(!backup.exists(), "leftover macOS .app backup directory should be removed");
+        assert!(exe.is_file(), "live bundle executable must remain intact");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal single-shot-per-connection HTTP/1.1 server for local updater E2E tests.
+    fn serve_files(routes: std::collections::HashMap<String, Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(routes.len() + 4) {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                        break;
+                    }
+                }
+                if path == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    break;
+                }
+                if let Some(body) = routes.get(&path) {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                let _ = stream.flush();
+            }
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn e2e_download_verify_reuse_cancel_and_reject_mismatch() {
+        let dir = std::env::temp_dir().join(format!("dove-http-e2e-{}-{}", std::process::id(), next_nonce()));
+        let staging = dir.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let payload = b"verified-dove-release-bytes".repeat(128);
+        let payload_sha = hex_encode(&Sha256::digest(&payload));
+        let sums = format!("{payload_sha}  dove-0.2.0-x64.zip\n").into_bytes();
+
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/SHA256SUMS".to_owned(), sums);
+        routes.insert("/dove-0.2.0-x64.zip".to_owned(), payload.clone());
+        let (base, server) = serve_files(routes);
+
+        let sums_asset = ReleaseAsset { name: "SHA256SUMS".into(), url: format!("{base}/SHA256SUMS"), size: 0, digest: None };
+        let asset = ReleaseAsset {
+            name: "dove-0.2.0-x64.zip".into(),
+            url: format!("{base}/dove-0.2.0-x64.zip"),
+            size: payload.len() as u64,
+            digest: Some(format!("sha256:{payload_sha}")),
+        };
+        let kind = InstallKind::WindowsZip { asset: asset.clone(), target_exe: dir.join("dove.exe") };
+
+        // 1. Pre-cancelled download aborts immediately without touching disk.
+        let cancelled = AtomicBool::new(true);
+        let err = download_and_stage_into(&staging, "0.2.0", &kind, Some(&sums_asset), &cancelled, |_, _| {}).unwrap_err();
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
+
+        // 2. Normal download verifies SHA-256 and stages the file.
+        let cancel = AtomicBool::new(false);
+        let mut reported = 0u64;
+        let staged = download_and_stage_into(&staging, "0.2.0", &kind, Some(&sums_asset), &cancel, |done, _| {
+            reported = done;
+        })
+        .unwrap();
+        assert_eq!(reported, payload.len() as u64);
+        assert_eq!(fs::read(&staged.staged_file).unwrap(), payload);
+
+        // 3. Re-running reuses the already-verified staged file without re-downloading.
+        let reused = download_and_stage_into(&staging, "0.2.0", &kind, None, &cancel, |_, _| {}).unwrap();
+        assert_eq!(reused.staged_file, staged.staged_file);
+
+        // 4. Tampered digest fails verification and leaves no `.part` file behind.
+        let bad_dir = dir.join("bad-staging");
+        let bad_asset = ReleaseAsset { digest: Some(format!("sha256:{}", "0".repeat(64))), ..asset };
+        let bad_kind = InstallKind::WindowsZip { asset: bad_asset, target_exe: dir.join("dove.exe") };
+        let err = download_and_stage_into(&bad_dir, "0.2.0", &bad_kind, None, &cancel, |_, _| {}).unwrap_err();
+        assert!(err.contains("Checksum mismatch"), "unexpected error: {err}");
+        let leftover_parts: Vec<_> =
+            fs::read_dir(&bad_dir).unwrap().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.contains(".part."))).collect();
+        assert!(leftover_parts.is_empty());
+
+        let _ = ureq::get(&format!("{base}/__stop")).call();
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e2e_download_verify_and_swap_linux_tarball_and_appimage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dove-unix-e2e-{}-{}", std::process::id(), next_nonce()));
+        let staging = dir.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        // Build a Linux release tarball matching `tools/release/bundle-linux.sh`.
+        let new_script = b"#!/bin/sh\necho dove-0.2.0-tarball\n";
+        let tar_bytes = {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            {
+                let mut builder = tar::Builder::new(&mut gz);
+                let mut header = tar::Header::new_gnu();
+                header.set_size(new_script.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder.append_data(&mut header, "dove-0.2.0-linux-x86_64/bin/dove", &new_script[..]).unwrap();
+                builder.finish().unwrap();
+            }
+            gz.finish().unwrap()
+        };
+        let tar_sha = hex_encode(&Sha256::digest(&tar_bytes));
+
+        let new_appimage = b"#!/bin/sh\necho dove-0.2.0-appimage\n".to_vec();
+        let appimage_sha = hex_encode(&Sha256::digest(&new_appimage));
+
+        let sums = format!("{tar_sha}  dove-0.2.0-linux-x86_64.tar.gz\n{appimage_sha}  dove-0.2.0-linux-x86_64.AppImage\n").into_bytes();
+
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/SHA256SUMS".to_owned(), sums);
+        routes.insert("/dove-0.2.0-linux-x86_64.tar.gz".to_owned(), tar_bytes.clone());
+        routes.insert("/dove-0.2.0-linux-x86_64.AppImage".to_owned(), new_appimage.clone());
+        let (base, server) = serve_files(routes);
+
+        let sums_asset = ReleaseAsset { name: "SHA256SUMS".into(), url: format!("{base}/SHA256SUMS"), size: 0, digest: None };
+
+        // 1. Linux tarball E2E: download -> SHA-256 verify -> extract -> swap -> execute.
+        let target_bin = dir.join("dove");
+        fs::write(&target_bin, b"#!/bin/sh\necho dove-0.1.4\n").unwrap();
+        fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tar_asset = ReleaseAsset {
+            name: "dove-0.2.0-linux-x86_64.tar.gz".into(),
+            url: format!("{base}/dove-0.2.0-linux-x86_64.tar.gz"),
+            size: tar_bytes.len() as u64,
+            digest: Some(format!("sha256:{tar_sha}")),
+        };
+        let kind = InstallKind::LinuxTarball { asset: tar_asset.clone(), target_exe: target_bin.clone() };
+        let cancel = AtomicBool::new(false);
+        let mut last_bytes = 0u64;
+        let staged = download_and_stage_into(&staging, "0.2.0", &kind, Some(&sums_asset), &cancel, |done, _| {
+            last_bytes = done;
+        })
+        .unwrap();
+        assert_eq!(last_bytes, tar_bytes.len() as u64);
+
+        let temp = dir.join(".dove-update-tar");
+        extract_tarball_binary(&staged.staged_file, "dove", &temp).unwrap();
+        atomic_swap_binary(&temp, &target_bin).unwrap();
+        let out = std::process::Command::new(&target_bin).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "dove-0.2.0-tarball");
+
+        // 2. Linux AppImage E2E: download -> SHA-256 verify -> swap -> execute.
+        let target_appimage = dir.join("Dove.AppImage");
+        fs::write(&target_appimage, b"#!/bin/sh\necho dove-0.1.4-appimage\n").unwrap();
+        fs::set_permissions(&target_appimage, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let appimage_asset = ReleaseAsset {
+            name: "dove-0.2.0-linux-x86_64.AppImage".into(),
+            url: format!("{base}/dove-0.2.0-linux-x86_64.AppImage"),
+            size: new_appimage.len() as u64,
+            digest: Some(format!("sha256:{appimage_sha}")),
+        };
+        let appimage_kind = InstallKind::LinuxAppImage { asset: appimage_asset, target: target_appimage.clone() };
+        let staged_ai = download_and_stage_into(&staging, "0.2.0", &appimage_kind, Some(&sums_asset), &cancel, |_, _| {}).unwrap();
+        let temp_ai = dir.join(".dove-update-ai.AppImage");
+        fs::copy(&staged_ai.staged_file, &temp_ai).unwrap();
+        atomic_swap_binary(&temp_ai, &target_appimage).unwrap();
+        let out_ai = std::process::Command::new(&target_appimage).output().unwrap();
+        assert!(out_ai.status.success());
+        assert_eq!(String::from_utf8_lossy(&out_ai.stdout).trim(), "dove-0.2.0-appimage");
+
+        // 3. Checksum mismatch must fail and discard `.part` file.
+        let bad_dir = dir.join("bad-staging");
+        let bad_asset = ReleaseAsset { digest: Some(format!("sha256:{}", "0".repeat(64))), ..tar_asset };
+        let bad_kind = InstallKind::LinuxTarball { asset: bad_asset, target_exe: target_bin.clone() };
+        let err = download_and_stage_into(&bad_dir, "0.2.0", &bad_kind, None, &cancel, |_, _| {}).unwrap_err();
+        assert!(err.contains("Checksum mismatch"), "unexpected error: {err}");
+        let leftover_parts: Vec<_> =
+            fs::read_dir(&bad_dir).unwrap().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.contains(".part."))).collect();
+        assert!(leftover_parts.is_empty());
+
+        let _ = ureq::get(&format!("{base}/__stop")).call();
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e2e_unix_relaunch_helper_waits_for_previous_pid_to_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dove-wait-relaunch-{}-{}", std::process::id(), next_nonce()));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("relaunched.txt");
+        let target = dir.join("fake-dove");
+        fs::write(&target, format!("#!/bin/sh\necho launched > \"{}\"\n", marker.display())).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Spawn a dummy "previous Dove" process that stays alive until we kill it.
+        let mut dummy = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let dummy_pid = dummy.id().to_string();
+
+        let mut helper = std::process::Command::new("/bin/sh");
+        helper.args(["-c", UNIX_WAIT_AND_EXEC, "_", &dummy_pid]).arg(&target);
+        let mut helper_child = dove_os::spawn::detached(&mut helper).unwrap();
+
+        // While the dummy PID is still alive, the target must NOT launch.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!marker.exists(), "relaunch helper must wait until previous PID exits");
+
+        // Terminate the dummy PID -> helper must now launch target promptly.
+        let _ = dummy.kill();
+        let _ = dummy.wait();
+        let status = helper_child.wait().unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "launched");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn e2e_macos_download_verify_ditto_unpack_and_atomic_bundle_swap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dove-macos-e2e-{}-{}", std::process::id(), next_nonce()));
+        let apps = dir.join("Applications");
+        let build_new = dir.join("new-build");
+        let staging = dir.join("staging");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&build_new).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+
+        let make_bundle = |root: &Path, version: &str| {
+            let bundle = root.join("dove.app");
+            fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+            fs::write(
+                bundle.join("Contents/Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>dove</string>
+<key>CFBundleIdentifier</key><string>io.github.doveide.dove.test</string>
+<key>CFBundleShortVersionString</key><string>{version}</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            let exe = bundle.join("Contents/MacOS/dove");
+            fs::write(&exe, format!("#!/bin/sh\necho dove-{version}\n")).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            bundle
+        };
+
+        let installed_bundle = make_bundle(&apps, "0.1.4");
+        let new_bundle = make_bundle(&build_new, "0.2.0");
+
+        // Pack exactly as `tools/release/bundle-mac.sh` does with `ditto -c -k --keepParent`.
+        let zip_file = dir.join("dove-0.2.0-arm64.zip");
+        let status = std::process::Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(&new_bundle)
+            .arg(&zip_file)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ditto packing failed");
+
+        let zip_bytes = fs::read(&zip_file).unwrap();
+        let zip_sha = hex_encode(&Sha256::digest(&zip_bytes));
+        let sums = format!("{zip_sha}  dove-0.2.0-arm64.zip\n").into_bytes();
+
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/SHA256SUMS".to_owned(), sums);
+        routes.insert("/dove-0.2.0-arm64.zip".to_owned(), zip_bytes.clone());
+        let (base, server) = serve_files(routes);
+
+        let sums_asset = ReleaseAsset { name: "SHA256SUMS".into(), url: format!("{base}/SHA256SUMS"), size: 0, digest: None };
+        let zip_asset = ReleaseAsset {
+            name: "dove-0.2.0-arm64.zip".into(),
+            url: format!("{base}/dove-0.2.0-arm64.zip"),
+            size: zip_bytes.len() as u64,
+            digest: Some(format!("sha256:{zip_sha}")),
+        };
+        let kind = InstallKind::MacAppZip { asset: zip_asset, app_bundle: installed_bundle.clone() };
+        let cancel = AtomicBool::new(false);
+        let staged = download_and_stage_into(&staging, "0.2.0", &kind, Some(&sums_asset), &cancel, |_, _| {}).unwrap();
+
+        replace_macos_bundle(&staged.staged_file, &installed_bundle).unwrap();
+
+        // Execute the swapped bundle binary and confirm no leftover staging/backup dirs.
+        let out = std::process::Command::new(installed_bundle.join("Contents/MacOS/dove")).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "dove-0.2.0");
+        assert!(fs::read_to_string(installed_bundle.join("Contents/Info.plist")).unwrap().contains("0.2.0"));
+        let leftovers: Vec<_> =
+            fs::read_dir(&apps).unwrap().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".dove"))).collect();
+        assert!(leftovers.is_empty(), "leftover staging/backup dirs: {leftovers:?}");
+
+        let _ = ureq::get(&format!("{base}/__stop")).call();
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

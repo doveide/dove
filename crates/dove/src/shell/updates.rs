@@ -115,13 +115,18 @@ struct ReleaseInfo {
 }
 
 fn allowed_download_url(url: &str) -> bool {
-    if url.starts_with(DOWNLOAD_URL_PREFIX) {
-        return true;
+    if let Some(rest) = url.strip_prefix(DOWNLOAD_URL_PREFIX) {
+        return !rest.is_empty() && !rest.contains("..") && !rest.contains('\\');
     }
     let automation = std::env::var_os("DOVE_AUTOMATION").is_some_and(|v| v == "1");
     if automation {
         let api = github_api();
-        if !api.is_empty() && url.starts_with(&api) {
+        if !api.is_empty()
+            && let Some(rest) = url.strip_prefix(&api)
+            && rest.starts_with('/')
+            && !rest.contains("..")
+            && !rest.contains('\\')
+        {
             return true;
         }
     }
@@ -153,7 +158,7 @@ fn parse_release(release: &str) -> Option<ReleaseInfo> {
                 .filter_map(|item| {
                     let name = item.get("name")?.as_str()?.trim();
                     let download = item.get("browser_download_url")?.as_str()?.trim();
-                    if name.is_empty() || !allowed_download_url(download) {
+                    if !install::is_safe_asset_filename(name) || !allowed_download_url(download) {
                         return None;
                     }
                     let size = item.get("size").and_then(serde_json::Value::as_u64).unwrap_or(0);
@@ -331,6 +336,9 @@ pub struct Updates {
     pub install_state: InstallState,
     /// Cancellation token for an active background download.
     cancel: Option<Arc<AtomicBool>>,
+    /// Generation counter incremented on every start/cancel so late messages
+    /// from a cancelled download can never clobber a newer download.
+    download_id: u64,
 }
 
 impl Global for Updates {}
@@ -423,13 +431,23 @@ fn remember_state(state: UpdateState, cx: &mut App) {
         _ => None,
     };
     mutate(cx, |updates| {
-        let same_version = matches!(
-            (&updates.state, &state),
-            (UpdateState::Newer { version: a, .. }, UpdateState::Newer { version: b, .. }) if a == b
-        );
+        if matches!(state, UpdateState::Checking) {
+            updates.state = state;
+            return;
+        }
+        let target_version = match &state {
+            UpdateState::Newer { version, .. } => Some(version.as_str()),
+            _ => None,
+        };
+        let keeps_install = match &updates.install_state {
+            InstallState::Downloading { .. } | InstallState::Applying { .. } => true,
+            InstallState::Ready(staged) => target_version == Some(staged.version.as_str()),
+            InstallState::Failed { version, .. } => target_version == Some(version.as_str()),
+            InstallState::Idle => false,
+        };
         updates.state = state;
         updates.install_plan = plan;
-        if !same_version && !matches!(updates.install_state, InstallState::Downloading { .. } | InstallState::Applying { .. }) {
+        if !keeps_install {
             updates.install_state = InstallState::Idle;
         }
     });
@@ -455,9 +473,11 @@ pub fn start_update(cx: &mut App) {
 
     let cancel = Arc::new(AtomicBool::new(false));
     let total = (kind.asset().size > 0).then_some(kind.asset().size);
-    mutate(cx, |updates| {
+    let download_id = mutate(cx, |updates| {
+        updates.download_id = updates.download_id.wrapping_add(1);
         updates.install_state = InstallState::Downloading { version: version.clone(), downloaded: 0, total };
         updates.cancel = Some(Arc::clone(&cancel));
+        updates.download_id
     });
 
     enum DownloadMsg {
@@ -485,7 +505,7 @@ pub fn start_update(cx: &mut App) {
                     let version = version.clone();
                     cx.update(|cx| {
                         mutate(cx, |updates| {
-                            if matches!(updates.install_state, InstallState::Downloading { .. }) {
+                            if updates.download_id == download_id && matches!(updates.install_state, InstallState::Downloading { .. }) {
                                 updates.install_state = InstallState::Downloading { version, downloaded, total };
                             }
                         });
@@ -494,20 +514,36 @@ pub fn start_update(cx: &mut App) {
                 DownloadMsg::Done(result) => {
                     let cancelled = cancel.load(Ordering::Relaxed);
                     let version = version.clone();
-                    cx.update(|cx| match result {
-                        Ok(staged) => {
-                            mutate(cx, |updates| {
-                                updates.cancel = None;
-                                updates.install_state = InstallState::Ready(staged);
-                            });
-                            apply_staged(cx);
+                    cx.update(|cx| {
+                        let still_current = cx.try_global::<Updates>().is_some_and(|u| u.download_id == download_id);
+                        if !still_current {
+                            return;
                         }
-                        Err(error) => {
+                        if cancelled {
                             mutate(cx, |updates| {
-                                updates.cancel = None;
-                                updates.install_state =
-                                    if cancelled { InstallState::Idle } else { InstallState::Failed { version, error } };
+                                if updates.download_id == download_id {
+                                    updates.cancel = None;
+                                    if matches!(updates.install_state, InstallState::Downloading { .. }) {
+                                        updates.install_state = InstallState::Idle;
+                                    }
+                                }
                             });
+                            return;
+                        }
+                        match result {
+                            Ok(staged) => {
+                                mutate(cx, |updates| {
+                                    updates.cancel = None;
+                                    updates.install_state = InstallState::Ready(staged);
+                                });
+                                apply_staged(cx);
+                            }
+                            Err(error) => {
+                                mutate(cx, |updates| {
+                                    updates.cancel = None;
+                                    updates.install_state = InstallState::Failed { version, error };
+                                });
+                            }
                         }
                     });
                     break;
@@ -521,6 +557,7 @@ pub fn start_update(cx: &mut App) {
 /// Cancel an in-progress update download.
 pub fn cancel_update(cx: &mut App) {
     mutate(cx, |updates| {
+        updates.download_id = updates.download_id.wrapping_add(1);
         if let Some(cancel) = updates.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -542,14 +579,20 @@ pub fn apply_staged(cx: &mut App) {
             mutate(cx, |updates| {
                 updates.install_state = InstallState::Applying { version: version.clone() };
             });
-            match install::apply_and_relaunch(&staged) {
-                Ok(()) => cx.quit(),
-                Err(error) => {
-                    mutate(cx, |updates| {
-                        updates.install_state = InstallState::Failed { version, error };
-                    });
-                }
-            }
+            let work = cx.background_executor().spawn(async move { install::apply_and_relaunch(&staged) });
+            cx.spawn(async move |cx| {
+                let result = work.await;
+                cx.update(|cx| match result {
+                    Ok(()) => cx.quit(),
+                    Err(error) => {
+                        crate::projects::abort_quit(cx);
+                        mutate(cx, |updates| {
+                            updates.install_state = InstallState::Failed { version, error };
+                        });
+                    }
+                });
+            })
+            .detach();
         },
         cx,
     );
@@ -568,6 +611,7 @@ pub fn set_just_updated(updated: Option<JustUpdated>, cx: &mut App) {
     cx.background_executor()
         .spawn(async {
             if let Ok(exe) = std::env::current_exe() {
+                let exe = exe.canonicalize().unwrap_or(exe);
                 install::cleanup_old_backups_beside(&exe);
             }
         })
@@ -1430,12 +1474,23 @@ fn render_notes(notes: &str, t: &Tokens) -> AnyElement {
 #[cfg(automation)]
 pub fn automation_state(cx: &App) -> serde_json::Value {
     let updates = cx.try_global::<Updates>();
+    let install_status = match install_state(cx) {
+        InstallState::Idle => serde_json::json!({ "status": "idle" }),
+        InstallState::Downloading { version, downloaded, total } => {
+            serde_json::json!({ "status": "downloading", "version": version, "downloaded": downloaded, "total": total })
+        }
+        InstallState::Ready(staged) => serde_json::json!({ "status": "ready", "version": staged.version }),
+        InstallState::Applying { version } => serde_json::json!({ "status": "applying", "version": version }),
+        InstallState::Failed { version, error } => serde_json::json!({ "status": "failed", "version": version, "error": error }),
+    };
     serde_json::json!({
         "version": VERSION,
         "commit": COMMIT,
         "has_attention": has_attention(cx),
         "newer_version": newer_version(cx),
         "summary": summary(cx),
+        "can_install_in_app": can_install_in_app(cx),
+        "install": install_status,
         "just_updated": updates.and_then(|u| u.just_updated.as_ref()).map(|j| serde_json::json!({
             "headline": j.headline(),
             "subtitle": j.subtitle(),
@@ -1532,6 +1587,8 @@ mod tests {
             "assets": [
                 {"name": "dove-0.2.0-x64-setup.exe", "size": 40000000, "digest": "sha256:8b747875b66c4ee72f541b601c338478fec59d30b9e85c338e2a7d68f7c1db8c", "browser_download_url": "https://github.com/doveide/dove/releases/download/v0.2.0/dove-0.2.0-x64-setup.exe"},
                 {"name": "evil.exe", "size": 100, "browser_download_url": "https://evil.example/evil.exe"},
+                {"name": "../escape.zip", "size": 100, "browser_download_url": "https://github.com/doveide/dove/releases/download/v0.2.0/escape.zip"},
+                {"name": "traverse.zip", "size": 100, "browser_download_url": "https://github.com/doveide/dove/releases/download/../../other/repo/traverse.zip"},
                 {"name": "SHA256SUMS", "size": 900, "browser_download_url": "https://github.com/doveide/dove/releases/download/v0.2.0/SHA256SUMS"}
             ]
         }"#;
@@ -1541,6 +1598,54 @@ mod tests {
         assert_eq!(info.assets[0].size, 40_000_000);
         assert_eq!(info.assets[0].digest.as_deref(), Some("sha256:8b747875b66c4ee72f541b601c338478fec59d30b9e85c338e2a7d68f7c1db8c"));
         assert_eq!(info.assets[1].name, "SHA256SUMS");
+    }
+
+    #[test]
+    fn rechecking_for_updates_preserves_ready_install_state() {
+        let cx = gpui_test::TestAppContext::single();
+        let staged = install::StagedUpdate {
+            version: "0.2.0".into(),
+            kind: install::InstallKind::LinuxTarball {
+                asset: install::ReleaseAsset {
+                    name: "dove-0.2.0-linux-x86_64.tar.gz".into(),
+                    url: "https://github.com/doveide/dove/releases/download/v0.2.0/dove-0.2.0-linux-x86_64.tar.gz".into(),
+                    size: 100,
+                    digest: None,
+                },
+                target_exe: std::path::PathBuf::from("/home/me/.local/bin/dove"),
+            },
+            staged_file: std::path::PathBuf::from("/tmp/dove-0.2.0-linux-x86_64.tar.gz"),
+        };
+        cx.update(|cx| {
+            cx.set_global(Updates {
+                state: UpdateState::Newer {
+                    version: "0.2.0".into(),
+                    checked: SystemTime::now(),
+                    notes: None,
+                    url: None,
+                    assets: Vec::new(),
+                },
+                install_state: InstallState::Ready(staged.clone()),
+                ..Updates::default()
+            });
+            // Opening Settings triggers `check_now` -> `Checking`; must not wipe `Ready`.
+            remember_state(UpdateState::Checking, cx);
+            assert_eq!(install_state(cx), InstallState::Ready(staged.clone()));
+
+            // Same newer version confirmed -> still `Ready`.
+            remember_state(
+                UpdateState::Newer { version: "0.2.0".into(), checked: SystemTime::now(), notes: None, url: None, assets: Vec::new() },
+                cx,
+            );
+            assert_eq!(install_state(cx), InstallState::Ready(staged));
+
+            // A newer release `0.3.0` supersedes `0.2.0` -> resets to `Idle`.
+            remember_state(
+                UpdateState::Newer { version: "0.3.0".into(), checked: SystemTime::now(), notes: None, url: None, assets: Vec::new() },
+                cx,
+            );
+            assert_eq!(install_state(cx), InstallState::Idle);
+        });
     }
 
     #[test]
