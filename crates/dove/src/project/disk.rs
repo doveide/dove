@@ -7,6 +7,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ignore::{
@@ -20,8 +24,14 @@ use notify::{EventKind, RecursiveMode, Watcher as _, event::ModifyKind};
 pub(super) type Seen = Option<String>;
 
 /// Watch everything under `root`, sending what [`Filter::reports`] to
-/// `seen`; `None` when the system won't (the log says why).
-pub(super) fn watch(root: PathBuf, git_root: Option<PathBuf>, seen: smol::channel::Sender<Seen>) -> Option<notify::RecommendedWatcher> {
+/// `seen` and setting `git_dirty` whenever git metadata or a non-ignored
+/// worktree file changes; `None` when the system won't (the log says why).
+pub(super) fn watch(
+    root: PathBuf,
+    git_root: Option<PathBuf>,
+    seen: smol::channel::Sender<Seen>,
+    git_dirty: Arc<AtomicBool>,
+) -> Option<notify::RecommendedWatcher> {
     // macOS names the paths it reports as they really are (`/private/tmp`
     // for `/tmp`).
     let canonical = root.canonicalize().ok();
@@ -31,21 +41,28 @@ pub(super) fn watch(root: PathBuf, git_root: Option<PathBuf>, seen: smol::channe
         let event = match event {
             Ok(event) if !event.need_rescan() => event,
             Ok(_) => {
+                git_dirty.store(true, Ordering::Release);
                 let _ = seen.try_send(None);
                 return;
             }
             Err(err) => {
                 log::debug!("watching {}: {err}", watched.display());
+                git_dirty.store(true, Ordering::Release);
                 let _ = seen.try_send(None);
                 return;
             }
         };
+        if matches!(event.kind, EventKind::Access(_)) {
+            return;
+        }
         for path in &event.paths {
             let relative = dove_git::relative_path(&watched, path)
                 .or_else(|| canonical.as_deref().and_then(|canonical| dove_git::relative_path(canonical, path)));
-            if let Some(relative) = relative
-                && filter.reports(&event.kind, &relative)
-            {
+            let Some(relative) = relative else { continue };
+            if filter.affects_git(&event.kind, &relative) {
+                git_dirty.store(true, Ordering::Release);
+            }
+            if filter.reports(&event.kind, &relative) {
                 let _ = seen.try_send(Some(relative));
             }
         }
@@ -88,6 +105,29 @@ impl Filter {
         };
         let top = git_root.map(|git_root| if root.starts_with(&git_root) { git_root } else { root.clone() });
         Self { root, top, folders: HashMap::new(), exclude, global }
+    }
+
+    /// Whether `kind` at `relative` can change `git status` or branch state:
+    /// `.git` ref/index/HEAD/config updates (excluding transient `.lock` and
+    /// object writes) or any non-ignored worktree modification.
+    fn affects_git(&mut self, kind: &EventKind, relative: &str) -> bool {
+        if matches!(kind, EventKind::Access(_)) {
+            return false;
+        }
+        if let Some(git_rel) = relative.strip_prefix(".git/") {
+            if git_rel.ends_with(".lock") || git_rel.starts_with("objects/") || git_rel.starts_with("logs/") {
+                return false;
+            }
+            return git_rel == "HEAD"
+                || git_rel == "index"
+                || git_rel == "packed-refs"
+                || git_rel == "config"
+                || git_rel.starts_with("refs/");
+        }
+        if relative == ".git" || relative.split('/').any(|part| part == ".git") {
+            return false;
+        }
+        !self.ignored(relative)
     }
 
     /// Whether `kind` at `relative` (to the root, `/` separators) is worth
@@ -208,6 +248,25 @@ mod tests {
         // Outside a repository, `.gitignore` leaves nothing out of the index.
         let mut plain = Filter::new(root.clone(), None);
         assert!(plain.reports(&created, "target/debug/app"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_dirty_tracks_refs_index_and_non_ignored_edits_only() {
+        let root = scratch("git-dirty");
+        std::fs::create_dir_all(root.join(".git").join("refs").join("heads")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join(".gitignore"), "/target\n").unwrap();
+        let mut filter = Filter::new(root.clone(), Some(root.clone()));
+        let saved = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+
+        assert!(filter.affects_git(&saved, "src/main.rs"));
+        assert!(filter.affects_git(&saved, ".git/HEAD"));
+        assert!(filter.affects_git(&saved, ".git/index"));
+        assert!(filter.affects_git(&saved, ".git/refs/heads/main"));
+        assert!(!filter.affects_git(&saved, ".git/index.lock"));
+        assert!(!filter.affects_git(&saved, ".git/objects/ab/1234"));
+        assert!(!filter.affects_git(&saved, "target/app.exe"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

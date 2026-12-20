@@ -1050,11 +1050,23 @@ impl ProjectShell {
         self.shown(window, cx);
     }
 
+    /// Keep polling active only on the shown project; hydrated background
+    /// projects pause their git/tick loops until switched back into view.
+    fn sync_active_projects(&self, cx: &mut App) {
+        let active_ix = self.set.active();
+        for (ix, slot) in self.projects.iter().enumerate() {
+            if let Some(open) = slot {
+                open.project.update(cx, |project, cx| project.set_active(ix == active_ix, cx));
+            }
+        }
+    }
+
     /// The shown project changed, or All projects gave way to it: bring it
     /// up to date and give it focus.
     fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dashboard_shown = false;
         self.start_shown = false;
+        self.sync_active_projects(cx);
         let Some(root) = self.set.active_root().map(Path::to_path_buf) else {
             return;
         };
@@ -1347,6 +1359,7 @@ impl ProjectShell {
             if closing_shown && !self.dashboard_shown {
                 self.shown(window, cx);
             } else {
+                self.sync_active_projects(cx);
                 self.install_deps_in_front(window, cx);
                 if let Some(root) = self.set.active_root() {
                     build::load_targets(root.to_path_buf(), cx);

@@ -7,15 +7,22 @@ mod disk;
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use dove_git::RepoState;
 use gpui_kit::*;
 
-/// How often git status and the explorer's directories are re-read.
+/// How often an active project checks whether disk changes require a git
+/// refresh and emits [`ProjectEvent::Tick`].
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Calm fallback git status refresh interval for an active project when the
+/// filesystem watcher has reported no git-relevant changes.
+const IDLE_GIT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Files indexed for the finder at most.
 const MAX_INDEXED_FILES: usize = 200_000;
 /// How long after a file appears or goes on disk the index is checked: an
@@ -68,6 +75,15 @@ pub struct Project {
     watch_task: Option<Task<()>>,
     /// Where the watcher sends what it sees, to [`Self::listen`].
     seen: smol::channel::Sender<disk::Seen>,
+    /// Set by the filesystem watcher whenever `.git` refs/index/HEAD or a
+    /// non-ignored worktree file changes, so active polling only runs
+    /// `dove_git::read_state` when needed (with a calm fallback interval).
+    git_dirty: Arc<AtomicBool>,
+    /// When [`Self::refresh_git`] last started, for [`IDLE_GIT_POLL_INTERVAL`].
+    last_git_poll: Instant,
+    /// Whether this project is currently shown in its window. Background
+    /// projects pause their poll loop until switched back into view.
+    active: bool,
     _listen: Task<()>,
     _poll: Task<()>,
     /// No folder: the window has no project open (crate::projects). The
@@ -79,18 +95,6 @@ impl EventEmitter<ProjectEvent> for Project {}
 
 impl Project {
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
-                let alive = this.update(cx, |this, cx| {
-                    this.refresh_git(cx);
-                    cx.emit(ProjectEvent::Tick);
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
         let (seen, heard) = smol::channel::unbounded();
         let mut this = Self {
             git_root: dove_git::discover_root(&root),
@@ -108,14 +112,62 @@ impl Project {
             _watcher: None,
             watch_task: None,
             seen,
+            git_dirty: Arc::new(AtomicBool::new(false)),
+            last_git_poll: Instant::now(),
+            active: true,
             _listen: Self::listen(heard, cx),
-            _poll: poll,
+            _poll: Self::spawn_poll(cx),
             none: false,
         };
         this.refresh_git(cx);
         this.reindex(cx);
         this.watch(cx);
         this
+    }
+
+    fn spawn_poll(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let alive = this.update(cx, |this, cx| {
+                    if !this.active || this.none {
+                        return;
+                    }
+                    let dirty = this.git_dirty.swap(false, Ordering::AcqRel);
+                    if dirty || this.last_git_poll.elapsed() >= IDLE_GIT_POLL_INTERVAL {
+                        this.refresh_git(cx);
+                    }
+                    cx.emit(ProjectEvent::Tick);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Pause or resume background polling for this project. Inactive projects
+    /// in a multi-project window stop ticking until switched back into view,
+    /// where they refresh git state immediately.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.none || self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            self._poll = Self::spawn_poll(cx);
+            self.git_dirty.store(false, Ordering::Release);
+            self.refresh_git(cx);
+            cx.emit(ProjectEvent::Tick);
+        } else {
+            self._poll = Task::ready(());
+        }
+    }
+
+    /// Whether periodic polling is active (false for hidden background projects).
+    #[cfg(test)]
+    pub fn is_active(&self) -> bool {
+        self.active && !self.none
     }
 
     /// The project of a window with no project open: no folder of its own
@@ -137,6 +189,9 @@ impl Project {
             _watcher: None,
             watch_task: None,
             seen: smol::channel::unbounded().0,
+            git_dirty: Arc::new(AtomicBool::new(false)),
+            last_git_poll: Instant::now(),
+            active: false,
             _listen: Task::ready(()),
             _poll: Task::ready(()),
             none: true,
@@ -227,8 +282,8 @@ impl Project {
             self.watch_task = None;
             return;
         }
-        let (root, git_root, seen) = (self.root.clone(), self.git_root.clone(), self.seen.clone());
-        let start = cx.background_executor().spawn(async move { disk::watch(root, git_root, seen) });
+        let (root, git_root, seen, git_dirty) = (self.root.clone(), self.git_root.clone(), self.seen.clone(), self.git_dirty.clone());
+        let start = cx.background_executor().spawn(async move { disk::watch(root, git_root, seen, git_dirty) });
         self.watch_task = Some(cx.spawn(async move |this, cx| {
             let watcher = start.await;
             let _ = this.update(cx, |this, _| {
@@ -273,6 +328,8 @@ impl Project {
         if self.git_task.is_some() || self.none {
             return;
         }
+        self.last_git_poll = Instant::now();
+        self.git_dirty.store(false, Ordering::Release);
         if self.git_root.is_none() {
             // `git init` from the terminal turns the folder into a repository.
             self.git_root = dove_git::discover_root(&self.root);
@@ -468,6 +525,48 @@ mod tests {
         std::fs::remove_dir_all(root.join("src")).unwrap();
         seen(&project, "src", &cx);
         assert_eq!(*files(&project, &cx), ["README.md"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inactive_project_pauses_tick_polling_until_reactivated() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = std::env::temp_dir().join(format!("dove-project-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cx = TestAppContext::single();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_seen = ticks.clone();
+        let project = cx.update(|cx| {
+            let project = cx.new(|cx| Project::new(root.clone(), cx));
+            cx.subscribe(&project, move |_, event: &ProjectEvent, _| {
+                if matches!(event, ProjectEvent::Tick) {
+                    ticks_seen.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .detach();
+            project
+        });
+        cx.run_until_parked();
+
+        // Pause polling (as when switching away to another project).
+        cx.update(|cx| project.update(cx, |project, cx| project.set_active(false, cx)));
+        assert!(!project.read_with(&cx, |project, _| project.is_active()));
+        let before = ticks.load(Ordering::Relaxed);
+        cx.executor().advance_clock(POLL_INTERVAL * 5);
+        cx.run_until_parked();
+        assert_eq!(ticks.load(Ordering::Relaxed), before, "paused project must not emit periodic ticks");
+
+        // Reactivating immediately emits a catch-up tick and resumes polling.
+        cx.update(|cx| project.update(cx, |project, cx| project.set_active(true, cx)));
+        cx.run_until_parked();
+        let after_resume = ticks.load(Ordering::Relaxed);
+        assert!(after_resume > before, "reactivating project emits an immediate catch-up tick");
+
+        cx.executor().advance_clock(POLL_INTERVAL * 2);
+        cx.run_until_parked();
+        assert!(ticks.load(Ordering::Relaxed) > after_resume, "reactivated project resumes periodic polling");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
