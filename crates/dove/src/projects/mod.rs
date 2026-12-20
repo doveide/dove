@@ -2302,6 +2302,17 @@ fn quit_cancelled(cx: &mut App) {
     }
 }
 
+/// Undo a quit whose final action failed (for example, an in-app update that
+/// couldn't apply) so Dove stays open and manual window closes persist again.
+pub fn abort_quit(cx: &mut App) {
+    if cx.has_global::<QuitUnderway>() {
+        cx.remove_global::<QuitUnderway>();
+    }
+    if cx.has_global::<Quitting>() {
+        cx.remove_global::<Quitting>();
+    }
+}
+
 /// How settings key a project.
 fn key(root: &Path) -> String {
     crate::settings::project_key(root)

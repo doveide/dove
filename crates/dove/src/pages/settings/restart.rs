@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::App;
 
 /// The variable that tells a restarted dove which process to wait for.
-const WAIT_FOR: &str = "DOVE_RESTART_AFTER";
+pub(crate) const WAIT_FOR: &str = "DOVE_RESTART_AFTER";
 
 /// How long a restarted dove waits for the old one at most.
 const PATIENCE: Duration = Duration::from_secs(20);
