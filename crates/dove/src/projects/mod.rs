@@ -1318,8 +1318,9 @@ impl ProjectShell {
 
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closing_shown = ix == self.set.active();
+        let closed_root = self.set.roots().get(ix).cloned();
         // It was open until now: the picker reads "closed" from here.
-        if let Some(root) = self.set.roots().get(ix) {
+        if let Some(root) = closed_root.as_ref() {
             model::mark_open(&mut self.recent, std::slice::from_ref(root), status::now_secs());
         }
         let closed = self.projects.remove(ix);
@@ -1327,6 +1328,9 @@ impl ProjectShell {
         if let Some(closed) = closed {
             closed.workspace.update(cx, |workspace, cx| workspace.close_overlays(window, cx));
             drop(closed);
+        }
+        if let Some(root) = closed_root {
+            cx.defer(move |cx| crate::lsp::shutdown_project(&root, cx));
         }
         if self.projects.is_empty() {
             // No project left: the empty window.

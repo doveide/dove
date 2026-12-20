@@ -131,6 +131,7 @@ fn agent_wrote(store: &mut LspStore, path: &Path, root: &Path, text: &str) -> Op
     }
     let uri = path_to_uri(path);
     let uri_key = uri.as_str().to_owned();
+    store.cancel_idle(key);
     let entry = &mut store.entries[key];
     let language = entry.language;
     let before = report_of(entry, &uri_key);
@@ -242,6 +243,7 @@ impl LspBackend for EditorServers {
         self.call(move |cx| {
             store(cx).update(cx, |store, cx| {
                 let key = store.entry_for(language, &root, None, cx);
+                store.schedule_idle_if_unused(key, cx);
                 entry_server(&store.entries[key], key)
             })
         })?
