@@ -794,15 +794,17 @@ fn render_gap(panel: &WeakEntity<FilePanel>, gap: Gap, _: &mut Window, cx: &mut 
         Gap::Top(ix) => v_flex()
             .id("ai-change-top")
             .w_full()
-            .occlude()
+            .block_mouse_except_scroll()
             .child(render_bar(change, panel.clone(), &t))
             .children(ix.map(removed).unwrap_or_default())
             .into_any_element(),
-        Gap::Removed(ix) => v_flex().id(("ai-change-removed", ix)).w_full().occlude().children(removed(ix)).into_any_element(),
+        Gap::Removed(ix) => {
+            v_flex().id(("ai-change-removed", ix)).w_full().block_mouse_except_scroll().children(removed(ix)).into_any_element()
+        }
         Gap::Bottom(ix) => v_flex()
             .id("ai-change-bottom")
             .w_full()
-            .occlude()
+            .block_mouse_except_scroll()
             .children(ix.map(removed).unwrap_or_default())
             .when(change.follow_open, |this| {
                 let typed = !change.follow.read(cx).value().trim().is_empty();

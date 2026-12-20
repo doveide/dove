@@ -333,7 +333,13 @@ impl FilePanel {
                 let height = line_height * lines.len() as f32;
                 LineGap::new(block.old.start, height, move |_, cx| {
                     let t = tokens(cx);
-                    div().flex().flex_col().w_full().children(lines.iter().map(|line| disk_line(line, line_height, &t))).into_any_element()
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .block_mouse_except_scroll()
+                        .children(lines.iter().map(|line| disk_line(line, line_height, &t)))
+                        .into_any_element()
                 })
             })
             .collect()

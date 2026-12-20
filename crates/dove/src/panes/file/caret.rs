@@ -30,9 +30,9 @@ const LINGER: Duration = Duration::from_millis(200);
 
 /// The agent at work in the file, and where.
 #[derive(Clone)]
-struct AtWork {
+pub(super) struct AtWork {
     session: Entity<AgentSession>,
-    agent: Arc<str>,
+    pub(super) agent: Arc<str>,
     role: Role,
     /// 0-based buffer line.
     line: usize,
@@ -63,11 +63,13 @@ impl FilePanel {
     }
 
     /// The agent writing in this file (or paused there) and its line.
-    fn agent_at_work(&self, cx: &mut App) -> Option<AtWork> {
+    pub(super) fn agent_at_work(&self, cx: &mut App) -> Option<AtWork> {
         for in_file in tasks::agents_in_file(&self.path, cx) {
             let paused = tasks::paused(&in_file.session, cx).holds(&in_file.agent);
-            let summary = tasks::summarize(&in_file.session, cx);
-            let working = summary.agents.iter().any(|line| line.name == in_file.agent && line.working);
+            let working =
+                in_file.session.read(cx).subagents().iter().any(|sub| {
+                    sub.id == in_file.agent && matches!(sub.status, dove_agents::Status::Working | dove_agents::Status::NeedsYou)
+                });
             if !working && !paused {
                 continue;
             }
@@ -145,8 +147,8 @@ impl FilePanel {
     /// The caret and its flag, and the card while the flag is hovered.
     /// While an agent writes here its line's number is the bright one, not
     /// the cursor's (every editor frame lights L44, the Worker's line).
-    pub(super) fn render_agent_caret(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let at = (self.load_error.is_none() && !self.rendered).then(|| self.agent_at_work(cx)).flatten();
+    pub(super) fn render_agent_caret(&self, at: Option<AtWork>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let at = (self.load_error.is_none() && !self.rendered).then_some(at).flatten();
         let bright = at.as_ref().map(|at| vec![at.line]);
         self.editor.update(cx, |editor, cx| editor.set_bright_line_numbers(bright, cx));
         let at = at?;
