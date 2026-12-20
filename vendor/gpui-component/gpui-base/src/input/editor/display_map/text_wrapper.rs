@@ -584,6 +584,19 @@ impl TextWrapper {
         self.update_all(&self.text.clone(), cx);
     }
 
+    /// dove patch (large file perf): replace the entire rope without splicing
+    /// against stale rows from the previous text, and drop stale inline metrics
+    /// and width measurements.
+    pub(crate) fn replace_text(&mut self, text: &Rope, cx: &mut App) {
+        self.inline_metrics = Rc::from([]);
+        self.lines = SumTree::new(&());
+        self.width_measurements.borrow_mut().clear();
+        self.text = text.clone();
+        if self._initialized {
+            self.update_all(text, cx);
+        }
+    }
+
     pub(crate) fn prepare_if_need(&mut self, text: &Rope, cx: &mut App) -> bool {
         if self._initialized {
             return false;
@@ -931,9 +944,13 @@ impl TextWrapper {
 
     /// Update the text wrapper and recalculate the wrapped lines.
     ///
-    /// If the `text` is the same as the current text, do nothing.
+    /// Clears any previously wrapped rows first so replacing with a shorter
+    /// rope never leaves stale trailing lines in `self.lines`.
     fn update_all(&mut self, text: &Rope, cx: &mut App) {
-        self.update(text, &(0..text.len()), &text, cx);
+        // dove patch (large file perf): drop prior SumTree rows before rebuilding.
+        self.lines = SumTree::new(&());
+        self.text = text.clone();
+        self.update(text, &(0..text.len()), text, cx);
     }
 
     /// Return display point (with soft wrap) from the given byte offset in the text.

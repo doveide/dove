@@ -2031,4 +2031,83 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn typing_after_clearing_or_shortening_multiline_prompt_does_not_crash() {
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::agents::tests::install_store(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };
+                let composer = cx.new(|cx| Composer::for_task(deps, "Ask AI, or describe a task", window, cx));
+                composer.update(cx, |c, cx| c.focus(window, cx));
+                cx.new(|_| Focused { composer })
+            })
+            .expect("the test platform opens windows")
+        });
+
+        cx.update(|cx| {
+            let composer = window.read(cx).expect("the window is open").composer.clone();
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    // Prepare the display map with a multi-line prompt whose second line is 73 bytes.
+                    let second_line = "x".repeat(73);
+                    let multiline = format!("first line\n{second_line}\nthird line");
+                    composer.update(cx, |c, cx| c.set_text(multiline, window, cx));
+                    window.draw(cx).clear(cx);
+
+                    // Submitting clears the textarea to "" via whole-buffer replacement (`replace_rope`).
+                    composer.update(cx, |c, cx| c.submit(false, window, cx));
+                    window.draw(cx).clear(cx);
+                    assert_eq!(composer.read(cx).input.read(cx).display_map().buffer_line_count(), 1);
+
+                    // Typing a character after clearing must not slice stale ghost lines.
+                    window.dispatch_keystroke(Keystroke::parse("a").unwrap(), cx);
+                    window.draw(cx).clear(cx);
+                    assert_eq!(composer.read(cx).text(cx), "a");
+                    assert_eq!(composer.read(cx).input.read(cx).display_map().buffer_line_count(), 1);
+
+                    // Replacing a multi-line prompt directly with a shorter 1-line draft (and via `set_rope`)
+                    // must also drop all trailing rows from the display map.
+                    composer.update(cx, |c, cx| c.set_text(format!("one\n{second_line}\nthree"), window, cx));
+                    window.draw(cx).clear(cx);
+                    composer.update(cx, |c, cx| {
+                        c.set_draft(Draft { text: "short".into(), attachments: vec![], quotes: vec![], reply: None }, window, cx);
+                    });
+                    window.draw(cx).clear(cx);
+                    assert_eq!(composer.read(cx).text(cx), "short");
+                    assert_eq!(composer.read(cx).input.read(cx).display_map().buffer_line_count(), 1);
+
+                    // `set_rope` shrinking from multi-line to 1 line on a prepared state.
+                    composer.update(cx, |c, cx| {
+                        c.set_text(format!("alpha\n{second_line}\ngamma"), window, cx);
+                    });
+                    window.draw(cx).clear(cx);
+                    let input = composer.read(cx).input.clone();
+                    input.update(cx, |input, cx| {
+                        input.set_rope(gpui_kit::component::input::Rope::from("single"), window, cx);
+                    });
+                    window.draw(cx).clear(cx);
+                    assert_eq!(composer.read(cx).text(cx), "single");
+                    assert_eq!(composer.read(cx).input.read(cx).display_map().buffer_line_count(), 1);
+
+                    // Select-all + Backspace on a multi-line prompt, then typing again.
+                    composer.update(cx, |c, cx| {
+                        c.set_text(format!("row1\n{second_line}\nrow3"), window, cx);
+                    });
+                    window.draw(cx).clear(cx);
+                    let select_all = if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" };
+                    window.dispatch_keystroke(Keystroke::parse(select_all).unwrap(), cx);
+                    window.dispatch_keystroke(Keystroke::parse("backspace").unwrap(), cx);
+                    window.draw(cx).clear(cx);
+                    window.dispatch_keystroke(Keystroke::parse("b").unwrap(), cx);
+                    window.draw(cx).clear(cx);
+                    assert_eq!(composer.read(cx).text(cx), "b");
+                    assert_eq!(composer.read(cx).input.read(cx).display_map().buffer_line_count(), 1);
+                })
+                .expect("the window is open");
+        });
+    }
 }
