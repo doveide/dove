@@ -73,7 +73,9 @@ pub struct Chat {
     /// The model's short id (`opus-5-5`).
     pub model: Option<SharedString>,
     pub messages: u64,
-    /// Title, model and folder, lower case, for the search.
+    /// Short badge label when imported from an external tool (`Pi`, `Claude`, `Codex`, `OpenCode`).
+    pub source: Option<SharedString>,
+    /// Title, model, source, and folder, lower case, for the search.
     haystack: String,
 }
 
@@ -87,14 +89,30 @@ impl Chat {
             },
         };
         let model = summary.model.as_deref().map(|model| SharedString::from(short_model(model)));
+        let source = summary
+            .source
+            .as_deref()
+            .and_then(dove_agents::sessions::SourceKind::parse)
+            .filter(|kind| *kind != dove_agents::sessions::SourceKind::DoveBackup)
+            .map(|kind| SharedString::new_static(kind.short_label()));
         let cwd = summary.session.cwd;
         let haystack = format!(
-            "{} {} {}",
+            "{} {} {} {}",
             title.to_lowercase(),
             model.as_deref().unwrap_or_default().to_lowercase(),
+            source.as_deref().unwrap_or_default().to_lowercase(),
             cwd.to_string_lossy().to_lowercase()
         );
-        Self { id: summary.session.id, title, cwd, updated_at: summary.session.updated_at, model, messages: summary.messages, haystack }
+        Self {
+            id: summary.session.id,
+            title,
+            cwd,
+            updated_at: summary.session.updated_at,
+            model,
+            messages: summary.messages,
+            source,
+            haystack,
+        }
     }
 }
 
@@ -623,6 +641,18 @@ impl ChatHistory {
                                     .child("open here"),
                             )
                         })
+                        .when_some(chat.source.clone(), |this, badge| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .rounded(px(10.))
+                                    .bg(t.veil(0x14))
+                                    .text_size(px(10.))
+                                    .text_color(t.text_secondary)
+                                    .child(badge),
+                            )
+                        })
                         .child(
                             div()
                                 .min_w_0()
@@ -724,6 +754,24 @@ impl Render for ChatHistory {
             .child(self.render_switch(&t, window, cx))
             .child(
                 div()
+                    .id("chat-history-import")
+                    .flex_none()
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(t.hover_bg))
+                    .child(Icon::new(IconName::ArrowDown).size(px(14.)).text_color(t.text_muted))
+                    .managed_tooltip(|window, cx| Tooltip::new("Import sessions…").build(window, cx))
+                    .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                        cx.emit(ChatHistoryEvent::Dismissed);
+                        window.dispatch_action(Box::new(crate::actions::ImportSessions), cx);
+                    })),
+            )
+            .child(
+                div()
                     .id("chat-history-close")
                     .flex_none()
                     .size(px(24.))
@@ -802,6 +850,7 @@ mod tests {
             messages: 2,
             model: model.map(Into::into),
             first_prompt: None,
+            source: None,
         })
     }
 
@@ -888,6 +937,7 @@ mod tests {
             messages: 3,
             model: Some("anthropic/claude-opus-5-5".into()),
             first_prompt: Some("\n  set up the bot\nwith slash commands".into()),
+            source: None,
         };
         let chat = Chat::new(summary.clone());
         assert_eq!(chat.title.as_ref(), "set up the bot");

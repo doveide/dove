@@ -184,6 +184,18 @@ CREATE TABLE IF NOT EXISTS consolidation_spend (
     day       TEXT PRIMARY KEY,
     spent_usd REAL NOT NULL DEFAULT 0.0
 );
+
+CREATE TABLE IF NOT EXISTS session_imports (
+    session_id        TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    source            TEXT NOT NULL,
+    source_id         TEXT NOT NULL,
+    source_path       TEXT,
+    source_updated_at INTEGER NOT NULL DEFAULT 0,
+    imported_at       INTEGER NOT NULL,
+    fingerprint       TEXT NOT NULL,
+    imported_seq_max  INTEGER NOT NULL DEFAULT -1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS session_imports_source_key ON session_imports(source, source_id);
 ";
 
 /// A `sessions` row.
@@ -243,6 +255,101 @@ pub struct ChatSummary {
     pub model: Option<String>,
     /// The first prompt's text, for a chat with no title.
     pub first_prompt: Option<String>,
+    /// External tool this chat was imported from (`pi`, `claude`, `codex`,
+    /// `opencode`), or `None` for a native Dove session.
+    pub source: Option<String>,
+}
+
+/// Stored provenance of an imported session (`session_imports`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportRecord {
+    pub session_id: SessionId,
+    pub source: String,
+    pub source_id: String,
+    pub source_path: Option<PathBuf>,
+    pub source_updated_at: i64,
+    pub imported_at: i64,
+    pub fingerprint: String,
+    /// Highest `entries.seq` written by the importer (`-1` when none or when
+    /// restored as a native Dove session whose usage counts normally).
+    pub imported_seq_max: i64,
+    /// Highest `entries.seq` currently in the session; greater than
+    /// `imported_seq_max` when the user has already continued the chat in Dove.
+    pub current_seq_max: i64,
+}
+
+impl ImportRecord {
+    /// True when the user has appended new turns in Dove after the import.
+    pub fn has_local_continuation(&self) -> bool {
+        self.imported_seq_max >= 0 && self.current_seq_max > self.imported_seq_max
+    }
+}
+
+/// One entry supplied to [`SessionStore::import_session`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedEntry {
+    /// Source-local entry id used to wire `parent_id` and body references
+    /// (`Compaction`, `BranchSummary`, `Label`); remapped to a fresh UUID v7
+    /// on insert so imported rows never collide across sessions.
+    pub id: String,
+    pub parent_id: Option<String>,
+    /// Unix milliseconds.
+    pub created_at: i64,
+    pub body: EntryBody,
+}
+
+/// Everything [`SessionStore::import_session`] needs to persist one imported
+/// or restored session atomically.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportSessionSpec {
+    /// Stable source tag (`pi`, `claude`, `codex`, `opencode`, `dove`).
+    pub source: String,
+    /// Stable identifier within `source` (used for deduplication).
+    pub source_id: String,
+    /// Original file or database path on disk, when known.
+    pub source_path: Option<PathBuf>,
+    /// Working directory the session belongs to.
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub title_auto: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Stable content hash used to detect whether the source changed since last import.
+    pub fingerprint: String,
+    /// Entries in topological append order (parents before children).
+    pub entries: Vec<ImportedEntry>,
+    /// Source-local id of the active leaf; defaults to the last entry when `None`.
+    pub leaf_id: Option<String>,
+    /// Optional saved approval mode (e.g. from a Dove backup).
+    pub approval_mode: Option<String>,
+    /// When `true`, imported entries are excluded from Dove's spending/budget
+    /// totals while any later turns appended in Dove still count.
+    pub exclude_imported_usage: bool,
+    /// When restoring a native Dove backup, preserve its original `session.id`
+    /// if it does not already exist in this store.
+    pub preferred_session_id: Option<String>,
+}
+
+/// How [`SessionStore::import_session`] handles an already-imported `(source, source_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportMode {
+    /// Skip any `(source, source_id)` already present in `session_imports`.
+    SkipExisting,
+    /// Re-sync when `fingerprint` changed and the session has not been continued
+    /// locally in Dove; skip unchanged or locally diverged sessions.
+    UpdateIfChanged,
+    /// Always import as a new standalone session (disassociates provenance
+    /// key by giving it a unique suffixed `source_id`).
+    ImportCopy,
+}
+
+/// Outcome of [`SessionStore::import_session`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportOutcome {
+    Imported { session_id: SessionId },
+    Updated { session_id: SessionId },
+    Skipped { session_id: SessionId },
+    Diverged { session_id: SessionId },
 }
 
 /// One assistant message's usage, for spending ([`SessionStore::usage_since`]).
@@ -698,12 +805,21 @@ impl SessionStore {
             }
         }
         let mut prompts = first_prompts(&db)?;
+        let mut sources: HashMap<String, String> = HashMap::new();
+        if table_exists(&db, "session_imports")? {
+            let mut statement = db.prepare("SELECT session_id, source FROM session_imports WHERE source <> 'dove'")?;
+            for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
+                let (session, source) = row?;
+                sources.insert(session, source);
+            }
+        }
         Ok(sessions
             .into_iter()
             .map(|session| ChatSummary {
                 messages: messages.get(&*session.id).copied().unwrap_or_default(),
                 model: models.remove(&*session.id),
                 first_prompt: prompts.remove(&*session.id),
+                source: sources.remove(&*session.id),
                 session,
             })
             .collect())
@@ -1026,6 +1142,327 @@ impl SessionStore {
         }
         Ok(out)
     }
+
+    /// Every non-empty session in `dove.db`, newest first (used by export/backup).
+    pub fn list_all_sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        let db = self.db();
+        let mut statement = db.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions s
+             WHERE EXISTS (SELECT 1 FROM entries e WHERE e.session_id = s.id)
+             ORDER BY s.updated_at DESC, s.id DESC"
+        ))?;
+        let rows = statement.query_map([], session_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every entry in `session`, in `seq` order (including non-active branches),
+    /// for lossless backup and restore.
+    pub fn all_entries(&self, session: &str) -> anyhow::Result<Vec<Entry>> {
+        let db = self.db();
+        session_info(&db, session)?;
+        let mut statement =
+            db.prepare("SELECT id, parent_id, seq, body, created_at FROM entries WHERE session_id = ?1 ORDER BY seq ASC")?;
+        let rows = statement.query_map([session], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (id, parent_id, seq, body, created_at) = row?;
+            let body = serde_json::from_str(&body).with_context(|| format!("decoding entry {id}"))?;
+            entries.push(Entry { id: id.into(), parent_id: parent_id.map(Arc::from), seq, created_at, body });
+        }
+        Ok(entries)
+    }
+
+    /// All recorded imports keyed by `(source, source_id)`, including each
+    /// session's current highest entry sequence so callers can detect local
+    /// continuations.
+    pub fn import_records(&self) -> anyhow::Result<HashMap<(String, String), ImportRecord>> {
+        let db = self.db();
+        if !table_exists(&db, "session_imports")? {
+            return Ok(HashMap::new());
+        }
+        let mut statement = db.prepare(
+            "SELECT si.session_id, si.source, si.source_id, si.source_path, si.source_updated_at,
+                    si.imported_at, si.fingerprint, si.imported_seq_max,
+                    COALESCE((SELECT MAX(e.seq) FROM entries e WHERE e.session_id = si.session_id), -1)
+             FROM session_imports si",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(ImportRecord {
+                session_id: row.get::<_, String>(0)?.into(),
+                source: row.get(1)?,
+                source_id: row.get(2)?,
+                source_path: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
+                source_updated_at: row.get(4)?,
+                imported_at: row.get(5)?,
+                fingerprint: row.get(6)?,
+                imported_seq_max: row.get(7)?,
+                current_seq_max: row.get(8)?,
+            })
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let record = row?;
+            map.insert((record.source.clone(), record.source_id.clone()), record);
+        }
+        Ok(map)
+    }
+
+    /// Import provenance for one session, if it was imported.
+    pub fn import_record_for(&self, session: &str) -> anyhow::Result<Option<ImportRecord>> {
+        let db = self.db();
+        if !table_exists(&db, "session_imports")? {
+            return Ok(None);
+        }
+        Ok(db
+            .query_row(
+                "SELECT si.session_id, si.source, si.source_id, si.source_path, si.source_updated_at,
+                        si.imported_at, si.fingerprint, si.imported_seq_max,
+                        COALESCE((SELECT MAX(e.seq) FROM entries e WHERE e.session_id = si.session_id), -1)
+                 FROM session_imports si WHERE si.session_id = ?1",
+                [session],
+                |row| {
+                    Ok(ImportRecord {
+                        session_id: row.get::<_, String>(0)?.into(),
+                        source: row.get(1)?,
+                        source_id: row.get(2)?,
+                        source_path: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
+                        source_updated_at: row.get(4)?,
+                        imported_at: row.get(5)?,
+                        fingerprint: row.get(6)?,
+                        imported_seq_max: row.get(7)?,
+                        current_seq_max: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Import or restore one session atomically into `dove.db`.
+    pub fn import_session(&self, spec: &ImportSessionSpec, mode: ImportMode) -> anyhow::Result<ImportOutcome> {
+        if spec.entries.is_empty() {
+            bail!("cannot import empty session {}:{}", spec.source, spec.source_id);
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let now = now_ms();
+
+        let existing: Option<(String, String, i64, i64)> = tx
+            .query_row(
+                "SELECT si.session_id, si.fingerprint, si.imported_seq_max,
+                        COALESCE((SELECT MAX(e.seq) FROM entries e WHERE e.session_id = si.session_id), -1)
+                 FROM session_imports si
+                 WHERE si.source = ?1 AND si.source_id = ?2",
+                params![spec.source, spec.source_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        // Also check whether a native session with `preferred_session_id` already exists
+        // (for restoring a Dove backup onto a machine that already has the session).
+        let native_match: Option<String> = if existing.is_none()
+            && let Some(preferred) = spec.preferred_session_id.as_deref()
+        {
+            tx.query_row("SELECT id FROM sessions WHERE id = ?1", [preferred], |row| row.get(0)).optional()?
+        } else {
+            None
+        };
+
+        if let Some(existing_id) = native_match {
+            match mode {
+                ImportMode::SkipExisting | ImportMode::UpdateIfChanged => {
+                    tx.commit()?;
+                    return Ok(ImportOutcome::Skipped { session_id: existing_id.into() });
+                }
+                ImportMode::ImportCopy => {}
+            }
+        }
+
+        let mut effective_source_id = spec.source_id.clone();
+        let updating_session: Option<String> = match existing {
+            Some((existing_id, existing_fp, imported_seq_max, current_seq_max)) => match mode {
+                ImportMode::SkipExisting => {
+                    tx.commit()?;
+                    return Ok(ImportOutcome::Skipped { session_id: existing_id.into() });
+                }
+                ImportMode::UpdateIfChanged => {
+                    if existing_fp == spec.fingerprint {
+                        tx.commit()?;
+                        return Ok(ImportOutcome::Skipped { session_id: existing_id.into() });
+                    }
+                    if imported_seq_max >= 0 && current_seq_max > imported_seq_max {
+                        tx.commit()?;
+                        return Ok(ImportOutcome::Diverged { session_id: existing_id.into() });
+                    }
+                    Some(existing_id)
+                }
+                ImportMode::ImportCopy => {
+                    effective_source_id = format!("{}#copy-{}", spec.source_id, Uuid::now_v7());
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let (session_id, is_update) = if let Some(id) = updating_session {
+            tx.execute("DELETE FROM entries_fts WHERE session_id = ?1", [&id])?;
+            tx.execute("DELETE FROM entries WHERE session_id = ?1", [&id])?;
+            // Preserve user-set title if `title_auto == 0`.
+            let keep_title: Option<(Option<String>, bool)> = tx
+                .query_row("SELECT title, title_auto FROM sessions WHERE id = ?1", [&id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let (title, title_auto) = match keep_title {
+                Some((Some(existing_title), false)) if !existing_title.trim().is_empty() => (Some(existing_title), false),
+                _ => (spec.title.clone(), spec.title_auto),
+            };
+            tx.execute(
+                "UPDATE sessions SET cwd = ?2, title = ?3, title_auto = ?4, created_at = ?5, updated_at = ?6, leaf_entry_id = NULL
+                 WHERE id = ?1",
+                params![id, cwd_key(&spec.cwd), title, title_auto, spec.created_at, spec.updated_at],
+            )?;
+            (id, true)
+        } else {
+            let id = match (mode, spec.preferred_session_id.as_deref()) {
+                (ImportMode::ImportCopy, _) => Uuid::now_v7().to_string(),
+                (_, Some(preferred)) if !preferred.is_empty() => {
+                    let exists: Option<i64> =
+                        tx.query_row("SELECT 1 FROM sessions WHERE id = ?1", [preferred], |row| row.get(0)).optional()?;
+                    if exists.is_some() { Uuid::now_v7().to_string() } else { preferred.to_owned() }
+                }
+                _ => Uuid::now_v7().to_string(),
+            };
+            tx.execute(
+                "INSERT INTO sessions (id, cwd, title, title_auto, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, cwd_key(&spec.cwd), spec.title, spec.title_auto, spec.created_at, spec.updated_at],
+            )?;
+            (id, false)
+        };
+
+        // Pre-allocate fresh UUID v7s for every imported entry so cross-references
+        // (`parent_id`, `Compaction.first_kept_entry_id`, `BranchSummary.from_id`,
+        // `Label.target_id`) remain valid even across forward/backward links.
+        let mut renamed: HashMap<EntryId, EntryId> = HashMap::with_capacity(spec.entries.len());
+        let mut new_ids: Vec<EntryId> = Vec::with_capacity(spec.entries.len());
+        for entry in &spec.entries {
+            let fresh: EntryId = Uuid::now_v7().to_string().into();
+            renamed.insert(Arc::from(entry.id.as_str()), fresh.clone());
+            new_ids.push(fresh);
+        }
+
+        let mut last_id: Option<EntryId> = None;
+        for (seq, (entry, fresh_id)) in spec.entries.iter().zip(new_ids.iter()).enumerate() {
+            let parent = entry.parent_id.as_deref().and_then(|pid| renamed.get(pid)).map(|p| &**p);
+            let body = renamed_body(&entry.body, &renamed);
+            insert_entry(&tx, &session_id, fresh_id, parent, seq as i64, &body, entry.created_at)?;
+            last_id = Some(fresh_id.clone());
+        }
+
+        let leaf_id = spec.leaf_id.as_deref().and_then(|wanted| renamed.get(wanted)).cloned().or(last_id);
+        tx.execute("UPDATE sessions SET leaf_entry_id = ?2 WHERE id = ?1", params![session_id, leaf_id.as_deref()])?;
+
+        if let Some(mode_name) = spec.approval_mode.as_deref() {
+            tx.execute(
+                "INSERT INTO session_modes (session_id, mode) VALUES (?1, ?2)
+                 ON CONFLICT(session_id) DO UPDATE SET mode = ?2",
+                params![session_id, mode_name],
+            )?;
+        }
+
+        let imported_seq_max = if spec.exclude_imported_usage { (spec.entries.len() as i64) - 1 } else { -1 };
+        let source_path_str = spec.source_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        tx.execute(
+            "INSERT INTO session_imports (session_id, source, source_id, source_path, source_updated_at, imported_at, fingerprint, imported_seq_max)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(session_id) DO UPDATE SET
+               source = excluded.source,
+               source_id = excluded.source_id,
+               source_path = excluded.source_path,
+               source_updated_at = excluded.source_updated_at,
+               imported_at = excluded.imported_at,
+               fingerprint = excluded.fingerprint,
+               imported_seq_max = excluded.imported_seq_max",
+            params![
+                session_id,
+                spec.source,
+                effective_source_id,
+                source_path_str,
+                spec.updated_at,
+                now,
+                spec.fingerprint,
+                imported_seq_max
+            ],
+        )?;
+
+        tx.commit()?;
+        if is_update {
+            Ok(ImportOutcome::Updated { session_id: session_id.into() })
+        } else {
+            Ok(ImportOutcome::Imported { session_id: session_id.into() })
+        }
+    }
+
+    /// Create an atomic, consistent single-file SQLite backup snapshot of `dove.db`
+    /// using `VACUUM INTO`. Safe while WAL mode is active on Windows, macOS, and Linux.
+    pub fn backup_sqlite(&self, dest: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("dove-backup.db");
+        let tmp = dest.with_file_name(format!(".{file_name}.{}.tmp", Uuid::now_v7()));
+        let _ = std::fs::remove_file(&tmp);
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        {
+            let db = self.db();
+            if let Err(err) = db.execute("VACUUM INTO ?1", [&tmp_str]) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err).with_context(|| format!("backing up database into {}", dest.display()));
+            }
+        }
+        let _ = dove_os::paths::set_owner_only(&tmp);
+        if dest.exists() {
+            // On Windows, `fs::rename` fails if the destination already exists.
+            std::fs::remove_file(dest).with_context(|| format!("replacing existing {}", dest.display()))?;
+        }
+        std::fs::rename(&tmp, dest).with_context(|| format!("moving backup to {}", dest.display()))?;
+        let _ = dove_os::paths::set_owner_only(dest);
+        Ok(())
+    }
+
+    /// Save an automatic pre-import backup under `<agent_dir>/backups/` and keep
+    /// only the newest 5 pre-import snapshots.
+    pub fn auto_backup_before_import(&self, agent_dir: &Path) -> anyhow::Result<PathBuf> {
+        let dir = agent_dir.join("backups");
+        dove_os::paths::ensure_private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let dest = dir.join(format!("dove-pre-import-{}.db", now_ms()));
+        self.backup_sqlite(&dest)?;
+        prune_old_backups(&dir, "dove-pre-import-", 5);
+        Ok(dest)
+    }
+}
+
+fn prune_old_backups(dir: &Path, prefix: &str, keep: usize) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<PathBuf> = read
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix) && n.ends_with(".db")))
+        .collect();
+    files.sort();
+    if files.len() > keep {
+        for old in &files[..files.len() - keep] {
+            let _ = std::fs::remove_file(old);
+        }
+    }
 }
 
 /// A Flock worker's kept transcript.
@@ -1139,8 +1576,15 @@ fn table_exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
 /// kept aside (`usage_asides`, with their `label`). A copy (a fork's, a
 /// resumed agent's) counts where it first was.
 fn answers(db: &Connection) -> rusqlite::Result<String> {
-    let own = "SELECT session_id, created_at, body FROM entries
-               WHERE rowid IN (SELECT MIN(rowid) FROM entries WHERE kind = 'message' AND created_at >= ?1 GROUP BY body)";
+    let exclude_imported = if table_exists(db, "session_imports")? {
+        "AND NOT EXISTS (SELECT 1 FROM session_imports si WHERE si.session_id = entries.session_id AND si.imported_seq_max >= 0 AND entries.seq <= si.imported_seq_max)"
+    } else {
+        ""
+    };
+    let own = format!(
+        "SELECT session_id, created_at, body FROM entries
+         WHERE rowid IN (SELECT MIN(rowid) FROM entries WHERE kind = 'message' AND created_at >= ?1 {exclude_imported} GROUP BY body)"
+    );
     let asides =
         "SELECT session_id, created_at, json_object('message', json(body), 'label', label) FROM usage_asides WHERE created_at >= ?1";
     if !table_exists(db, "flock_entries")? {
@@ -1987,5 +2431,95 @@ mod tests {
         assert!((spent - 0.76).abs() < 1e-9, "{spent}");
         store.delete(&s).unwrap();
         assert_eq!(store.usage_since(0).unwrap().len(), 1, "a deleted chat's attempts go with it");
+    }
+
+    #[test]
+    fn imported_session_excludes_imported_usage_but_counts_local_continuation_and_protects_diverged() {
+        use std::path::PathBuf;
+
+        use super::{ImportMode, ImportOutcome, ImportSessionSpec, ImportedEntry};
+        use dove_llm::{Cost, StopReason, Usage};
+
+        let store = memory();
+        let paid = Usage {
+            input: 1000,
+            output: 200,
+            cost: Cost { input: 0.05, output: 0.05, total: 0.10, ..Cost::default() },
+            ..Usage::default()
+        };
+        let mut spec = ImportSessionSpec {
+            source: "pi".into(),
+            source_id: "pi-1".into(),
+            source_path: None,
+            cwd: PathBuf::from("/work/proj"),
+            title: Some("Old pi chat".into()),
+            title_auto: true,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_005_000,
+            fingerprint: "fp-v1".into(),
+            entries: vec![
+                ImportedEntry { id: "e1".into(), parent_id: None, created_at: 1_700_000_000_000, body: message(user("old prompt")) },
+                ImportedEntry {
+                    id: "e2".into(),
+                    parent_id: Some("e1".into()),
+                    created_at: 1_700_000_001_000,
+                    body: message(assistant_with(
+                        vec![dove_llm::Content::Text { text: "old answer".into(), text_signature: None }],
+                        StopReason::Stop,
+                        paid.clone(),
+                    )),
+                },
+            ],
+            leaf_id: Some("e2".into()),
+            approval_mode: None,
+            exclude_imported_usage: true,
+            preferred_session_id: None,
+        };
+
+        let ImportOutcome::Imported { session_id } = store.import_session(&spec, ImportMode::UpdateIfChanged).unwrap() else {
+            panic!("expected Imported");
+        };
+        assert!(store.spend_since(0).unwrap().is_empty());
+        assert!(store.usage_since(0).unwrap().is_empty());
+        let chats = store.chats(10).unwrap();
+        assert_eq!(chats[0].source.as_deref(), Some("pi"));
+
+        spec.fingerprint = "fp-v2".into();
+        spec.entries.push(ImportedEntry {
+            id: "e3".into(),
+            parent_id: Some("e2".into()),
+            created_at: 1_700_000_002_000,
+            body: message(user("second external prompt")),
+        });
+        spec.leaf_id = Some("e3".into());
+        assert_eq!(
+            store.import_session(&spec, ImportMode::UpdateIfChanged).unwrap(),
+            ImportOutcome::Updated { session_id: session_id.clone() }
+        );
+        assert_eq!(store.branch(&session_id).unwrap().len(), 3);
+
+        store
+            .append(
+                &session_id,
+                message(assistant_with(
+                    vec![dove_llm::Content::Text { text: "new dove reply".into(), text_signature: None }],
+                    StopReason::Stop,
+                    paid,
+                )),
+            )
+            .unwrap();
+        let spend = store.spend_since(0).unwrap();
+        assert_eq!(spend.len(), 1);
+        assert!((spend[0].1 - 0.10).abs() < 1e-6, "only the new Dove turn counts toward spend");
+
+        spec.fingerprint = "fp-v3".into();
+        assert_eq!(
+            store.import_session(&spec, ImportMode::UpdateIfChanged).unwrap(),
+            ImportOutcome::Diverged { session_id: session_id.clone() }
+        );
+        let ImportOutcome::Imported { session_id: copy_id } = store.import_session(&spec, ImportMode::ImportCopy).unwrap() else {
+            panic!("expected copy import");
+        };
+        assert_ne!(copy_id, session_id);
     }
 }

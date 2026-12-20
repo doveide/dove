@@ -151,6 +151,10 @@ actions!(
         NewAgent,
         /// The project's earlier agent chats, over the focused agent block.
         ShowChatHistory,
+        /// Import sessions from Pi, Claude Code, Codex, OpenCode, or a backup.
+        ImportSessions,
+        /// Back up or restore Dove sessions (.jsonl bundle or dove.db snapshot).
+        BackupSessions,
         /// The running-agents popover over the dock's agent stack.
         ShowAgents,
         /// The agents manager sheet, on its sessions.
@@ -703,6 +707,20 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         spec(Agents, "New task", None, IconName::Plus, NewTask),
         spec(Agents, "New agent", Some("Flock, in a new block"), IconName::Sparkles, NewAgent),
         spec(Agents, "Chat history", Some("this project's earlier chats, to reopen"), IconName::MessagesSquare, ShowChatHistory),
+        spec(
+            Agents,
+            "Import sessions…",
+            Some("bring chats from Pi, Claude Code, Codex, OpenCode, or another folder"),
+            IconName::ArrowDown,
+            ImportSessions,
+        ),
+        spec(
+            Agents,
+            "Back up or restore sessions…",
+            Some("export Dove chats as a portable backup or restore from one"),
+            IconName::Save,
+            BackupSessions,
+        ),
         spec(
             Agents,
             "Edit Flock flow…",

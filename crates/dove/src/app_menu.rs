@@ -164,6 +164,8 @@ fn menus() -> Vec<Menu> {
             Item::action("Running Agents", ShowAgents),
             Item::action("Agents Manager", OpenAgentsManager),
             Item::action("Chat History", ShowChatHistory),
+            Item::action("Import Sessions…", ImportSessions),
+            Item::action("Back Up Sessions…", BackupSessions),
             Item::action("Orchestration", OrchestrationView),
             Item::separator(),
             Item::action("Edit Flock Flow…", EditFlockFlow),

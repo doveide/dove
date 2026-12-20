@@ -845,6 +845,24 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   stays in the history. A restored or emptied block starts Flock at once, as a new
   block does, so the model pill and mode switch work before the first prompt; a reopened
   transcript's ages read from when its messages were sent.
+- **Session import, backup, and restore** — bring earlier sessions from **Pi**
+  (`~/.pi/agent/sessions`, plus any Pi-compatible JSONL tree folder via `DOVE_EXTRA_SESSION_DIRS`,
+  `--path`, or the UI's folder picker), **Claude Code** (`~/.claude/projects`,
+  `CLAUDE_CONFIG_DIR`), **Codex** (`~/.codex/sessions`, `CODEX_HOME`), and **OpenCode**
+  (`opencode.db` and legacy JSON storage under `$XDG_DATA_HOME/opencode`,
+  `~/.local/share/opencode`, or `%LOCALAPPDATA%\opencode` / `%APPDATA%\opencode` on Windows, plus
+  `OPENCODE_DATA` / `OPENCODE_DB`), or any picked file/folder, straight into `dove.db`. Open the
+  **Sessions** dialog from **Settings** (*Import or back up sessions* in the sidebar, or
+  *Settings › Agents › External sessions & backups*), the **Import…** button in Chat History
+  (`/resume`), the **Flock** menu, or the Command Palette (**Import sessions…** / **Back up or
+  restore sessions…**). Imported chats become searchable, resumable Dove sessions tagged with
+  their source badge, deduplicated on re-import (updating changed sessions unless you have already
+  continued them in Dove), and excluded from Dove's spending/budget totals while new turns sent in
+  Dove count normally; Dove automatically backs up `dove.db` before importing. From **Backup &
+  restore** (or `flock sessions scan|import|list|export|restore`), export Dove sessions as a
+  cross-OS portable `.jsonl` bundle (all sessions, one project, or native-only) or an atomic
+  SQLite `.db` snapshot, and restore any `.jsonl` bundle or `dove.db` into Dove with preview and
+  deduplication.
 - **Interrupted sessions** — a session that was working when dove closed or crashed is not a
   failure: reopened, it and the agents it had started show as **interrupted** (an amber pill
   in the Flock card, the Agents manager and the Orchestration

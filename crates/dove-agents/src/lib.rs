@@ -12,6 +12,7 @@ pub mod acp;
 pub mod auto_resume;
 pub mod mcp;
 pub mod native;
+pub mod sessions;
 
 pub use dove_agent_model as model;
 pub use dove_agent_model::*;
