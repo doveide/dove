@@ -139,6 +139,19 @@ pub fn has_active_agents(cx: &App) -> bool {
     })
 }
 
+/// Whether any agent session working inside `root` is active or waiting on the
+/// user.
+pub fn has_active_agents_in(root: &std::path::Path, cx: &App) -> bool {
+    AgentStore::try_read_global(cx).is_some_and(|store| {
+        store.sessions().iter().any(|session| {
+            let session = session.read(cx);
+            let cwd = session.cwd();
+            (dove_os::paths::same_path(cwd, root) || dove_os::paths::within(root, cwd) || dove_os::paths::within(cwd, root))
+                && session_active(session.status(), session.needs_you(), session.subagents())
+        })
+    })
+}
+
 /// The window is closing and its agents are to go on (or wait, paused) in
 /// the tray: the coming close keeps Dove running even when Settings ›
 /// Notifications doesn't.
