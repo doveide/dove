@@ -71,13 +71,87 @@ struct FileSnapshot {
 }
 
 impl FileSnapshot {
+    fn from_text(text: String) -> Self {
+        match jsonc::parse_object(&text) {
+            Ok(parsed) => Self { raw_text: Some(text), parsed: parsed.unwrap_or_default(), parse_error: false },
+            Err(_) => Self { raw_text: Some(text), parsed: Map::new(), parse_error: true },
+        }
+    }
+
     fn read(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        match jsonc::parse_object(&text) {
-            Ok(parsed) => Self { raw_text: Some(text), parsed: parsed.unwrap_or_default(), parse_error: false },
-            Err(_) => Self { raw_text: Some(text), parsed: Map::new(), parse_error: true },
+        Self::from_text(text)
+    }
+}
+
+/// Returns `true` when a file that previously held non-empty content suddenly
+/// reads as missing, empty (`""`), or syntactically invalid — the transient
+/// states observed while an external writer is mid-save (`open(O_TRUNC)` +
+/// `write()` or `unlink` + `rename`).
+fn is_potentially_torn_transition(prev: &FileSnapshot, current: &FileSnapshot) -> bool {
+    let had_content = prev.raw_text.as_deref().is_some_and(|t| !t.is_empty());
+    had_content && (current.raw_text.as_deref().is_none_or(str::is_empty) || current.parse_error)
+}
+
+/// Re-read all tracked files and compute their fine-grained key diff.
+///
+/// If a previously non-empty file transiently reads as empty, missing, or
+/// broken JSONC, retries up to `max_torn_retries` times (releasing the
+/// `tracked_files` lock while `wait_for_retry` pauses) so concurrent
+/// non-atomic saves finish before any snapshot change is committed.
+///
+/// Returns `None` if `wait_for_retry` signals that the watcher should stop.
+fn scan_tracked_files<R, W>(
+    tracked_files: &Mutex<HashMap<PathBuf, FileSnapshot>>,
+    max_torn_retries: u8,
+    mut read_snapshot: R,
+    mut wait_for_retry: W,
+) -> Option<(BTreeSet<String>, Vec<PathBuf>, bool)>
+where
+    R: FnMut(&Path) -> FileSnapshot,
+    W: FnMut() -> bool,
+{
+    let mut torn_retries = 0u8;
+    loop {
+        let mut changed_keys = BTreeSet::new();
+        let mut changed_paths = Vec::new();
+        let mut parse_error_changed = false;
+        let mut needs_retry = false;
+
+        {
+            let mut files = tracked_files.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut updates: Vec<(PathBuf, FileSnapshot)> = Vec::new();
+            for (path, snap) in files.iter() {
+                let current = read_snapshot(path);
+                if current.raw_text == snap.raw_text {
+                    continue;
+                }
+                if torn_retries < max_torn_retries && is_potentially_torn_transition(snap, &current) {
+                    needs_retry = true;
+                    break;
+                }
+                if current.parse_error != snap.parse_error {
+                    parse_error_changed = true;
+                }
+                changed_keys.extend(diff_keys(&snap.parsed, &current.parsed));
+                changed_paths.push(path.clone());
+                updates.push((path.clone(), current));
+            }
+            if !needs_retry {
+                for (path, current) in updates {
+                    files.insert(path, current);
+                }
+            }
+        }
+
+        if !needs_retry {
+            return Some((changed_keys, changed_paths, parse_error_changed));
+        }
+        torn_retries += 1;
+        if !wait_for_retry() {
+            return None;
         }
     }
 }
@@ -147,28 +221,39 @@ impl ConfigWatcher {
             stop: stop_tx,
         };
 
-        this.watch_dir(&user_config_dir);
         let user_file = paths::resolve_settings_file(&user_config_dir);
         this.track_file(&user_file);
         // Also track sibling legacy/jsonc path so creating settings.jsonc next
         // to settings.json (or vice versa) is picked up immediately.
         this.track_file(&user_config_dir.join(paths::SETTINGS_JSONC));
         this.track_file(&user_config_dir.join(paths::SETTINGS_JSON));
+        this.watch_dir(&user_config_dir);
 
         let revision = Arc::new(AtomicU64::new(0));
         let on_change = Arc::new(on_change);
 
         let _ = std::thread::Builder::new().name("dove-config-watcher".into()).spawn(move || {
-            let debounce = Duration::from_millis(80);
+            const DEBOUNCE: Duration = Duration::from_millis(80);
+            const MAX_DEBOUNCE: Duration = Duration::from_millis(300);
+            const MAX_TORN_RETRIES: u8 = 5;
+            const TORN_RETRY_DELAY: Duration = Duration::from_millis(20);
+
             loop {
                 // Wait for a filesystem signal or stop.
                 match fs_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(()) => {
-                        // Drain burst of rapid events during debounce window.
-                        let deadline = Instant::now() + debounce;
-                        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                            if fs_rx.recv_timeout(rem).is_err() {
-                                break;
+                        // Trailing-edge debounce: wait until events stay quiet
+                        // for `DEBOUNCE`, capped at `MAX_DEBOUNCE` so a steady
+                        // stream of events cannot starve delivery.
+                        let first = Instant::now();
+                        let max_deadline = first + MAX_DEBOUNCE;
+                        let mut quiet_deadline = (first + DEBOUNCE).min(max_deadline);
+                        while let Some(rem) = quiet_deadline.checked_duration_since(Instant::now()) {
+                            match fs_rx.recv_timeout(rem) {
+                                Ok(()) => {
+                                    quiet_deadline = (Instant::now() + DEBOUNCE).min(max_deadline);
+                                }
+                                Err(_) => break,
                             }
                         }
                     }
@@ -197,23 +282,13 @@ impl ConfigWatcher {
                     watch_dir_shared(&watcher, &watched_dirs, &dove_dir);
                 }
 
-                let mut changed_keys = BTreeSet::new();
-                let mut changed_paths = Vec::new();
-                let mut parse_error_changed = false;
-                {
-                    let mut files = tracked_files.lock().unwrap_or_else(PoisonError::into_inner);
-                    for (path, snap) in files.iter_mut() {
-                        let current = FileSnapshot::read(path);
-                        if current.raw_text != snap.raw_text {
-                            if current.parse_error != snap.parse_error {
-                                parse_error_changed = true;
-                            }
-                            changed_keys.extend(diff_keys(&snap.parsed, &current.parsed));
-                            changed_paths.push(path.clone());
-                            *snap = current;
-                        }
-                    }
-                }
+                let Some((changed_keys, changed_paths, parse_error_changed)) =
+                    scan_tracked_files(&tracked_files, MAX_TORN_RETRIES, FileSnapshot::read, || {
+                        stop_rx.recv_timeout(TORN_RETRY_DELAY) == Err(mpsc::RecvTimeoutError::Timeout)
+                    })
+                else {
+                    break;
+                };
                 if !changed_paths.is_empty() {
                     let rev = revision.fetch_add(1, Ordering::Relaxed) + 1;
                     on_change(ConfigChanged { changed_keys, parse_error_changed, revision: rev, paths: changed_paths });
@@ -227,16 +302,16 @@ impl ConfigWatcher {
     /// Register a project's `.dove/` directory for live hot-reload.
     pub fn watch_project(&self, project_root: &Path) {
         let dove_dir = project_root.join(".dove");
+        self.track_file(&dove_dir.join(paths::SETTINGS_JSONC));
+        self.track_file(&dove_dir.join(paths::SETTINGS_JSON));
         if dove_dir.is_dir() {
             self.watch_dir(&dove_dir);
         } else if project_root.is_dir() {
             // Watch project root non-recursively so creating `.dove/` later is noticed
             // and automatically upgraded to watching `.dove/`.
-            self.pending_projects.lock().unwrap_or_else(PoisonError::into_inner).insert(dove_dir.clone());
+            self.pending_projects.lock().unwrap_or_else(PoisonError::into_inner).insert(dove_dir);
             self.watch_dir(project_root);
         }
-        self.track_file(&dove_dir.join(paths::SETTINGS_JSONC));
-        self.track_file(&dove_dir.join(paths::SETTINGS_JSON));
     }
 
     /// Record a write performed by Dove itself so the watcher does not emit a
@@ -361,10 +436,103 @@ mod tests {
 
         let event = rx.recv_timeout(Duration::from_secs(5)).expect("watcher should fire on external edit");
         assert!(event.changed_keys.contains("editor.tab_size"), "changed keys: {:?}", event.changed_keys);
-        assert!(!event.changed_keys.contains("appearance.theme"), "unchanged key should not be reported");
+        assert!(
+            !event.changed_keys.contains("appearance.theme"),
+            "unchanged key should not be reported; changed keys: {:?}",
+            event.changed_keys
+        );
         assert!(!event.parse_error_changed);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_retries_transient_torn_reads_until_write_settles() {
+        let path = PathBuf::from("settings.jsonc");
+        let initial = FileSnapshot::from_text("{\n  \"editor.tab_size\": 4,\n  \"appearance.theme\": \"dark\"\n}\n".into());
+        let updated =
+            FileSnapshot::from_text("{\n  // changed externally\n  \"editor.tab_size\": 2,\n  \"appearance.theme\": \"dark\"\n}\n".into());
+
+        // Simulate reading mid-save: first truncated to empty (`O_TRUNC`),
+        // then half-written invalid JSONC, then missing (`unlink` + `rename`),
+        // before the final valid write lands.
+        let mut sequence = [
+            FileSnapshot::from_text(String::new()),
+            FileSnapshot::from_text("{\n  \"editor.tab_size\":".into()),
+            FileSnapshot::default(),
+            updated.clone(),
+        ]
+        .into_iter();
+
+        let tracked = Mutex::new(HashMap::from([(path.clone(), initial)]));
+        let mut retries = 0u8;
+        let (changed_keys, changed_paths, parse_error_changed) = scan_tracked_files(
+            &tracked,
+            5,
+            |_| sequence.next().unwrap_or_else(|| updated.clone()),
+            || {
+                retries += 1;
+                true
+            },
+        )
+        .expect("scan should complete once write settles");
+
+        assert_eq!(retries, 3);
+        assert_eq!(changed_keys, BTreeSet::from(["editor.tab_size".to_owned()]));
+        assert_eq!(changed_paths, vec![path]);
+        assert!(!parse_error_changed);
+    }
+
+    #[test]
+    fn scan_reports_persistent_truncation_and_syntax_errors_after_retries() {
+        let path = PathBuf::from("settings.jsonc");
+        let initial = FileSnapshot::from_text("{\n  \"editor.tab_size\": 4,\n  \"appearance.theme\": \"dark\"\n}\n".into());
+
+        // Genuinely clearing the file to empty is still reported once retries exhaust.
+        let tracked_empty = Mutex::new(HashMap::from([(path.clone(), initial.clone())]));
+        let mut empty_retries = 0u8;
+        let (keys, paths, parse_err) = scan_tracked_files(
+            &tracked_empty,
+            2,
+            |_| FileSnapshot::from_text(String::new()),
+            || {
+                empty_retries += 1;
+                true
+            },
+        )
+        .expect("persistent empty file should be reported");
+        assert_eq!(empty_retries, 2);
+        assert_eq!(keys, BTreeSet::from(["appearance.theme".to_owned(), "editor.tab_size".to_owned()]));
+        assert_eq!(paths, vec![path.clone()]);
+        assert!(!parse_err);
+
+        // Genuinely saving broken JSONC still flips `parse_error_changed`.
+        let tracked_broken = Mutex::new(HashMap::from([(path.clone(), initial)]));
+        let mut broken_retries = 0u8;
+        let (_keys, paths, parse_err) = scan_tracked_files(
+            &tracked_broken,
+            2,
+            |_| FileSnapshot::from_text("{ broken".into()),
+            || {
+                broken_retries += 1;
+                true
+            },
+        )
+        .expect("persistent syntax error should be reported");
+        assert_eq!(broken_retries, 2);
+        assert_eq!(paths, vec![path]);
+        assert!(parse_err);
+    }
+
+    #[test]
+    fn scan_aborts_cleanly_when_stopped_during_torn_retry() {
+        let path = PathBuf::from("settings.jsonc");
+        let initial = FileSnapshot::from_text("{\"editor.tab_size\": 4}\n".into());
+        let tracked = Mutex::new(HashMap::from([(path.clone(), initial.clone())]));
+
+        let result = scan_tracked_files(&tracked, 3, |_| FileSnapshot::from_text(String::new()), || false);
+        assert!(result.is_none());
+        assert_eq!(tracked.lock().unwrap().get(&path).unwrap().raw_text, initial.raw_text);
     }
 
     #[cfg(unix)]
