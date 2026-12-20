@@ -432,8 +432,20 @@ pub struct FlowStore {
     after: HashMap<String, Then>,
     commits: HashMap<String, (String, Arc<Vec<Commit>>)>,
     commit_tasks: HashMap<String, Task<()>>,
+    /// Number of open Flow panes observing this store; background polling
+    /// pauses when zero panes are open so closing Flow stops spawning git/gh.
+    active_views: Arc<std::sync::atomic::AtomicUsize>,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Keeps [`FlowStore`] polling active while a Flow pane is open.
+pub(crate) struct FlowViewGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for FlowViewGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 struct FlowGlobal(Entity<FlowStore>);
@@ -467,10 +479,25 @@ fn signature(project: &Project) -> u64 {
 }
 
 impl FlowStore {
+    pub(crate) fn retain_view(&mut self, cx: &mut Context<Self>) -> FlowViewGuard {
+        let prev = self.active_views.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 0 {
+            self.refresh(cx);
+        }
+        FlowViewGuard(self.active_views.clone())
+    }
+
+    fn has_views(&self) -> bool {
+        self.active_views.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
     fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
         let builds = build::builds(cx);
         let subscriptions = vec![
             cx.observe(&project, |this, project, cx| {
+                if !this.has_views() {
+                    return;
+                }
                 let signature = signature(project.read(cx));
                 if signature != this.signature {
                     this.refresh(cx);
@@ -483,7 +510,14 @@ impl FlowStore {
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        if this.has_views() {
+                            this.refresh(cx);
+                        }
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -503,6 +537,7 @@ impl FlowStore {
             after: HashMap::new(),
             commits: HashMap::new(),
             commit_tasks: HashMap::new(),
+            active_views: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             _poll: poll,
             _subscriptions: subscriptions,
         };

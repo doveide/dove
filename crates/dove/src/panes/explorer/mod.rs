@@ -647,42 +647,49 @@ impl FileTree {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             let _ = this.update(cx, |this, cx| {
                 this.marks_task = None;
-                this.compute_marks(cx);
-                cx.notify();
+                if this.compute_marks(cx) {
+                    cx.notify();
+                }
             });
         }));
     }
 
-    fn compute_marks(&mut self, cx: &mut Context<Self>) {
-        self.marks = tasks::file_marks(cx);
+    fn compute_marks(&mut self, cx: &mut Context<Self>) -> bool {
+        let marks = tasks::file_marks(cx);
         let root = self.root(cx);
         let ranked = |mark: &FileMark| (mark.working, mark.changed);
-        self.file_marks.clear();
-        for (ix, mark) in self.marks.iter().enumerate() {
-            let better = self.file_marks.get(&mark.path).is_none_or(|shown| ranked(mark) > ranked(&self.marks[shown.mark]));
+        let mut file_marks: HashMap<PathBuf, RowMark> = HashMap::new();
+        for (ix, mark) in marks.iter().enumerate() {
+            let better = file_marks.get(&mark.path).is_none_or(|shown| ranked(mark) > ranked(&marks[shown.mark]));
             if better {
-                self.file_marks.insert(mark.path.clone(), RowMark { role: mark.role, mark: ix });
+                file_marks.insert(mark.path.clone(), RowMark { role: mark.role, mark: ix });
             }
         }
-        self.folder_marks.clear();
-        for (path, shown) in &self.file_marks {
+        let mut folder_marks: HashMap<PathBuf, RowMark> = HashMap::new();
+        for (path, shown) in &file_marks {
             let mut dir = path.parent();
             while let Some(folder) = dir {
                 if !folder.starts_with(&root) || folder == root {
                     break;
                 }
-                let better =
-                    self.folder_marks.get(folder).is_none_or(|held| ranked(&self.marks[shown.mark]) > ranked(&self.marks[held.mark]));
+                let better = folder_marks.get(folder).is_none_or(|held| ranked(&marks[shown.mark]) > ranked(&marks[held.mark]));
                 if better {
-                    self.folder_marks.insert(folder.to_path_buf(), *shown);
+                    folder_marks.insert(folder.to_path_buf(), *shown);
                 }
                 dir = folder.parent();
             }
         }
-        // A card for a mark that went away closes.
-        if self.card.is_some_and(|(ix, _)| ix >= self.marks.len()) {
-            self.card = None;
+        let card_cleared = self.card.is_some_and(|(ix, _)| ix >= marks.len());
+        let changed = card_cleared || self.marks != marks || self.file_marks != file_marks || self.folder_marks != folder_marks;
+        if changed {
+            self.marks = marks;
+            self.file_marks = file_marks;
+            self.folder_marks = folder_marks;
+            if card_cleared {
+                self.card = None;
+            }
         }
+        changed
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {

@@ -527,7 +527,11 @@ impl OutlineView {
         // workspace notification.
         let text = file.read(cx).editor().read(cx).text().clone();
         // A slow answer is waited for, not asked for again on every tick.
-        if text != self.text || (self.status != Status::Ready && self.fetch_task.is_none()) {
+        // Terminal non-ready states (NoServer, Off, Missing, Stopped) are not
+        // re-fetched on every 2s tick or workspace notify; LSP store changes
+        // trigger `refresh_server` when a server starts or becomes available.
+        let retryable = matches!(self.status, Status::Loading | Status::Starting(_));
+        if text != self.text || (retryable && self.fetch_task.is_none()) {
             self.text = text;
             self.fetch(Duration::ZERO, cx);
         }

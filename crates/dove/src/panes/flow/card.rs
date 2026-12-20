@@ -284,12 +284,14 @@ pub struct FlowCardPanel {
     tools: Tools,
     input: Option<(InputKind, Entity<InputState>, Subscription)>,
     hovered: Option<usize>,
+    _view_guard: store::FlowViewGuard,
     _subscriptions: Vec<Subscription>,
 }
 
 impl FlowCardPanel {
     pub fn new(deps: PaneDeps, key: Option<String>, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = store::store(&deps.project, cx);
+        let view_guard = store.update(cx, |store, cx| store.retain_view(cx));
         if key.is_some() {
             store.update(cx, |store, cx| store.select(key, cx));
         }
@@ -321,6 +323,7 @@ impl FlowCardPanel {
             tools,
             input: None,
             hovered: None,
+            _view_guard: view_guard,
             _subscriptions: vec![cx.observe(&store, |_, _, cx| cx.notify())],
         }
     }

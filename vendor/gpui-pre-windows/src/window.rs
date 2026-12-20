@@ -58,6 +58,9 @@ pub struct WindowsWindowState {
     // dove patch (click-through frames): a `WM_GPUI_VSYNC_DRAW` was posted
     // and not handled yet; see `begin_vsync_thread`.
     pub vsync_draw_posted: Arc<AtomicBool>,
+    // dove patch (demand-driven vsync): set when this window needs a vsync frame.
+    pub frame_requested: Arc<AtomicBool>,
+    pub(crate) vsync_wake: Arc<VsyncWake>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -127,6 +130,7 @@ impl WindowsWindowState {
         disable_direct_composition: bool,
         invalidate_devices: Arc<AtomicBool>,
         draw_coordinator: Rc<DrawCoordinator>,
+        vsync_wake: Arc<VsyncWake>,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -175,6 +179,8 @@ impl WindowsWindowState {
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             vsync_draw_posted: Arc::new(AtomicBool::new(false)), // dove patch (click-through frames)
+            frame_requested: Arc::new(AtomicBool::new(true)),    // dove patch (demand-driven vsync)
+            vsync_wake,
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -198,6 +204,12 @@ impl WindowsWindowState {
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
+    }
+
+    #[inline]
+    pub(crate) fn request_vsync_frame(&self) {
+        self.frame_requested.store(true, std::sync::atomic::Ordering::Release);
+        self.vsync_wake.wake();
     }
 
     #[inline]
@@ -286,6 +298,7 @@ impl WindowsWindowInner {
             context.disable_direct_composition,
             context.invalidate_devices.clone(),
             context.draw_coordinator.clone(),
+            context.vsync_wake.clone(),
         )?;
 
         Ok(Rc::new(Self {
@@ -437,6 +450,7 @@ struct WindowCreateContext {
     directx_devices: DirectXDevices,
     invalidate_devices: Arc<AtomicBool>,
     draw_coordinator: Rc<DrawCoordinator>,
+    vsync_wake: Arc<VsyncWake>,
     parent_hwnd: Option<HWND>,
 }
 
@@ -465,6 +479,7 @@ impl WindowsWindow {
             directx_devices,
             invalidate_devices,
             draw_coordinator,
+            vsync_wake,
         } = creation_info;
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
@@ -550,6 +565,7 @@ impl WindowsWindow {
             directx_devices,
             invalidate_devices,
             draw_coordinator,
+            vsync_wake,
             parent_hwnd,
         };
         let creation_result = unsafe {
@@ -1045,6 +1061,21 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+    }
+
+    // dove patch (demand-driven vsync)
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frame_requested = self.state.frame_requested.clone();
+        let vsync_wake = self.state.vsync_wake.clone();
+        Some(Rc::new(move || {
+            frame_requested.store(true, std::sync::atomic::Ordering::Release);
+            vsync_wake.wake();
+        }))
+    }
+
+    // dove patch (demand-driven vsync)
+    fn schedule_frame(&self) {
+        self.state.request_vsync_frame();
     }
 
     // dove patch (partial repaint)

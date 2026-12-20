@@ -1356,6 +1356,8 @@ impl WindowsWindowInner {
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        // dove patch (demand-driven vsync): wake vsync to pump DirectManipulation inertia frames.
+        self.state.request_vsync_frame();
         None
     }
 
@@ -1381,6 +1383,8 @@ impl WindowsWindowInner {
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {
+            // dove patch (demand-driven vsync): keep polling DirectManipulation while gestures produce events.
+            self.state.request_vsync_frame();
             if let Some(mut func) = self.state.callbacks.input.take() {
                 for event in events {
                     func(event);

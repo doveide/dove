@@ -5,9 +5,10 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -43,6 +44,34 @@ struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
     vsync_draw_posted: Arc<AtomicBool>, // dove patch (click-through frames)
+    // dove patch (demand-driven vsync): only invalidate this window on vsync when it asked for a frame.
+    frame_requested: Arc<AtomicBool>,
+}
+
+/// dove patch (demand-driven vsync): wakes the VSyncProvider thread when any window demands a frame.
+#[derive(Default)]
+pub(crate) struct VsyncWake {
+    pending: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl VsyncWake {
+    pub(crate) fn wake(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !*pending {
+            *pending = true;
+            self.condvar.notify_one();
+        }
+    }
+
+    fn wait_or_timeout(&self, timeout: Duration) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !*pending {
+            let (guard, _) = self.condvar.wait_timeout(pending, timeout).unwrap_or_else(|e| e.into_inner());
+            pending = guard;
+        }
+        *pending = false;
+    }
 }
 
 impl TrackedWindow {
@@ -58,6 +87,8 @@ pub struct WindowsPlatform {
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    /// dove patch (demand-driven vsync): shared waker for the `VSyncProvider` thread.
+    vsync_wake: Arc<VsyncWake>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
@@ -274,6 +305,7 @@ impl WindowsPlatform {
             raw_window_handles,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
+            vsync_wake: Arc::new(VsyncWake::default()),
             headless,
             icon,
             background_executor,
@@ -318,6 +350,7 @@ impl WindowsPlatform {
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
+            vsync_wake: self.vsync_wake.clone(),
         }
     }
 
@@ -423,6 +456,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.vsync_wake.wake();
         }
         self.inner.state.directx_devices.borrow_mut().take();
     }
@@ -438,12 +472,50 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let invalidate_devices = self.invalidate_devices.clone();
+        let vsync_wake = self.vsync_wake.clone();
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                // dove patch (demand-driven vsync): park when every window is idle instead of
+                // invalidating all windows at 60-240 Hz unconditionally; wake on demand via
+                // `PlatformWindow::frame_waker` / `schedule_frame`, with a 500 ms fallback for
+                // GPU device-lost checks.
+                const IDLE_DEVICE_CHECK: Duration = Duration::from_millis(500);
                 loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(all_windows_strong) = all_windows.upgrade() else {
+                        break;
+                    };
+                    let any_requested = {
+                        let windows = all_windows_strong.read();
+                        windows.iter().any(|w| w.frame_requested.load(Ordering::Acquire))
+                    };
+                    if !any_requested && !invalidate_devices.load(Ordering::Acquire) {
+                        drop(all_windows_strong);
+                        vsync_wake.wait_or_timeout(IDLE_DEVICE_CHECK);
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if check_device_lost(&directx_device.device)
+                            || invalidate_devices.fetch_and(false, Ordering::Acquire)
+                        {
+                            if let Err(err) = handle_gpu_device_lost(
+                                &mut directx_device,
+                                platform_window.as_raw(),
+                                validation_number,
+                                &all_windows,
+                            ) {
+                                panic!("Device lost: {err}");
+                            }
+                        }
+                        continue;
+                    }
+                    drop(all_windows_strong);
+
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
@@ -465,6 +537,9 @@ impl WindowsPlatform {
                         break;
                     };
                     for hwnd in all_windows.read().iter() {
+                        if !hwnd.frame_requested.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
                         unsafe {
                             if let Some(signal_at) = signal_at {
                                 if IsWindowVisible(hwnd.as_raw()).as_bool()
@@ -794,7 +869,9 @@ impl Platform for WindowsPlatform {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
             vsync_draw_posted: window.state.vsync_draw_posted.clone(), // dove patch (click-through frames)
+            frame_requested: window.state.frame_requested.clone(),     // dove patch (demand-driven vsync)
         });
+        self.vsync_wake.wake();
 
         Ok(Box::new(window))
     }
@@ -1497,6 +1574,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.vsync_wake.wake();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1530,6 +1608,8 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) invalidate_devices: Arc<AtomicBool>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// dove patch (demand-driven vsync): wakes the platform's VSync thread.
+    pub(crate) vsync_wake: Arc<VsyncWake>,
 }
 
 struct PlatformWindowCreateContext {

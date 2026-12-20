@@ -1513,6 +1513,7 @@ fn register(cx: &mut App) {
 pub fn apply(id: ThemeId, cx: &mut App) {
     let tokens = Rc::new(tokens_for(id));
     cx.set_global(ActiveTokens(tokens.clone()));
+    let lean = crate::lean::is_on(cx);
     if let Some(config) = ThemeRegistry::global(cx).themes().get(id.name()).cloned() {
         Theme::update(cx, |theme| {
             theme.apply_config(&config);
@@ -1524,6 +1525,9 @@ pub fn apply(id: ThemeId, cx: &mut App) {
             theme.radius_lg = tokens.radius_pane;
             theme.window_radius = tokens.radius_window;
             theme.shadow = false;
+            if !lean {
+                theme.cursor_blink = gpui_kit::base::input::CursorBlink::default().with_idle_timeout(std::time::Duration::from_secs(10));
+            }
         });
     }
     tokens.popup_style().install(cx);

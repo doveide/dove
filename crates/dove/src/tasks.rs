@@ -2056,7 +2056,7 @@ pub fn agents_in_file(path: &Path, cx: &mut App) -> Vec<FileAgent> {
 /// An agent in a file, for the file tree's role mark and its hover card:
 /// one with changes to it nobody kept or undone yet, or one reading or
 /// testing it right now (its latest tool call names the file).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileMark {
     /// Absolute.
     pub path: std::path::PathBuf,

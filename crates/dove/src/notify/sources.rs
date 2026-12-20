@@ -91,6 +91,11 @@ pub fn init(cx: &mut App) {
 
 fn look(cx: &mut App) {
     let sessions = AgentStore::read_global(cx).sessions().to_vec();
+    if sessions.is_empty() && cx.global::<Watch>().seen.is_empty() && cx.global::<Watch>().requests.is_empty() {
+        cx.global_mut::<Watch>().started = true;
+        crate::notify::tray::check_idle(cx);
+        return;
+    }
     let started = cx.global::<Watch>().started;
     let mut seen: HashMap<EntityId, (Column, bool)> = HashMap::with_capacity(sessions.len());
     let mut requests: HashSet<String> = HashSet::new();

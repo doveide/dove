@@ -182,9 +182,10 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| source.root.to_string_lossy().into_owned())
                 .into();
+            let disk_meta = cached_disk_meta(source.root, source.project.is_none(), cx);
             let (branch, dirty) = match source.project.and_then(|project| project.read(cx).git().cloned()) {
                 Some(git) => (Some(SharedString::from(git.branch.name.clone())), Some(git.files.len())),
-                None => (read_head(source.root).map(SharedString::from), None),
+                None => (disk_meta.branch.clone(), None),
             };
             let rows = std::mem::take(&mut agents[ix]);
             // As the status bar counts it: a request with a card each, else
@@ -219,8 +220,8 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
                 build: run.as_ref().filter(|run| dove_os::paths::same_path(&run.root, source.root)).cloned(),
                 tests: tests.as_ref().filter(|(root, _)| dove_os::paths::same_path(root, source.root)).map(|(_, signals)| *signals),
                 events: project_events,
-                has_layout: settings::layout_path(source.root).is_file(),
-                last_change: last_change(source.root),
+                has_layout: disk_meta.has_layout,
+                last_change: disk_meta.last_change,
                 agents: rows,
                 name,
             }
@@ -306,6 +307,60 @@ pub fn now_secs() -> i64 {
 /// Seconds since `time`.
 pub fn secs_since(time: SystemTime) -> u64 {
     SystemTime::now().duration_since(time).map_or(0, |since| since.as_secs())
+}
+
+/// Cached per-project disk metadata (`has_layout`, `.git/HEAD` branch,
+/// `last_change`) refreshed asynchronously off the UI thread so high-frequency
+/// `ProjectShell` status updates never perform blocking filesystem I/O on the
+/// foreground thread.
+const DISK_META_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone, Default)]
+struct DiskMeta {
+    has_layout: bool,
+    branch: Option<SharedString>,
+    last_change: Option<i64>,
+    checked: Option<std::time::Instant>,
+    refreshing: bool,
+}
+
+fn disk_meta_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, DiskMeta>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, DiskMeta>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cached_disk_meta(root: &Path, need_head: bool, cx: &App) -> DiskMeta {
+    let now = std::time::Instant::now();
+    let (snapshot, should_refresh) = {
+        let mut cache = disk_meta_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(root.to_path_buf()).or_default();
+        let stale = entry.checked.is_none_or(|at| now.duration_since(at) >= DISK_META_TTL);
+        let trigger = stale && !entry.refreshing;
+        if trigger {
+            entry.refreshing = true;
+        }
+        (entry.clone(), trigger)
+    };
+    if should_refresh {
+        let root = root.to_path_buf();
+        cx.background_executor()
+            .spawn(async move {
+                let has_layout = settings::layout_path(&root).is_file();
+                let branch = need_head.then(|| read_head(&root).map(SharedString::from)).flatten();
+                let last_change = last_change(&root);
+                let mut cache = disk_meta_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let entry = cache.entry(root).or_default();
+                entry.has_layout = has_layout;
+                if need_head {
+                    entry.branch = branch;
+                }
+                entry.last_change = last_change;
+                entry.checked = Some(std::time::Instant::now());
+                entry.refreshing = false;
+            })
+            .detach();
+    }
+    snapshot
 }
 
 /// The `.git` directory of `root` (following a worktree's `gitdir:` file).
