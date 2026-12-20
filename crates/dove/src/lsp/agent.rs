@@ -186,9 +186,14 @@ impl LspBackend for EditorServers {
         let raw = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let disk = lf(raw.strip_prefix('\u{feff}').unwrap_or(&raw));
         let (path, root) = (path.to_path_buf(), root.to_path_buf());
+        let gone = Arc::new(std::sync::Mutex::new(false));
         let opened = {
             let path = path.clone();
+            let gone_in = gone.clone();
             self.call(move |cx| -> Result<Ready<(Server, String)>, String> {
+                if *gone_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                    return Err("timed out before opening document".to_owned());
+                }
                 let language = registry()
                     .language_for_path(&path)
                     .filter(|language| language_settings(&language.id).enabled)
@@ -200,6 +205,9 @@ impl LspBackend for EditorServers {
                         Ready::Ready(server) => server,
                         Ready::Starting(status) => return Ok(Ready::Starting(status)),
                     };
+                    if *gone_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                        return Err("timed out before holding document".to_owned());
+                    }
                     let uri = path_to_uri(&path);
                     store.hold(language, &root, &path, uri.clone(), document_id(language, &path), Rope::from(disk.as_str()), cx);
                     // An editor's text stands over the file's.
@@ -211,7 +219,14 @@ impl LspBackend for EditorServers {
                         .unwrap_or(disk);
                     Ok(Ready::Ready((server, synced)))
                 })
-            })??
+            })
+        };
+        let opened = match opened {
+            Ok(inner) => inner?,
+            Err(err) => {
+                *gone.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                return Err(err);
+            }
         };
         let (server, text) = match opened {
             Ready::Ready(opened) => opened,

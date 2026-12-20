@@ -31,7 +31,21 @@ use sha2::{Digest, Sha256};
 /// The files a database lists (headers come from the files including them).
 const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "c++", "m", "mm"];
 /// Folders of other people's code or of generated files, at any depth.
-const SKIPPED: &[&str] = &["node_modules", "CMakeFiles"];
+const SKIPPED: &[&str] = &[
+    "node_modules",
+    "CMakeFiles",
+    "third_party",
+    "3rdparty",
+    "vendor",
+    "external",
+    "extern",
+    "deps",
+    "vcpkg_installed",
+    "packages",
+    "Intermediate",
+    "Saved",
+    "__pycache__",
+];
 /// Build folders at the project's top: no sources, but maybe the Visual
 /// Studio projects of a CMake build.
 const BUILD_DIRS: &[&str] = &["build", "out", "target"];
@@ -218,8 +232,10 @@ impl Walk {
                 if SKIPPED.contains(&name.as_ref()) {
                     continue;
                 }
-                if (top && (BUILD_DIRS.contains(&name.as_ref()) || name.starts_with("cmake-build-")))
+                if (top && BUILD_DIRS.contains(&name.as_ref()))
+                    || name.starts_with("cmake-build-")
                     || path.join("CMakeCache.txt").is_file()
+                    || path.join(".ninja_log").is_file()
                 {
                     self.visit_build(&path, BUILD_DEPTH);
                 } else {
@@ -692,5 +708,20 @@ mod tests {
         std::fs::remove_file(root.join(".clangd")).unwrap();
         write_file(&root.join("lib/build/compile_commands.json"), "[]");
         assert!(clangd_finds_setup(&sources), "a build folder above it");
+    }
+
+    #[test]
+    fn third_party_vendor_and_nested_build_dirs_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("src/app.cpp"), "");
+        write_file(&root.join("third_party/zlib/deflate.c"), "");
+        write_file(&root.join("vendor/fmt/format.cc"), "");
+        write_file(&root.join("vcpkg_installed/x64/lib.cpp"), "");
+        write_file(&root.join("sub/cmake-build-debug/gen.cpp"), "");
+
+        let commands = commands(root, false, None);
+        assert_eq!(commands.len(), 1, "only project sources should be indexed: {commands:?}");
+        assert!(commands[0].file.ends_with("app.cpp"));
     }
 }

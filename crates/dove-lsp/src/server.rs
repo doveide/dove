@@ -117,6 +117,10 @@ pub struct Connection {
     pub writer: Box<dyn Write + Send>,
     /// The process, killed and reaped when the connection ends.
     pub child: Option<Child>,
+    /// OS process tree (Job Object on Windows, process group on Unix) so child
+    /// helpers like `rust-analyzer-proc-macro-srv` or `cargo` cannot survive
+    /// when the server is stopped or dove crashes.
+    pub tree: Option<dove_os::process::ProcessTree>,
     /// What the server writes to stderr: its log and the last line, for
     /// crash messages.
     pub stderr: Option<StderrLog>,
@@ -138,10 +142,14 @@ pub fn spawn_process_logged(name: &str, program: &Path, args: &[String], cwd: &P
     if cwd.is_dir() {
         command.current_dir(cwd);
     }
-    dove_os::spawn::quiet(&mut command);
+    dove_os::process::ProcessTree::prepare(&mut command);
     let mut child = command.spawn()?;
+    let tree = dove_os::process::ProcessTree::adopt(&child).ok();
     let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
+        if let Some(tree) = &tree {
+            tree.kill();
+        }
+        dove_os::process::kill_tree(child.id());
         let _ = child.wait();
         return Err(io::Error::other("the server's stdio was not piped"));
     };
@@ -161,7 +169,7 @@ pub fn spawn_process_logged(name: &str, program: &Path, args: &[String], cwd: &P
             log_lines.push(line);
         }
     })?;
-    Ok(Connection { reader: Box::new(stdout), writer: Box::new(stdin), child: Some(child), stderr: Some(log) })
+    Ok(Connection { reader: Box::new(stdout), writer: Box::new(stdin), child: Some(child), tree, stderr: Some(log) })
 }
 
 /// Where a server is in its life.
@@ -183,6 +191,7 @@ struct Slot {
     state: ServerState,
     client: Option<Client>,
     child: Option<Child>,
+    tree: Option<dove_os::process::ProcessTree>,
     stopping: bool,
     /// The running (or last) process's stderr.
     log: Option<StderrLog>,
@@ -223,7 +232,12 @@ impl Shared {
     }
 
     fn kill_child(&self) {
-        if let Some(child) = self.lock().child.as_mut() {
+        let mut slot = self.lock();
+        if let Some(tree) = slot.tree.take() {
+            tree.kill();
+        }
+        if let Some(child) = slot.child.as_mut() {
+            dove_os::process::kill_tree(child.id());
             let _ = child.kill();
         }
     }
@@ -306,7 +320,7 @@ impl LanguageServer {
     pub fn start_with(config: ServerConfig, launcher: Launcher) -> io::Result<(Self, smol::channel::Receiver<Event>)> {
         let shared = Arc::new(Shared {
             name: config.name.clone(),
-            slot: Mutex::new(Slot { state: ServerState::Starting, client: None, child: None, stopping: false, log: None }),
+            slot: Mutex::new(Slot { state: ServerState::Starting, client: None, child: None, tree: None, stopping: false, log: None }),
             changed: Condvar::new(),
         });
         let (events, receiver) = smol::channel::unbounded();
@@ -410,11 +424,12 @@ fn run_once(
     events: &smol::channel::Sender<Event>,
 ) -> Result<(), String> {
     let connection = launcher().map_err(|err| format!("could not start {}: {err}", config.program.display()))?;
-    let Connection { reader, writer, child, stderr } = connection;
+    let Connection { reader, writer, child, tree, stderr } = connection;
     let client = Client::new(config.name.clone(), reader, writer, events.clone());
     {
         let mut slot = shared.lock();
         slot.child = child;
+        slot.tree = tree;
         if stderr.is_some() {
             slot.log = stderr.clone();
         }
@@ -477,10 +492,22 @@ fn run_once(
 
 /// Kill (if needed) and wait for the process; its exit status.
 fn reap(shared: &Shared) -> Option<String> {
-    let mut child = shared.lock().child.take()?;
+    let (mut child, tree) = {
+        let mut slot = shared.lock();
+        (slot.child.take()?, slot.tree.take())
+    };
     let status = match child.try_wait() {
-        Ok(Some(status)) => status,
+        Ok(Some(status)) => {
+            if let Some(tree) = tree {
+                tree.kill();
+            }
+            status
+        }
         _ => {
+            if let Some(tree) = tree {
+                tree.kill();
+            }
+            dove_os::process::kill_tree(child.id());
             let _ = child.kill();
             child.wait().ok()?
         }
@@ -551,7 +578,7 @@ mod tests {
             let n = count.fetch_add(1, Ordering::SeqCst);
             let ((reader, writer), peer) = pipes();
             serve(peer, n < crashes, log.clone());
-            Ok(Connection { reader: Box::new(reader), writer: Box::new(writer), child: None, stderr: None })
+            Ok(Connection { reader: Box::new(reader), writer: Box::new(writer), child: None, tree: None, stderr: None })
         });
         (launcher, launches)
     }

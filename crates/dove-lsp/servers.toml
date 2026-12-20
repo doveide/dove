@@ -170,7 +170,7 @@ servers = ["lua-language-server"]
 [[server]]
 id = "clangd"
 command = "clangd"
-args = ["--background-index", "--clang-tidy", "--header-insertion=never", "--log=error"]
+args = ["--background-index", "--background-index-priority=low", "--pch-storage=disk", "--clang-tidy", "--header-insertion=never", "--log=error"]
 version_args = ["--version"]
 root_markers = ["compile_commands.json", "CMakeLists.txt", ".clangd", ".git"]
 compile_commands = true
@@ -199,6 +199,9 @@ id = "rust-analyzer"
 command = "rust-analyzer"
 version_args = ["--version"]
 root_markers = ["Cargo.toml", ".git"]
+
+[server.settings.rust-analyzer.files]
+excludeDirs = [".git", ".worktrees", "target", "node_modules"]
 
 [server.install]
 kind = "download"

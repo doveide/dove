@@ -462,7 +462,17 @@ mod tests {
         // The servers dove ran before the registry keep their names, programs
         // and arguments.
         let clangd = registry.server("clangd").unwrap();
-        assert_eq!(clangd.args, ["--background-index", "--clang-tidy", "--header-insertion=never", "--log=error"]);
+        assert_eq!(
+            clangd.args,
+            [
+                "--background-index",
+                "--background-index-priority=low",
+                "--pch-storage=disk",
+                "--clang-tidy",
+                "--header-insertion=never",
+                "--log=error"
+            ]
+        );
         assert!(clangd.compile_commands);
         assert_eq!(registry.server("tsserver").unwrap().command, "typescript-language-server");
         let python: Vec<&str> = registry.servers_of(registry.language("python").unwrap()).map(|server| server.command.as_str()).collect();
