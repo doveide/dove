@@ -464,7 +464,7 @@ impl Palette {
                 .read(cx)
                 .file_panels_under(path, cx)
                 .into_iter()
-                .find(|panel| dove_os::paths::same_path(panel.read(cx).path(), path))
+                .find(|panel| !panel.read(cx).is_dormant() && dove_os::paths::same_path(panel.read(cx).path(), path))
         {
             return panel.read(cx).editor().read(cx).text().clone();
         }

@@ -80,16 +80,9 @@ impl Conflict {
 }
 
 impl DiskWatch {
-    pub(super) fn new(editor: &Entity<EditorState>, path: &Path, cx: &mut App) -> Self {
+    pub(super) fn dormant(editor: &Entity<EditorState>, cx: &mut App) -> Self {
         let mine = editor.update(cx, |editor, cx| editor.create_line_backgrounds_collection(Vec::new(), cx));
-        Self {
-            stamp: stamp(path),
-            stamped_at: SystemTime::now(),
-            checking: Task::ready(()),
-            merging: Task::ready(()),
-            conflict: None,
-            mine,
-        }
+        Self { stamp: None, stamped_at: SystemTime::now(), checking: Task::ready(()), merging: Task::ready(()), conflict: None, mine }
     }
 
     /// The pane read or wrote `path`: what is on disk is what it knows.

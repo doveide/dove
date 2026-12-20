@@ -53,6 +53,9 @@ impl FilePanel {
     /// dot), with a cursor and scroll of its own starting where `source`'s
     /// are. For splitting a group whose only tab is this file.
     pub fn new_view_of(source: &Entity<FilePanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if source.read(cx).is_dormant() {
+            source.update(cx, |source, cx| source.ensure_hydrated(window, cx));
+        }
         let (deps, path, rendered, text, saved, cursor) = {
             let source = source.read(cx);
             let editor = source.editor.read(cx);
@@ -71,7 +74,7 @@ impl FilePanel {
     /// Whether this view shares its text with the file's other views: not a
     /// hex dump, a very large file shown read-only, or one still loading.
     fn syncs(&self) -> bool {
-        self.load_error.is_none() && !self.view_only && !self.is_loading()
+        !self.dormant && self.load_error.is_none() && !self.view_only && !self.is_loading()
     }
 
     /// The buffer changed: the file's other views take the new text,

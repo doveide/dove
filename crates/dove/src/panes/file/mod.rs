@@ -239,13 +239,13 @@ pub struct FilePanel {
     /// The open quick-fix popover.
     quick_fix: Option<(Entity<QuickFixPopover>, Subscription)>,
     /// The card for what is under the pointer: problem, hover, value.
-    hover_card: Entity<HoverCard>,
+    hover_card: Option<Entity<HoverCard>>,
     /// The open references popover.
     references: Option<(Entity<ReferencesPopover>, Subscription)>,
     /// The open rename popover.
     rename: Option<(Entity<RenamePopover>, Subscription)>,
     /// The signature of the call being typed, above the cursor.
-    signature_help: Entity<SignatureHelp>,
+    signature_help: Option<Entity<SignatureHelp>>,
     /// The language server answering a rename's preparation, a go to or a
     /// format; the next one asked replaces it.
     lsp_request: Task<()>,
@@ -319,34 +319,27 @@ pub struct FilePanel {
     /// Who changed each line: the blame column, the current line's note,
     /// the commit card and the histories.
     blame: blame::BlameView,
+    /// Deferred restore state: while `true`, the file has not been read from
+    /// disk, highlighted, or attached to an LSP server yet; it hydrates on
+    /// first display or explicit navigation.
+    dormant: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl FilePanel {
     pub fn new(deps: PaneDeps, path: PathBuf, rendered: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let language = language_for(&path);
-        // A picture opens in the image view, not read as text here; an SVG
-        // is text too, for its Source mode.
-        let named_image = ImageKind::by_name(&path);
-        // A large file is read off the UI thread, with its progress showing.
-        let large = named_image.is_none().then(|| states::large_size(&path)).flatten();
-        let (text, line_ending, load_error) = match named_image {
-            Some(kind) if !kind.is_svg() => (String::new(), LineEnding::Lf, Some(SharedString::new_static("An image"))),
-            _ if large.is_some() => (String::new(), LineEnding::Lf, None),
-            _ => match read_text(&path) {
-                Ok((text, line_ending)) => (text, line_ending, None),
-                Err(err) => (String::new(), LineEnding::Lf, Some(err)),
-            },
-        };
-        // A binary file whose name says nothing may still be a picture.
-        let image_kind = named_image.or_else(|| load_error.as_ref().and_then(|_| image_view::sniff_file(&path)));
-        let image = image_kind.map(|kind| cx.new(|cx| ImageView::new(path.clone(), kind, &deps.project, cx)));
-        // Else it says it isn't text, and how big it is.
-        let binary = (image.is_none() && load_error.as_deref() == Some(states::NOT_TEXT)).then(|| states::file_size(&path).unwrap_or(0));
+        let mut this = Self::restored(deps, path, rendered, window, cx);
+        this.ensure_hydrated(window, cx);
+        this
+    }
+
+    /// A dormant restored file tab: keeps the path and display mode for the
+    /// tab bar and layout dumps without reading the file, parsing syntax, or
+    /// attaching a language server until the tab is shown or navigated to.
+    pub(crate) fn restored(deps: PaneDeps, path: PathBuf, rendered: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let line_number_size = tokens(cx).line_number_size;
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language(language)
                 .line_number(true)
                 .line_number_text_size(line_number_size)
                 .indent_guides(false)
@@ -355,7 +348,6 @@ impl FilePanel {
                 .searchable(false)
                 .tab_size(TabSize { tab_size: 4, hard_tabs: false })
                 .soft_wrap(false)
-                .default_value(text.clone())
         });
         let (gutter, ruler, selection_mark) = editor.update(cx, |editor, cx| {
             (
@@ -366,38 +358,151 @@ impl FilePanel {
         });
         let root = deps.project.read(cx).root().to_path_buf();
         let problem_store = problems::store_for(&root, cx);
-        let problems = EditorProblems::new(problem_store.clone(), &editor, cx);
-        let debug_store = debugger::store(cx);
+        let problems = EditorProblems::new(problem_store, &editor, cx);
         let debug = EditorDebug::new(&path, &editor, cx.weak_entity().into(), cx);
-        gutter::install(&editor, cx);
         let agent_changes = AgentChanges::new(&editor, cx);
         let ai = ai_change::AiEdits::new(&editor, cx);
-        let disk = disk::DiskWatch::new(&editor, &path, cx);
+        let disk = disk::DiskWatch::dormant(&editor, cx);
+        let name: SharedString = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
+        let crumbs = crumbs_for(deps.project.read(cx), &path);
+
+        Self {
+            deps,
+            path,
+            name,
+            crumbs,
+            editor,
+            rendered_view: None,
+            rendered,
+            focus_handle: cx.focus_handle(),
+            saved: String::new(),
+            dirty: false,
+            line_ending: LineEnding::Lf,
+            rename: None,
+            signature_help: None,
+            lsp_request: Task::ready(()),
+            saving: Task::ready(()),
+            auto_save: Task::ready(()),
+            auto_saving: false,
+            lsp_status: None,
+            lsp: None,
+            lsp_missing: false,
+            quick_fix: None,
+            hover_card: None,
+            references: None,
+            load_error: None,
+            loading: None,
+            pending_target: None,
+            binary: None,
+            view_only: false,
+            image: None,
+            hunks: Vec::new(),
+            diff_label: SharedString::default(),
+            tracked: false,
+            gutter,
+            ruler,
+            selection_mark: (selection_mark, 0..0),
+            problems,
+            debug,
+            agent_changes,
+            disk,
+            ai,
+            menu: None,
+            menu_line: None,
+            menu_mark: None,
+            peek: None,
+            bounds: Rc::default(),
+            diff_task: None,
+            synced: None,
+            waiting: None,
+            find: None,
+            find_open: false,
+            caret: caret::AgentCaret::default(),
+            prefs: None,
+            minimap: minimap::Minimap::default(),
+            blame: blame::BlameView::default(),
+            dormant: true,
+            _subscriptions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_dormant(&self) -> bool {
+        self.dormant
+    }
+
+    /// Hydrate a dormant restored tab: read the file, enable syntax
+    /// highlighting, attach LSP/hover/diff/disk watchers, and wire up
+    /// subscriptions. No-op once hydrated.
+    pub(crate) fn ensure_hydrated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dormant {
+            return;
+        }
+        self.dormant = false;
+        let was_focused = self.focus_handle.is_focused(window);
+        let language = language_for(&self.path);
+        // A picture opens in the image view, not read as text here; an SVG
+        // is text too, for its Source mode.
+        let named_image = ImageKind::by_name(&self.path);
+        // A large file is read off the UI thread, with its progress showing.
+        let large = named_image.is_none().then(|| states::large_size(&self.path)).flatten();
+        let (text, line_ending, load_error) = match named_image {
+            Some(kind) if !kind.is_svg() => (String::new(), LineEnding::Lf, Some(SharedString::new_static("An image"))),
+            _ if large.is_some() => (String::new(), LineEnding::Lf, None),
+            _ => match read_text(&self.path) {
+                Ok((text, line_ending)) => (text, line_ending, None),
+                Err(err) => (String::new(), LineEnding::Lf, Some(err)),
+            },
+        };
+        // A binary file whose name says nothing may still be a picture.
+        let image_kind = named_image.or_else(|| load_error.as_ref().and_then(|_| image_view::sniff_file(&self.path)));
+        let image = image_kind.map(|kind| cx.new(|cx| ImageView::new(self.path.clone(), kind, &self.deps.project, cx)));
+        // Else it says it isn't text, and how big it is.
+        let binary =
+            (image.is_none() && load_error.as_deref() == Some(states::NOT_TEXT)).then(|| states::file_size(&self.path).unwrap_or(0));
         let is_markdown = language == "markdown";
-        let rendered_view = is_markdown.then(|| cx.new(|cx| TextViewState::markdown(&text, cx)));
-        let lsp = match load_error {
+        let rendered = (self.rendered && is_markdown) || image.is_some();
+        self.rendered = rendered;
+        self.saved = text.clone();
+        self.line_ending = line_ending;
+        self.load_error = load_error;
+        self.binary = binary;
+        self.image = image;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_highlighter(language, cx);
+            if !text.is_empty() {
+                editor.set_value(text.clone(), window, cx);
+            }
+        });
+        gutter::install(&self.editor, cx);
+        self.disk.remember(&self.path);
+        // Build markdown preview lazily only when rendered view is active.
+        self.rendered_view = (is_markdown && self.rendered).then(|| cx.new(|cx| TextViewState::markdown(&text, cx)));
+        let root = self.deps.project.read(cx).root().to_path_buf();
+        let problem_store = problems::store_for(&root, cx);
+        let debug_store = debugger::store(cx);
+        let lsp = match self.load_error {
             // A file this large has no language server.
             None if large.is_some() => None,
             // No local language server for a file on an SSH host.
-            None if crate::remote::fs::is_ssh_path(&path) => None,
-            None => lsp::attach(&editor, &path, &root, deps.workspace.clone(), window, cx).map(Rc::new),
+            None if crate::remote::fs::is_ssh_path(&self.path) => None,
+            None => lsp::attach(&self.editor, &self.path, &root, self.deps.workspace.clone(), window, cx).map(Rc::new),
             Some(_) => None,
         };
         // The inline diagnostic pill opens the quick fix for its problem.
         let open_quick_fix: Rc<dyn Fn(usize, &mut Window, &mut App)> =
             Rc::new(|_, window, cx| window.dispatch_action(Box::new(QuickFix), cx));
-        editor.update(cx, |editor, _| editor.set_line_annotation_click(Some(open_quick_fix)));
+        self.editor.update(cx, |editor, _| editor.set_line_annotation_click(Some(open_quick_fix)));
         let hint = suggestion_hint(cx);
-        editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(hint)));
+        self.editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(hint)));
         let hover_card = cx.new(|cx| {
-            let place = deps.project.read(cx).relative(&path).unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let place = self.deps.project.read(cx).relative(&self.path).unwrap_or_else(|| self.path.to_string_lossy().into_owned());
             HoverCard::new(
-                HoverCardRequest { editor: editor.clone(), place, language, doc: lsp.clone(), workspace: deps.workspace.clone() },
+                HoverCardRequest { editor: self.editor.clone(), place, language, doc: lsp.clone(), workspace: self.deps.workspace.clone() },
                 window,
                 cx,
             )
         });
-        let signature_help = cx.new(|cx| SignatureHelp::new(editor.clone(), lsp.clone(), window, cx));
+        let signature_help = cx.new(|cx| SignatureHelp::new(self.editor.clone(), lsp.clone(), window, cx));
         // The card names the agent who changed a hovered line, and its
         // questions go to the agents through `send_to_agents`.
         {
@@ -427,20 +532,20 @@ impl FilePanel {
                     HoverCardEvent::Dismissed | HoverCardEvent::GoToDefinition(_) => {}
                 }
             }),
-            cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, window, cx| {
+            cx.subscribe_in(&self.editor, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.on_edit(cx);
                     this.sync_views(window, cx);
                     this.schedule_auto_save(window, cx);
                 }
             }),
-            cx.observe(&editor, |this, _, cx| {
+            cx.observe(&self.editor, |this, _, cx| {
                 this.sync_selection_mark(cx);
                 this.sync_blame_note(cx);
                 this.sync_typing(cx);
                 cx.notify();
             }),
-            cx.subscribe(&deps.project, |this, project, event: &ProjectEvent, cx| {
+            cx.subscribe(&self.deps.project, |this, project, event: &ProjectEvent, cx| {
                 if matches!(event, ProjectEvent::GitChanged | ProjectEvent::RootChanged) {
                     // An `.editorconfig` written outside dove (a pull, an agent)
                     // shows up as a change: read them again.
@@ -452,7 +557,7 @@ impl FilePanel {
                     cx.notify();
                 }
             }),
-            cx.subscribe_in(&deps.project, window, |this, _, event: &ProjectEvent, window, cx| {
+            cx.subscribe_in(&self.deps.project, window, |this, _, event: &ProjectEvent, window, cx| {
                 if matches!(event, ProjectEvent::Tick | ProjectEvent::GitChanged) {
                     this.check_disk(window, cx);
                     this.check_waiting(window, cx);
@@ -486,83 +591,29 @@ impl FilePanel {
         if lsp.is_some() {
             subscriptions.extend(Self::observe_lsp(cx));
         }
-        let name: SharedString = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
-        let crumbs = crumbs_for(deps.project.read(cx), &path);
-
-        let mut this = Self {
-            deps,
-            path,
-            name,
-            crumbs,
-            editor,
-            rendered_view,
-            rendered: (rendered && is_markdown) || image.is_some(),
-            focus_handle: cx.focus_handle(),
-            saved: text,
-            dirty: false,
-            line_ending,
-            rename: None,
-            signature_help,
-            lsp_request: Task::ready(()),
-            saving: Task::ready(()),
-            auto_save: Task::ready(()),
-            auto_saving: false,
-            lsp_status: None,
-            lsp,
-            lsp_missing: false,
-            quick_fix: None,
-            hover_card,
-            references: None,
-            load_error,
-            loading: None,
-            pending_target: None,
-            binary,
-            view_only: false,
-            image,
-            hunks: Vec::new(),
-            diff_label: SharedString::default(),
-            tracked: false,
-            gutter,
-            ruler,
-            selection_mark: (selection_mark, 0..0),
-            problems,
-            debug,
-            agent_changes,
-            disk,
-            ai,
-            menu: None,
-            menu_line: None,
-            menu_mark: None,
-            peek: None,
-            bounds: Rc::default(),
-            diff_task: None,
-            synced: None,
-            waiting: None,
-            find: None,
-            find_open: false,
-            caret: caret::AgentCaret::default(),
-            prefs: None,
-            minimap: minimap::Minimap::default(),
-            blame: blame::BlameView::default(),
-            _subscriptions: subscriptions,
-        };
-        this.apply_settings(window, cx);
-        this.schedule_diff(Duration::ZERO, cx);
-        this.problems.sync(&this.path, &this.editor, cx);
-        this.debug.sync(&this.path, &this.editor, cx);
-        if this.debug.take_gaps_changed() {
-            this.set_line_gaps(cx);
+        self.hover_card = Some(hover_card);
+        self.signature_help = Some(signature_help);
+        self.lsp = lsp;
+        self._subscriptions = subscriptions;
+        self.apply_settings(window, cx);
+        self.schedule_diff(Duration::ZERO, cx);
+        self.problems.sync(&self.path, &self.editor, cx);
+        self.debug.sync(&self.path, &self.editor, cx);
+        if self.debug.take_gaps_changed() {
+            self.set_line_gaps(cx);
         }
-        this.agent_changes.schedule(cx);
+        self.agent_changes.schedule(cx);
         if let Some(total) = large {
-            this.start_loading(total, window, cx);
+            self.start_loading(total, window, cx);
         }
-        this.lsp_status = this.lsp.as_ref().and_then(|lsp| lsp.status_label(cx));
-        this.lsp_missing = this.lsp.as_ref().is_some_and(|lsp| lsp.missing(cx).is_some());
-        views::register(cx.weak_entity(), None, &this.path, cx);
+        self.lsp_status = self.lsp.as_ref().and_then(|lsp| lsp.status_label(cx));
+        self.lsp_missing = self.lsp.as_ref().is_some_and(|lsp| lsp.missing(cx).is_some());
+        views::register(cx.weak_entity(), None, &self.path, cx);
         let id = cx.entity_id();
         cx.on_release(move |_, _| server_bar::forget(id)).detach();
-        this
+        if was_focused {
+            self.focus_handle(cx).focus(window, cx);
+        }
     }
 
     /// Follow the language server: its status pill, and the install bar
@@ -649,6 +700,14 @@ impl FilePanel {
         if self.path == path {
             return;
         }
+        if self.dormant {
+            self.path = path;
+            self.name = self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
+            self.crumbs = crumbs_for(self.deps.project.read(cx), &self.path);
+            cx.emit(PanelEvent::LayoutChanged);
+            cx.notify();
+            return;
+        }
         // The store observer is there when the pane opened with a server.
         let had_lsp = self.lsp.is_some();
         if let Some(lsp) = self.lsp.take() {
@@ -660,9 +719,9 @@ impl FilePanel {
         self.crumbs = crumbs_for(self.deps.project.read(cx), &self.path);
         let language = language_for(&self.path);
         self.editor.update(cx, |editor, cx| editor.set_highlighter(language, cx));
-        // A markdown file keeps its rendered view; another loses it.
+        // A markdown file builds its rendered view lazily only while rendered; another loses it.
         if language == "markdown" {
-            if self.rendered_view.is_none() {
+            if self.rendered && self.rendered_view.is_none() {
                 let text = self.editor.read(cx).text().to_string();
                 self.rendered_view = Some(cx.new(|cx| TextViewState::markdown(&text, cx)));
             }
@@ -682,7 +741,9 @@ impl FilePanel {
             Some(_) => None,
         };
         let doc = self.lsp.clone();
-        self.signature_help.update(cx, |help, cx| help.set_doc(doc, cx));
+        if let Some(help) = &self.signature_help {
+            help.update(cx, |help, cx| help.set_doc(doc, cx));
+        }
         if self.lsp.is_some() && !had_lsp {
             let subscriptions = Self::observe_lsp(cx);
             self._subscriptions.extend(subscriptions);
@@ -712,7 +773,7 @@ impl FilePanel {
     }
 
     pub fn is_markdown(&self) -> bool {
-        self.rendered_view.is_some()
+        language_for(&self.path) == "markdown"
     }
 
     /// Whether this is an SVG, shown as an image or as its source.
@@ -729,6 +790,9 @@ impl FilePanel {
     /// read, checked now: `is_dirty` follows the editor's change events, so
     /// it lags an edit made earlier in the same update.
     pub fn unsaved_text(&self, cx: &App) -> Option<String> {
+        if self.dormant {
+            return None;
+        }
         let text = self.editor.read(cx).text();
         (*text != self.saved.as_str()).then(|| text.to_string())
     }
@@ -736,7 +800,7 @@ impl FilePanel {
     /// Read the file again (the debugger wrote a frame's disassembly to it
     /// anew), unless the buffer has changes of its own.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty {
+        if self.dormant || self.dirty {
             return;
         }
         let Ok((text, line_ending)) = read_text(&self.path) else { return };
@@ -787,6 +851,7 @@ impl FilePanel {
     /// and frame that section in the viewport, showing the source of a
     /// rendered markdown file.
     pub fn select_lines(&mut self, start_line: u32, end_line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_hydrated(window, cx);
         if self.load_error.is_some() || start_line == 0 {
             return;
         }
@@ -824,6 +889,7 @@ impl FilePanel {
     }
 
     fn place(&mut self, line: u32, col: u32, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_hydrated(window, cx);
         if self.load_error.is_some() {
             return;
         }
@@ -977,6 +1043,9 @@ impl FilePanel {
     /// Save the file: write the buffer to disk, formatted first by its
     /// language server when Settings says so (and the server formats).
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dormant {
+            return;
+        }
         self.save_then(false, window, cx);
     }
 
@@ -1120,14 +1189,19 @@ impl FilePanel {
     }
 
     fn set_rendered(&mut self, rendered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_hydrated(window, cx);
         if !(self.is_markdown() || self.is_svg()) || self.rendered == rendered {
             return;
         }
         self.rendered = rendered;
         if rendered {
             let text = self.editor.read(cx).text().to_string();
-            if let Some(view) = &self.rendered_view {
-                view.update(cx, |view, cx| view.set_text(&text, cx));
+            if self.is_markdown() {
+                if let Some(view) = &self.rendered_view {
+                    view.update(cx, |view, cx| view.set_text(&text, cx));
+                } else {
+                    self.rendered_view = Some(cx.new(|cx| TextViewState::markdown(&text, cx)));
+                }
             }
             // An SVG edited and not saved shows what was typed.
             if let Some(image) = &self.image {
@@ -1248,6 +1322,7 @@ impl FilePanel {
     /// The quick-fix menu for the problem under the cursor: the language
     /// server's fixes, Fix with AI, Wait for the agent working on the file.
     pub fn open_quick_fix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_hydrated(window, cx);
         if self.load_error.is_some() || self.rendered {
             return;
         }
@@ -1281,6 +1356,7 @@ impl FilePanel {
 
     /// The references popover for the symbol at byte `offset`.
     pub fn open_references(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_hydrated(window, cx);
         if self.load_error.is_some() || self.rendered {
             return;
         }
@@ -1390,6 +1466,7 @@ impl FilePanel {
     /// The rename popover for the symbol at the cursor, once the language
     /// server has said what a rename there renames.
     pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_hydrated(window, cx);
         let Some(doc) = self.server_that(LspDocument::has_rename, "rename symbols", window, cx) else {
             return;
         };
@@ -1439,6 +1516,7 @@ impl FilePanel {
 
     /// Format the file with its language server.
     pub fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_hydrated(window, cx);
         let Some(doc) = self.server_that(LspDocument::has_formatting, "format documents", window, cx) else {
             return;
         };
@@ -1456,6 +1534,7 @@ impl FilePanel {
     /// Format the selected lines (the cursor's line without a selection)
     /// with the language server, when it formats parts of files.
     pub fn format_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_hydrated(window, cx);
         let Some(doc) = self.server_that(LspDocument::has_range_formatting, "format a selection", window, cx) else {
             return;
         };
@@ -1578,7 +1657,9 @@ impl EventEmitter<PanelEvent> for FilePanel {}
 
 impl Focusable for FilePanel {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.rendered
+        if self.dormant {
+            self.focus_handle.clone()
+        } else if self.rendered
             && let Some(image) = &self.image
         {
             image.read(cx).focus_handle(cx)
@@ -1619,6 +1700,7 @@ impl Panel for FilePanel {
     /// the language server's status ("● clangd 19", with language, indent,
     /// encoding and line endings in its tooltip) and the "N vs index" chip.
     fn title_suffix(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        self.ensure_hydrated(window, cx);
         let t = tokens(cx);
         let markdown = self.is_markdown();
         let rendered = self.rendered;
@@ -1717,6 +1799,7 @@ impl Panel for FilePanel {
 
 impl Render for FilePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_hydrated(window, cx);
         // An agent started or stopped working on its lines here: the note
         // under them and the suggestions follow.
         if self.sync_editing_lines(cx) {
@@ -1858,7 +1941,9 @@ impl Render for FilePanel {
             // Escape closes signature help and the peek window on its way to
             // the editor.
             .capture_action(cx.listener(|this, _: &input::Escape, _, cx| {
-                this.signature_help.update(cx, |help, cx| help.dismiss(cx));
+                if let Some(help) = &this.signature_help {
+                    help.update(cx, |help, cx| help.dismiss(cx));
+                }
                 if this.close_peek(cx) || this.close_blame_popovers(cx) || this.close_explain(cx) || this.dismiss_next_edit(cx) {
                     cx.stop_propagation();
                 }
@@ -1944,7 +2029,7 @@ impl Render for FilePanel {
             .when_some(self.menu.as_ref(), |this, (menu, _)| this.child(crate::kit::menu_overlay(menu, cx)))
             .when(!self.rendered && self.load_error.is_none(), |this| {
                 // No hover card over an open right-click menu.
-                this.when(self.menu.is_none(), |this| this.child(self.hover_card.clone())).child(self.signature_help.clone())
+                this.when(self.menu.is_none(), |this| this.children(self.hover_card.clone())).children(self.signature_help.clone())
             })
             .when(!self.rendered && self.load_error.is_none(), |this| {
                 this.relative()
@@ -2082,5 +2167,62 @@ mod range_tests {
         // Range near start of file never scrolls negative.
         assert_eq!(range_scroll_top(1, 5, 20., 1200.), 0.);
         assert_eq!(range_scroll_top(0, 100, 20., 1200.), 0.);
+    }
+
+    #[test]
+    fn restored_file_tab_stays_dormant_until_hydrated_and_markdown_view_is_lazy() {
+        let dir = std::env::temp_dir().join(format!("dove-lazy-file-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let md_path = dir.join("README.md");
+        std::fs::write(&md_path, "# Hello\n\nBody text\n").unwrap();
+
+        let cx = gpui_test::TestAppContext::single();
+        let (panel, win) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::agents::AgentStore::init(cx);
+            let project = cx.new(|cx| crate::project::Project::new(dir.clone(), cx));
+            let deps = PaneDeps { project, workspace: WeakEntity::new_invalid() };
+            // Keep the restored panel outside the active render tree (like an
+            // inactive tab in a TabGroup) so opening the window does not draw it.
+            let win = cx.open_window(gpui::WindowOptions::default(), |_, cx| cx.new(|_| gpui::Empty)).unwrap();
+            let panel = win.update(cx, |_, window, cx| cx.new(|cx| FilePanel::restored(deps, md_path.clone(), false, window, cx))).unwrap();
+            (panel, win)
+        });
+
+        cx.update(|cx| {
+            let file = panel.read(cx);
+            assert!(file.is_dormant(), "restored tab must start dormant");
+            assert_eq!(file.editor.read(cx).text().len(), 0, "dormant tab must not read file contents");
+            assert!(file.hover_card.is_none(), "dormant tab must not allocate hover card");
+            assert!(file.rendered_view.is_none(), "dormant tab must not build markdown view");
+            assert!(file.is_markdown(), "dormant markdown tab still reports is_markdown");
+            assert_eq!(file.tab_name(cx).as_deref(), Some("README.md"));
+            let dumped = file.dump(cx);
+            let state: crate::panes::FileState = match dumped.info {
+                gpui_kit::component::dock::PanelInfo::Panel(v) => serde_json::from_value(v).unwrap(),
+                _ => panic!("expected panel info"),
+            };
+            assert_eq!(state.path, md_path);
+            assert!(!state.rendered);
+        });
+
+        // Hydrating in source mode reads the file but still defers markdown TextViewState.
+        cx.update(|cx| {
+            win.update(cx, |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.ensure_hydrated(window, cx);
+                    assert!(!panel.is_dormant());
+                    assert_eq!(panel.editor.read(cx).text().to_string(), "# Hello\n\nBody text\n");
+                    assert!(panel.rendered_view.is_none(), "source mode must not eagerly build markdown preview");
+                    panel.set_rendered(true, window, cx);
+                    assert!(panel.rendered_view.is_some(), "switching to rendered mode builds markdown preview lazily");
+                });
+            })
+            .unwrap();
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

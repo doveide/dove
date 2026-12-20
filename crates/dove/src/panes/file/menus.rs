@@ -180,7 +180,9 @@ impl FilePanel {
     ) {
         let position = position + point(px(2.), px(2.));
         self.menu_line = None;
-        self.hover_card.update(cx, |card, cx| card.hide(cx));
+        if let Some(card) = &self.hover_card {
+            card.update(cx, |card, cx| card.hide(cx));
+        }
         let menu = cx.new(|cx| {
             let menu = Menu::new(items, position, Anchor::TopLeft, window, cx).width(width);
             match highlight {

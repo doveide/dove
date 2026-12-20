@@ -208,7 +208,11 @@ impl AgentChanges {
             )
         });
         let store = crate::agents::AgentStore::global(cx);
-        let store = cx.observe(&store, |this, _, cx| this.agent_changes.schedule(cx));
+        let store = cx.observe(&store, |this, _, cx| {
+            if !this.is_dormant() {
+                this.agent_changes.schedule(cx);
+            }
+        });
         Self { hunks: Vec::new(), gutter, backgrounds, ruler, watched: HashMap::new(), placing: Task::ready(()), _store: store }
     }
 
