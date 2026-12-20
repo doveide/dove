@@ -1835,6 +1835,9 @@ impl TaskView {
     /// A reply: its markdown and code blocks; on hover Copy, Reply, Rewind
     /// to here, Retry and ⋯.
     fn render_reply(&mut self, ix: usize, item: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if !self.ensure_reply(item, cx) {
+            return div().into_any_element();
+        }
         let Some(reply) = self.replies.get(&item) else {
             return div().into_any_element();
         };

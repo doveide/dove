@@ -107,6 +107,24 @@ pub(super) struct RewindDraft {
     pub files: Vec<FileChanges>,
 }
 
+/// Maximum number of parsed markdown [`Reply`] entities kept resident per
+/// [`TaskView`]. Older off-screen replies are evicted LRU and rebuilt lazily
+/// if scrolled back into the viewport.
+const MAX_CACHED_REPLIES: usize = 32;
+
+/// Pure LRU helper for bounding cached reply items while keeping `keep`
+/// resident.
+fn evict_lru_keys<V>(map: &mut HashMap<usize, V>, use_ticks: &mut HashMap<usize, u64>, keep: usize, max_entries: usize) {
+    while map.len() > max_entries {
+        let victim = map.keys().copied().filter(|&k| k != keep).min_by_key(|k| use_ticks.get(k).copied().unwrap_or(0));
+        let Some(victim) = victim else {
+            break;
+        };
+        map.remove(&victim);
+        use_ticks.remove(&victim);
+    }
+}
+
 pub struct TaskView {
     pub(super) host: Host,
     pub(super) session: Entity<AgentSession>,
@@ -124,6 +142,9 @@ pub struct TaskView {
     /// so scrolling never recomputes steps, edit line hashes, or folded chips.
     pub(super) log_cache: HashMap<(From, usize), CachedLog>,
     pub(super) replies: HashMap<usize, Reply>,
+    /// Last-render tick per cached reply item, for LRU eviction.
+    reply_use: HashMap<usize, u64>,
+    reply_tick: u64,
     /// The work logs opened or folded by hand, by transcript and first
     /// item: else a log at work is open and a finished one folded.
     pub(super) logs_toggled: HashMap<(From, usize), bool>,
@@ -247,6 +268,8 @@ impl TaskView {
             view_rows: Vec::new(),
             log_cache: HashMap::new(),
             replies: HashMap::new(),
+            reply_use: HashMap::new(),
+            reply_tick: 0,
             logs_toggled: HashMap::new(),
             open_steps: HashSet::new(),
             open_groups: HashSet::new(),
@@ -377,6 +400,7 @@ impl TaskView {
             cx.notify();
         }));
         self.replies.clear();
+        self.reply_use.clear();
         self.forget_logs();
         self.rows.clear();
         self.view_rows.clear();
@@ -418,6 +442,7 @@ impl TaskView {
             self.worker_subscriptions.push(cx.subscribe_in(&worker, window, Self::on_worker_event));
         }
         self.replies.clear();
+        self.reply_use.clear();
         self.forget_logs();
         self.rows.clear();
         self.view_rows.clear();
@@ -587,16 +612,17 @@ impl TaskView {
         }
         let fade = TextViewMotion::default().with_stream_fade(crate::motion::duration(Duration::from_millis(180), cx));
         let shown = self.shown().clone();
-        // Replies first: their markdown grows as they stream (only those
-        // that changed are copied; a thought's token rebuilds too).
+        // Only re-sync replies already hydrated in the LRU cache; off-screen
+        // replies build lazily on demand when scrolled into the viewport.
         let texts: Vec<(usize, String)> = shown
             .read(cx)
             .items()
             .iter()
             .enumerate()
             .filter_map(|(ix, item)| match item {
-                Item::Assistant { text, .. } if !text.trim().is_empty() && self.replies.get(&ix).is_none_or(|reply| !reply.shows(text)) => {
-                    Some((ix, text.clone()))
+                Item::Assistant { text, .. } if !text.trim().is_empty() => {
+                    let cached = self.replies.get(&ix)?;
+                    (!cached.shows(text)).then(|| (ix, text.clone()))
                 }
                 _ => None,
             })
@@ -835,6 +861,26 @@ impl TaskView {
         }
     }
 
+    /// Ensure reply `item`'s markdown segments are built and up to date,
+    /// evicting the least-recently-rendered off-screen replies past
+    /// [`MAX_CACHED_REPLIES`].
+    pub(super) fn ensure_reply(&mut self, item: usize, cx: &mut Context<Self>) -> bool {
+        let Some(Item::Assistant { text, .. }) = self.shown().read(cx).items().get(item).cloned() else {
+            return false;
+        };
+        if text.trim().is_empty() {
+            return false;
+        }
+        self.reply_tick = self.reply_tick.wrapping_add(1);
+        self.reply_use.insert(item, self.reply_tick);
+        if self.replies.get(&item).is_none_or(|reply| !reply.shows(&text)) {
+            let fade = TextViewMotion::default().with_stream_fade(crate::motion::duration(Duration::from_millis(180), cx));
+            self.replies.entry(item).or_default().sync(&text, &fade, cx);
+            evict_lru_keys(&mut self.replies, &mut self.reply_use, item, MAX_CACHED_REPLIES);
+        }
+        true
+    }
+
     /// Bring reply `item`'s segments up to its text; false when it is not a
     /// reply the rows already show.
     fn sync_reply(&mut self, item: usize, cx: &mut Context<Self>) -> bool {
@@ -844,6 +890,8 @@ impl TaskView {
         }
         let fade = TextViewMotion::default().with_stream_fade(crate::motion::duration(Duration::from_millis(180), cx));
         self.replies.entry(item).or_default().sync(&text, &fade, cx);
+        self.reply_tick = self.reply_tick.wrapping_add(1);
+        self.reply_use.insert(item, self.reply_tick);
         true
     }
 
@@ -1048,6 +1096,7 @@ impl TaskView {
     /// place. In an agent's chat they aren't the items shown.
     fn forget_from(&mut self, start: usize) {
         self.replies.retain(|item, _| *item < start);
+        self.reply_use.retain(|item, _| *item < start);
         if self.agent.is_some() {
             return;
         }
@@ -3188,5 +3237,20 @@ mod tests {
         assert!(can_reuse_cached_log(&tail, &(0..1), false, true, None, true, false));
         assert!(!can_reuse_cached_log(&tail, &(0..1), false, true, None, false, false));
         assert!(!can_reuse_cached_log(&tail, &(0..1), false, true, None, true, true));
+    }
+
+    #[test]
+    fn evict_lru_keys_caps_reply_cache_and_keeps_active_and_recent_items() {
+        let mut map: HashMap<usize, &'static str> = HashMap::from([(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
+        let mut ticks: HashMap<usize, u64> = HashMap::from([(1, 10), (2, 5), (3, 20), (4, 1)]);
+        // Item 4 is the active item being rendered (`keep = 4`) even though its tick is lowest;
+        // capping to 2 entries must evict 2 (tick 5) and 1 (tick 10), keeping 3 and 4.
+        super::evict_lru_keys(&mut map, &mut ticks, 4, 2);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&3));
+        assert!(map.contains_key(&4));
+        assert!(!map.contains_key(&1));
+        assert!(!map.contains_key(&2));
+        assert_eq!(ticks.len(), 2);
     }
 }
