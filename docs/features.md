@@ -938,7 +938,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   `flock config`). **Import from VS Code or Cursor** brings their settings, keys, theme and language
   servers across (backing up settings first).
   - **General:** when Dove opens (reopen every project, the last one, or none), check for
-    updates (only checks; About and the gear say when a new version is out), run Dove as
+    updates (checks GitHub Releases; About Dove and the top-bar Update pill let you download,
+    SHA-256 verify, and install the newer release inside Dove), run Dove as
     administrator (Windows, on an administrator account, off by default: the profiler then
     records without asking each time, but Windows blocks dragging files in from File Explorer
     and terminals end when Dove closes; applies the next time Dove starts), save automatically
@@ -1052,8 +1053,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     version and system filled in), Suggest an idea, Contribute, Docs and the licenses of every
     dependency. When a newer GitHub release is found, an **Update** pill appears in the top bar
     and a dot on the settings gear; clicking it (or Check for updates in the gear popover) opens
-    the release notes inside Dove. On the first launch after an upgrade or rebuild, a dismissible
-    **Updated to Dove** corner banner lets you open **What's new** directly.
+    the release notes inside Dove with **Update now** to download, SHA-256 verify, and install the
+    matching package for your OS and architecture (or explains why manual update via GitHub is
+    needed, such as a local Cargo build or read-only folder). On the first launch after an upgrade
+    or rebuild, a dismissible **Updated to Dove** corner banner lets you open **What's new**
+    directly.
 - **Gear popover** (the gear in the top bar; it turns a little on hover) — theme, text size (also
   Ctrl++ / Ctrl+− / Ctrl+0 anywhere: every project window and file window scales), Layout ›, model for new tasks ›
   (search, starred, recent), what new tasks start in, this month's spend, All settings,

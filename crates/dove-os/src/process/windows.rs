@@ -6,6 +6,7 @@ use std::{
         io::AsRawHandle as _,
         process::{CommandExt as _, ExitStatusExt as _},
     },
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     ptr,
 };
@@ -437,6 +438,31 @@ pub(super) fn relaunch_elevated(args: &[OsString], refused: &str) -> crate::Resu
     // SAFETY: NUL-terminated strings that outlive the call; no owner window.
     unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONWARNING) };
     Err(crate::Error::Os(format!("the elevated start was refused (ShellExecute {})", result as isize)))
+}
+
+pub(super) fn launch_installer(program: &Path, args: &[OsString]) -> crate::Result<()> {
+    let file = wide(program);
+    let mut parameters = super::command_line(args);
+    parameters.push(0);
+    let directory = program.parent().map(wide);
+    let operation = wide("open");
+    // SAFETY: every pointer is a NUL-terminated UTF-16 string that outlives
+    // the call (or null for the optional directory).
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            parameters.as_ptr(),
+            directory.as_ref().map_or(ptr::null(), |directory| directory.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(crate::Error::Os(format!("could not launch installer (ShellExecute {})", result as isize)))
+    }
 }
 
 pub(super) fn silence_error_boxes() {

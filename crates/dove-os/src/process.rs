@@ -6,6 +6,7 @@
 use std::{
     ffi::OsString,
     io,
+    path::Path,
     process::{Child, Command, ExitStatus},
     time::Duration,
 };
@@ -351,6 +352,14 @@ pub fn can_elevate() -> bool {
 /// run as root.
 pub fn relaunch_elevated(args: &[OsString], refused: &str) -> crate::Result<()> {
     imp::relaunch_elevated(args, refused)
+}
+
+/// Launch an installer or standalone executable detached from dove. On Windows
+/// this uses `ShellExecuteW("open")` so installers carrying a
+/// `requireAdministrator` manifest trigger UAC cleanly instead of failing with
+/// `ERROR_ELEVATION_REQUIRED`.
+pub fn launch_installer(program: &Path, args: &[OsString]) -> crate::Result<()> {
+    imp::launch_installer(program, args)
 }
 
 /// Point what dove prints before it exits (`--version`, `--help`) at the

@@ -66,8 +66,13 @@ notify = "8.2.0"
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# Add a flow from a link, the community templates (GitHub's API).
+# Add a flow from a link, the community templates (GitHub's API), and in-app updates.
 ureq.workspace = true
+# In-app release updater: SHA-256 verification and zip/tarball extraction (already in Cargo.lock via dove-lsp).
+sha2.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
 smol.workspace = true
 # The Run view's CPU and memory of a running program; the version and
 # features dove-dap already builds.

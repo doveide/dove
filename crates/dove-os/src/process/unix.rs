@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     io,
     os::unix::process::{CommandExt as _, ExitStatusExt as _},
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Mutex, Once, PoisonError},
 };
@@ -223,6 +224,13 @@ pub(super) fn can_elevate() -> bool {
 
 pub(super) fn relaunch_elevated(_args: &[OsString], _refused: &str) -> crate::Result<()> {
     Err(crate::Error::Unsupported("dove runs as the user here, never as root"))
+}
+
+pub(super) fn launch_installer(program: &Path, args: &[OsString]) -> crate::Result<()> {
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    crate::spawn::detached(&mut command)?;
+    Ok(())
 }
 
 /// A Unix program always has its terminal's streams.

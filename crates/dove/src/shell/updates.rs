@@ -5,7 +5,15 @@
 //! "Updated" banner and in-app "What's new" dialog can tell the user what
 //! landed.
 
-use std::time::SystemTime;
+pub mod install;
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -24,6 +32,7 @@ use crate::{
 /// Where dove's releases are published, on GitHub.
 const REPOSITORY: &str = "doveide/dove";
 const REPO_URL_PREFIX: &str = "https://github.com/doveide/dove/";
+const DOWNLOAD_URL_PREFIX: &str = "https://github.com/doveide/dove/releases/download/";
 pub const RELEASES: &str = "https://github.com/doveide/dove/releases";
 const COMMIT_BASE: &str = "https://github.com/doveide/dove/commit";
 
@@ -102,9 +111,25 @@ struct ReleaseInfo {
     version: String,
     notes: Option<String>,
     url: Option<String>,
+    assets: Vec<install::ReleaseAsset>,
 }
 
-/// Read version, release notes body, and HTML URL from GitHub's release JSON.
+fn allowed_download_url(url: &str) -> bool {
+    if url.starts_with(DOWNLOAD_URL_PREFIX) {
+        return true;
+    }
+    let automation = std::env::var_os("DOVE_AUTOMATION").is_some_and(|v| v == "1");
+    if automation {
+        let api = github_api();
+        if !api.is_empty() && url.starts_with(&api) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read version, release notes body, HTML URL, and downloadable assets from
+/// GitHub's release JSON.
 fn parse_release(release: &str) -> Option<ReleaseInfo> {
     let release: serde_json::Value = serde_json::from_str(release).ok()?;
     let tag = release.get("tag_name")?.as_str()?;
@@ -119,7 +144,27 @@ fn parse_release(release: &str) -> Option<ReleaseInfo> {
         .map(str::trim)
         .filter(|url| url.starts_with(REPO_URL_PREFIX))
         .map(str::to_owned);
-    Some(ReleaseInfo { version, notes, url })
+    let assets = release
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name")?.as_str()?.trim();
+                    let download = item.get("browser_download_url")?.as_str()?.trim();
+                    if name.is_empty() || !allowed_download_url(download) {
+                        return None;
+                    }
+                    let size = item.get("size").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    let digest =
+                        item.get("digest").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+                    Some(install::ReleaseAsset { name: name.to_owned(), url: download.to_owned(), size, digest })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ReleaseInfo { version, notes, url, assets })
 }
 
 /// What the last check found.
@@ -137,8 +182,29 @@ pub enum UpdateState {
         checked: SystemTime,
         notes: Option<String>,
         url: Option<String>,
+        assets: Vec<install::ReleaseAsset>,
     },
     Failed(String),
+}
+
+/// Lifecycle of an in-app download and installation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum InstallState {
+    #[default]
+    Idle,
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Ready(install::StagedUpdate),
+    Applying {
+        version: String,
+    },
+    Failed {
+        version: String,
+        error: String,
+    },
 }
 
 /// Recorded on launch when `Settings::last_seen_build` differs from this build.
@@ -258,6 +324,13 @@ pub struct Updates {
     pub dialog: Option<WhatsNew>,
     /// Release notes fetch state for the currently installed `VERSION`.
     installed_notes: InstalledNotesState,
+    /// Cached install plan for the newest detected release (computed once per
+    /// check so `render` never touches the filesystem).
+    install_plan: Option<install::InstallPlan>,
+    /// Current download / verification / installation state.
+    pub install_state: InstallState,
+    /// Cancellation token for an active background download.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Global for Updates {}
@@ -273,6 +346,22 @@ pub fn newer_version(cx: &App) -> Option<String> {
         UpdateState::Newer { ref version, .. } => Some(version.clone()),
         _ => None,
     }
+}
+
+/// Current download / installation progress for an available update.
+pub fn install_state(cx: &App) -> InstallState {
+    cx.try_global::<Updates>().map(|updates| updates.install_state.clone()).unwrap_or_default()
+}
+
+/// Cached install plan for the latest detected release, if any.
+pub fn install_plan(cx: &App) -> Option<install::InstallPlan> {
+    cx.try_global::<Updates>()?.install_plan.clone()
+}
+
+/// Whether the currently detected newer release can be installed directly
+/// inside Dove on this machine.
+pub fn can_install_in_app(cx: &App) -> bool {
+    matches!(install_plan(cx), Some(install::InstallPlan::Ready { .. }))
 }
 
 /// The launch update record while its banner is still active.
@@ -310,7 +399,7 @@ fn found(current: &str, release: &str, checked: SystemTime) -> UpdateState {
     match (parse(current), info.as_ref().and_then(|info| parse(&info.version))) {
         (Some(current), Some(newest_version)) if newest_version > current => {
             let info = info.unwrap();
-            UpdateState::Newer { version: info.version, checked, notes: info.notes, url: info.url }
+            UpdateState::Newer { version: info.version, checked, notes: info.notes, url: info.url, assets: info.assets }
         }
         (Some(_), Some(_)) => UpdateState::UpToDate { checked },
         _ => UpdateState::Failed("Couldn't read dove's releases".to_string()),
@@ -329,7 +418,141 @@ fn mutate<R>(cx: &mut App, f: impl FnOnce(&mut Updates) -> R) -> R {
 }
 
 fn remember_state(state: UpdateState, cx: &mut App) {
-    mutate(cx, |updates| updates.state = state);
+    let plan = match &state {
+        UpdateState::Newer { version, assets, .. } => Some(install::plan_install(version, assets, &install::InstallEnv::current())),
+        _ => None,
+    };
+    mutate(cx, |updates| {
+        let same_version = matches!(
+            (&updates.state, &state),
+            (UpdateState::Newer { version: a, .. }, UpdateState::Newer { version: b, .. }) if a == b
+        );
+        updates.state = state;
+        updates.install_plan = plan;
+        if !same_version && !matches!(updates.install_state, InstallState::Downloading { .. } | InstallState::Applying { .. }) {
+            updates.install_state = InstallState::Idle;
+        }
+    });
+}
+
+/// Download, SHA-256 verify, and apply the latest available release.
+pub fn start_update(cx: &mut App) {
+    match install_state(cx) {
+        InstallState::Ready(_) => {
+            apply_staged(cx);
+            return;
+        }
+        InstallState::Downloading { .. } | InstallState::Applying { .. } => return,
+        InstallState::Idle | InstallState::Failed { .. } => {}
+    }
+    let Some((version, kind, checksums)) = cx.try_global::<Updates>().and_then(|updates| {
+        let UpdateState::Newer { version, .. } = &updates.state else { return None };
+        let Some(install::InstallPlan::Ready { kind, checksums }) = &updates.install_plan else { return None };
+        Some((version.clone(), kind.clone(), checksums.clone()))
+    }) else {
+        return;
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let total = (kind.asset().size > 0).then_some(kind.asset().size);
+    mutate(cx, |updates| {
+        updates.install_state = InstallState::Downloading { version: version.clone(), downloaded: 0, total };
+        updates.cancel = Some(Arc::clone(&cancel));
+    });
+
+    enum DownloadMsg {
+        Progress { downloaded: u64, total: Option<u64> },
+        Done(Result<install::StagedUpdate, String>),
+    }
+
+    let (tx, rx) = smol::channel::unbounded::<DownloadMsg>();
+    let bg_version = version.clone();
+    let bg_cancel = Arc::clone(&cancel);
+    cx.background_executor()
+        .spawn(async move {
+            let progress_tx = tx.clone();
+            let result = install::download_and_stage(&bg_version, &kind, checksums.as_ref(), &bg_cancel, |downloaded, total| {
+                let _ = progress_tx.try_send(DownloadMsg::Progress { downloaded, total });
+            });
+            let _ = tx.try_send(DownloadMsg::Done(result));
+        })
+        .detach();
+
+    cx.spawn(async move |cx| {
+        while let Ok(msg) = rx.recv().await {
+            match msg {
+                DownloadMsg::Progress { downloaded, total } => {
+                    let version = version.clone();
+                    cx.update(|cx| {
+                        mutate(cx, |updates| {
+                            if matches!(updates.install_state, InstallState::Downloading { .. }) {
+                                updates.install_state = InstallState::Downloading { version, downloaded, total };
+                            }
+                        });
+                    });
+                }
+                DownloadMsg::Done(result) => {
+                    let cancelled = cancel.load(Ordering::Relaxed);
+                    let version = version.clone();
+                    cx.update(|cx| match result {
+                        Ok(staged) => {
+                            mutate(cx, |updates| {
+                                updates.cancel = None;
+                                updates.install_state = InstallState::Ready(staged);
+                            });
+                            apply_staged(cx);
+                        }
+                        Err(error) => {
+                            mutate(cx, |updates| {
+                                updates.cancel = None;
+                                updates.install_state =
+                                    if cancelled { InstallState::Idle } else { InstallState::Failed { version, error } };
+                            });
+                        }
+                    });
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+/// Cancel an in-progress update download.
+pub fn cancel_update(cx: &mut App) {
+    mutate(cx, |updates| {
+        if let Some(cancel) = updates.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if matches!(updates.install_state, InstallState::Downloading { .. }) {
+            updates.install_state = InstallState::Idle;
+        }
+    });
+}
+
+/// Apply an already-downloaded and verified update after Dove's normal clean
+/// quit checks (unsaved files and active agents).
+pub fn apply_staged(cx: &mut App) {
+    let InstallState::Ready(staged) = install_state(cx) else {
+        return;
+    };
+    crate::projects::quit_then(
+        move |cx| {
+            let version = staged.version.clone();
+            mutate(cx, |updates| {
+                updates.install_state = InstallState::Applying { version: version.clone() };
+            });
+            match install::apply_and_relaunch(&staged) {
+                Ok(()) => cx.quit(),
+                Err(error) => {
+                    mutate(cx, |updates| {
+                        updates.install_state = InstallState::Failed { version, error };
+                    });
+                }
+            }
+        },
+        cx,
+    );
 }
 
 fn should_prefetch_release_notes(updated: Option<&JustUpdated>, check_updates: bool) -> bool {
@@ -342,6 +565,13 @@ fn should_prefetch_release_notes(updated: Option<&JustUpdated>, check_updates: b
 pub fn set_just_updated(updated: Option<JustUpdated>, cx: &mut App) {
     let check_updates = crate::settings::store::get::<bool>(crate::pages::settings::general::CHECK_UPDATES, None);
     set_just_updated_with_check(updated, check_updates, cx);
+    cx.background_executor()
+        .spawn(async {
+            if let Ok(exe) = std::env::current_exe() {
+                install::cleanup_old_backups_beside(&exe);
+            }
+        })
+        .detach();
 }
 
 fn set_just_updated_with_check(updated: Option<JustUpdated>, check_updates: bool, cx: &mut App) {
@@ -693,6 +923,195 @@ fn render_updated_banner(updated: &JustUpdated, cx: &App) -> AnyElement {
     div().absolute().top(super::top_bar::HEIGHT + px(12.)).right(px(16.)).child(card).into_any_element()
 }
 
+fn render_install_status(dialog: &WhatsNew, cx: &App, t: &Tokens) -> Option<AnyElement> {
+    if dialog.kind != WhatsNewKind::Available {
+        return None;
+    }
+    let state = install_state(cx);
+    let plan = install_plan(cx);
+    match state {
+        InstallState::Downloading { version, downloaded, total } => {
+            let pct = total.filter(|&n| n > 0).map(|n| ((downloaded as f64 / n as f64).clamp(0.0, 1.0) * 100.0) as f32);
+            let progress = install::format_bytes_progress(downloaded, total);
+            let label = match pct {
+                Some(pct) => format!("Downloading Dove {version}\u{2026} {progress} ({:.0}%)", pct),
+                None => format!("Downloading Dove {version}\u{2026} {progress}"),
+            };
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(20.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(t.veil(0x0f))
+                    .bg(t.veil(0x05))
+                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child(label))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(t.veil(0x14))
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(pct.unwrap_or(15.0) / 100.0)).rounded(px(2.)).bg(t.blue)),
+                    )
+                    .into_any_element(),
+            )
+        }
+        InstallState::Ready(staged) => Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(t.veil(0x0f))
+                .bg(with_alpha(t.green, 0x10))
+                .child(Icon::new(IconName::CircleCheck).size(px(14.)).text_color(t.green))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text)
+                        .child(format!("Dove {} is downloaded and SHA-256 verified.", staged.version)),
+                )
+                .into_any_element(),
+        ),
+        InstallState::Applying { version } => Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(t.veil(0x0f))
+                .bg(t.veil(0x05))
+                .child(Icon::new(IconName::RefreshCw).size(px(13.)).text_color(t.blue))
+                .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Applying Dove {version}\u{2026}")))
+                .into_any_element(),
+        ),
+        InstallState::Failed { error, .. } => Some(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(t.veil(0x0f))
+                .bg(with_alpha(t.yellow, 0x12))
+                .child(Icon::new(IconName::TriangleAlert).size(px(14.)).text_color(t.yellow))
+                .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(error))
+                .into_any_element(),
+        ),
+        InstallState::Idle => match plan {
+            Some(install::InstallPlan::Manual { reason }) => Some(
+                div()
+                    .px(px(20.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(t.veil(0x0f))
+                    .bg(t.veil(0x05))
+                    .child(div().text_size(px(12.)).line_height(px(16.)).text_color(t.text_muted).child(reason))
+                    .into_any_element(),
+            ),
+            _ => None,
+        },
+    }
+}
+
+fn render_dialog_footer(dialog: &WhatsNew, url: String, cx: &App, t: &Tokens) -> AnyElement {
+    let mut actions: Vec<AnyElement> = Vec::new();
+    if dialog.kind == WhatsNewKind::Available {
+        let state = install_state(cx);
+        let plan = install_plan(cx);
+        match state {
+            InstallState::Downloading { .. } => {
+                actions.push(
+                    kit::outline_button("whats-new-cancel-download", "Cancel download", t, |_, cx| cancel_update(cx)).into_any_element(),
+                );
+                actions.push(
+                    kit::outline_button("whats-new-github", "Open on GitHub", t, move |_, cx| {
+                        cx.open_url(&url);
+                    })
+                    .into_any_element(),
+                );
+            }
+            InstallState::Ready(staged) => {
+                actions.push(kit::outline_button("whats-new-done", "Later", t, |_, cx| close_dialog(cx)).into_any_element());
+                actions.push(
+                    kit::outline_button("whats-new-github", "Open on GitHub", t, move |_, cx| {
+                        cx.open_url(&url);
+                    })
+                    .into_any_element(),
+                );
+                actions.push(
+                    kit::primary_button("whats-new-restart", staged.kind.restart_label(), t, |_, cx| {
+                        apply_staged(cx);
+                    })
+                    .into_any_element(),
+                );
+            }
+            InstallState::Applying { .. } => {
+                actions.push(kit::outline_button("whats-new-done", "Close", t, |_, cx| close_dialog(cx)).into_any_element());
+            }
+            InstallState::Idle | InstallState::Failed { .. } => {
+                actions.push(kit::outline_button("whats-new-done", "Close", t, |_, cx| close_dialog(cx)).into_any_element());
+                if matches!(plan, Some(install::InstallPlan::Ready { .. })) {
+                    let is_retry = matches!(state, InstallState::Failed { .. });
+                    let primary_label = if is_retry { "Retry update" } else { "Update now" };
+                    actions.push(
+                        kit::outline_button("whats-new-github", "Open on GitHub", t, move |_, cx| {
+                            cx.open_url(&url);
+                        })
+                        .into_any_element(),
+                    );
+                    actions.push(
+                        kit::primary_button("whats-new-install", primary_label, t, |_, cx| {
+                            start_update(cx);
+                        })
+                        .into_any_element(),
+                    );
+                } else {
+                    actions.push(
+                        kit::primary_button("whats-new-github", dialog.link_label, t, move |_, cx| {
+                            cx.open_url(&url);
+                            close_dialog(cx);
+                        })
+                        .into_any_element(),
+                    );
+                }
+            }
+        }
+    } else {
+        actions.push(kit::outline_button("whats-new-done", "Close", t, |_, cx| close_dialog(cx)).into_any_element());
+        actions.push(
+            kit::primary_button("whats-new-github", dialog.link_label, t, move |_, cx| {
+                cx.open_url(&url);
+                close_dialog(cx);
+            })
+            .into_any_element(),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_end()
+        .gap(px(8.))
+        .w_full()
+        .px(px(20.))
+        .py(px(12.))
+        .border_t_1()
+        .border_color(t.veil(0x0f))
+        .children(actions)
+        .into_any_element()
+}
+
 fn render_dialog(dialog: &WhatsNew, cx: &App) -> AnyElement {
     let t = tokens(cx);
     let url = dialog.url.clone();
@@ -798,24 +1217,8 @@ fn render_dialog(dialog: &WhatsNew, cx: &App) -> AnyElement {
                 ),
         )
         .child(div().id("whats-new-body").flex_1().min_h_0().overflow_y_scroll().px(px(20.)).py(px(16.)).child(body_content))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_end()
-                .gap(px(8.))
-                .w_full()
-                .px(px(20.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(t.veil(0x0f))
-                .child(kit::outline_button("whats-new-done", "Close", &t, |_, cx| close_dialog(cx)))
-                .child(kit::primary_button("whats-new-github", dialog.link_label, &t, move |_, cx| {
-                    cx.open_url(&url);
-                    close_dialog(cx);
-                })),
-        );
+        .children(render_install_status(dialog, cx, &t))
+        .child(render_dialog_footer(dialog, url, cx, &t));
 
     div()
         .id("whats-new-backdrop")
@@ -1079,13 +1482,14 @@ mod tests {
                 checked: now,
                 notes: Some("## Highlights\n- Faster startup\n- Better updates".to_string()),
                 url: Some("https://github.com/doveide/dove/releases/tag/v0.1.10".to_string()),
+                assets: Vec::new(),
             }
         );
         assert_eq!(found("0.1.10", RELEASE, now), UpdateState::UpToDate { checked: now });
         assert!(matches!(found("0.1.4", "", now), UpdateState::Failed(_)));
         assert_eq!(summary_of(&UpdateState::UpToDate { checked: now }), format!("{VERSION} · up to date"));
         assert_eq!(
-            summary_of(&UpdateState::Newer { version: "0.1.10".into(), checked: now, notes: None, url: None }),
+            summary_of(&UpdateState::Newer { version: "0.1.10".into(), checked: now, notes: None, url: None, assets: Vec::new() }),
             "Dove 0.1.10 is out"
         );
     }
@@ -1096,7 +1500,7 @@ mod tests {
         let release = |tag: &str| format!(r#"{{"tag_name":"{tag}"}}"#);
         assert_eq!(
             found("0.2.0-beta.1", &release("v0.2.0"), now),
-            UpdateState::Newer { version: "0.2.0".to_string(), checked: now, notes: None, url: None }
+            UpdateState::Newer { version: "0.2.0".to_string(), checked: now, notes: None, url: None, assets: Vec::new() }
         );
         assert_eq!(found("0.2.0-beta.1", &release("v0.1.9"), now), UpdateState::UpToDate { checked: now });
         assert_eq!(found("0.2.0", &release("v0.2.0"), now), UpdateState::UpToDate { checked: now });
@@ -1119,6 +1523,24 @@ mod tests {
 
         let valid = parse_release(RELEASE).unwrap();
         assert_eq!(valid.url.as_deref(), Some("https://github.com/doveide/dove/releases/tag/v0.1.10"));
+    }
+
+    #[test]
+    fn parse_release_filters_assets_to_dove_release_downloads() {
+        let json = r#"{
+            "tag_name": "v0.2.0",
+            "assets": [
+                {"name": "dove-0.2.0-x64-setup.exe", "size": 40000000, "digest": "sha256:8b747875b66c4ee72f541b601c338478fec59d30b9e85c338e2a7d68f7c1db8c", "browser_download_url": "https://github.com/doveide/dove/releases/download/v0.2.0/dove-0.2.0-x64-setup.exe"},
+                {"name": "evil.exe", "size": 100, "browser_download_url": "https://evil.example/evil.exe"},
+                {"name": "SHA256SUMS", "size": 900, "browser_download_url": "https://github.com/doveide/dove/releases/download/v0.2.0/SHA256SUMS"}
+            ]
+        }"#;
+        let info = parse_release(json).unwrap();
+        assert_eq!(info.assets.len(), 2);
+        assert_eq!(info.assets[0].name, "dove-0.2.0-x64-setup.exe");
+        assert_eq!(info.assets[0].size, 40_000_000);
+        assert_eq!(info.assets[0].digest.as_deref(), Some("sha256:8b747875b66c4ee72f541b601c338478fec59d30b9e85c338e2a7d68f7c1db8c"));
+        assert_eq!(info.assets[1].name, "SHA256SUMS");
     }
 
     #[test]
@@ -1230,6 +1652,7 @@ mod tests {
                 version: VERSION.to_owned(),
                 notes: Some("## Highlights\n- Fixed".to_owned()),
                 url: Some(format!("{RELEASES}/tag/v{VERSION}")),
+                assets: Vec::new(),
             }),
         );
         assert!(matches!(updates.installed_notes, InstalledNotesState::Loaded { notes: Some(_), .. }));
@@ -1318,6 +1741,7 @@ mod tests {
                     checked: SystemTime::now(),
                     notes: Some("## Highlights\n- New badge".into()),
                     url: Some("https://github.com/doveide/dove/releases/tag/v0.2.0".into()),
+                    assets: Vec::new(),
                 },
                 cx,
             );
