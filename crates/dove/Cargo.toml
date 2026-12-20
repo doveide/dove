@@ -57,6 +57,7 @@ ignore.workspace = true
 # gpui already builds image 0.25 with these formats, so this adds nothing new.
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "ico", "pnm", "jpeg"] }
 log.workspace = true
+mimalloc.workspace = true
 nucleo-matcher.workspace = true
 # The project's file index follows files that come and go on disk
 # (src/project/disk.rs). gpui-component already builds notify 8.2, so this

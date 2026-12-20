@@ -12,6 +12,9 @@
 // many test modules `#[test]` expansion needs more depth too.
 #![recursion_limit = "1024"]
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod actions;
 mod agents;
 mod ai;
