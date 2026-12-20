@@ -24,6 +24,8 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -319,8 +321,10 @@ fn file_statuses(repo: &Repository) -> Result<Vec<FileStatus>> {
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let staged_stats = line_stats(repo, true)?;
-    let unstaged_stats = line_stats(repo, false)?;
+    let has_staged = files.iter().any(|file| file.staged.is_some());
+    let has_tracked_unstaged = files.iter().any(|file| file.unstaged.is_some_and(|kind| kind != ChangeKind::Untracked));
+    let staged_stats = if has_staged { line_stats(repo, true)? } else { HashMap::new() };
+    let unstaged_stats = if has_tracked_unstaged { line_stats(repo, false)? } else { HashMap::new() };
     let workdir = repo.workdir().map(Path::to_path_buf);
     for file in &mut files {
         if let Some(stat) = staged_stats.get(&file.path) {
@@ -341,6 +345,28 @@ fn file_statuses(repo: &Repository) -> Result<Vec<FileStatus>> {
 /// binary files) the count is 0, as git's own diffstat shows binaries.
 const UNTRACKED_COUNT_LIMIT: u64 = 1 << 20;
 
+/// Maximum cached untracked-file line counts across repositories.
+const MAX_UNTRACKED_CACHE: usize = 16_384;
+
+/// Racily-clean window (matching git's index rule): files modified within this
+/// window of `now` are not cached, so same-tick same-size edits are never stale.
+const UNTRACKED_RACY_WINDOW: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+struct UntrackedLineEntry {
+    len: u64,
+    modified: SystemTime,
+    lines: usize,
+}
+
+fn untracked_cache() -> &'static Mutex<HashMap<PathBuf, UntrackedLineEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, UntrackedLineEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+static UNTRACKED_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Largest tracked file whose lines are diffed during periodic status polling;
 /// libgit2's default is 512 MiB, which causes multi-second CPU/RAM spikes on
 /// every 2-second poll when a large file (e.g. a 60 MB TSV) is modified.
@@ -352,18 +378,42 @@ const GUTTER_DIFF_LIMIT: usize = 8 << 20;
 
 /// Lines in an untracked file, read directly: diffing every untracked file's
 /// content through libgit2 took seconds in a repository with big untracked
-/// assets.
+/// assets. Cached by `(len, modified)` outside the racily-clean window so
+/// repeated status refreshes avoid re-reading thousands of unchanged files.
 fn untracked_lines(path: &Path) -> usize {
     let Ok(meta) = fs::metadata(path) else { return 0 };
     if !meta.is_file() || meta.len() > UNTRACKED_COUNT_LIMIT {
         return 0;
     }
-    let Ok(bytes) = fs::read(path) else { return 0 };
-    if bytes[..bytes.len().min(8000)].contains(&0) {
-        return 0;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let cacheable = modified.filter(|&mtime| SystemTime::now().duration_since(mtime).is_ok_and(|age| age >= UNTRACKED_RACY_WINDOW));
+    if let Some(mtime) = cacheable
+        && let Ok(cache) = untracked_cache().lock()
+        && let Some(entry) = cache.get(path)
+        && entry.len == len
+        && entry.modified == mtime
+    {
+        return entry.lines;
     }
-    let newlines = bytes.iter().filter(|&&byte| byte == b'\n').count();
-    newlines + usize::from(bytes.last().is_some_and(|&byte| byte != b'\n'))
+    #[cfg(test)]
+    UNTRACKED_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Ok(bytes) = fs::read(path) else { return 0 };
+    let lines = if bytes[..bytes.len().min(8000)].contains(&0) {
+        0
+    } else {
+        let newlines = bytes.iter().filter(|&&byte| byte == b'\n').count();
+        newlines + usize::from(bytes.last().is_some_and(|&byte| byte != b'\n'))
+    };
+    if let Some(mtime) = cacheable
+        && let Ok(mut cache) = untracked_cache().lock()
+    {
+        if cache.len() >= MAX_UNTRACKED_CACHE {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), UntrackedLineEntry { len, modified: mtime, lines });
+    }
+    lines
 }
 
 /// Added/deleted line counts per path, for HEAD→index (`staged`) or index→workdir.
@@ -796,6 +846,35 @@ mod tests {
 
         let huge_buf = "y".repeat(GUTTER_DIFF_LIMIT + 1024);
         assert_eq!(diff_against_index(&root, "big.tsv", &huge_buf).unwrap(), Some(Vec::new()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn untracked_line_counts_are_cached_and_invalidated_on_change() {
+        let root = scratch_repo("untracked-cache");
+        let file = root.join("notes.txt");
+        fs::write(&file, "a\nb\nc\n").unwrap();
+        // Backdate mtime past the racily-clean window so the entry is cacheable.
+        let older = SystemTime::now() - Duration::from_secs(10);
+        fs::File::options().write(true).open(&file).unwrap().set_modified(older).unwrap();
+
+        let before = UNTRACKED_READS.load(std::sync::atomic::Ordering::Relaxed);
+        let first = read_state(&root).unwrap();
+        let after_first = UNTRACKED_READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(first.files[0].unstaged_stat, LineStat { added: 3, deleted: 0 });
+        assert!(after_first > before, "initial poll reads the untracked file");
+
+        let second = read_state(&root).unwrap();
+        let after_second = UNTRACKED_READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(second.files[0].unstaged_stat, LineStat { added: 3, deleted: 0 });
+        assert_eq!(after_second, after_first, "unchanged untracked file should hit cache without fs::read");
+
+        // Same byte length, newer mtime, different line count: cache must miss.
+        fs::write(&file, "abcdef").unwrap();
+        let newer = SystemTime::now() - Duration::from_secs(5);
+        fs::File::options().write(true).open(&file).unwrap().set_modified(newer).unwrap();
+        let third = read_state(&root).unwrap();
+        assert_eq!(third.files[0].unstaged_stat, LineStat { added: 1, deleted: 0 });
         let _ = fs::remove_dir_all(&root);
     }
 }
