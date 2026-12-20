@@ -476,7 +476,13 @@ fn task_chip(ix: usize, chip: &Chip, t: &Tokens, cx: &mut Context<Composer>) -> 
     let tooltip = chip.tooltip.clone();
     let lines = chip.lines.as_ref().map(|lines| SharedString::from(lines.trim_start_matches('L').replace('-', "–")));
     let glyph = match (&chip.image, chip.icon) {
-        (Some(path), _) => img(path.clone()).flex_none().size(px(14.)).rounded(px(3.)).object_fit(ObjectFit::Cover).into_any_element(),
+        (Some(path), _) if crate::image_cache::is_svg_path(path) => {
+            img(path.clone()).flex_none().size(px(14.)).rounded(px(3.)).object_fit(ObjectFit::Cover).into_any_element()
+        }
+        (Some(path), _) => match crate::image_cache::thumbnail(path, 40, cx) {
+            Some(thumb) => img(thumb).flex_none().size(px(14.)).rounded(px(3.)).object_fit(ObjectFit::Cover).into_any_element(),
+            None => Icon::new(IconName::Image).size(px(13.)).text_color(t.blue).into_any_element(),
+        },
         (None, Some(icon)) => Icon::new(icon).size(px(13.)).text_color(t.blue).into_any_element(),
         (None, None) if chip.path.is_dir() => Icon::new(IconName::Folder).size(px(13.)).text_color(t.blue).into_any_element(),
         (None, None) => Icon::new(IconName::FileText).size(px(13.)).text_color(t.blue).into_any_element(),

@@ -526,7 +526,13 @@ impl Composer {
                 this.remove_chip(source, cx)
             }));
         let glyph = match &chip.image {
-            Some(path) => img(path.clone()).flex_none().size(px(18.)).rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element(),
+            Some(path) if crate::image_cache::is_svg_path(path) => {
+                img(path.clone()).flex_none().size(px(18.)).rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element()
+            }
+            Some(path) => match crate::image_cache::thumbnail(path, 48, cx) {
+                Some(thumb) => img(thumb).flex_none().size(px(18.)).rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element(),
+                None => file_icon(&chip.path, t.text_muted, t).size(px(12.)).into_any_element(),
+            },
             None => file_icon(&chip.path, t.text_muted, t).size(px(12.)).into_any_element(),
         };
         let name = match &chip.lines {
