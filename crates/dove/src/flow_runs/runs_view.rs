@@ -129,9 +129,15 @@ impl RunsView {
                         .await;
                     let loaded = this.update(cx, |this, cx| {
                         this.drawn = false;
+                        let was_loaded = this.loaded;
+                        let before_len = this.runs.len();
+                        let before_first = this.runs.first().map(|run| (run.head.id.clone(), run.events.len()));
                         this.loaded_runs(runs, cx);
-                        // Showing, it draws again, and the next look reads.
-                        cx.notify();
+                        let after_first = this.runs.first().map(|run| (run.head.id.clone(), run.events.len()));
+                        let changed = !was_loaded || this.runs.len() != before_len || before_first != after_first;
+                        if changed {
+                            cx.notify();
+                        }
                     });
                     if loaded.is_err() {
                         return;

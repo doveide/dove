@@ -219,10 +219,16 @@ impl ChangesPage {
             }),
             cx.observe(&AgentStore::global(cx), |_, _, cx| cx.notify()),
         ];
+        let workspace_id = deps.workspace.entity_id();
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let ok = this.update(cx, |_, cx| {
+                    if crate::projects::is_shown(workspace_id, cx) {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
                     break;
                 }
             }

@@ -139,6 +139,7 @@ pub struct FlowPanel {
     tip: DropTip,
     preview: Option<WeakEntity<DragPreview>>,
     composer: Option<Composer>,
+    _view_guard: store::FlowViewGuard,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -211,6 +212,7 @@ fn github_action(board: &Board) -> Option<(&'static str, IconName)> {
 impl FlowPanel {
     pub fn new(deps: PaneDeps, state: FlowState, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = store::store(&deps.project, cx);
+        let view_guard = store.update(cx, |store, cx| store.retain_view(cx));
         let subscriptions = vec![cx.observe(&store, |_, _, cx| cx.notify())];
         Self {
             deps,
@@ -224,6 +226,7 @@ impl FlowPanel {
             tip: Rc::new(RefCell::new(None)),
             preview: None,
             composer: None,
+            _view_guard: view_guard,
             _subscriptions: subscriptions,
         }
     }

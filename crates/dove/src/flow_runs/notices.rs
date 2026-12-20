@@ -43,9 +43,13 @@ pub fn init(cx: &mut App) {
 }
 
 fn look(cx: &mut App) {
+    let sessions = AgentStore::read_global(cx).sessions();
+    if sessions.is_empty() {
+        return;
+    }
     let mut failed = Vec::new();
     let mut going = Vec::new();
-    for session in AgentStore::read_global(cx).sessions() {
+    for session in sessions {
         let Some(flow) = session.read(cx).flow() else { continue };
         let Some(run) = flow.run.as_ref().filter(|run| !run.replayed) else { continue };
         if flow.is_builtin() {

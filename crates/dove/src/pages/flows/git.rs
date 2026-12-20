@@ -117,9 +117,50 @@ pub fn their_author(root: &Path) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// The commit HEAD is on.
+/// The commit HEAD is on, resolved in-process without spawning `git`.
 pub fn head(root: &Path) -> Option<String> {
-    git(root, &["rev-parse", "HEAD"]).map(|text| text.trim().to_owned()).filter(|sha| !sha.is_empty())
+    let dir = crate::projects::git_dir(root)?;
+    let raw = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+    let trimmed = raw.trim();
+    if let Some(reference) = trimmed.strip_prefix("ref:") {
+        let reference = reference.trim();
+        let ref_path = dir.join(reference);
+        if let Ok(oid) = std::fs::read_to_string(&ref_path) {
+            let oid = oid.trim();
+            if !oid.is_empty() {
+                return Some(oid.to_owned());
+            }
+        }
+        // Worktrees store shared refs under commondir; packed refs live in `packed-refs`.
+        let common = std::fs::read_to_string(dir.join("commondir"))
+            .ok()
+            .map(|rel| {
+                let rel = PathBuf::from(rel.trim());
+                if rel.is_absolute() { rel } else { dir.join(rel) }
+            })
+            .unwrap_or(dir);
+        if let Ok(oid) = std::fs::read_to_string(common.join(reference)) {
+            let oid = oid.trim();
+            if !oid.is_empty() {
+                return Some(oid.to_owned());
+            }
+        }
+        if let Ok(packed) = std::fs::read_to_string(common.join("packed-refs")) {
+            for line in packed.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((oid, name)) = line.split_once(' ')
+                    && name.trim() == reference
+                {
+                    return Some(oid.to_owned());
+                }
+            }
+        }
+        return None;
+    }
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Whether `old` is an ancestor of `new` (HEAD moved forward: a pull, not a
@@ -175,5 +216,29 @@ mod tests {
         assert_eq!(web_url("https://github.com/doveide/dove").as_deref(), Some("https://github.com/doveide/dove"));
         assert_eq!(web_url("https://gitlab.com/a/b"), None);
         assert_eq!(relative(Path::new("C:\\dev\\dove"), Path::new("C:\\dev\\dove\\.dove\\flows\\x.json")), ".dove/flows/x.json");
+    }
+
+    #[test]
+    fn head_reads_symbolic_detached_and_packed_refs_without_spawning_git() {
+        let root = std::env::temp_dir().join(format!("dove-flow-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git_dir = root.join(".git");
+        std::fs::create_dir_all(git_dir.join("refs").join("heads")).unwrap();
+
+        // Loose ref
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git_dir.join("refs").join("heads").join("main"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+        assert_eq!(head(&root).as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+
+        // Packed ref
+        std::fs::remove_file(git_dir.join("refs").join("heads").join("main")).unwrap();
+        std::fs::write(git_dir.join("packed-refs"), "# pack-refs with: peeled\nfedcba9876543210fedcba9876543210fedcba98 refs/heads/main\n")
+            .unwrap();
+        assert_eq!(head(&root).as_deref(), Some("fedcba9876543210fedcba9876543210fedcba98"));
+
+        // Detached HEAD
+        std::fs::write(git_dir.join("HEAD"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+        assert_eq!(head(&root).as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

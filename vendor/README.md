@@ -406,6 +406,10 @@ An editor always laid out every row inside its own bounds, which is right while 
 
 Marked `// dove patch (large file perf)`.
 
+## gpui-pre-windows: demand-driven vsync
+
+- `gpui-pre-windows/src/platform.rs`, `window.rs`, `events.rs`: `WindowsPlatform` keeps a shared `VsyncWake` (`Mutex<bool>` + `Condvar`) and each `TrackedWindow` carries a `frame_requested: Arc<AtomicBool>`. `WindowsWindow` implements `PlatformWindow::frame_waker` and `PlatformWindow::schedule_frame` (and wakes on DirectManipulation hit-test / inertia events), setting `frame_requested` and waking the `VSyncProvider` thread. When no window has requested a frame, `VSyncProvider` parks for up to 500 ms (keeping GPU device-lost checks alive) instead of calling `RedrawWindow(..., RDW_INVALIDATE)` on every window at 60–240 Hz while idle. Marked `// dove patch (demand-driven vsync)`.
+
 ## gpui-pre-windows: drawing without a graphics card
 
 - `gpui-pre-windows/src/directx_devices.rs`: with `DOVE_GPU=software` in the environment, `get_adapter` passes over the real adapters and takes the software one (Microsoft Basic Render Driver), so a machine with a GPU draws the way a VDI or a remote desktop without one does. For measuring and testing; nothing changes when the variable is unset.
