@@ -21,7 +21,10 @@ mod ws;
 use std::{
     fs,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -93,9 +96,16 @@ const DIFF_CHARS: usize = 200_000;
 const OVERLAY_GRACE: Duration = Duration::from_millis(800);
 /// The most the page is given to say what it shows ([`problems::PROBE_JS`]).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Close an idle browser after this long without any tool call (when the user
+/// has not taken over the browser) so abandoned sessions do not keep a
+/// headless Chromium process resident indefinitely.
+const IDLE_BROWSER_TTL: Duration = Duration::from_secs(10 * 60);
 
 pub struct BrowserTool {
     live: Arc<Live>,
+    idle_ttl: Duration,
+    reaper_deadline: Arc<(Mutex<Option<Instant>>, Condvar)>,
+    reaper_running: Arc<AtomicBool>,
 }
 
 impl BrowserTool {
@@ -106,7 +116,73 @@ impl BrowserTool {
     /// One whose sessions `watch` shows live (as the calling agent's
     /// browser: `ToolCx::agent`).
     pub fn watched(watch: Option<Arc<dyn BrowserWatch>>) -> Self {
-        Self { live: Arc::new(Live::new(watch)) }
+        Self {
+            live: Arc::new(Live::new(watch)),
+            idle_ttl: IDLE_BROWSER_TTL,
+            reaper_deadline: Arc::new((Mutex::new(None), Condvar::new())),
+            reaper_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn set_idle_deadline(&self, deadline: Option<Instant>) {
+        let (lock, cvar) = &*self.reaper_deadline;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
+        cvar.notify_all();
+        if deadline.is_some() && !self.reaper_running.swap(true, Ordering::AcqRel) {
+            let live = Arc::downgrade(&self.live);
+            let reaper_deadline = self.reaper_deadline.clone();
+            let reaper_running = self.reaper_running.clone();
+            if thread::Builder::new()
+                .name("dove-browser-idle".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*reaper_deadline;
+                    loop {
+                        let deadline = {
+                            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(deadline) = *guard else {
+                                break;
+                            };
+                            let now = Instant::now();
+                            if now < deadline {
+                                let _ = cvar.wait_timeout(guard, deadline - now);
+                                continue;
+                            }
+                            deadline
+                        };
+                        let Some(live) = live.upgrade() else {
+                            break;
+                        };
+                        let mut slot = live.browser();
+                        let still_expired = {
+                            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.is_some_and(|d| d <= deadline && Instant::now() >= d)
+                        };
+                        let held = live.control().is_some_and(|control| control.hold().holds());
+                        if still_expired && !held && slot.is_some() {
+                            *slot = None;
+                            live.sync(&mut slot, &AbortSignal::default());
+                            *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            break;
+                        }
+                        if slot.is_none() {
+                            *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            break;
+                        }
+                        // User holds the browser or a new call extended the deadline; re-check later.
+                        drop(slot);
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            break;
+                        }
+                        let _ = cvar.wait_timeout(guard, Duration::from_secs(30));
+                    }
+                    reaper_running.store(false, Ordering::Release);
+                })
+                .is_err()
+            {
+                self.reaper_running.store(false, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -120,6 +196,7 @@ impl Drop for BrowserTool {
     /// The browser quits with the tool set (its live view's thread holds
     /// it too until the session ends).
     fn drop(&mut self) {
+        self.set_idle_deadline(None);
         let mut slot = self.live.browser();
         *slot = None;
         self.live.sync(&mut slot, &AbortSignal::default());
@@ -261,6 +338,7 @@ impl BrowserTool {
                 break slot;
             }
         };
+        self.set_idle_deadline(None);
         // Keyed by the chat row, so the row's Show browser finds its session.
         let live_call = self.live.start(cx.item_id, cx.agent, op, args, slot.is_some());
         let mut call = Call { args, cx, abort: cx.abort, notes: Vec::new(), live: live_call.as_ref() };
@@ -270,7 +348,11 @@ impl BrowserTool {
             result = Err(live::STOPPED.into());
         }
         self.live.sync(&mut slot, cx.abort);
+        let has_browser = slot.is_some();
         drop(slot);
+        if has_browser {
+            self.set_idle_deadline(Some(Instant::now() + self.idle_ttl));
+        }
         let read = match (&result, op) {
             (Ok(output), "eval") => output.content.iter().find_map(|block| match block {
                 Content::Text { text, .. } => live::read_value(text),
