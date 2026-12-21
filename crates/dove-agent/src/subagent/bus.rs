@@ -2469,6 +2469,12 @@ impl Member {
         if body.trim().is_empty() {
             return Err("The message is empty.".into());
         }
+        if super::mailbox_policy::zero_ack_enabled() && super::mailbox_policy::is_low_signal_ack(body) {
+            return Err(
+                "Zero-Ack Law: low-signal acknowledgement suppressed; send only substantive CONTRACT, QUERY, ANSWER, or BLOCKER updates."
+                    .into(),
+            );
+        }
         let mut st = self.hub.lock();
         let target = match (to.map(str::trim).filter(|to| !to.is_empty()), reply_to) {
             (Some(to), _) => st.resolve(self.key, to, members, filtered)?,
@@ -2864,6 +2870,12 @@ impl Member {
     ) -> Result<Sent, String> {
         if body.trim().is_empty() {
             return Err("The message is empty.".into());
+        }
+        if super::mailbox_policy::zero_ack_enabled() && super::mailbox_policy::is_low_signal_ack(body) {
+            return Err(
+                "Zero-Ack Law: low-signal acknowledgement suppressed; send only substantive CONTRACT, QUERY, ANSWER, or BLOCKER updates."
+                    .into(),
+            );
         }
         let mut st = self.hub.lock();
         let keys = st.local_target(to)?;

@@ -4045,20 +4045,24 @@ impl Agent {
         let messages = summarized.count();
         (self.emit)(Event::Compaction(CompactionEvent::Started { turns }));
         (self.emit)(Event::Compaction(CompactionEvent::Progress { messages, written: 0, expected: NOTES_TOKENS }));
-        let auth = match self.auth(model) {
-            Ok(auth) => auth,
-            Err(error) => return failed(self, error),
-        };
-        let in_place = if fits { self.notes_in_place(&plan, model, &auth, &settings, messages) } else { Ok(None) };
-        let summary = match in_place {
-            Ok(Some(notes)) => Ok(assemble_summary(&plan, Some(&notes), None)),
-            Ok(None) => {
-                if fits {
-                    log::debug!("compaction in-place notes unavailable; falling back to retold summary");
+        let summary = if crate::session::compaction::algebraic_compaction_enabled() {
+            Ok(crate::session::compaction::algebraic_summary(&plan))
+        } else {
+            let auth = match self.auth(model) {
+                Ok(auth) => auth,
+                Err(error) => return failed(self, error),
+            };
+            let in_place = if fits { self.notes_in_place(&plan, model, &auth, &settings, messages) } else { Ok(None) };
+            match in_place {
+                Ok(Some(notes)) => Ok(assemble_summary(&plan, Some(&notes), None)),
+                Ok(None) => {
+                    if fits {
+                        log::debug!("compaction in-place notes unavailable; falling back to retold summary");
+                    }
+                    self.notes_retold(&plan, model, &auth, &settings, messages)
                 }
-                self.notes_retold(&plan, model, &auth, &settings, messages)
+                Err(stopped) => Err(stopped),
             }
-            Err(stopped) => Err(stopped),
         };
         let summary = match summary {
             Ok(summary) => summary,

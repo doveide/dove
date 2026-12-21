@@ -4,6 +4,7 @@
 pub(crate) mod bus;
 pub mod defs;
 pub(crate) mod isolation;
+pub mod mailbox_policy;
 pub(crate) mod policy;
 pub mod registry;
 pub(crate) mod watch;
