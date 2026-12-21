@@ -14,8 +14,10 @@ pub mod answer;
 pub mod default;
 pub mod diff;
 pub mod gallery;
+pub mod layout;
 pub mod merge;
 pub mod model;
+pub mod ops;
 pub mod ports;
 pub mod project;
 pub mod runs;
@@ -23,6 +25,7 @@ pub mod saves;
 pub mod store;
 pub mod templates;
 pub mod validate;
+pub mod verify;
 pub mod versions;
 
 use serde::{Deserialize, Serialize};
