@@ -8,9 +8,11 @@
 //! - `auto`: Tier 1 Tree-sitter + non-blocking 400 ms Tier 2 LSP hydration
 
 pub mod cache;
+pub mod ddmin;
 pub mod index;
 pub mod lsp_hydrate;
 pub mod pack;
+pub mod patch;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -1201,6 +1203,53 @@ public:
         let packed = pack::pack_prompt_context_inner(&tmp, prompt, MIN_AUTO_FILES).expect("expected packed IR at >=25 files");
         assert!(packed.contains("<code-graph-ir"), "packed:\n{packed}");
         assert!(packed.contains("SqlStorage"), "expected Storage implementor in packed IR:\n{packed}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn formal_graph_driven_p_ddmin_and_three_way_merge() {
+        let tmp = std::env::temp_dir().join(format!("dove_graph_ddmin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src/core.rs"), "pub fn compute(x: i32) -> i32 { x + 1 }\n").unwrap();
+        std::fs::write(tmp.join("src/service.rs"), "use crate::core::compute;\npub fn run(x: i32) -> i32 { compute(x) * 2 }\n").unwrap();
+        std::fs::write(tmp.join("src/cli.rs"), "use crate::service::run;\npub fn main_entry() -> i32 { run(5) }\n").unwrap();
+        std::fs::write(tmp.join("src/util.rs"), "pub fn tag() -> &'static str { \"v1\" }\n").unwrap();
+        std::fs::write(tmp.join("src/fmt.rs"), "use crate::util::tag;\npub fn banner() -> &'static str { tag() }\n").unwrap();
+
+        let g = index::get_or_build(&tmp, true);
+        let mut store = patch::PatchStore::snapshot_from_graph(&tmp, &g).unwrap();
+        for (pid, file, body) in [
+            ("p_core", "src/core.rs", b"pub fn compute(x: i32) -> i32 { x + 2 }\n".to_vec()),
+            ("p_service", "src/service.rs", b"use crate::core::compute;\npub fn run(x: i32) -> i32 { compute(x) * 3 }\n".to_vec()),
+            ("p_cli", "src/cli.rs", b"use crate::service::run;\npub fn main_entry() -> i32 { run(9) }\n".to_vec()),
+            ("p_util", "src/util.rs", b"pub fn tag() -> &'static str { \"v2-BUG\" }\n".to_vec()),
+            ("p_fmt", "src/fmt.rs", b"use crate::util::tag;\npub fn banner() -> &'static str { tag() }\n".to_vec()),
+        ] {
+            let mut files = std::collections::BTreeMap::new();
+            files.insert(file.to_owned(), body);
+            store.record(patch::Patch { id: pid.to_owned(), deps: std::collections::BTreeSet::new(), files });
+        }
+        store.infer_deps_from_graph(&g);
+        let deps: std::collections::BTreeMap<_, _> = store.patches().iter().map(|(k, v)| (k.clone(), v.deps.clone())).collect();
+        let poset = ddmin::PatchPoset::new(deps);
+        let all = poset.elements();
+        let report = poset.localize(&all, |ideal| {
+            let merged = store.apply_subset(ideal);
+            assert!(merged.conflicts.is_empty());
+            merged.files.get("src/util.rs").is_some_and(|b| std::str::from_utf8(b).unwrap_or("").contains("BUG"))
+        });
+        assert_eq!(report.culprits, std::collections::BTreeSet::from(["p_util".to_owned()]));
+        assert!(report.probes <= 6, "expected O(H + log W) probes, got {}", report.probes);
+
+        // Verify 3-way LCS merge combines disjoint edits cleanly and rejects overlapping conflicts.
+        let base = b"line1\nline2\nline3\n";
+        let left = b"line1_L\nline2\nline3\n";
+        let right = b"line1\nline2\nline3_R\n";
+        assert_eq!(patch::merge_three_way(base, left, right).as_deref(), Some(b"line1_L\nline2\nline3_R\n".as_slice()));
+        let conflict_right = b"line1_R\nline2\nline3\n";
+        assert!(patch::merge_three_way(base, left, conflict_right).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
