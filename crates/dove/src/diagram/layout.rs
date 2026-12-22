@@ -8,7 +8,7 @@
 //! 7/12, 56px between ranks left to right, and edges that start 6px from a
 //! node and end in a chevron about 10px before the next.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use gpui_kit::SharedString;
 
@@ -28,20 +28,29 @@ const ARROW_TIP: f32 = 9.75;
 const ARROW_LINE: f32 = 16.;
 /// Circle and cross heads: their centre's distance from the node.
 const HEAD_CENTER: f32 = 9.5;
-/// Labels sit above a horizontal flow's line, beside a vertical one's.
+/// Labels sit above a horizontal flow's line, or in a pill centred on a
+/// vertical one's.
 const LABEL_RISE: f32 = 6.5;
-const LABEL_SIDE: f32 = 6.;
+const LABEL_PAD_X: f32 = 7.;
+const LABEL_PAD_Y: f32 = 3.;
 /// Space between layers along the flow, and the thinnest link layer between
 /// two ranks: 18 + 20 + 18 is the frame's 56px from node to node.
 const LAYER_GAP_H: f32 = 18.;
 const LINK_LAYER_H: f32 = 20.;
-const LAYER_GAP_V: f32 = 16.;
-const LINK_LAYER_V: f32 = 12.;
+const LAYER_GAP_V: f32 = 28.;
+const LINK_LAYER_V: f32 = 20.;
 /// Space between neighbours in a rank: nodes stacked (left to right flow),
 /// nodes side by side (top down), and anything next to an edge.
 const NODE_GAP_H: f32 = 16.;
 const NODE_GAP_V: f32 = 24.;
-const DUMMY_GAP: f32 = 10.;
+const DUMMY_GAP: f32 = 14.;
+/// Minimum spacing between multiple ports sharing one side of a node.
+const PORT_GAP_H: f32 = 18.;
+const PORT_GAP_V: f32 = 14.;
+/// Node corner radii mirrored from `render` so ports keep clear of corners.
+const NODE_CORNER: f32 = 9.;
+const ROUND_CORNER: f32 = 16.;
+const CLUSTER_CORNER: f32 = 10.;
 /// Subgraph boxes.
 const CLUSTER_PAD: f32 = 12.;
 const CLUSTER_TITLE_TOP: f32 = 8.;
@@ -77,16 +86,16 @@ impl TextRole {
     pub fn size(self) -> f32 {
         match self {
             Self::NodeTitle => 12.,
-            Self::NodeCaption | Self::ClusterTitle | Self::Message | Self::Note => 10.5,
-            Self::EdgeLabel | Self::BlockTag | Self::BlockLabel => 10.,
+            Self::NodeCaption | Self::ClusterTitle | Self::EdgeLabel | Self::Message | Self::Note => 10.5,
+            Self::BlockTag | Self::BlockLabel => 10.,
         }
     }
 
     pub fn line_height(self) -> f32 {
         match self {
             Self::NodeTitle => 16.,
-            Self::NodeCaption | Self::ClusterTitle | Self::Message | Self::Note => 13.,
-            Self::EdgeLabel | Self::BlockTag | Self::BlockLabel => 12.,
+            Self::NodeCaption | Self::ClusterTitle | Self::EdgeLabel | Self::Message | Self::Note => 13.,
+            Self::BlockTag | Self::BlockLabel => 12.,
         }
     }
 
@@ -191,6 +200,8 @@ impl Rect {
 pub enum FrameKind {
     /// A flowchart subgraph.
     Cluster,
+    /// Pill behind a vertical flowchart edge's label.
+    EdgeLabel,
     /// A sequence `loop`/`alt`/... outline.
     Block,
     /// The keyword tab of a [`FrameKind::Block`].
@@ -437,37 +448,153 @@ fn cap(port: Pt, out: Pt, head: Head) -> (Pt, Option<Cap>) {
 }
 
 /// Cubic segments through `points` whose tangents all run along `f`, so a
-/// path through a chain of dummies bends smoothly at each.
+/// path through a chain of dummies bends smoothly without overshooting.
 fn smooth(points: &[Pt], f: Pt) -> Vec<[Pt; 3]> {
     points
         .windows(2)
-        .map(|w| {
+        .filter_map(|w| {
             let (a, b) = (w[0], w[1]);
-            let reach = (b - a).dot(f).abs().max(8.) / 2.;
-            [a + f * reach, b - f * reach, b]
+            let d = b - a;
+            if d.x.abs() < 1e-3 && d.y.abs() < 1e-3 {
+                return None;
+            }
+            let reach = d.dot(f).max(0.) * 0.5;
+            Some([a + f * reach, b - f * reach, b])
         })
         .collect()
 }
 
-/// An edge from `src` to `tgt` through `mids`, flowing along `f`.
-fn route(src: Rect, tgt: Rect, mids: &[Pt], f: Pt, start: Head, end: Head, style: LineStyle) -> Wire {
-    let half = |r: &Rect| (f.x.abs() * r.w + f.y.abs() * r.h) / 2.;
-    let from = src.center() + f * half(&src);
-    let to = tgt.center() - f * half(&tgt);
+/// An edge from `from` to `to` through `mids`, flowing along `f`.
+fn route_ports(from: Pt, to: Pt, mids: &[Pt], f: Pt, start: Head, end: Head, style: LineStyle) -> Wire {
     let (first, head_a) = cap(from, f, start);
     let (last, head_b) = cap(to, -f, end);
+    let f_first = first.dot(f);
+    let f_last = last.dot(f);
     let mut points = Vec::with_capacity(mids.len() + 2);
     points.push(first);
-    points.extend_from_slice(mids);
+    for &p in mids {
+        let m = p.dot(f);
+        if m > f_first + 0.5 && m < f_last - 0.5 {
+            points.push(p);
+        }
+    }
     points.push(last);
     Wire { kind: WireKind::Edge, style, start: first, segments: smooth(&points, f), caps: head_a.into_iter().chain(head_b).collect() }
 }
 
 fn label_rect(anchor: Pt, w: f32, h: f32, horizontal: bool) -> Rect {
-    if horizontal {
-        Rect { x: anchor.x - w / 2., y: anchor.y - LABEL_RISE - h, w, h }
-    } else {
-        Rect { x: anchor.x + LABEL_SIDE, y: anchor.y - h / 2., w, h }
+    if horizontal { Rect { x: anchor.x - w / 2., y: anchor.y - LABEL_RISE - h, w, h } } else { Rect::around(anchor, w, h) }
+}
+
+fn label_pill(rect: Rect) -> Rect {
+    Rect { x: rect.x - LABEL_PAD_X, y: rect.y - LABEL_PAD_Y, w: rect.w + 2. * LABEL_PAD_X, h: rect.h + 2. * LABEL_PAD_Y }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Side {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Side {
+    fn from_dir(d: Pt) -> Self {
+        if d.x > 0.5 {
+            Self::Right
+        } else if d.x < -0.5 {
+            Self::Left
+        } else if d.y > 0.5 {
+            Self::Bottom
+        } else {
+            Self::Top
+        }
+    }
+
+    fn horizontal_edge(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    fn cross(self, p: Pt) -> f32 {
+        if self.horizontal_edge() { p.x } else { p.y }
+    }
+}
+
+/// Half the usable length along one side of a node or cluster for spreading
+/// multiple ports cleanly away from rounded corners and slanted ends.
+fn port_half_span(rect: Rect, shape: Option<Shape>, horizontal_edge: bool) -> f32 {
+    let span = if horizontal_edge { rect.w } else { rect.h };
+    let half = span / 2.;
+    let Some(shape) = shape else {
+        return (half - (CLUSTER_CORNER + 8.).min(span * 0.2)).max(0.);
+    };
+    match shape {
+        Shape::Rect => {
+            let margin = if horizontal_edge { (NODE_CORNER + 5.).min(span * 0.2) } else { NODE_CORNER.min(span * 0.25) };
+            (half - margin).max(0.)
+        }
+        Shape::Round => {
+            let r = ROUND_CORNER.min(rect.h / 2.);
+            (half - r.min(span * 0.25)).max(0.)
+        }
+        Shape::Stadium => {
+            if horizontal_edge {
+                ((rect.w - rect.h) / 2.).max(0.)
+            } else {
+                0.
+            }
+        }
+        Shape::Subroutine => {
+            let margin = if horizontal_edge { SUBROUTINE_INSET + 6. } else { 6. };
+            (half - margin.min(span * 0.25)).max(0.)
+        }
+        Shape::Cylinder => {
+            let margin = if horizontal_edge { 14. } else { CYLINDER_RY + 6. };
+            (half - margin.min(span * 0.25)).max(0.)
+        }
+        Shape::Diamond => (span * 0.18).max(0.),
+        Shape::Circle | Shape::DoubleCircle => (span * 0.25).max(0.),
+        Shape::Hexagon => {
+            if horizontal_edge {
+                (half - rect.h / 4. - 4.).max(0.)
+            } else {
+                0.
+            }
+        }
+        Shape::Asymmetric => {
+            if horizontal_edge {
+                (half - rect.h / 4. - 4.).max(0.)
+            } else {
+                (half - 8.).max(0.)
+            }
+        }
+        Shape::Parallelogram | Shape::ParallelogramAlt | Shape::Trapezoid | Shape::TrapezoidAlt => {
+            if horizontal_edge {
+                (half - slant(rect.h) - 6.).max(0.)
+            } else {
+                0.
+            }
+        }
+    }
+}
+
+/// The point on `side` of `rect` (respecting `shape`'s outline) at cross
+/// coordinate `c`.
+fn port_point(rect: Rect, shape: Option<Shape>, side: Side, c: f32) -> Pt {
+    let center = rect.center();
+    let horizontal_edge = side.horizontal_edge();
+    let (half_cross, half_main) = if horizontal_edge { (rect.w / 2., rect.h / 2.) } else { (rect.h / 2., rect.w / 2.) };
+    let dc = (c - if horizontal_edge { center.x } else { center.y }).abs();
+    let dist = match shape {
+        Some(Shape::Diamond) if half_cross > 0. => half_main * (1. - (dc / half_cross).min(1.)),
+        Some(Shape::Circle | Shape::DoubleCircle) => (half_main * half_main - dc * dc).max(0.).sqrt(),
+        _ => half_main,
+    };
+    match side {
+        Side::Top => pt(c, center.y - dist),
+        Side::Bottom => pt(c, center.y + dist),
+        Side::Left => pt(center.x - dist, c),
+        Side::Right => pt(center.x + dist, c),
     }
 }
 
@@ -601,6 +728,11 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
     let layer_count = rank.iter().copied().max().unwrap_or(0) + 1;
 
     // 3. The layered graph: real items, then a dummy per layer an edge crosses.
+    let parallel: Vec<bool> = dag
+        .iter()
+        .enumerate()
+        .map(|(k, &(s, t, _))| dag.iter().enumerate().any(|(j, &(s2, t2, _))| j != k && s == s2 && t == t2))
+        .collect();
     let mut vs: Vec<VNode> = (0..n)
         .map(|v| VNode {
             layer: rank[v],
@@ -630,8 +762,13 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
                     if horizontal {
                         (h + LABEL_RISE, 0., w)
                     } else {
-                        (0., LABEL_SIDE + w, h)
+                        let half = w / 2. + LABEL_PAD_X;
+                        (half, half, h + 2. * LABEL_PAD_Y)
                     }
+                }
+                _ if parallel[k] && !horizontal => {
+                    let pad = ((PORT_GAP_H - DUMMY_GAP) / 2.).max(0.);
+                    (pad, pad, 0.)
                 }
                 _ => (0., 0., 0.),
             };
@@ -774,6 +911,13 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
     }
     let main_total = mpos[layer_count - 1] + thick[layer_count - 1] / 2.;
 
+    let mut layer_has_label = vec![false; layer_count];
+    for node in &vs {
+        if node.dummy && node.thick > 0. {
+            layer_has_label[node.layer] = true;
+        }
+    }
+
     let to_xy = |m: f32, c: f32| match dir {
         Direction::TopDown => pt(c, m),
         Direction::BottomUp => pt(c, main_total - m),
@@ -786,17 +930,26 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
         centers: (0..n).map(at).collect(),
         chains: chain_vs
             .iter()
-            .map(|chain| {
+            .enumerate()
+            .map(|(k, chain)| {
                 let mut points = Vec::new();
                 for &v in chain {
                     let node = &vs[v];
-                    // Only label dummies have thickness: the line runs
-                    // straight past the label so it never crosses it.
+                    let m = mpos[node.layer];
+                    // Run straight through label bands and inter-node corridors
+                    // so curves never slice across labels or clip node corners.
                     if node.thick > 0. {
-                        let m = mpos[node.layer];
                         points.push(to_xy(m - node.thick / 2., coord[v]));
                         points.push(to_xy(m + node.thick / 2., coord[v]));
-                    } else if node.layer.is_multiple_of(2) {
+                    } else if node.layer.is_multiple_of(2) || layer_has_label[node.layer] {
+                        let half = thick[node.layer] / 2.;
+                        if half > 0. {
+                            points.push(to_xy(m - half, coord[v]));
+                            points.push(to_xy(m + half, coord[v]));
+                        } else {
+                            points.push(at(v));
+                        }
+                    } else if parallel[k] {
                         points.push(at(v));
                     }
                 }
@@ -1047,28 +1200,47 @@ pub fn flowchart(chart: &Flowchart, m: &dyn Measure) -> Scene {
         End::Node(n) => node_rect[n],
         End::Cluster(s) => cluster_rect[s],
     };
+    let shape_of = |end: End| match end {
+        End::Node(n) => Some(chart.nodes[n].shape),
+        End::Cluster(_) => None,
+    };
     let level_of = |end: End| match end {
         End::Node(n) => node_level(n),
         End::Cluster(s) => cluster_level(s),
     };
-    for (edge, placed) in chart.edges.iter().zip(&placement) {
+
+    enum PendingEdge {
+        Loop { wire: Wire, label_at: Option<Rect> },
+        Routed { f: Pt, mids: Vec<Pt>, from_port: Pt, to_port: Pt, label_at: Option<Rect>, pill: bool, direct: bool, horizontal: bool },
+    }
+    struct PortReq {
+        edge_idx: usize,
+        is_start: bool,
+        target_cross: f32,
+        other_cross: f32,
+    }
+
+    let mut pending: Vec<PendingEdge> = Vec::with_capacity(chart.edges.len());
+    let mut side_reqs: HashMap<(End, Side), Vec<PortReq>> = HashMap::new();
+    for (ei, (edge, placed)) in chart.edges.iter().zip(&placement).enumerate() {
         let label = label_size(&edge.label);
-        let (wire, label_at) = match *placed {
+        match *placed {
             Placement::Loop => {
                 let level = level_of(edge.from);
                 let (wire, apex) = self_loop(rect_of(edge.from), flow(dirs[level]), edge.style);
                 let horizontal = dirs[level].horizontal();
-                let at = label.map(|(w, h)| {
+                let label_at = label.map(|(w, h)| {
                     if horizontal {
                         Rect { x: apex.x - w / 2., y: apex.y + 4., w, h }
                     } else {
                         Rect { x: apex.x + 4., y: apex.y - h / 2., w, h }
                     }
                 });
-                (wire, at)
+                pending.push(PendingEdge::Loop { wire, label_at });
             }
             Placement::Level(level, k) => {
                 let result = &results[level];
+                let horizontal = dirs[level].horizontal();
                 let f = flow(dirs[level]);
                 let reversed = result.reversed[k];
                 let mut mids: Vec<Pt> = result.chains[k].iter().map(|&p| origin[level] + p).collect();
@@ -1076,21 +1248,118 @@ pub fn flowchart(chart: &Flowchart, m: &dyn Measure) -> Scene {
                     mids.reverse();
                 }
                 let f = if reversed { -f } else { f };
-                let wire = route(rect_of(edge.from), rect_of(edge.to), &mids, f, edge.start, edge.end, edge.style);
-                let at =
-                    label.zip(result.labels[k]).map(|((w, h), anchor)| label_rect(origin[level] + anchor, w, h, dirs[level].horizontal()));
-                (wire, at)
+                let from_side = Side::from_dir(f);
+                let to_side = Side::from_dir(-f);
+                let src_rect = rect_of(edge.from);
+                let tgt_rect = rect_of(edge.to);
+                let from_port = port_point(src_rect, shape_of(edge.from), from_side, from_side.cross(src_rect.center()));
+                let to_port = port_point(tgt_rect, shape_of(edge.to), to_side, to_side.cross(tgt_rect.center()));
+                if edge.style != LineStyle::Invisible {
+                    let first_target = mids.first().copied().unwrap_or_else(|| tgt_rect.center());
+                    let last_target = mids.last().copied().unwrap_or_else(|| src_rect.center());
+                    side_reqs.entry((edge.from, from_side)).or_default().push(PortReq {
+                        edge_idx: ei,
+                        is_start: true,
+                        target_cross: from_side.cross(first_target),
+                        other_cross: from_side.cross(tgt_rect.center()),
+                    });
+                    side_reqs.entry((edge.to, to_side)).or_default().push(PortReq {
+                        edge_idx: ei,
+                        is_start: false,
+                        target_cross: to_side.cross(last_target),
+                        other_cross: to_side.cross(src_rect.center()),
+                    });
+                }
+                let label_at = label.zip(result.labels[k]).map(|((w, h), anchor)| label_rect(origin[level] + anchor, w, h, horizontal));
+                pending.push(PendingEdge::Routed { f, mids, from_port, to_port, label_at, pill: !horizontal, direct: false, horizontal });
             }
             Placement::Direct(level) => {
+                let horizontal = dirs[level].horizontal();
                 let f = flow(dirs[level]);
-                let wire = route(rect_of(edge.from), rect_of(edge.to), &[], f, edge.start, edge.end, edge.style);
-                let last = wire.segments.last().map_or(wire.start, |s| s[2]);
-                let mid = (wire.start + last) * 0.5;
-                let at = label.map(|(w, h)| label_rect(mid, w, h, dirs[level].horizontal()));
-                (wire, at)
+                let from_side = Side::from_dir(f);
+                let to_side = Side::from_dir(-f);
+                let src_rect = rect_of(edge.from);
+                let tgt_rect = rect_of(edge.to);
+                let from_port = port_point(src_rect, shape_of(edge.from), from_side, from_side.cross(src_rect.center()));
+                let to_port = port_point(tgt_rect, shape_of(edge.to), to_side, to_side.cross(tgt_rect.center()));
+                pending.push(PendingEdge::Routed {
+                    f,
+                    mids: Vec::new(),
+                    from_port,
+                    to_port,
+                    label_at: None,
+                    pill: !horizontal,
+                    direct: true,
+                    horizontal,
+                });
+            }
+        }
+    }
+
+    // Spread multiple edges sharing a node side in waypoint order so wires and
+    // arrowheads never stack on top of each other.
+    for ((end, side), mut reqs) in side_reqs {
+        if reqs.len() < 2 {
+            continue;
+        }
+        reqs.sort_by(|a, b| {
+            a.target_cross
+                .total_cmp(&b.target_cross)
+                .then_with(|| a.other_cross.total_cmp(&b.other_cross))
+                .then(a.edge_idx.cmp(&b.edge_idx))
+        });
+        let rect = rect_of(end);
+        let shape = shape_of(end);
+        let horizontal_edge = side.horizontal_edge();
+        let center_cross = side.cross(rect.center());
+        let half = port_half_span(rect, shape, horizontal_edge);
+        let (lo, hi) = (center_cross - half, center_cross + half);
+        let m = reqs.len();
+        let gap = if horizontal_edge { PORT_GAP_H } else { PORT_GAP_V };
+        let sep = gap.min((hi - lo) / (m - 1) as f32);
+        let desired: Vec<f32> = reqs.iter().map(|r| r.target_cross.clamp(lo, hi)).collect();
+        let weights = vec![1.; m];
+        let seps = vec![sep; m - 1];
+        let mut coords = place(&desired, &weights, &seps);
+        coords[0] = coords[0].max(lo);
+        for i in 1..m {
+            coords[i] = coords[i].max(coords[i - 1] + sep);
+        }
+        coords[m - 1] = coords[m - 1].min(hi);
+        for i in (0..m - 1).rev() {
+            coords[i] = coords[i].min(coords[i + 1] - sep);
+        }
+        for (req, c) in reqs.into_iter().zip(coords) {
+            let p = port_point(rect, shape, side, c);
+            if let PendingEdge::Routed { from_port, to_port, .. } = &mut pending[req.edge_idx] {
+                if req.is_start {
+                    *from_port = p;
+                } else {
+                    *to_port = p;
+                }
+            }
+        }
+    }
+
+    for (edge, pe) in chart.edges.iter().zip(pending) {
+        let (wire, label_at, pill) = match pe {
+            PendingEdge::Loop { wire, label_at } => (wire, label_at, false),
+            PendingEdge::Routed { f, mids, from_port, to_port, label_at, pill, direct, horizontal } => {
+                let wire = route_ports(from_port, to_port, &mids, f, edge.start, edge.end, edge.style);
+                let label_at = if direct {
+                    let last = wire.segments.last().map_or(wire.start, |s| s[2]);
+                    let mid = (wire.start + last) * 0.5;
+                    label_size(&edge.label).map(|(w, h)| label_rect(mid, w, h, horizontal))
+                } else {
+                    label_at
+                };
+                (wire, label_at, pill)
             }
         };
         if let (Some(rect), Some(text)) = (label_at, edge.label.as_deref()) {
+            if pill {
+                scene.frames.push(Frame { rect: label_pill(rect), kind: FrameKind::EdgeLabel });
+            }
             edge_label(&mut scene.texts, rect, text);
         }
         if edge.style != LineStyle::Invisible {
@@ -1635,5 +1904,112 @@ mod tests {
         assert_eq!(out, vec![-5., 5., 15.]);
         let out = place(&[0., 100.], &[1., 1.], &[10.]);
         assert_eq!(out, vec![0., 100.]);
+    }
+
+    fn cubic_at(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: f32) -> Pt {
+        let u = 1. - t;
+        p0 * (u * u * u) + p1 * (3. * u * u * t) + p2 * (3. * u * t * t) + p3 * (t * t * t)
+    }
+
+    fn rect_contains_pt(r: &Rect, p: Pt) -> bool {
+        const EPS: f32 = 0.25;
+        p.x > r.x + EPS && p.x < r.right() - EPS && p.y > r.y + EPS && p.y < r.bottom() - EPS
+    }
+
+    #[test]
+    fn bidirectional_and_long_back_edges_stay_clean() {
+        let (_, scene) = layout(
+            "flowchart TD\n\
+             host[\"app-host.exe - outer binary with encrypted text\"]\n\
+             loader[\"runtime-loader.dll - primary or custom loader\"]\n\
+             exc[\"exception runtime services\"]\n\
+             clean[\"clean text and runtime records\"]\n\
+             host -->|imports run| loader\n\
+             loader -->|patch entry 0x10004000| host\n\
+             loader -->|unpack and restore| clean\n\
+             clean -->|write plaintext| host\n\
+             host -->|faults during runtime| exc\n\
+             exc -->|emulate and resume| host",
+        );
+        assert_no_overlap(&scene);
+
+        // Every vertical edge label gets its own non-overlapping pill clear of every node.
+        let pills: Vec<Rect> = scene.frames.iter().filter(|f| f.kind == FrameKind::EdgeLabel).map(|f| f.rect).collect();
+        assert_eq!(pills.len(), 6);
+        for (i, a) in pills.iter().enumerate() {
+            for b in &pills[i + 1..] {
+                assert!(!a.overlaps(b), "label pill {a:?} overlaps {b:?}");
+            }
+            for node in &scene.nodes {
+                assert!(!a.overlaps(&node.rect), "label pill {a:?} overlaps node {:?}", node.rect);
+            }
+        }
+
+        // Arrowheads sharing a node side are spread apart instead of stacking on one pixel.
+        let tips: Vec<Pt> = scene
+            .wires
+            .iter()
+            .flat_map(|w| w.caps.iter())
+            .filter_map(|c| match *c {
+                Cap::Arrow { tip, .. } => Some(tip),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tips.len(), 6);
+        for (i, a) in tips.iter().enumerate() {
+            for b in &tips[i + 1..] {
+                let d = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+                assert!(d >= 12., "arrowheads {a:?} and {b:?} stacked ({d:.1}px apart)");
+            }
+        }
+
+        // Every Bézier segment stays monotonic along y (no S-kink overshoot) and
+        // never passes through any node or another edge's label pill.
+        for (wi, wire) in scene.wires.iter().enumerate() {
+            let mut prev = wire.start;
+            for &[c1, c2, end] in &wire.segments {
+                let (lo, hi) = (prev.y.min(end.y) - 0.1, prev.y.max(end.y) + 0.1);
+                assert!(c1.y >= lo && c1.y <= hi, "wire {wi} c1 {c1:?} overshoots y range {lo}..{hi}");
+                assert!(c2.y >= lo && c2.y <= hi, "wire {wi} c2 {c2:?} overshoots y range {lo}..{hi}");
+                for step in 1..20 {
+                    let p = cubic_at(prev, c1, c2, end, step as f32 / 20.);
+                    for node in &scene.nodes {
+                        assert!(!rect_contains_pt(&node.rect, p), "wire {wi} point {p:?} cuts through node {:?}", node.rect);
+                    }
+                    for (pi, pill) in pills.iter().enumerate() {
+                        if pi != wi {
+                            assert!(!rect_contains_pt(pill, p), "wire {wi} point {p:?} cuts through pill {pi} ({pill:?})");
+                        }
+                    }
+                }
+                prev = end;
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_horizontal_edges_separate_ports_and_labels() {
+        let (_, scene) = layout("flowchart LR\nA[Client] -->|request| B[Server]\nB -->|response| A");
+        assert_no_overlap(&scene);
+        assert_eq!(scene.wires.len(), 2);
+        let y0 = scene.wires[0].start.y;
+        let y1 = scene.wires[1].start.y;
+        assert!((y0 - y1).abs() >= 6., "parallel LR edges share y ({y0} vs {y1})");
+        let labels: Vec<Rect> = scene.texts.iter().filter(|t| t.role == TextRole::EdgeLabel).map(|t| t.rect).collect();
+        assert_eq!(labels.len(), 2);
+        assert!(!labels[0].overlaps(&labels[1]), "LR edge labels overlap: {labels:?}");
+    }
+
+    #[test]
+    fn unlabeled_parallel_vertical_edges_run_straight_and_apart() {
+        let (_, scene) = layout("flowchart TD\nA[Producer] --> B[Consumer]\nB --> A");
+        assert_no_overlap(&scene);
+        assert_eq!(scene.wires.len(), 2);
+        let x0 = scene.wires[0].start.x;
+        let x1 = scene.wires[1].start.x;
+        assert!((x0 - x1).abs() >= 16., "parallel vertical edges too close ({x0} vs {x1})");
+        for wire in &scene.wires {
+            assert!(wire.segments.iter().all(|s| s.iter().all(|p| (p.x - wire.start.x).abs() < 0.1)));
+        }
     }
 }

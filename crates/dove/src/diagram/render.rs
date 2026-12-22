@@ -25,6 +25,7 @@ const NODE_RADIUS: f32 = 9.;
 const ROUND_RADIUS: f32 = 16.;
 const SUBROUTINE_RADIUS: f32 = 4.;
 const CLUSTER_RADIUS: f32 = 10.;
+const EDGE_LABEL_RADIUS: f32 = 5.;
 const BLOCK_RADIUS: f32 = 6.;
 const ACTIVATION_RADIUS: f32 = 2.;
 /// The chevron's half-height and depth (lucide chevron at 10px: 2.5 x 5).
@@ -236,13 +237,12 @@ struct Inks {
     title: Hsla,
     accent: Hsla,
     muted: Hsla,
-    faint: Hsla,
     secondary: Hsla,
 }
 
 impl Inks {
     fn new(t: &Tokens) -> Self {
-        Self { title: t.code_text, accent: t.blue, muted: t.text_muted, faint: t.text_faint, secondary: t.text_secondary }
+        Self { title: t.code_text, accent: t.blue, muted: t.text_muted, secondary: t.text_secondary }
     }
 }
 
@@ -252,8 +252,7 @@ fn paint_text(text: &Text, inks: &Inks, fonts: &Fonts, place: Place, window: &mu
         TextRole::NodeTitle => inks.title,
         TextRole::NodeCaption if text.accent => inks.accent,
         TextRole::NodeCaption | TextRole::ClusterTitle | TextRole::BlockLabel => inks.muted,
-        TextRole::EdgeLabel => inks.faint,
-        TextRole::Message | TextRole::Note | TextRole::BlockTag => inks.secondary,
+        TextRole::EdgeLabel | TextRole::Message | TextRole::Note | TextRole::BlockTag => inks.secondary,
     };
     let mut face = font(if role.mono() { fonts.mono.clone() } else { fonts.ui.clone() });
     if role.medium() {
@@ -297,7 +296,7 @@ impl Palette {
             node_stroke: t.veil(0x1f),
             hot_fill: with_alpha(t.blue, 0x1f),
             hot_stroke: with_alpha(t.blue, 0x99),
-            edge: t.text_faint,
+            edge: t.text_muted,
             message: t.text_muted,
             rule: t.veil(0x1f),
             cluster: t.veil(0x14),
@@ -330,7 +329,7 @@ impl Place {
 }
 
 fn paint(scene: &Scene, palette: &Palette, place: Place, window: &mut Window) {
-    let overlay = |f: &&Frame| matches!(f.kind, FrameKind::Note | FrameKind::Activation);
+    let overlay = |f: &&Frame| matches!(f.kind, FrameKind::EdgeLabel | FrameKind::Note | FrameKind::Activation);
     for frame in scene.frames.iter().filter(|f| !overlay(f)) {
         paint_frame(frame, palette, place, window);
     }
@@ -355,6 +354,7 @@ fn paint_frame(frame: &Frame, palette: &Palette, place: Place, window: &mut Wind
     let none = transparent_black();
     let quad = match frame.kind {
         FrameKind::Cluster => quad(bounds, place.len(CLUSTER_RADIUS), none, px(1.), palette.cluster, BorderStyle::Solid),
+        FrameKind::EdgeLabel => quad(bounds, place.len(EDGE_LABEL_RADIUS), palette.note_fill, px(1.), palette.rule, BorderStyle::Solid),
         FrameKind::Block => quad(bounds, place.len(BLOCK_RADIUS), none, px(1.), palette.rule, BorderStyle::Solid),
         FrameKind::Tag => quad(
             bounds,
