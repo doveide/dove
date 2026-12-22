@@ -351,19 +351,21 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
-/// Split a line into `;`-separated statements, ignoring `;` inside quotes
-/// and brackets (a label's `&amp;`).
+/// Split a flowchart line into `;`-separated statements, ignoring `;` inside
+/// quotes, `|...|` edge labels, and brackets (a label's `&amp;`).
 fn statements(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut quoted = false;
+    let mut piped = false;
     let mut depth = 0usize;
     for (at, ch) in line.char_indices() {
         match ch {
             '"' => quoted = !quoted,
-            '[' | '(' | '{' if !quoted => depth += 1,
-            ']' | ')' | '}' if !quoted => depth = depth.saturating_sub(1),
-            ';' if !quoted && depth == 0 => {
+            '|' if !quoted && depth == 0 => piped = !piped,
+            '[' | '(' | '{' if !quoted && !piped => depth += 1,
+            ']' | ')' | '}' if !quoted && !piped => depth = depth.saturating_sub(1),
+            ';' if !quoted && !piped && depth == 0 => {
                 out.push(&line[start..at]);
                 start = at + 1;
             }
@@ -372,6 +374,61 @@ fn statements(line: &str) -> Vec<&str> {
     }
     out.push(&line[start..]);
     out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+/// Split a sequence diagram line into `;`-separated statements, keeping
+/// everything after `:` (message, note or title text) and free-text block
+/// headers intact so semicolons inside labels never break the parse.
+fn sequence_statements(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line.trim();
+    while !rest.is_empty() {
+        let word = first_word(rest);
+        if word.starts_with("title:")
+            || matches!(word, "title" | "loop" | "alt" | "opt" | "par" | "critical" | "break" | "else" | "and" | "option" | "rect")
+        {
+            out.push(rest);
+            break;
+        }
+        let mut quoted = false;
+        let mut depth = 0usize;
+        let mut split_at = None;
+        let mut free_text = false;
+        for (at, ch) in rest.char_indices() {
+            match ch {
+                '"' => quoted = !quoted,
+                '[' | '(' | '{' if !quoted => depth += 1,
+                ']' | ')' | '}' if !quoted => depth = depth.saturating_sub(1),
+                ':' if !quoted && depth == 0 => {
+                    free_text = true;
+                    break;
+                }
+                ';' if !quoted && depth == 0 => {
+                    split_at = Some(at);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if free_text {
+            out.push(rest);
+            break;
+        }
+        match split_at {
+            Some(at) => {
+                let head = rest[..at].trim();
+                if !head.is_empty() {
+                    out.push(head);
+                }
+                rest = rest[at + 1..].trim();
+            }
+            None => {
+                out.push(rest);
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn first_word(stmt: &str) -> &str {
@@ -957,7 +1014,7 @@ const ARROWS: &[(&str, LineStyle, Head, Head)] = &[
 fn parse_sequence(lines: &[&str]) -> Option<(Sequence, Option<String>)> {
     let mut p = SeqParser::default();
     for line in lines {
-        for stmt in statements(line) {
+        for stmt in sequence_statements(line) {
             p.statement(stmt)?;
         }
     }
@@ -1004,8 +1061,9 @@ impl SeqParser {
                 self.autonumber = true;
                 Some(())
             }
-            "title" => {
-                let value = rest.strip_prefix(':').unwrap_or(rest).trim();
+            _ if word == "title" || word.starts_with("title:") => {
+                let tail = stmt.strip_prefix("title").unwrap_or_default().trim_start();
+                let value = tail.strip_prefix(':').unwrap_or(tail).trim();
                 self.title = Some(value.to_string());
                 Some(())
             }
@@ -1267,8 +1325,45 @@ mod tests {
 
     #[test]
     fn semicolons_and_comments() {
-        let chart = flow("graph TD; A-->B; B-->C;\n%% ignored\n%%{init: {}}%%\nC-->D");
+        let chart = flow("graph TD; A-->B; B-->C;\n%% ignored\n%%{init: {}}%%\nC-->|x; y|D");
         assert_eq!(chart.edges.len(), 3);
+        assert_eq!(chart.edges[2].label.as_deref(), Some("x; y"));
+    }
+
+    #[test]
+    fn sequence_semicolons_inside_labels() {
+        let parsed = parse(
+            "sequenceDiagram\n\
+             title: patch; boot\n\
+             participant L as Loader; participant E as Entry\n\
+             L->>E: ep(): write mov rax,...; push rax; ret\n\
+             Note over L,E: restore .text; resume\n\
+             loop fault; emulate\n\
+             E-->>L: handle; continue\n\
+             end",
+        )
+        .expect("parses sequence with semicolons in labels");
+        assert_eq!(parsed.title.as_deref(), Some("patch; boot"));
+        let compact_title = parse("sequenceDiagram\ntitle:boot; init\nA->>B: ok").expect("parses compact title:");
+        assert_eq!(compact_title.title.as_deref(), Some("boot; init"));
+        let Body::Sequence(seq) = parsed.body else { panic!() };
+        assert_eq!(seq.participants.len(), 2);
+        assert!(matches!(
+            &seq.events[0],
+            SeqEvent::Message { text, .. } if text == "ep(): write mov rax,...; push rax; ret"
+        ));
+        assert!(matches!(
+            &seq.events[1],
+            SeqEvent::Note { text, .. } if text == "restore .text; resume"
+        ));
+        assert!(matches!(
+            &seq.events[2],
+            SeqEvent::BlockStart { keyword, label } if keyword == "loop" && label == "fault; emulate"
+        ));
+        assert!(matches!(
+            &seq.events[3],
+            SeqEvent::Message { text, .. } if text == "handle; continue"
+        ));
     }
 
     #[test]
