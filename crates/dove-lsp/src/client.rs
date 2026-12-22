@@ -1056,6 +1056,8 @@ fn initialize_params(root_uri: &Uri, folder_name: &str, root_path: &str, options
                 "typeDefinition": { "linkSupport": true },
                 "implementation": { "linkSupport": true },
                 "references": { "dynamicRegistration": false },
+                "callHierarchy": { "dynamicRegistration": false },
+                "typeHierarchy": { "dynamicRegistration": false },
                 // Symbols as a tree, each with the range of its name.
                 "documentSymbol": {
                     "hierarchicalDocumentSymbolSupport": true,
@@ -1197,6 +1199,15 @@ mod tests {
         block_on(init).unwrap();
         assert_eq!(server.recv()["method"], "initialized");
         (client, server, events)
+    }
+
+    #[test]
+    fn advertises_call_and_type_hierarchy_capabilities() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let params = initialize_params(&path_to_uri(root), "dove-lsp", &root.to_string_lossy(), None);
+        let text_doc = &params["capabilities"]["textDocument"];
+        assert_eq!(text_doc["callHierarchy"]["dynamicRegistration"], false);
+        assert_eq!(text_doc["typeHierarchy"]["dynamicRegistration"], false);
     }
 
     #[test]
