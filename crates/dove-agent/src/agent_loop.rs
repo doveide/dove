@@ -2795,7 +2795,8 @@ impl Agent {
                 // A session's first message opens with the project's digest; an
                 // agent handed an assignment gets what it needs in that.
                 let first = self.child.is_none() && self.log.context().is_ok_and(|context| context.messages.is_empty());
-                let digest = (first && self.shared.live_settings().file_list).then(|| crate::prompt::digest::digest(&self.cwd));
+                let digest = (first && self.shared.live_settings().file_list)
+                    .then(|| crate::prompt::digest::digest_for_prompt(&self.cwd, &input.text));
                 let memory = first
                     .then(|| {
                         let store = self.log.store()?;

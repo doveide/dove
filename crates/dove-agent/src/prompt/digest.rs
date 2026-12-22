@@ -43,7 +43,13 @@ pub fn is_digest(text: &str) -> bool {
 /// `PATH` (for an empty folder, the installed ones with their versions,
 /// waiting at most [`TOOLCHAINS_WAIT`] for them).
 pub fn digest(cwd: &Path) -> String {
-    digest_with(cwd, BUDGET_TOKENS, &on_path, &|| toolchains::installed(TOOLCHAINS_WAIT))
+    digest_inner(cwd, BUDGET_TOKENS, &on_path, &|| toolchains::installed(TOOLCHAINS_WAIT), None)
+}
+
+/// Like [`digest`], plus optional automatic prompt-aware `<code-graph-ir>`
+/// context packing when `DOVE_EXP_GRAPH=auto`.
+pub fn digest_for_prompt(cwd: &Path, prompt: &str) -> String {
+    digest_inner(cwd, BUDGET_TOKENS, &on_path, &|| toolchains::installed(TOOLCHAINS_WAIT), Some(prompt))
 }
 
 /// The longest a new project's first message waits for its toolchains
@@ -80,7 +86,18 @@ struct Item {
 }
 
 /// The digest; `installed`: the toolchains line for an empty folder.
+#[cfg(test)]
 pub(crate) fn digest_with(cwd: &Path, budget: usize, on_path: &dyn Fn(&str) -> bool, installed: &dyn Fn() -> Option<String>) -> String {
+    digest_inner(cwd, budget, on_path, installed, None)
+}
+
+fn digest_inner(
+    cwd: &Path,
+    budget: usize,
+    on_path: &dyn Fn(&str) -> bool,
+    installed: &dyn Fn() -> Option<String>,
+    prompt: Option<&str>,
+) -> String {
     let tree = walk(cwd);
     let git = git_line(cwd);
     let manifests = manifests(cwd, &tree);
@@ -151,6 +168,16 @@ pub(crate) fn digest_with(cwd: &Path, budget: usize, on_path: &dyn Fn(&str) -> b
             }
         }
         out.push_str(&item.text);
+        out.push('\n');
+    }
+    if let Some(repo_map) = crate::tools::graph::digest_repo_map(cwd) {
+        out.push_str(&repo_map);
+        out.push('\n');
+    }
+    if let Some(prompt_text) = prompt
+        && let Some(packed) = crate::tools::graph::pack::pack_prompt_context(cwd, prompt_text)
+    {
+        out.push_str(&packed);
         out.push('\n');
     }
     out.push_str(CLOSE);

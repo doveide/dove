@@ -10,6 +10,7 @@
 pub mod cache;
 pub mod index;
 pub mod lsp_hydrate;
+pub mod pack;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -57,6 +58,11 @@ pub fn enabled_for_cwd(_cwd: &Path) -> bool {
     enabled()
 }
 
+/// Minimum number of non-shell source files before Turn-0 `<repo-map>` and
+/// `<code-graph-ir>` context packing activate automatically in `auto` mode.
+/// Small repos (< 25 files) already fit cleanly in a handful of direct reads.
+pub const MIN_AUTO_FILES: usize = 25;
+
 pub fn has_min_source_files(cwd: &Path, min_files: usize) -> bool {
     let walker = ignore::WalkBuilder::new(cwd)
         .hidden(true)
@@ -89,6 +95,87 @@ pub fn has_min_source_files(cwd: &Path, min_files: usize) -> bool {
         }
     }
     false
+}
+
+/// Compact architectural repo-map (~250 tokens max) for `<project-digest>` in `auto` mode.
+/// Purely structural and general (no task-specific hints): top hub files and key types.
+pub fn digest_repo_map(cwd: &Path) -> Option<String> {
+    if mode() != Mode::Auto {
+        return None;
+    }
+    digest_repo_map_inner(cwd, MIN_AUTO_FILES)
+}
+
+pub(crate) fn digest_repo_map_inner(cwd: &Path, min_files: usize) -> Option<String> {
+    if !has_min_source_files(cwd, min_files) {
+        return None;
+    }
+    // Never block Turn 0 indexing a giant monorepo (e.g. 78k-file llvm-project).
+    // Give a zero-cost pointer to use `graph` with `path` scoping instead.
+    if has_min_source_files(cwd, 2_500) {
+        return Some(
+            "Code Graph: large monorepo (>2,500 files); call `graph` with a subdirectory `path` (e.g. `path: \"llvm/include/llvm/IR\"`) for instant structural queries."
+                .to_owned(),
+        );
+    }
+    let graph = index::get_or_build(cwd, false);
+    if graph.files.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<(&index::FileEntry, usize, usize)> = graph
+        .files
+        .iter()
+        .map(|f| {
+            let fan_in = graph.file_rdeps.get(&f.rel_path).map_or(0, Vec::len);
+            let key_syms = f
+                .symbols
+                .iter()
+                .filter(|&&id| {
+                    let s = &graph.symbols[id];
+                    s.kind.is_type_like() && !s.is_test
+                })
+                .count();
+            (f, fan_in, key_syms)
+        })
+        .collect();
+    ranked.sort_by(|a, b| (b.1 * 2 + b.2).cmp(&(a.1 * 2 + a.2)).then(a.0.rel_path.cmp(&b.0.rel_path)));
+
+    let mut out = format!(
+        "Code Graph map ({} files, {} symbols, indexed in {}ms; query details via `graph`):\n",
+        graph.files.len(),
+        graph.symbols.len(),
+        graph.built_ms
+    );
+    let mut budget_chars = 1400usize;
+    for (f, fan_in, _) in ranked.iter().take(18) {
+        let mut names: Vec<String> = f
+            .symbols
+            .iter()
+            .filter_map(|&id| {
+                let s = &graph.symbols[id];
+                if s.is_test || s.kind == SymKind::Impl || s.kind == SymKind::Const {
+                    return None;
+                }
+                if s.kind.is_type_like() || s.container.is_none() { Some(format!("{} {}", s.kind.label(), s.name)) } else { None }
+            })
+            .take(6)
+            .collect();
+        names.dedup();
+        if names.is_empty() {
+            continue;
+        }
+        let line = if *fan_in > 0 {
+            format!("  {} (in={fan_in}): {}\n", f.rel_path, names.join(", "))
+        } else {
+            format!("  {}: {}\n", f.rel_path, names.join(", "))
+        };
+        if line.len() > budget_chars {
+            break;
+        }
+        budget_chars -= line.len();
+        out.push_str(&line);
+    }
+    Some(out.trim_end().to_owned())
 }
 
 const DESCRIPTION: &str = "Query the repository's structural Code Graph IR (symbols, multi-hop call graphs, trait/interface \
@@ -1071,6 +1158,49 @@ public:
         let out = op_callers(&g, &args, None, 2, 20, cfg, &tmp).unwrap();
         assert!(out.contains("caller"), "expected Tree-sitter fallback caller in output:\n{out}");
         assert!(out.contains("[source:"), "expected precision tag in output:\n{out}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn turn0_repo_map_and_prompt_pack_respect_min_file_floor() {
+        let tmp = std::env::temp_dir().join(format!("dove_graph_pack_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(
+            tmp.join("src/engine.rs"),
+            "pub trait Storage { fn save(&self); }\npub struct SqlStorage;\nimpl Storage for SqlStorage { fn save(&self) {} }\npub fn process_order() { let s = SqlStorage; s.save(); }\n",
+        )
+        .unwrap();
+        for i in 0..5 {
+            std::fs::write(tmp.join(format!("src/mod_{i}.rs")), format!("pub fn helper_{i}() -> i32 {{ {i} }}\n")).unwrap();
+        }
+
+        // Below the 25-file floor: Turn-0 auto packing stays off so small repos carry zero overhead.
+        assert!(digest_repo_map_inner(&tmp, MIN_AUTO_FILES).is_none());
+        assert!(pack::pack_prompt_context_inner(&tmp, "Find implementors of `Storage` in src/engine.rs", MIN_AUTO_FILES).is_none());
+
+        // Populate to 25 source files: Turn-0 repo map and prompt-scoped IR both activate.
+        for i in 5..24 {
+            std::fs::write(tmp.join(format!("src/mod_{i}.rs")), format!("pub fn helper_{i}() -> i32 {{ {i} }}\n")).unwrap();
+        }
+        let map = digest_repo_map_inner(&tmp, MIN_AUTO_FILES).expect("expected repo map at >=25 files");
+        assert!(map.contains("Code Graph map (25 files"), "map:\n{map}");
+        assert!(map.contains("src/engine.rs"), "map:\n{map}");
+
+        let prompt = "Trace implementors of `Storage` and callers of `process_order` in src/engine.rs";
+        let paths = pack::extract_existing_paths(&tmp, prompt);
+        assert_eq!(paths, vec!["src/engine.rs".to_owned()]);
+        // Windows-style backslash paths in prompts normalize to `/` and resolve identically.
+        let win_paths = pack::extract_existing_paths(&tmp, r"Inspect `Storage` under src\engine.rs");
+        assert_eq!(win_paths, vec!["src/engine.rs".to_owned()]);
+        let cands = pack::extract_symbol_candidates(prompt);
+        assert!(cands.iter().any(|c| c == "Storage"), "cands: {cands:?}");
+        assert!(cands.iter().any(|c| c == "process_order"), "cands: {cands:?}");
+
+        let packed = pack::pack_prompt_context_inner(&tmp, prompt, MIN_AUTO_FILES).expect("expected packed IR at >=25 files");
+        assert!(packed.contains("<code-graph-ir"), "packed:\n{packed}");
+        assert!(packed.contains("SqlStorage"), "expected Storage implementor in packed IR:\n{packed}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
