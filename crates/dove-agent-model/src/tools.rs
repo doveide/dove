@@ -59,7 +59,7 @@ pub fn tool_kind(name: &str, args: &Value) -> ToolKind {
         "move" | "rename" => ToolKind::Move,
         "bash" | "shell" | "exec" | "eval" | "python" | "debug" | "service" | "build" => ToolKind::Execute,
         // `grep` and `glob`: the names `search` and `files` had in older sessions.
-        "search" | "files" | "grep" | "glob" | "find" | "ast_grep" | "lsp" => ToolKind::Search,
+        "search" | "files" | "grep" | "glob" | "find" | "ast_grep" | "lsp" | "graph" => ToolKind::Search,
         "fetch" | "web_search" | "web" | "browser" | "github" => ToolKind::Fetch,
         "task" | "agent" => ToolKind::Task,
         // `todo`: what stored calls from before `plan` are named.
@@ -89,9 +89,9 @@ pub fn tool_title(name: &str, args: &Value, intent: Option<&str>) -> String {
             None => format!("{name} {op}"),
         };
     }
-    // `debug break src/a.rs:47`, `lsp references debounce`: the op, then
-    // what it is about, so the chat can word each step.
-    if matches!(name, "debug" | "lsp")
+    // `debug break src/a.rs:47`, `lsp references debounce`, `graph callers foo`:
+    // the op, then what it is about, so the chat can word each step.
+    if matches!(name, "debug" | "lsp" | "graph")
         && let Some(op) = str_arg(args, "op")
     {
         return match op_subject(name, op, args) {
@@ -388,6 +388,9 @@ mod tests {
         );
         assert_eq!(tool_title("lsp", &json!({ "op": "diagnostics", "path": "src/gutter.rs" }), None), "lsp diagnostics src/gutter.rs");
         assert_eq!(tool_title("lsp", &json!({ "op": "diagnostics" }), None), "lsp diagnostics");
+        assert_eq!(tool_kind("graph", &json!({ "op": "callers", "symbol": "dup" })), ToolKind::Search);
+        assert_eq!(tool_title("graph", &json!({ "op": "callers", "symbol": "dup" }), None), "graph callers dup");
+        assert_eq!(tool_title("graph", &json!({ "op": "outline", "path": "src/lib.rs" }), None), "graph outline src/lib.rs");
         let asked = json!({ "to": "Reviewer", "question": "Is 0 ms allowed?\nmore", "timeout_seconds": 30 });
         assert_eq!(
             tool_title("ask_agent", &asked, Some("Ask the reviewer")),

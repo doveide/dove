@@ -18,6 +18,7 @@ pub(crate) mod diagnose;
 pub mod edit;
 pub mod files;
 pub mod gateway;
+pub mod graph;
 pub mod image;
 pub mod lsp;
 pub mod memory;
@@ -353,6 +354,9 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
     ];
     if dove_os::desktop::supported() {
         tools.push(Arc::new(computer::ComputerTool::new()));
+    }
+    if graph::enabled() {
+        tools.push(Arc::new(graph::GraphTool));
     }
     tools
 }

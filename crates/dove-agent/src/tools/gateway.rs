@@ -34,7 +34,7 @@ pub const RUN: &str = GATEWAY;
 
 /// The listed tools, in their order, when the session's lead has them:
 /// files, the shell, the plan, the user, handing work out.
-pub const CORE: [&str; 9] = ["read", "write", "edit", "bash", "search", "files", "plan", "ask", "task"];
+pub const CORE: [&str; 10] = ["read", "write", "edit", "bash", "search", "files", "graph", "plan", "ask", "task"];
 
 /// An agent's request tools: each of `listed` (the session's list, the
 /// same for all its agents) as the agent's own tool, shown with the
