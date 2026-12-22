@@ -312,12 +312,20 @@ fn tools_section(s: &mut String, p: &PromptInputs) {
          Where a tool does the job, use it rather than a shell command: its result is structured, and dove can \
          show it to the user.\n"
     );
-    const LINES: [(&str, &str); 14] = [
+    const LINES: [(&str, &str); 15] = [
         ("read", "- `read` for files, with `offset` and `limit` for long ones."),
         ("edit", "- `edit` to change part of a file."),
         ("write", "- `write` for a new file or a complete rewrite."),
         ("search", "- Look inside files with `search` rather than grep, rg or findstr in the shell."),
         ("files", "- Locate files by name or glob with `files` rather than ls, find or dir in the shell."),
+        (
+            "graph",
+            "- `graph` for structural codebase queries by symbol name (`inspect`, `callers`, `callees`, `hierarchy`, \
+             `impact`, `path`, `deps`, `outline`; disambiguate with `path::symbol` or `path`). For multi-file tracing, \
+             callers, trait/interface implementors, or change impact, call `graph` FIRST (prefer `impact` for blast \
+             radius + affected tests in one call). Results already include file:line and call-site snippets—do NOT \
+             re-run `search` or `bash` grep to double-check what `graph` already listed; only `read` lines you must edit.",
+        ),
         (
             "lsp",
             "- `lsp` for definitions, references, types, diagnostics and renames: the language server knows what a \

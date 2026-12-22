@@ -161,7 +161,7 @@ fn state(agent: &Subagent) -> (Phase, WorkerChip) {
             Some(Call::Tool(name, _)) => match name {
                 "wait_agents" | "inbox" | "ask_agent" => (Phase::Waiting, WorkerChip::Waiting),
                 "edit" | "write" | "ast_edit" | "notebook" | "delete" | "move" | "rename" => (Phase::Running, WorkerChip::Editing),
-                "read" | "search" | "files" | "grep" | "glob" | "find" | "ast_grep" | "lsp" | "fetch" | "web_search" | "web" => {
+                "read" | "search" | "files" | "grep" | "glob" | "find" | "ast_grep" | "lsp" | "graph" | "fetch" | "web_search" | "web" => {
                     (Phase::Running, WorkerChip::Reading)
                 }
                 _ => (Phase::Running, WorkerChip::Working),

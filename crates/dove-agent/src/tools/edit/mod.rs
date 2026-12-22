@@ -425,6 +425,7 @@ pub fn diagnostics_after_edit(
     new_text: &str,
     changed: &[(u32, u32)],
 ) -> Option<(String, ToolCard)> {
+    super::graph::index::invalidate(cx.cwd);
     super::diagnose::check_after_edit(cx, path, old_text, new_text, changed).map(|check| (check.note, check.card))
 }
 
