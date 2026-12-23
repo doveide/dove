@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Map, Value};
 
-use super::kit;
+use crate::kit;
 use crate::{
     first_run::{
         keymap::{self, Keymap, PRESET_ID},

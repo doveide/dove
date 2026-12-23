@@ -363,7 +363,7 @@ impl Render for NewProjectDialog {
                                             .child("Needed for agents to work on their own branches"),
                                     ),
                             )
-                            .child(crate::pages::settings::kit::toggle("new-project-git", self.git, &t, {
+                            .child(crate::kit::toggle("new-project-git", self.git, &t, {
                                 let this = cx.entity().downgrade();
                                 move |on, _, cx| {
                                     let _ = this.update(cx, |this, cx| {

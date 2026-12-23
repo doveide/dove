@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Map, Value, json};
 
-use crate::{pages::settings::kit, settings::store::RowCx, theme::tokens};
+use crate::{kit, settings::store::RowCx, theme::tokens};
 
 /// What the other tools have, as last scanned, and an add in progress.
 #[derive(Default)]
@@ -39,7 +39,7 @@ impl Global for Share {}
 /// Read the other tools' servers again (with Dove's own, see
 /// [`super::mcp::reload`]).
 pub fn rescan(cx: &mut App) {
-    let folder = super::sheet::project_root(cx).or_else(native::agent_dir);
+    let folder = super::project_root(cx).or_else(native::agent_dir);
     let Some(folder) = folder else { return };
     let scan = cx.background_executor().spawn(async move { dove_agents::mcp::scan(&folder) });
     let task = cx.spawn(async move |cx| {

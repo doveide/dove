@@ -28,7 +28,6 @@ use chrono::{DateTime, Local, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState, panel_handle, register_panel},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -668,14 +667,10 @@ impl FlowPanel {
     fn column_menu(&self, column: Column, board: &Arc<Board>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let weak = cx.weak_entity();
         let board = board.clone();
-        Button::new(("flow-column-add", column as usize))
-            .ghost()
-            .rounded(px(6.))
-            .w(px(22.))
-            .h(px(22.))
-            .p_0()
+        crate::kit::IconBtn::new(("flow-column-add", column as usize), IconName::Plus)
+            .size(22., 14.)
+            .radius(6.)
             .tab_stop(false)
-            .child(Icon::new(IconName::Plus).size(px(14.)))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 let compose = |label: &'static str, icon: IconName, kind: ComposerKind| {
                     let weak = weak.clone();
@@ -1000,15 +995,12 @@ impl FlowPanel {
             board.map(|board| board.cards.iter().flat_map(|card| card.labels.iter().cloned()).collect()).unwrap_or_default();
         labels.sort();
         labels.dedup();
-        Button::new("flow-filter")
-            .ghost()
-            .rounded(px(7.))
-            .w(px(26.))
-            .h(px(26.))
-            .p_0()
+        crate::kit::IconBtn::new("flow-filter", IconName::Funnel)
+            .size(26., 15.)
+            .radius(7.)
+            .color(if filter.active() { t.accent } else { t.text_muted })
             .tab_stop(false)
             .when(filter.active(), |this| this.bg(t.accent_tint))
-            .child(Icon::new(IconName::Funnel).size(px(15.)).text_color(if filter.active() { t.accent } else { t.text_muted }))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 let toggle = |label: &'static str, on: bool, change: fn(&mut Filter)| {
                     let weak = weak.clone();
@@ -1054,10 +1046,7 @@ impl FlowPanel {
         let t = tokens(cx);
         let weak = cx.weak_entity();
         let github = board.is_some_and(|board| board.github());
-        Button::new("flow-new")
-            // Button's variants all tint or own the hover, and the frame's
-            // New is a solid ink pill: the ghost button carries the menu
-            // and the content draws the pill.
+        crate::kit::Btn::new("flow-new", "")
             .ghost()
             .p_0()
             .rounded(px(8.))

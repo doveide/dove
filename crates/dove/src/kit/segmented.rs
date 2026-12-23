@@ -1,6 +1,6 @@
 //! Segmented controls: the top bar's Code / Agents / Changes / Run (large),
-//! and the small ones in headers and the composer (Unified / Split, Ask /
-//! Always allow). The selected segment is filled; the others are quiet
+//! and the small ones in headers, settings, and the composer (Unified / Split,
+//! Ask / Always allow). The selected segment is filled; the others are quiet
 //! until hovered.
 
 use std::{
@@ -15,10 +15,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use serde_json::Value;
 
-use crate::kit::Control as _;
-use crate::motion;
-use crate::theme::tokens;
+use crate::{
+    kit::{Color, Control as _, DynamicSpacing, OnPick, RadiusScale, TextScale, choice_hue},
+    motion,
+    settings::registry::Choice,
+    theme::{Tokens, tokens},
+};
 
 /// Measured positions of a [`Segmented`] control's container and each tab,
 /// so the active pill glides smoothly between tabs with a spring.
@@ -35,8 +39,7 @@ struct Segment {
     icon: Option<IconName>,
     trailing: Option<AnyElement>,
     tooltip: Option<SharedString>,
-    /// Drawn at this size instead of the control's (the design sizes each
-    /// glyph to its look: the top bar's bot is 19px, its file 13px).
+    /// Drawn at this size instead of the control's.
     icon_size: Option<f32>,
 }
 
@@ -66,6 +69,11 @@ impl Segmented {
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
         self
+    }
+
+    /// A plain text segment.
+    pub fn item(self, label: impl Into<SharedString>) -> Self {
+        self.item_with(label, None, None, None)
     }
 
     /// A segment with an icon before its label and, after it, `trailing`
@@ -104,8 +112,8 @@ impl RenderOnce for Segmented {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
         let large = self.large;
-        let hover = t.surface_hover;
-        let selected_bg = t.border_default;
+        let hover = Color::Hover.resolve(&t);
+        let selected_bg = Color::BorderDefault.resolve(&t);
         let count = self.segments.len();
         let key_tag = format!("{:?}", self.id);
         let state = window.use_keyed_state(SharedString::from(format!("segmented-bounds-{key_tag}")), cx, |_, _| BoundsState::default());
@@ -128,13 +136,14 @@ impl RenderOnce for Segmented {
             (state.row.clone(), state.items.clone(), target)
         };
         let has_slider = slider_target.is_some();
-        let pill_radius = if large { 7. } else { 5. };
+        let pill_radius = if large { RadiusScale::Md.of(&t) } else { RadiusScale::Sm.of(&t) };
+        let track_radius = if large { RadiusScale::Lg.of(&t) } else { RadiusScale::Md.of(&t) };
         let slider = slider_target.map(|(x, y, width, height)| {
             div()
                 .absolute()
                 .top(y)
                 .h(height)
-                .rounded(px(pill_radius))
+                .rounded(pill_radius)
                 .bg(selected_bg)
                 .with_spring(
                     SharedString::from(format!("segmented-pill-x-{key_tag}")),
@@ -163,10 +172,10 @@ impl RenderOnce for Segmented {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(DynamicSpacing::Base02.of(&t))
             .p(px(if large { 3. } else { 2. }))
-            .rounded(px(if large { 9. } else { 7. }))
-            .bg(t.surface_subtle)
+            .rounded(track_radius)
+            .bg(Color::Subtle.resolve(&t))
             .role(accesskit::Role::TabList)
             .when_some(self.name, |this, name| this.aria_label(name))
             .child(row_probe)
@@ -187,9 +196,9 @@ impl RenderOnce for Segmented {
                 .absolute()
                 .inset_0();
                 let (text, weight) = if selected {
-                    (t.text, FontWeight::MEDIUM)
+                    (Color::Default.resolve(&t), FontWeight::MEDIUM)
                 } else {
-                    (t.text_secondary, if large { FontWeight::NORMAL } else { FontWeight::MEDIUM })
+                    (Color::Secondary.resolve(&t), if large { FontWeight::NORMAL } else { FontWeight::MEDIUM })
                 };
                 div()
                     .id(ix)
@@ -200,13 +209,12 @@ impl RenderOnce for Segmented {
                     .gap(px(if large { 7. } else { 5. }))
                     .when(large, |this| this.pt(px(5.)).pb(px(5.)).pl(px(9.)).pr(px(11.)))
                     .when(!large, |this| this.py(px(2.)).px(px(9.)))
-                    .rounded(px(pill_radius))
-                    .text_size(px(if large { 13. } else { 11.5 }))
+                    .rounded(pill_radius)
+                    .text_size(if large { TextScale::Md.of(&t) } else { TextScale::Sm.of(&t) })
                     .font_weight(weight)
                     .text_color(text)
                     .whitespace_nowrap()
                     .cursor_pointer()
-                    // An icon alone is named by its tooltip.
                     .control(
                         accesskit::Role::Tab,
                         if segment.label.is_empty() { segment.tooltip.clone().unwrap_or_default() } else { segment.label.clone() },
@@ -223,9 +231,9 @@ impl RenderOnce for Segmented {
                     .when_some(segment.icon, |this, icon| {
                         this.child(
                             Icon::new(icon).size(px(segment.icon_size.unwrap_or(if large { 14. } else { 12. }))).text_color(if selected {
-                                t.text
+                                Color::Default.resolve(&t)
                             } else {
-                                t.text_secondary
+                                Color::Secondary.resolve(&t)
                             }),
                         )
                     })
@@ -233,4 +241,57 @@ impl RenderOnce for Segmented {
                     .children(segment.trailing)
             }))
     }
+}
+
+/// Settings registry adapter: a segmented control of static [`Choice`] options.
+pub fn segmented_choices(
+    key: impl Into<SharedString>,
+    choices: &'static [Choice],
+    current: &Value,
+    t: &Tokens,
+    on_pick: OnPick,
+) -> AnyElement {
+    let key: SharedString = key.into();
+    div()
+        .id(ElementId::Name(format!("seg-{key}").into()))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(DynamicSpacing::Base02.of(t))
+        .p(DynamicSpacing::Base02.of(t))
+        .rounded(RadiusScale::Md.of(t))
+        .bg(Color::Subtle.resolve(t))
+        .children(choices.iter().enumerate().map(|(ix, choice)| {
+            let on = choice.value.matches(current);
+            let on_pick = on_pick.clone();
+            div()
+                .id(ix)
+                .control(accesskit::Role::RadioButton, choice.label, t)
+                .aria_toggled(accesskit::Toggled::from(on))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .px(DynamicSpacing::Base08.of(t))
+                .py(DynamicSpacing::Base04.of(t))
+                .rounded(RadiusScale::Sm.of(t))
+                .cursor_pointer()
+                .when(on, |this| this.bg(Color::Active.resolve(t)))
+                .when(!on, |this| this.hover(|this| this.bg(Color::Hover.resolve(t))))
+                .when_some(choice.icon, |this, (icon, tone)| this.child(Icon::new(icon).size(px(13.)).text_color(choice_hue(tone, t))))
+                .child(
+                    div()
+                        .text_size(TextScale::Base.of(t))
+                        .line_height(px(15.))
+                        .when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(Color::Default.resolve(t)))
+                        .when(!on, |this| this.text_color(Color::Secondary.resolve(t)))
+                        .child(choice.label),
+                )
+                .on_click(move |_, window, cx| {
+                    if !on {
+                        on_pick(choices[ix].value.value(), false, window, cx);
+                    }
+                })
+        }))
+        .into_any_element()
 }

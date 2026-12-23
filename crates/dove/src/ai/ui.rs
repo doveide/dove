@@ -784,7 +784,7 @@ pub fn team_add(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
                     cx.set_global(AddRole::default());
                     cx.refresh_windows();
                 }))
-                .child(crate::pages::settings::kit::primary_button("add-role-create", "Create", &t, create_role))
+                .child(crate::kit::primary_button("add-role-create", "Create", &t, create_role))
                 .into_any_element()
         }
     }

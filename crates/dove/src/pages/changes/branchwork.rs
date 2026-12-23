@@ -28,7 +28,7 @@ use crate::kit::Control as _;
 use crate::{
     github::conversation,
     kit::Btn,
-    pages::settings::kit::{checkbox, toggle},
+    kit::{checkbox, toggle},
     panes::file_icon,
     settings::store,
     theme::{Tokens, tokens, with_alpha},

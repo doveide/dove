@@ -11,16 +11,21 @@
 pub mod budget;
 pub mod dialog;
 pub mod embedded;
+pub mod guards;
+pub mod login;
 pub mod mcp;
 pub mod mcp_share;
 pub mod models;
 pub mod picker;
+pub mod provider_roster;
 pub mod providers;
 pub mod queue;
-pub mod sheet;
 pub mod ui;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui_kit::*;
 use serde_json::json;
@@ -31,6 +36,11 @@ use crate::{
 };
 
 pub use budget::{BudgetAction, budget_action, budget_reached, refresh_spend};
+
+/// The open project's folder.
+pub fn project_root(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf())
+}
 
 /// Registry ids (unified with `dove_config::agent::keys`).
 pub mod ids {

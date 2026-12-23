@@ -1545,6 +1545,21 @@ impl Workspace {
         }
     }
 
+    /// Open or focus the in-app Component Preview panel in the centre dock.
+    pub(crate) fn open_component_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays(window, cx);
+        if self.dock_area != self.views.code().dock {
+            self.enter_code(window, cx);
+        }
+        match self.panels_of::<crate::kit::preview::ComponentPreviewPanel>(cx).into_iter().next() {
+            Some(existing) => self.focus_panel(PanelId::from(existing.entity_id()), window, cx),
+            None => {
+                let panel = cx.new(|cx| crate::kit::preview::ComponentPreviewPanel::new(window, cx));
+                self.add_to_center(panel_handle(panel), window, cx);
+            }
+        }
+    }
+
     // Agents.
 
     fn show_agents_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3480,6 +3495,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings_page(crate::settings::registry::Page::General, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenComponentPreview, window, cx| this.open_component_preview(window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::OpenKeyboardShortcuts, window, cx| {
                 this.open_settings_page(crate::settings::registry::Page::Keys, window, cx)
             }))

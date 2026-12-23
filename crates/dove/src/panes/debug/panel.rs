@@ -31,7 +31,7 @@ use super::{
     store::{DebugStore, FrameCode, Phase, VarRow, store},
 };
 use crate::{
-    panes::{PaneDeps, SELECT_EASE, ease, ease_id, file_icon, problems::tile},
+    panes::{PaneDeps, file_icon, problems::tile},
     theme::{Tokens, tokens},
 };
 
@@ -647,16 +647,8 @@ impl DebugPanel {
         }
     }
 
-    fn switch(&self, id: u64, on: bool, t: &Tokens, window: &mut Window, cx: &mut App) -> Div {
-        let shown = ease(ease_id("debug-switch", id), if on { 1. } else { 0. }, SELECT_EASE, window, cx);
-        div()
-            .relative()
-            .flex_none()
-            .w(px(28.))
-            .h(px(16.))
-            .rounded(px(8.))
-            .bg(crate::panes::mix(t.border_strong, t.accent, shown))
-            .child(div().absolute().top(px(2.)).left(px(2. + 12. * shown)).size(px(12.)).rounded_full().bg(t.toggle_knob))
+    fn switch(&self, id: u64, on: bool, _t: &Tokens, _window: &mut Window, _cx: &mut App) -> crate::kit::Toggle {
+        crate::kit::Toggle::new(("debug-switch", id as usize), on).small()
     }
 
     fn render_breakpoints(&self, rows: &mut Vec<AnyElement>, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) {

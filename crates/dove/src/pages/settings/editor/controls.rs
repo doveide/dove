@@ -5,7 +5,8 @@ use std::path::Path;
 use gpui_kit::*;
 
 use crate::{
-    pages::settings::kit,
+    kit,
+    pages::settings::rows,
     panes::{PaneDeps, file::prefs},
     settings::store::RowCx,
     theme::tokens,
@@ -29,7 +30,7 @@ pub fn tab_size_marker(row: &RowCx) -> Option<String> {
 /// .editorconfig, else the kit's row.
 pub fn tab_size_project_row(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let Some((size, tabs, source)) = row.root.as_deref().and_then(editorconfig_indent) else {
-        return kit::project_default_row(row, cx);
+        return rows::project_default_row(row, cx);
     };
     let t = tokens(cx);
     let value = match (size, tabs) {

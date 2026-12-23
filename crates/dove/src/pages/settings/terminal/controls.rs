@@ -8,10 +8,8 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use crate::{
-    pages::settings::{
-        appearance::controls::{code_font_choices, dynamic_select},
-        kit,
-    },
+    kit,
+    pages::settings::appearance::controls::{code_font_choices, dynamic_select},
     panes::terminal::{Shell, prefs, shells_found},
     settings::{
         TerminalShell,

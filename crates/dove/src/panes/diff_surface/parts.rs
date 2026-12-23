@@ -423,18 +423,12 @@ impl DiffSurface {
                 },
             )))
             .child({
-                use gpui_kit::component::{
-                    Sizable as _,
-                    button::{Button, ButtonVariants as _},
-                    menu::{DropdownMenu as _, PopupMenuItem},
-                };
+                use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
                 let display = file.display.clone();
                 let absolute = file.new_path.clone().or_else(|| file.old_path.clone());
                 let acts = self.change_set().read(cx).actions().acts();
-                Button::new(("diff-more", serial))
-                    .icon(IconName::Ellipsis)
-                    .small()
-                    .ghost()
+                crate::kit::IconBtn::new(("diff-more", serial), IconName::Ellipsis)
+                    .size(22., 14.)
                     .tab_stop(false)
                     .dropdown_menu(move |menu, _, _| {
                         let (display, absolute, weak) = (display.clone(), absolute.clone(), weak.clone());

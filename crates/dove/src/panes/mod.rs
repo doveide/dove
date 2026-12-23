@@ -214,6 +214,9 @@ pub fn register(cx: &mut App) {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| welcome::WelcomePanel::new(deps, cx)))
     });
+    register_panel(cx, crate::kit::preview::PANEL_NAME, |_, window, cx| {
+        panel_handle(cx.new(|cx| crate::kit::preview::ComponentPreviewPanel::new(window, cx)))
+    });
     register_panel(cx, file::PANEL_NAME, |context, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         let state = read_info::<FileState>(context.info()).unwrap_or(FileState { path: PathBuf::new(), rendered: false });

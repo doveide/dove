@@ -13,7 +13,6 @@ use std::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Placement,
-    button::{Button, ButtonVariants as _},
     menu::DropdownMenu as _,
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
@@ -145,14 +144,14 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
             }
         })
         .child(
-            Button::new("dove-mark")
+            kit::Btn::new("dove-mark", "")
                 .track_focus(&button)
                 .ghost()
                 .rounded(px(6.))
                 .size(px(20.))
                 .p_0()
                 .tooltip("Menu")
-                .accessibility_label("Dove menu")
+                .name("Dove menu")
                 .child(div().flex().items_center().justify_center().size(px(20.)).rounded(px(6.)).bg(t.mark_bg).child(kit::dove_mark(
                     13.36,
                     kit::Ground::Light,

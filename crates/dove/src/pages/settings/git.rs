@@ -23,7 +23,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::kit;
+use super::rows;
+use crate::kit;
 use crate::{
     github::account::{self, Account},
     settings::{
@@ -359,8 +360,12 @@ fn save_branch(name: String) -> Result<Change, String> {
 fn field_row(row: &RowCx, value: Option<String>, dot: bool, width: f32, save: Save, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let id = row.setting.id;
-    let label =
-        div().flex().items_center().gap(px(6.)).when(dot, |this| this.child(kit::changed_dot(&t))).child(kit::label(row.setting.label, &t));
+    let label = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .when(dot, |this| this.child(rows::changed_dot(&t)))
+        .child(kit::label(row.setting.label, &t));
     let under = match error(id, cx) {
         Some(problem) => Some(refused(problem, &t).into_any_element()),
         None => (!row.setting.description.is_empty()).then(|| kit::description(row.setting.description, &t).into_any_element()),
@@ -402,7 +407,7 @@ fn sign_row(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let on = config(cx).is_some_and(|config| config.signing);
     let id = row.setting.id;
     let label =
-        div().flex().items_center().gap(px(6.)).when(on, |this| this.child(kit::changed_dot(&t))).child(kit::label(row.setting.label, &t));
+        div().flex().items_center().gap(px(6.)).when(on, |this| this.child(rows::changed_dot(&t))).child(kit::label(row.setting.label, &t));
     let under = match error(id, cx) {
         Some(problem) => refused(problem, &t),
         None => kit::description(row.setting.description, &t),

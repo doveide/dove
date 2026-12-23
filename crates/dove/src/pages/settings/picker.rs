@@ -142,7 +142,7 @@ impl SettingsView {
                 .into_any_element()
         };
         let list = (is_open && !searching).then(|| {
-            let project = self.root(cx).map(|root| super::kit::project_name(&root));
+            let project = self.root(cx).map(|root| super::rows::project_name(&root));
             let close = open.clone();
             div()
                 .id("settings-page-list")

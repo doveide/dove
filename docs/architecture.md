@@ -18,8 +18,12 @@ crates/
                    bar below it (status_bar.rs) and the popups their items open (popups/)
     pages/         the Agents, Changes, Run and Settings views, each one page that fills its
                    view's dock; flows/ is the Flows page
-    kit/           the redesign's shared pieces: buttons, badges, keys, segmented controls,
-                   rings, step bars, role marks and surfaces
+    kit/           canonical UI design system: semantic tokens (`Color`, `ElevationIndex`,
+                   `UiDensity`, `DynamicSpacing`, `RadiusScale`, `TextScale`), shared controls
+                   (`Btn`, `IconBtn`, `Segmented`, `Toggle`, `Checkbox`, `Select`, `Stepper`,
+                   `TextField`, `ChipsField`, `Card`, `Section`, `SettingRow`, `Dialog`, `Banner`,
+                   `Link`, `Tabs`, `Menu`, badges, rings, spinners, surfaces), and the in-app
+                   Component Preview (`preview.rs`)
     chrome/        navigation chrome, fed plain data + actions:
       top_strip.rs     window dragging and caption buttons, which the top bar uses
       flight_bar.rs    All projects' floating bar: block chips, the agent stack and Ctrl K's input

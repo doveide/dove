@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     budget, dialog, ids, models,
-    sheet::providers::{
+    provider_roster::{
         flows,
         roster::{Entry, KeyHelp, Method},
     },
@@ -816,7 +816,7 @@ fn provider_menu(provider: Option<Provider>, id: &Arc<str>, count: usize, shown:
                 .into_any_element(),
         );
     }
-    crate::pages::settings::kit::drop_down(
+    crate::kit::drop_down(
         div()
             .id("provider-menu")
             .w(px(280.))
@@ -986,7 +986,7 @@ fn key_editor(provider: Option<&Provider>, id: &Arc<str>, _: &mut Window, cx: &m
     let refused = matches!(check, Check::Invalid(_));
     let again_id = id.clone();
     let action = match &check {
-        Check::Valid(_) => crate::pages::settings::kit::primary_button("key-save", "Save", &t, save_key_edit).into_any_element(),
+        Check::Valid(_) => crate::kit::primary_button("key-save", "Save", &t, save_key_edit).into_any_element(),
         _ => ui::small_button("key-check", None, if refused { "Check again" } else { "Check" }, &t)
             .on_click(move |_, _, cx| {
                 let Some(edit) = cx.try_global::<KeyEdit>() else { return };

@@ -22,9 +22,7 @@ use std::{
 };
 
 use gpui_kit::component::{
-    Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    WindowExt as _, h_flex,
     notification::{Notification, NotificationType},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -276,14 +274,14 @@ pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
             h_flex()
                 .mt(px(8.))
                 .gap(px(8.))
-                .child(Button::new("crash-open-log").primary().small().label("Open crash log").on_click(cx.listener(
+                .child(crate::kit::Btn::new("crash-open-log", "Open crash log").primary().small().on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
                         cx.open_with_system(&log);
                         this.dismiss(window, cx);
                     },
                 )))
                 .when_some(issue_link.clone(), |row, url| {
-                    row.child(Button::new("crash-report").small().label("Report on GitHub").on_click(cx.listener(
+                    row.child(crate::kit::Btn::new("crash-report", "Report on GitHub").outline().small().on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
                             cx.open_url(&url);
                             this.dismiss(window, cx);
@@ -291,10 +289,9 @@ pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
                     )))
                 })
                 .child(
-                    Button::new("crash-dismiss")
+                    crate::kit::Btn::new("crash-dismiss", "Dismiss")
                         .ghost()
                         .small()
-                        .label("Dismiss")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.dismiss(window, cx))),
                 )
                 .into_any_element()

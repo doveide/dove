@@ -3,7 +3,10 @@
 
 use gpui_kit::*;
 
-use crate::theme::{Tokens, with_alpha};
+use crate::{
+    kit::{Color, DynamicSpacing, RadiusScale, TextScale},
+    theme::{Tokens, with_alpha},
+};
 
 /// What a [`tag`] is tinted with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,9 +21,9 @@ pub enum Tone {
 impl Tone {
     pub fn color(self, t: &Tokens) -> Hsla {
         match self {
-            Tone::Neutral => t.text_secondary,
-            Tone::Needs => t.yellow,
-            Tone::Good => t.green,
+            Tone::Neutral => Color::Secondary.resolve(t),
+            Tone::Needs => Color::Yellow.resolve(t),
+            Tone::Good => Color::Green.resolve(t),
         }
     }
 }
@@ -34,19 +37,19 @@ pub fn count(n: impl Into<SharedString>, t: &Tokens) -> Div {
 /// A rounded pill in `tone` on its own tint ("2 need you", "NEW").
 pub fn tag(label: impl Into<SharedString>, tone: Tone, t: &Tokens) -> Div {
     let (bg, text) = match tone {
-        Tone::Neutral => (t.border_subtle, t.text_secondary),
+        Tone::Neutral => (Color::BorderSubtle.resolve(t), Color::Secondary.resolve(t)),
         tone => (with_alpha(tone.color(t), 0x2e), tone.color(t)),
     };
     div()
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(4.))
-        .px(px(6.))
+        .gap(DynamicSpacing::Base04.of(t))
+        .px(DynamicSpacing::Base06.of(t))
         .py(px(1.))
-        .rounded(px(8.))
+        .rounded(RadiusScale::Lg.of(t))
         .bg(bg)
-        .text_size(px(11.))
+        .text_size(TextScale::Sm.of(t))
         .font_weight(FontWeight::MEDIUM)
         .text_color(text)
         .whitespace_nowrap()
@@ -64,13 +67,13 @@ pub fn kbd(keys: impl Into<SharedString>, t: &Tokens) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .px(px(6.))
-        .py(px(2.))
-        .rounded(px(5.))
-        .bg(t.surface_active)
+        .px(DynamicSpacing::Base06.of(t))
+        .py(DynamicSpacing::Base02.of(t))
+        .rounded(RadiusScale::Sm.of(t))
+        .bg(Color::Active.resolve(t))
         .font_family(t.mono_font.clone())
-        .text_size(px(10.5))
-        .text_color(t.text_muted)
+        .text_size(TextScale::Xs.of(t))
+        .text_color(Color::Muted.resolve(t))
         .whitespace_nowrap()
         .child(keys.into())
 }
@@ -81,8 +84,8 @@ pub fn keys(keys: impl Into<SharedString>, color: Option<Hsla>, t: &Tokens) -> D
     div()
         .flex_none()
         .font_family(t.mono_font.clone())
-        .text_size(px(11.))
-        .text_color(color.unwrap_or(t.text_muted))
+        .text_size(TextScale::MonoSm.of(t))
+        .text_color(color.unwrap_or_else(|| Color::Muted.resolve(t)))
         .whitespace_nowrap()
         .child(keys.into())
 }

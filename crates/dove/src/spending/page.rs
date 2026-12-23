@@ -17,8 +17,8 @@ use serde_json::json;
 
 use super::{By, Line, Price, ids};
 use crate::{
+    kit,
     kit::{Btn, Control as _},
-    pages::settings::kit,
     settings::store::{self, RowCx, Scope},
     theme::{Tokens, tokens, with_alpha},
 };

@@ -61,7 +61,7 @@ fn agent_label(agent: Option<&str>) -> String {
 
 /// The names of the projects open in `window`.
 fn window_projects(window: &Window, cx: &App) -> Vec<SharedString> {
-    crate::projects::window_roots(window, cx).into_iter().map(|root| crate::pages::settings::kit::project_name(&root)).collect()
+    crate::projects::window_roots(window, cx).into_iter().map(|root| crate::pages::settings::rows::project_name(&root)).collect()
 }
 
 /// Whether a server belonging to `project` should be shown in a window whose

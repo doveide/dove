@@ -18,16 +18,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    budget, models,
+    budget,
+    login::{self, Bridge, LoginEvent, LoginView, PanelButtons, Step},
+    models,
+    provider_roster::{flows, roster::Method},
     providers::{self, Check, KeyField, Provider, Providers, tile},
-    sheet::{
-        login::{self, Bridge, LoginEvent, LoginView, PanelButtons, Step},
-        providers::{flows, roster::Method},
-    },
     ui,
 };
 use crate::{
-    pages::settings::kit,
+    kit,
     tasks::{self, ModelChoice},
     theme::{Tokens, tokens, with_alpha},
 };
@@ -2149,7 +2148,7 @@ mod tests {
     fn subscriptions_are_categorized_priced_and_paired() {
         let specs = dove_llm::catalog::spec::providers();
         let make = |id: &str| {
-            let entry = crate::ai::sheet::providers::roster::Entry::from_spec(specs.get(id).expect(id));
+            let entry = crate::ai::provider_roster::roster::Entry::from_spec(specs.get(id).expect(id));
             Provider {
                 local: crate::ai::is_local_provider(&entry.id),
                 entry,

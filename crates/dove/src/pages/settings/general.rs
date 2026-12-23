@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{AnyElement, App, IntoElement as _, Window};
 use serde_json::Value;
 
-use super::kit;
+use crate::kit;
 use crate::settings::{
     registry::{Choice, Control, Def, Page, PageDef, Setting},
     store::RowCx,
@@ -119,7 +119,7 @@ fn admin_account(_: &App) -> bool {
 fn conflicts(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = crate::theme::tokens(cx);
     let ask = dove_agents::native::agent_dir().is_some_and(|dir| dove_agent::guards::team_ask_first(&dir));
-    kit::segmented(
+    kit::segmented_choices(
         "sharing.conflicts",
         CONFLICTS,
         &Value::Bool(ask),

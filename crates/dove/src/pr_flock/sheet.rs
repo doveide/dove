@@ -14,9 +14,7 @@ use std::{path::PathBuf, time::Duration};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::component::{
-    Icon,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    Icon, h_flex,
     input::{Enter, Escape, Input, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     v_flex,
@@ -52,9 +50,6 @@ const FADE_IN: Duration = Duration::from_millis(160);
 const FADE_OUT: Duration = Duration::from_millis(110);
 /// How far the sheet rises as it appears.
 const RISE: f32 = 10.;
-const TOGGLE_W: f32 = 30.;
-const TOGGLE_H: f32 = 18.;
-const KNOB: f32 = 14.;
 
 pub(super) fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(CONTEXT))]);
@@ -315,7 +310,7 @@ impl PrSheet {
         let branches = form.start.branches.clone();
         let weak = cx.weak_entity();
         let picked = current.clone();
-        Button::new(if into { "pr-sheet-into" } else { "pr-sheet-from" })
+        crate::kit::Btn::new(if into { "pr-sheet-into" } else { "pr-sheet-from" }, "")
             .ghost()
             .tab_stop(false)
             .w_full()
@@ -371,24 +366,7 @@ impl PrSheet {
             })
         };
         let draft = form.draft;
-        let knob_travel = TOGGLE_W - KNOB - 4.;
-        let toggle = div()
-            .id("pr-sheet-draft")
-            .relative()
-            .flex_none()
-            .w(px(TOGGLE_W))
-            .h(px(TOGGLE_H))
-            .rounded(px(TOGGLE_H / 2.))
-            .bg(if draft { t.accent } else { t.text_muted.opacity(0.45) })
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.))
-                    .left(px(2. + if draft { knob_travel } else { 0. }))
-                    .size(px(KNOB))
-                    .rounded_full()
-                    .bg(if t.dark { t.text } else { t.on_primary }),
-            );
+        let toggle = crate::kit::Toggle::new("pr-sheet-draft", draft);
         let draft_row = h_flex()
             .id("pr-sheet-draft-row")
             .flex_none()
@@ -434,12 +412,11 @@ impl PrSheet {
         let suggestions = form.start.collaborators.clone();
         let chosen_logins = form.reviewers.clone();
         let weak = cx.weak_entity();
-        let add = Button::new("pr-sheet-add-reviewer")
-            .ghost()
+        let add = crate::kit::IconBtn::new("pr-sheet-add-reviewer", IconName::Plus)
+            .size(22., 14.)
+            .radius(9999.)
+            .color(t.text_muted)
             .tab_stop(false)
-            .size(px(22.))
-            .rounded_full()
-            .child(Icon::new(IconName::Plus).size(px(14.)).text_color(t.text_muted))
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                 menu = menu.min_w(px(220.)).max_h(px(320.)).scrollable(true).label("Ask to review");
                 if suggestions.is_empty() {

@@ -18,13 +18,12 @@ pub mod git;
 pub mod import;
 pub mod json;
 pub mod keys;
-pub mod kit;
-pub mod kit_more;
 pub mod notifications;
 pub mod permissions;
 mod picker;
 pub mod projects;
 pub mod restart;
+pub mod rows;
 pub mod rules;
 pub mod sessions;
 pub mod spending;
@@ -49,7 +48,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    kit::Control as _,
+    kit::{self, Control as _},
     panes::PaneDeps,
     settings::{
         registry::{self, Control, Def, Page, PageDef, Setting},
@@ -331,7 +330,7 @@ impl SettingsView {
         let t = tokens(cx);
         let counts =
             (!self.query.is_empty()).then(|| self.matches(cx).into_iter().map(|(page, found)| (page.id, found.len())).collect::<Vec<_>>());
-        let project = self.shown(cx).map(|root| kit::project_name(&root));
+        let project = self.shown(cx).map(|root| rows::project_name(&root));
         // With no project open, Settings was opened over the start screen.
         let back_label = match self.back {
             _ if project.is_none() => "Start",
@@ -405,11 +404,11 @@ impl SettingsView {
             });
         let profile_badge = dove_home::active_profile().map(|name| {
             let scope = dove_config::user_layer_scope();
-            kit::provenance_tag(ElementId::Name(format!("settings-profile-{name}").into()), &scope, &t)
+            rows::provenance_tag(ElementId::Name(format!("settings-profile-{name}").into()), &scope, &t)
         });
         let cli_overlay_badge = dove_config::has_cli_overlays().then(|| {
             let first = dove_config::cli_overlays().into_iter().next().map(|(p, _)| p).unwrap_or_default();
-            kit::provenance_tag(ElementId::Name("settings-cli-overlays".into()), &dove_config::LayerScope::CliOverlay(first), &t)
+            rows::provenance_tag(ElementId::Name("settings-cli-overlays".into()), &dove_config::LayerScope::CliOverlay(first), &t)
         });
         let scope = div()
             .flex()
@@ -636,7 +635,7 @@ impl SettingsView {
                             if goto_id == Some(setting.id) {
                                 goto_row = Some(rows.len());
                             }
-                            rows.push(kit::setting_row(&row, window, cx));
+                            rows.push(rows::setting_row(&row, window, cx));
                         }
                     }
                 }
@@ -695,15 +694,15 @@ impl SettingsView {
         let mut out = Vec::new();
         let header = match (self.scope(cx), self.root(cx)) {
             (Scope::Project(_), Some(root)) => {
-                let name = kit::project_name(&root);
-                kit::page_header(
+                let name = rows::project_name(&root);
+                rows::page_header(
                     page.title,
-                    Some(kit::project_tag(format!("{name} only"), &t).into_any_element()),
+                    Some(rows::project_tag(format!("{name} only"), &t).into_any_element()),
                     format!("Only for {name}. Saved in .dove/settings.json, so everyone on this project gets them."),
                     &t,
                 )
             }
-            _ => kit::page_header(page.title, None, page.subtitle, &t),
+            _ => rows::page_header(page.title, None, page.subtitle, &t),
         };
         let settings: Vec<&'static Setting> = Self::shown_settings(page, cx).collect();
         // Notifications and Spending: what the page is about on the left
@@ -780,7 +779,7 @@ impl SettingsView {
                 .map(|setting| {
                     let mut row = RowCx::new(setting, scope.clone(), root.clone());
                     row.in_search = true;
-                    kit::setting_row(&row, window, cx)
+                    rows::setting_row(&row, window, cx)
                 })
                 .collect();
             let card = kit::card(rows, &t).bg(with_alpha(t.blue, 0x14)).border_color(with_alpha(t.blue, 0x1f));

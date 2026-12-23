@@ -9,7 +9,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, InteractiveElementExt as _, Sizable as _,
     badge::Badge,
-    button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
     window_corner_radii,
@@ -109,7 +108,7 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
             }
         })
         .child(
-            Button::new("dove-mark")
+            crate::kit::Btn::new("dove-mark", "")
                 .track_focus(&button)
                 .ghost()
                 .rounded(BUTTON_RADIUS)
@@ -140,19 +139,15 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
 }
 
 /// A 26px ghost button with a 15px icon in the secondary ink.
-fn strip_button(id: &'static str, icon: IconName, tooltip: &'static str, t: &Tokens) -> Button {
-    // The icon goes in as a child: `Button::icon` sizes it from the button.
-    Button::new(id)
-        .ghost()
-        .rounded(BUTTON_RADIUS)
-        .w(BUTTON_SIZE)
-        .h(BUTTON_SIZE)
-        .p_0()
+fn strip_button(id: &'static str, icon: IconName, tooltip: &'static str, t: &Tokens) -> crate::kit::IconBtn {
+    crate::kit::IconBtn::new(id, icon)
+        .size(f32::from(BUTTON_SIZE), f32::from(BUTTON_ICON))
+        .radius(f32::from(BUTTON_RADIUS))
+        .color(t.text_secondary)
         .tooltip(tooltip)
-        .child(Icon::new(icon).size(BUTTON_ICON).text_color(t.text_secondary))
 }
 
-fn layout_button(id: &'static str, icon: IconName, tooltip: &'static str, action: impl Action, t: &Tokens) -> Button {
+fn layout_button(id: &'static str, icon: IconName, tooltip: &'static str, action: impl Action, t: &Tokens) -> crate::kit::IconBtn {
     let action: Box<dyn Action> = Box::new(action);
     strip_button(id, icon, tooltip, t).on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }

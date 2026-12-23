@@ -19,7 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::kit;
+use crate::kit;
 use crate::{
     panes::{agent::history::when, flow::git::parse_worktrees, flow::run::git, home_relative},
     project::NoticeLevel,

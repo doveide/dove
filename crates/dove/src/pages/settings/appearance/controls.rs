@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{
     first_run::theme_choice::ThemeChoice,
-    pages::settings::kit,
+    kit,
     settings::{
         registry::{Choice, Def},
         store::{self, RowCx},
@@ -412,4 +412,13 @@ pub fn graphics(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         (true, false) => "Not a graphics card: dove is drawn on the processor here, which is slow. The lean look is off.",
     };
     kit::plain_row(graphics.adapter.clone(), Some(about.into()), None, &t).into_any_element()
+}
+
+/// Settings › Appearance › Window: subtle button to launch the in-app Component Preview.
+pub fn component_preview_button(_: &RowCx, _: &mut Window, _cx: &mut App) -> AnyElement {
+    kit::Btn::new("appearance-open-component-preview", "Open Preview")
+        .outline()
+        .icon(IconName::Shapes)
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenComponentPreview), cx))
+        .into_any_element()
 }

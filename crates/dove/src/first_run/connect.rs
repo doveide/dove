@@ -270,7 +270,7 @@ impl FirstRun {
             cx.background_executor().timer(providers::CHECK_DELAY).await;
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::ai::sheet::providers::flows::check(&id, &base_url, &key).map_err(|error| format!("{error:#}")) })
+                .spawn(async move { crate::ai::provider_roster::flows::check(&id, &base_url, &key).map_err(|error| format!("{error:#}")) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.connect.check = match result {
@@ -339,7 +339,7 @@ impl FirstRun {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::ai::sheet::providers::flows::check(&check_id, &base_url, &check_key)
+                    crate::ai::provider_roster::flows::check(&check_id, &base_url, &check_key)
                         .map_err(|error| (format!("{error:#}"), dove_llm::auth::key_refused(&error)))
                 })
                 .await;
@@ -1272,7 +1272,7 @@ mod tests {
     fn list_action_labels_and_subscriptions_filter_match_catalog() {
         let specs = dove_llm::catalog::spec::providers();
         let make = |id: &str| {
-            let entry = crate::ai::sheet::providers::roster::Entry::from_spec(specs.get(id).expect(id));
+            let entry = crate::ai::provider_roster::roster::Entry::from_spec(specs.get(id).expect(id));
             Provider {
                 local: crate::ai::is_local_provider(&entry.id),
                 entry,

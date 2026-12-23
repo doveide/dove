@@ -382,6 +382,7 @@ pub struct Tokens {
     pub terminal_line_height: f32,
     pub code_ligatures: bool,
     pub compact: bool,
+    pub density: crate::kit::UiDensity,
     pub file_icons: bool,
     pub agent_labels: bool,
     // Exposed for accessibility-aware widgets and tests.
@@ -612,6 +613,7 @@ impl Tokens {
             terminal_line_height: m.terminal_line_height,
             code_ligatures: prefs.code_ligatures,
             compact: m.compact,
+            density: if m.compact { crate::kit::UiDensity::Compact } else { crate::kit::UiDensity::Default },
             file_icons: prefs.file_icons,
             agent_labels: prefs.agent_labels,
             color_blind_mode: prefs.color_blind_mode,
@@ -1094,7 +1096,7 @@ struct Look {
     code_size: f32,
     line_height: f32,
     ligatures: bool,
-    compact: bool,
+    density: crate::kit::UiDensity,
     file_icons: bool,
     agent_labels: bool,
     color_blind_mode: bool,
@@ -1109,7 +1111,7 @@ impl Look {
             code_size: get("appearance.code_size", None),
             line_height: get("appearance.line_height", None),
             ligatures: get("appearance.ligatures", None),
-            compact: get::<String>("appearance.density", None) == "compact",
+            density: crate::kit::UiDensity::from_id(&get::<String>("appearance.density", None)),
             file_icons: get("appearance.file_icons", None),
             agent_labels: get("appearance.agent_labels", None),
             color_blind_mode: get("appearance.color_blind_mode", None),
@@ -1139,8 +1141,18 @@ impl Look {
         spec.metrics.mono_size = size;
         spec.metrics.line_number_size = size - 1.;
         spec.metrics.editor_line_height = (size * line_height).round();
-        spec.metrics.compact = self.compact;
+        spec.metrics.compact = self.density == crate::kit::UiDensity::Compact;
     }
+}
+
+/// Persist `density` to `appearance.density` and rebuild tokens immediately.
+pub fn set_density(density: crate::kit::UiDensity, cx: &mut App) {
+    crate::settings::store::set(
+        "appearance.density",
+        &crate::settings::store::Scope::User,
+        Some(Value::String(density.as_id().to_owned())),
+        cx,
+    );
 }
 
 /// Import a VS Code, Zed, or native Dove theme file into `<config>/dove/themes/`,
@@ -1478,7 +1490,9 @@ fn apply_current_from_runtime(cx: &mut App) {
     };
     let look = Look::read();
     look.apply_to_spec(&mut spec);
-    let tokens = Rc::new(Tokens::from_spec(&spec, look.prefs(), revision));
+    let mut tokens = Tokens::from_spec(&spec, look.prefs(), revision);
+    tokens.density = look.density;
+    let tokens = Rc::new(tokens);
     install_tokens(tokens, cx);
 }
 
@@ -1631,7 +1645,11 @@ mod tests {
                 if is_dove_src && !is_theme_rs {
                     let has_word_call = |haystack: &str, needle: &str| {
                         haystack.match_indices(needle).any(|(pos, _)| {
-                            pos == 0 || !haystack.as_bytes()[pos - 1].is_ascii_alphanumeric() && haystack.as_bytes()[pos - 1] != b'_'
+                            let prev_ok = pos == 0
+                                || (!haystack.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                                    && haystack.as_bytes()[pos - 1] != b'_'
+                                    && haystack.as_bytes()[pos - 1] != b'.');
+                            prev_ok && !haystack[..pos].trim_end().ends_with("fn")
                         })
                     };
                     for pat in ["white()", "black()", "rgb(0x", "rgba(0x", "hsla("] {
