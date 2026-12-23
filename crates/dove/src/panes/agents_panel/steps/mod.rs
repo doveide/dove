@@ -388,7 +388,10 @@ pub(super) fn steps(range: Range<usize>, facts: &Facts) -> Vec<Step> {
             Some(Item::Thinking { text, .. }) if !text.trim().is_empty() => steps.push(thought::step(ix, text, facts)),
             Some(Item::Tool(call)) if is_work(call) => {
                 let kind = kind_of(call);
-                let step = kind.step(call, base(ix, call, kind, facts));
+                let mut step = kind.step(call, base(ix, call, kind, facts));
+                if matches!(step.end, End::Failed(_)) && !step.shows_body && !call.output.trim().is_empty() {
+                    step.opens = true;
+                }
                 let merged = steps.last_mut().is_some_and(|last| last.kind == step.kind && kind.merge(last, &step));
                 if !merged {
                     steps.push(step);
@@ -884,5 +887,67 @@ pub(super) fn from_id(from: From) -> String {
     match from {
         From::Shown => "s".to_string(),
         From::Agent(agent) => agent.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use dove_agents::{Item, ItemId, ToolCall, ToolKind, ToolStatus};
+
+    use super::{End, Facts, steps};
+
+    fn failed_call(id: &str, kind: ToolKind, title: &str, output: &str) -> Item {
+        Item::Tool(ToolCall {
+            id: ItemId::from(id),
+            kind,
+            title: title.to_string(),
+            status: ToolStatus::Failed,
+            output: output.to_string(),
+            diff: None,
+            locations: vec![PathBuf::from("src/lib.rs")],
+            duration: None,
+            exit: None,
+            input: None,
+            card: None,
+        })
+    }
+
+    #[test]
+    fn failed_non_console_steps_with_output_are_openable() {
+        let mut failed_two_reads = failed_call("7", ToolKind::Read, "read: src/a.rs, src/b.rs", "Permission denied reading src/b.rs");
+        if let Item::Tool(call) = &mut failed_two_reads {
+            call.locations = vec![PathBuf::from("src/a.rs"), PathBuf::from("src/b.rs")];
+        }
+        let items = vec![
+            failed_call("1", ToolKind::Search, "search: \"\\\\bcall\\\\b\"", "regex parse error: invalid escape"),
+            failed_call("2", ToolKind::Read, "read: src/missing.rs", "No such file or directory"),
+            failed_call("3", ToolKind::Edit, "edit: src/lib.rs", "old_text not found in file"),
+            failed_call("4", ToolKind::Other, "custom_tool: foo", "permission denied"),
+            failed_call("5", ToolKind::Search, "search: \"empty\"", "   \n  "),
+            failed_call("6", ToolKind::Execute, "$ cargo test", "error[E0308]: mismatched types"),
+            failed_two_reads,
+            failed_call("8", ToolKind::Fetch, "browser: click #submit", "Element #submit not found"),
+            failed_call("9", ToolKind::Other, "computer: click Save in Preview", "Window not found"),
+        ];
+        let ended = |_: &ItemId| None;
+        let began = |_: &ItemId| None;
+        let facts = Facts { items: &items, times: &[], working: false, waiting: &[], ended: &ended, began: &began };
+        let built = steps(0..items.len(), &facts);
+        assert_eq!(built.len(), 9);
+
+        // Search, Read, Edit, Other, Browser, and Computer with error output become openable.
+        for (ix, name) in [(0, "search"), (1, "read"), (2, "edit"), (3, "other"), (6, "two-file read"), (7, "browser"), (8, "computer")] {
+            assert!(matches!(built[ix].end, End::Failed(_)), "{name} should end failed");
+            assert!(built[ix].opens, "{name} with error output must be openable");
+            assert!(!built[ix].shows_body, "{name} should not auto-show body inline");
+        }
+        assert!(built[6].opened.is_none(), "failed two-file read keeps file chips visible when opened");
+        // Failed step with blank output stays non-openable.
+        assert!(!built[4].opens, "failed step with blank output has nothing to expand");
+        // Failed shell command keeps its always-shown error body without a redundant chevron.
+        assert!(built[5].shows_body, "failed console command still shows body directly");
+        assert!(!built[5].opens, "failed console command does not need a redundant toggle");
     }
 }

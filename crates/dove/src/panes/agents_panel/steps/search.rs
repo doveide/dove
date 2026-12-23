@@ -36,9 +36,15 @@ impl Kind for Search {
         step
     }
 
-    fn body(&self, call: &ToolCall, _: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
-        let t = body.t;
+    fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+        if matches!(step.end, End::Failed(_)) {
+            return None;
+        }
         let found = found(&call.output);
+        if found.total.is_none() && found.hits.is_empty() {
+            return None;
+        }
+        let t = body.t;
         let cwd = body.view.source(body.at.from, cx).map(|source| source.read(cx).cwd().to_path_buf()).unwrap_or_default();
         let needle = query(&call.title).map(|query| literal(&query)).unwrap_or_default();
         let hits = found.hits.into_iter().take(HITS).enumerate().map(|(ix, hit)| {

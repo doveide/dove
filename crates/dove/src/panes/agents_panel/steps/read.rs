@@ -38,9 +38,12 @@ impl Kind for Read {
                 step.detail = detail.map(SharedString::from);
                 step.object = Object::Files(files);
             }
-            // Opened, the files are listed under it: "Read 2 files".
+            // Opened, the files are listed under it: "Read 2 files". Keep the
+            // file chips visible when a failed read opens to its error box.
             2 => {
-                step.opened = Some(Object::Note("2 files".into()));
+                if !matches!(step.end, End::Failed(_)) {
+                    step.opened = Some(Object::Note("2 files".into()));
+                }
                 step.object = Object::Files(files);
             }
             many => step.object = Object::Note(format!("{many} files").into()),
@@ -48,7 +51,10 @@ impl Kind for Read {
         step
     }
 
-    fn body(&self, call: &ToolCall, _: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+    fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+        if matches!(step.end, End::Failed(_)) && !call.output.trim().is_empty() {
+            return None;
+        }
         let t = body.t;
         let from = body.at.from;
         let rows = lines_read(call).into_iter().enumerate().map(|(ix, (path, lines))| {

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use dove_agents::{GuardFiring, Item, ItemId};
+use dove_agents::{GuardFiring, Item, ItemId, ToolCall};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -24,7 +24,7 @@ use super::{
     paused_header, span_until, steps, thought, took_label,
 };
 use crate::{
-    kit::{Control as _, role_icon},
+    kit::{Btn, Control as _, role_icon},
     panes::{
         PaneDeps,
         agents_panel::{
@@ -34,6 +34,12 @@ use crate::{
     },
     theme::{Tokens, with_alpha},
 };
+
+/// Maximum lines shown inline in an expanded failed step's error box before
+/// offering "Show full output →".
+const FAILED_LINES: usize = 8;
+/// Maximum characters kept on one inline error line before truncating.
+const MAX_FAILED_LINE_CHARS: usize = 220;
 
 /// A chip under a folded log.
 #[derive(Clone, Debug, PartialEq)]
@@ -120,6 +126,10 @@ pub(in crate::panes::agents_panel) struct CachedLog {
     pub live: bool,
     pub open: bool,
     pub all: bool,
+    /// Whether this log is currently filtered to show only failed steps.
+    pub failed_only: bool,
+    /// Number of failed steps (`End::Failed(_)`) in [`Self::steps`].
+    pub failed_count: usize,
     pub stopped: bool,
     pub run_stopped: bool,
     pub waiting: bool,
@@ -155,47 +165,63 @@ pub(in crate::panes::agents_panel) fn expand_log_rows(
     }
     out.push(ViewRow::LogHeader { row_ix, from, start });
     let rail_start = out.len();
-    match &log.groups {
-        Some(groups) => {
-            for (group_ix, (group_key, members, _)) in groups.iter().enumerate() {
-                if let [only] = members.as_slice() {
-                    out.push(ViewRow::LogStep {
-                        row_ix,
-                        from,
-                        start,
-                        step_ix: *only,
-                        indented: false,
-                        first_in_rail: false,
-                        last_in_rail: false,
-                    });
-                    continue;
+    if log.failed_only {
+        for (step_ix, step) in log.steps.iter().enumerate() {
+            if matches!(step.end, End::Failed(_)) {
+                out.push(ViewRow::LogStep { row_ix, from, start, step_ix, indented: false, first_in_rail: false, last_in_rail: false });
+            }
+        }
+    } else {
+        match &log.groups {
+            Some(groups) => {
+                for (group_ix, (group_key, members, _)) in groups.iter().enumerate() {
+                    if let [only] = members.as_slice() {
+                        out.push(ViewRow::LogStep {
+                            row_ix,
+                            from,
+                            start,
+                            step_ix: *only,
+                            indented: false,
+                            first_in_rail: false,
+                            last_in_rail: false,
+                        });
+                        continue;
+                    }
+                    let open_group = open_groups.contains(&(from, start, group_key.clone()));
+                    out.push(ViewRow::LogGroup { row_ix, from, start, group_ix, first_in_rail: false, last_in_rail: false });
+                    if open_group {
+                        for &step_ix in members {
+                            out.push(ViewRow::LogStep {
+                                row_ix,
+                                from,
+                                start,
+                                step_ix,
+                                indented: true,
+                                first_in_rail: false,
+                                last_in_rail: false,
+                            });
+                        }
+                    }
                 }
-                let open_group = open_groups.contains(&(from, start, group_key.clone()));
-                out.push(ViewRow::LogGroup { row_ix, from, start, group_ix, first_in_rail: false, last_in_rail: false });
-                if open_group {
-                    for &step_ix in members {
+                // What runs now shows on its own, after the kinds.
+                for (step_ix, step) in log.steps.iter().enumerate() {
+                    if step.end == End::Running {
                         out.push(ViewRow::LogStep {
                             row_ix,
                             from,
                             start,
                             step_ix,
-                            indented: true,
+                            indented: false,
                             first_in_rail: false,
                             last_in_rail: false,
                         });
                     }
                 }
             }
-            // What runs now shows on its own, after the kinds.
-            for (step_ix, step) in log.steps.iter().enumerate() {
-                if step.end == End::Running {
+            None => {
+                for step_ix in 0..log.steps.len() {
                     out.push(ViewRow::LogStep { row_ix, from, start, step_ix, indented: false, first_in_rail: false, last_in_rail: false });
                 }
-            }
-        }
-        None => {
-            for step_ix in 0..log.steps.len() {
-                out.push(ViewRow::LogStep { row_ix, from, start, step_ix, indented: false, first_in_rail: false, last_in_rail: false });
             }
         }
     }
@@ -210,7 +236,8 @@ pub(in crate::panes::agents_panel) fn expand_log_rows(
             _ => {}
         }
     }
-    if log.live || log.steps.len() >= LONG || log.stopped {
+    if log.live || log.steps.len() >= LONG || log.stopped || log.failed_only || (log.failed_count > 0 && log.steps.len() > log.failed_count)
+    {
         out.push(ViewRow::LogFooter { row_ix, from, start });
     }
 }
@@ -242,6 +269,7 @@ impl TaskView {
         let key = (from, range.start);
         let toggled = self.logs_toggled.get(&key).copied();
         let all = self.all_steps.contains(&key);
+        let wants_failed_only = self.failed_only.contains(&key);
         let paused_since = self.log_paused_since(from, live, cx);
         let session = source.read(cx);
         let items = session.items();
@@ -267,12 +295,14 @@ impl TaskView {
             !live && !waiting && from == From::Shown && self.agent.is_none() && crate::tasks::was_stopped(session) && is_last_of_turn;
         let stopped = run_stopped || (!live && !waiting && super::turn_stopped(&steps, items));
         let has_running = steps.iter().any(|step| step.end == End::Running);
+        let failed_count = steps.iter().filter(|step| matches!(step.end, End::Failed(_))).count();
         let open = toggled.unwrap_or(live || stopped || waiting);
+        let failed_only = open && wants_failed_only && failed_count > 0;
         let turn_end = range.end.checked_sub(1).and_then(|last| items.get(last)).and_then(|item| session.turn_end(item.id()));
         let took = span_until(items, session.times(), range.clone(), live, paused_since.unwrap_or_else(SystemTime::now), turn_end);
         let (title, rest) =
             if paused_since.is_some() { paused_header(&steps, items, open, took) } else { header(&steps, items, live, open, took) };
-        let folded = (open && steps.len() >= LONG && !all).then(|| {
+        let folded = (open && steps.len() >= LONG && !all && !failed_only).then(|| {
             // By kind, thoughts stay out (frame cell 33): "Show all" has them.
             groups(&steps, items)
                 .into_iter()
@@ -302,6 +332,8 @@ impl TaskView {
             live,
             open,
             all,
+            failed_only,
+            failed_count,
             stopped,
             run_stopped,
             waiting,
@@ -321,14 +353,17 @@ impl TaskView {
     fn ensure_cached_log(&mut self, from: From, range: Range<usize>, live: bool, cx: &App) -> bool {
         let key = (from, range.start);
         let all = self.all_steps.contains(&key);
+        let wants_failed_only = self.failed_only.contains(&key);
         let toggled = self.logs_toggled.get(&key).copied();
         let needs_build = match self.log_cache.get(&key) {
             None => true,
             Some(cached) => {
+                let want_open = toggled.unwrap_or(cached.open);
                 cached.dirty
                     || cached.range != range
                     || cached.live != live
                     || cached.all != all
+                    || cached.failed_only != (want_open && wants_failed_only && cached.failed_count > 0)
                     || toggled.is_some_and(|want| want != cached.open)
             }
         };
@@ -388,11 +423,45 @@ impl TaskView {
         let open = cached.open;
         let live = cached.live;
         let waiting = cached.waiting;
+        let failed_count = cached.failed_count;
+        let failed_only = cached.failed_only;
         let default_open = live || cached.stopped || waiting;
         let label = format!("{title}{rest}");
         let hover = t.veil(0x0d);
         let key = (from, start);
         let log_chev_id = SharedString::from(format!("chat-log-chev-{}-{start}", super::from_id(from)));
+        let failed_pill = (failed_count > 0).then(|| {
+            let text = if failed_only { format!("{failed_count} failed \u{00d7}") } else { format!("{failed_count} failed") };
+            let aria = if failed_only {
+                format!("Clear failure filter ({failed_count} failed)")
+            } else {
+                format!("Show only {failed_count} failed")
+            };
+            let bg = if failed_only { t.red } else { with_alpha(t.red, 0x29) };
+            let hover_bg = if failed_only { t.red.opacity(0.88) } else { with_alpha(t.red, 0x3d) };
+            let fg = if failed_only { white() } else { t.red };
+            div()
+                .id(SharedString::from(format!("chat-log-failed-{}-{start}", super::from_id(from))))
+                .control(accesskit::Role::Button, aria, t)
+                .flex_none()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(8.))
+                .bg(bg)
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover_bg))
+                .text_size(px(10.5))
+                .line_height(px(13.))
+                .font_weight(if failed_only { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(SharedString::from(text))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_failed_only(key, cx);
+                }))
+        });
         let head = h_flex()
             .id(SharedString::from(format!("chat-log-{}-{start}", super::from_id(from))))
             .control(accesskit::Role::Button, label, t)
@@ -408,7 +477,8 @@ impl TaskView {
             .when(live && !waiting && paused_since.is_none(), |this| this.child(crate::kit::spinner(13., t.blue)))
             .when(paused_since.is_some() && !waiting, |this| this.child(Icon::new(IconName::Pause).size(px(13.)).text_color(t.text_muted)))
             .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(title)))
-            .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(rest)))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(rest)))
+            .children(failed_pill)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_log(key, default_open, cx)));
         Some((head, paused_since))
     }
@@ -454,9 +524,48 @@ impl TaskView {
         t: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        match self.log_head_element(from, start, t, cx) {
-            Some((head, _)) => head.into_any_element(),
-            None => div().into_any_element(),
+        let Some((head, _)) = self.log_head_element(from, start, t, cx) else {
+            return div().into_any_element();
+        };
+        let key = (from, start);
+        let filter_banner = self.log_cache.get(&key).filter(|cached| cached.open && cached.failed_only).map(|cached| {
+            let label = format!("Showing only failed steps ({} of {})", cached.failed_count, cached.steps.len());
+            h_flex()
+                .w_full()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(with_alpha(t.red, 0x12))
+                .border_1()
+                .border_color(with_alpha(t.red, 0x24))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.error_text)
+                        .child(SharedString::from(label)),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("chat-log-failed-clear-{}-{start}", super::from_id(from))))
+                        .control(accesskit::Role::Button, "Show all steps", t)
+                        .flex_none()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.blue)
+                        .cursor_pointer()
+                        .hover(|this| this.underline())
+                        .child("Show all")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show_all_steps(key, cx))),
+                )
+        });
+        match filter_banner {
+            Some(banner) => v_flex().w_full().gap(px(4.)).pb(px(4.)).child(head).child(banner).into_any_element(),
+            None => head.into_any_element(),
         }
     }
 
@@ -482,8 +591,12 @@ impl TaskView {
         if cached.live && self.log_paused_since(from, cached.live, cx).is_none() {
             self.redraw_in(Duration::from_secs(1), cx);
         }
-        let chevrons =
-            cached.groups.is_some() || cached.steps.iter().any(|step| step.opens && self.open_steps.contains(&(from, step.item)));
+        let chevrons = cached.groups.is_some()
+            || cached.failed_only
+            || cached
+                .steps
+                .iter()
+                .any(|step| step.opens && (self.open_steps.contains(&(from, step.item)) || matches!(step.end, End::Failed(_))));
         let open = step.opens && self.open_steps.contains(&(from, step.item));
         let body_item = (open || step.shows_body)
             .then(|| self.source(from, cx).and_then(|source| source.read(cx).items().get(step.item).cloned()))
@@ -546,10 +659,19 @@ impl TaskView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = (from, start);
-        let Some((range, live, stopped, run_stopped, step_count, all)) = self
-            .log_cache
-            .get(&key)
-            .map(|cached| (cached.range.clone(), cached.live, cached.stopped, cached.run_stopped, cached.steps.len(), cached.all))
+        let Some((range, live, stopped, run_stopped, step_count, all, failed_count, failed_only)) =
+            self.log_cache.get(&key).map(|cached| {
+                (
+                    cached.range.clone(),
+                    cached.live,
+                    cached.stopped,
+                    cached.run_stopped,
+                    cached.steps.len(),
+                    cached.all,
+                    cached.failed_count,
+                    cached.failed_only,
+                )
+            })
         else {
             return div().into_any_element();
         };
@@ -560,10 +682,41 @@ impl TaskView {
         if live {
             footer = footer.children(self.after_log(from, range, t, cx));
         }
-        if step_count >= LONG {
-            let label = if all { "Show by kind".to_string() } else { format!("Show all {step_count} steps") };
-            footer = footer.child(
-                div().w_full().pt(px(8.)).pl(px(21.)).child(
+        let show_failed_link = failed_only || (failed_count > 0 && step_count > failed_count);
+        if step_count >= LONG || show_failed_link {
+            let mut links = h_flex().w_full().pt(px(8.)).pl(px(21.)).gap(px(7.));
+            let mut has_link = false;
+            let sep = |t: &Tokens| div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child("\u{00b7}");
+            if failed_only {
+                let all_label = format!("Show all {step_count} steps");
+                links = links.child(
+                    div()
+                        .id(SharedString::from(format!("chat-log-all-{}-{start}", super::from_id(from))))
+                        .control(accesskit::Role::Button, all_label.clone(), t)
+                        .text_size(px(11.5))
+                        .text_color(t.blue)
+                        .cursor_pointer()
+                        .hover(|this| this.underline())
+                        .child(SharedString::from(all_label))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show_all_steps(key, cx))),
+                );
+                has_link = true;
+                if step_count >= LONG {
+                    links = links.child(sep(t)).child(
+                        div()
+                            .id(SharedString::from(format!("chat-log-by-kind-{}-{start}", super::from_id(from))))
+                            .control(accesskit::Role::Button, "Show by kind", t)
+                            .text_size(px(11.5))
+                            .text_color(t.blue)
+                            .cursor_pointer()
+                            .hover(|this| this.underline())
+                            .child("Show by kind")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show_by_kind(key, cx))),
+                    );
+                }
+            } else if step_count >= LONG {
+                let label = if all { "Show by kind".to_string() } else { format!("Show all {step_count} steps") };
+                links = links.child(
                     div()
                         .id(SharedString::from(format!("chat-log-all-{}-{start}", super::from_id(from))))
                         .control(accesskit::Role::Button, label.clone(), t)
@@ -573,8 +726,28 @@ impl TaskView {
                         .hover(|this| this.underline())
                         .child(SharedString::from(label))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_all(key, cx))),
-                ),
-            );
+                );
+                has_link = true;
+            }
+            if show_failed_link {
+                if has_link {
+                    links = links.child(sep(t));
+                }
+                let failed_label = if failed_only { format!("{failed_count} failed") } else { format!("Show {failed_count} failed") };
+                links = links.child(
+                    div()
+                        .id(SharedString::from(format!("chat-log-footer-failed-{}-{start}", super::from_id(from))))
+                        .control(accesskit::Role::Button, failed_label.clone(), t)
+                        .text_size(px(11.5))
+                        .font_weight(if failed_only { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .text_color(t.red)
+                        .cursor_pointer()
+                        .hover(|this| this.underline())
+                        .child(SharedString::from(failed_label))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_failed_only(key, cx))),
+                );
+            }
+            footer = footer.child(links);
         }
         footer.children(stop_card.map(|card| div().w_full().pt(px(8.)).child(card))).into_any_element()
     }
@@ -613,7 +786,9 @@ impl TaskView {
             let body = Body { at, indent, view: self, t };
             let inner = match item {
                 Item::Thinking { text, .. } => Some(thought::body(text, step, &body, self.thought_texts.get(&(from, step.item)), cx)),
-                Item::Tool(call) => kind(step.kind).body(call, step, &body, cx),
+                Item::Tool(call) => kind(step.kind)
+                    .body(call, step, &body, cx)
+                    .or_else(|| matches!(step.end, End::Failed(_)).then(|| render_failed_body(call, &body, cx)).flatten()),
                 _ => None,
             }?;
             Some(if open { crate::motion::pop_in(at.id("body"), inner, -3., cx) } else { inner })
@@ -715,6 +890,9 @@ impl TaskView {
     pub(in crate::panes::agents_panel) fn toggle_log(&mut self, key: (From, usize), live: bool, cx: &mut Context<Self>) {
         let open = self.logs_toggled.get(&key).copied().unwrap_or(live);
         self.logs_toggled.insert(key, !open);
+        if open {
+            self.failed_only.remove(&key);
+        }
         self.refresh_log_entry(key, cx);
         let row_ix = self.rows.iter().position(|row| matches!(row, Row::Log { from, range, .. } if (*from, range.start) == key));
         self.sync_view_rows_with(|vr| vr.log_key() == Some(key) || row_ix == Some(vr.chat_row()));
@@ -748,6 +926,7 @@ impl TaskView {
     }
 
     fn toggle_all(&mut self, key: (From, usize), cx: &mut Context<Self>) {
+        self.failed_only.remove(&key);
         if !self.all_steps.remove(&key) {
             self.all_steps.insert(key);
         }
@@ -756,8 +935,49 @@ impl TaskView {
         cx.notify();
     }
 
+    /// Filter work log `key` to only its failed steps (opening the log and
+    /// auto-expanding each openable failed step), or clear the filter.
+    fn toggle_failed_only(&mut self, key: (From, usize), cx: &mut Context<Self>) {
+        let enabling = !self.failed_only.remove(&key);
+        if enabling {
+            self.failed_only.insert(key);
+            self.logs_toggled.insert(key, true);
+        }
+        self.refresh_log_entry(key, cx);
+        if enabling && let Some(cached) = self.log_cache.get(&key) {
+            for step in &cached.steps {
+                if matches!(step.end, End::Failed(_)) && step.opens {
+                    self.open_steps.insert((key.0, step.item));
+                }
+            }
+        }
+        let row_ix = self.rows.iter().position(|row| matches!(row, Row::Log { from, range, .. } if (*from, range.start) == key));
+        self.sync_view_rows_with(|vr| vr.log_key() == Some(key) || row_ix == Some(vr.chat_row()));
+        cx.notify();
+    }
+
+    /// Clear the failure filter and show every step of log `key`.
+    fn show_all_steps(&mut self, key: (From, usize), cx: &mut Context<Self>) {
+        self.failed_only.remove(&key);
+        if self.log_cache.get(&key).is_some_and(|cached| cached.steps.len() >= LONG) {
+            self.all_steps.insert(key);
+        }
+        self.refresh_log_entry(key, cx);
+        self.sync_view_rows_with(|vr| vr.log_key() == Some(key));
+        cx.notify();
+    }
+
+    /// Clear the failure filter and fold long log `key` back by kind.
+    fn show_by_kind(&mut self, key: (From, usize), cx: &mut Context<Self>) {
+        self.failed_only.remove(&key);
+        self.all_steps.remove(&key);
+        self.refresh_log_entry(key, cx);
+        self.sync_view_rows_with(|vr| vr.log_key() == Some(key));
+        cx.notify();
+    }
+
     /// Recompute the single cached log entry `key` after its toggle state
-    /// (`logs_toggled` or `all_steps`) changed.
+    /// (`logs_toggled`, `all_steps`, or `failed_only`) changed.
     fn refresh_log_entry(&mut self, key: (From, usize), cx: &App) {
         let found = self.rows.iter().find_map(|row| match row {
             Row::Log { from, range, live } if (*from, range.start) == key => Some((range.clone(), *live)),
@@ -1286,6 +1506,87 @@ pub(super) fn pill(label: SharedString, tone: Tone, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
+/// The lines of a failed step's output to show inline, and whether anything
+/// was omitted or truncated (which reveals "Show full output →").
+fn failure_preview(output: &str) -> (Vec<String>, bool) {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut iter = trimmed.lines();
+    let mut cut = false;
+    let mut lines = Vec::with_capacity(FAILED_LINES);
+    for line in iter.by_ref().take(FAILED_LINES) {
+        let line = line.trim_end_matches('\r');
+        let mut chars = line.chars();
+        let mut shortened: String = chars.by_ref().take(MAX_FAILED_LINE_CHARS).collect();
+        if chars.next().is_some() {
+            cut = true;
+            shortened.push('\u{2026}');
+        }
+        lines.push(shortened);
+    }
+    if iter.next().is_some() {
+        cut = true;
+    }
+    (lines, cut)
+}
+
+/// Whether `line` reads like a primary error line rather than trailing context.
+fn is_error_line(line: &str) -> bool {
+    let lower = line.trim_start().to_ascii_lowercase();
+    lower.starts_with("error")
+        || lower.starts_with("fatal")
+        || lower.starts_with("panic")
+        || lower.starts_with("failed")
+        || lower.starts_with("regex parse error")
+        || lower.contains(": error:")
+}
+
+/// Tinted error box for any failed step whose kind does not draw a custom
+/// failure body: lines of `call.output`, a Copy error button, and "Show full
+/// output →" when truncated.
+fn render_failed_body(call: &ToolCall, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+    let (lines, cut) = failure_preview(&call.output);
+    if lines.is_empty() {
+        return None;
+    }
+    let t = body.t;
+    let copy_text = call.output.trim().to_string();
+    let copy = Btn::new(body.at.id("copy-error"), "Copy error")
+        .icon(IconName::Copy)
+        .tooltip("Copy the full error output")
+        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())));
+    let from = body.at.from;
+    let item = call.id.clone();
+    let full = cut.then(|| {
+        super::card::link(body.at.id("full-output"), "Show full output \u{2192}", t)
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.open_call_output(from, item.clone(), window, cx)))
+    });
+    let error_box = v_flex()
+        .w_full()
+        .py(px(6.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .bg(with_alpha(t.red, 0x12))
+        .border_1()
+        .border_color(with_alpha(t.red, 0x24))
+        .font_family(t.mono_font.clone())
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .children(lines.into_iter().enumerate().map(|(ix, line)| {
+            let primary = ix == 0 || is_error_line(&line);
+            div()
+                .w_full()
+                .overflow_hidden()
+                .text_color(if primary { t.error_text } else { t.text_secondary })
+                .when(ix == 0, |this| this.font_weight(FontWeight::MEDIUM))
+                .child(SharedString::from(line))
+        }));
+    let actions = h_flex().w_full().gap(px(6.)).child(copy).child(div().flex_1()).children(full);
+    Some(v_flex().w_full().pl(px(body.indent)).gap(px(5.)).child(error_box).child(actions).into_any_element())
+}
+
 /// The right side: one of the six ends.
 fn end_view(end: &End, t: &Tokens) -> Option<AnyElement> {
     Some(match end {
@@ -1370,6 +1671,8 @@ mod tests {
             live: false,
             open,
             all: !grouped,
+            failed_only: false,
+            failed_count: 0,
             stopped: false,
             run_stopped: false,
             waiting: false,
@@ -1520,5 +1823,91 @@ mod tests {
                 ViewRow::LogFooter { row_ix: 1, from: From::Shown, start: 5 },
             ]
         );
+    }
+
+    #[test]
+    fn failure_preview_trims_and_caps_lines_and_width() {
+        use super::{FAILED_LINES, MAX_FAILED_LINE_CHARS, failure_preview};
+
+        assert_eq!(failure_preview("   \n\t\n  "), (Vec::<String>::new(), false));
+
+        let (lines, cut) = failure_preview("\nregex parse error:\n  invalid escape\r\n\n");
+        assert_eq!(lines, vec!["regex parse error:", "  invalid escape"]);
+        assert!(!cut);
+
+        let many = (1..=FAILED_LINES + 3).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let (lines, cut) = failure_preview(&many);
+        assert_eq!(lines.len(), FAILED_LINES);
+        assert_eq!(lines[0], "line 1");
+        assert_eq!(lines[FAILED_LINES - 1], format!("line {FAILED_LINES}"));
+        assert!(cut);
+
+        let wide = "x".repeat(MAX_FAILED_LINE_CHARS + 20);
+        let (lines, cut) = failure_preview(&wide);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with('\u{2026}'));
+        assert_eq!(lines[0].chars().count(), MAX_FAILED_LINE_CHARS + 1);
+        assert!(cut);
+
+        let multibyte = "\u{00e9}".repeat(MAX_FAILED_LINE_CHARS + 5);
+        let (lines, cut) = failure_preview(&multibyte);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with('\u{2026}'));
+        assert_eq!(lines[0].chars().count(), MAX_FAILED_LINE_CHARS + 1);
+        assert!(cut);
+    }
+
+    #[test]
+    fn failed_only_filter_surfaces_only_failed_steps_from_folded_groups() {
+        let mut log = dummy_cached_log(15, true, true);
+        log.steps[1].end = End::Failed(None);
+        log.steps[9].end = End::Failed(Some("exit 101".into()));
+        log.failed_count = 2;
+        log.failed_only = true;
+        let mut rows = Vec::new();
+        expand_log_rows(4, From::Shown, 2, &log, &HashSet::new(), &mut rows);
+        assert_eq!(
+            rows,
+            vec![
+                ViewRow::LogHeader { row_ix: 4, from: From::Shown, start: 2 },
+                ViewRow::LogStep {
+                    row_ix: 4,
+                    from: From::Shown,
+                    start: 2,
+                    step_ix: 1,
+                    indented: false,
+                    first_in_rail: true,
+                    last_in_rail: false,
+                },
+                ViewRow::LogStep {
+                    row_ix: 4,
+                    from: From::Shown,
+                    start: 2,
+                    step_ix: 9,
+                    indented: false,
+                    first_in_rail: false,
+                    last_in_rail: true,
+                },
+                ViewRow::LogFooter { row_ix: 4, from: From::Shown, start: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn short_log_with_mixed_failed_and_ok_steps_includes_footer() {
+        let mut log = dummy_cached_log(3, true, false);
+        log.steps[1].end = End::Failed(None);
+        log.failed_count = 1;
+        let mut rows = Vec::new();
+        expand_log_rows(0, From::Shown, 0, &log, &HashSet::new(), &mut rows);
+        assert!(matches!(rows.last(), Some(ViewRow::LogFooter { .. })));
+
+        // When every step in a short non-filtered log failed, omit the redundant filter footer.
+        let mut all_failed = dummy_cached_log(1, true, false);
+        all_failed.steps[0].end = End::Failed(None);
+        all_failed.failed_count = 1;
+        let mut single_rows = Vec::new();
+        expand_log_rows(0, From::Shown, 0, &all_failed, &HashSet::new(), &mut single_rows);
+        assert!(!matches!(single_rows.last(), Some(ViewRow::LogFooter { .. })));
     }
 }

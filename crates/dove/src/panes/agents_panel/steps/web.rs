@@ -68,19 +68,23 @@ impl Kind for Web {
 
     fn body(&self, call: &ToolCall, _: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let t = body.t;
-        let content: AnyElement = match tool(call) {
-            Tool::Search | Tool::Fetch => reason(&call.output, t),
-            Tool::Browser => match browser_op(call).0.as_str() {
-                "console" => console_view(&console_lines(&call.output), t),
-                "network" => lines_view(&network_failures(&call.output), t),
-                "steps" => {
-                    let shots = shots(call, body, cx);
-                    v_flex().w_full().gap(px(6.)).child(lines_view(&step_captions(&call.output), t)).children(shots).into_any_element()
+        let shots = match tool(call) {
+            Tool::Browser | Tool::Computer => shots(call, body, cx),
+            _ => Vec::new(),
+        };
+        let content: AnyElement = match web_body(call, !shots.is_empty())? {
+            WebBody::Reason => reason(&call.output, t),
+            WebBody::Console(lines) => console_view(&lines, t),
+            WebBody::Network(lines) => lines_view(&lines, t),
+            WebBody::Steps(captions) => {
+                let mut block = v_flex().w_full().gap(px(6.));
+                if !captions.is_empty() {
+                    block = block.child(lines_view(&captions, t));
                 }
-                _ => v_flex().w_full().gap(px(6.)).children(shots(call, body, cx)).into_any_element(),
-            },
-            Tool::Computer => v_flex().w_full().gap(px(5.)).children(shots(call, body, cx)).into_any_element(),
-            Tool::Other => return None,
+                block.children(shots).into_any_element()
+            }
+            WebBody::BrowserShots => v_flex().w_full().gap(px(6.)).children(shots).into_any_element(),
+            WebBody::ComputerShots => v_flex().w_full().gap(px(5.)).children(shots).into_any_element(),
         };
         Some(div().w_full().pl(px(body.indent)).child(content).into_any_element())
     }
@@ -166,6 +170,41 @@ impl Kind for Web {
 
     fn has_after_log(&self) -> bool {
         true
+    }
+}
+
+/// What structured body a `Web` step draws; `None` lets a failed step fall
+/// back to the work log's generic error box instead of rendering an empty div.
+#[derive(Debug, PartialEq, Eq)]
+enum WebBody {
+    Reason,
+    Console(Vec<ConsoleLine>),
+    Network(Vec<String>),
+    Steps(Vec<String>),
+    BrowserShots,
+    ComputerShots,
+}
+
+fn web_body(call: &ToolCall, has_shots: bool) -> Option<WebBody> {
+    match tool(call) {
+        Tool::Search | Tool::Fetch => (!call.output.trim().is_empty()).then_some(WebBody::Reason),
+        Tool::Browser => match browser_op(call).0.as_str() {
+            "console" => {
+                let lines = console_lines(&call.output);
+                (!lines.is_empty()).then_some(WebBody::Console(lines))
+            }
+            "network" => {
+                let lines = network_failures(&call.output);
+                (!lines.is_empty()).then_some(WebBody::Network(lines))
+            }
+            "steps" => {
+                let captions = step_captions(&call.output);
+                (!captions.is_empty() || has_shots).then_some(WebBody::Steps(captions))
+            }
+            _ => has_shots.then_some(WebBody::BrowserShots),
+        },
+        Tool::Computer => has_shots.then_some(WebBody::ComputerShots),
+        Tool::Other => None,
     }
 }
 
@@ -1134,5 +1173,29 @@ mod tests {
         assert_eq!(next_move(&items, 0, true), Some("Searching the web for “notify debouncer moved”.".into()));
         assert_eq!(next_move(&items, 2, true), None);
         assert_eq!(status_reason(404), "That page doesn't exist.");
+    }
+
+    #[test]
+    fn failed_browser_and_computer_calls_without_structured_body_return_none() {
+        let click_err = call("browser: click #submit", ToolStatus::Failed, "Element #submit not found after 5000ms");
+        assert_eq!(web_body(&click_err, false), None);
+
+        let console_err = call("browser: console", ToolStatus::Failed, "Browser session is not open");
+        assert_eq!(web_body(&console_err, false), None);
+
+        let network_err = call("browser: network", ToolStatus::Failed, "Browser session is not open");
+        assert_eq!(web_body(&network_err, false), None);
+
+        let steps_err = call("browser: steps 2", ToolStatus::Failed, "Navigation timed out");
+        assert_eq!(web_body(&steps_err, false), None);
+
+        let computer_err = call("computer: click Save in Preview", ToolStatus::Failed, "Window not found");
+        assert_eq!(web_body(&computer_err, false), None);
+
+        // Structured browser output still renders its custom body.
+        let console_ok = call("browser: console", ToolStatus::Done, "t1 console since the last check:\n[error] save failed (app.js:12)");
+        assert!(matches!(web_body(&console_ok, false), Some(WebBody::Console(lines)) if lines.len() == 1));
+        assert_eq!(web_body(&click_err, true), Some(WebBody::BrowserShots));
+        assert_eq!(web_body(&computer_err, true), Some(WebBody::ComputerShots));
     }
 }
