@@ -8,6 +8,7 @@
 //! goes on now is one of an open session's ([`live_runs`]).
 
 pub mod ask;
+pub mod live;
 pub mod notices;
 pub mod paused;
 pub mod replay;
@@ -29,7 +30,7 @@ use dove_flow::{
 use gpui_kit::*;
 
 #[allow(unused_imports)] // why: the flow editor and Ctrl K reach them here as they land
-pub use runs_view::{RunsView, open_run};
+pub use runs_view::{RunsView, open_live_run, open_run};
 
 use crate::{
     agents::{AgentSession, AgentStore},
