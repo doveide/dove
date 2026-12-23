@@ -12,7 +12,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::kit;
+use super::rows;
+use crate::kit;
 use crate::{
     panes::PaneDeps,
     projects::model::ago,
@@ -160,7 +161,7 @@ fn project_list(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .w_full()
         .children(projects.into_iter().enumerate().map(|(ix, (path, opened))| {
             let current = shown.as_deref().is_some_and(|shown| same_path(shown, &path));
-            let name = kit::project_name(&path);
+            let name = rows::project_name(&path);
             let when = if current { "now".to_string() } else { opened.map_or_else(|| "open".to_string(), |opened| ago(opened, now)) };
             let place = crate::panes::home_relative(&path);
             let changes = store::project_values(&path).len();
@@ -217,7 +218,7 @@ fn changes_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let Some(root) = shown_root(cx) else {
         return header_row("No project is open", div().into_any_element(), &t);
     };
-    let name = kit::project_name(&root);
+    let name = rows::project_name(&root);
     if !store::has_project_settings(&root) {
         return header_row(format!("{name} is on an SSH host"), div().into_any_element(), &t);
     }
@@ -266,7 +267,7 @@ fn project_changes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let Some(root) = shown_root(cx) else {
         return kit::plain_row("Open a project to see the settings it changes.", None, None, &t).into_any_element();
     };
-    let name = kit::project_name(&root);
+    let name = rows::project_name(&root);
     if !store::has_project_settings(&root) {
         return kit::plain_row(
             "dove can't keep this project's own settings on the host yet: every setting applies to it as to all projects.",
@@ -326,7 +327,7 @@ fn project_changes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
 /// The note under the project's settings.
 pub fn saved_note(cx: &App) -> Option<String> {
     let root = shown_root(cx).filter(|root| store::has_project_settings(root))?;
-    let name = kit::project_name(&root);
+    let name = rows::project_name(&root);
     Some(format!("Saved in .dove/settings.json inside the project, so everyone working on {name} gets them."))
 }
 
@@ -338,7 +339,7 @@ fn own_files(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         return div().into_any_element();
     };
     let on = dove_agent::permissions::trust::trusted(Some(&agent_dir), &root);
-    let name = kit::project_name(&root);
+    let name = rows::project_name(&root);
     let toggle = kit::toggle("project-own-files", on, &t, move |on, window, cx| {
         crate::pages::flows::project_trust::answer(&root, on, cx);
         window.refresh();

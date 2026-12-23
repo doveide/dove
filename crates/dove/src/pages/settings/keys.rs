@@ -26,7 +26,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::kit;
+use super::rows;
+use crate::kit;
 use crate::{
     actions::{self, CommandGroup, secondary_name},
     first_run::keymap::{self, BINDINGS_ID, Overrides, PRESET_ID},
@@ -652,7 +653,7 @@ fn entry_row(
         .flex()
         .items_center()
         .gap(px(6.))
-        .when(shown.changed, |this| this.child(kit::changed_dot(&t)))
+        .when(shown.changed, |this| this.child(rows::changed_dot(&t)))
         .child(kit::label(label, &t))
         .when_some(conflict.clone(), |this, other| {
             this.child(

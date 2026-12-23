@@ -1001,9 +1001,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **Appearance:** theme (Dark, Light, Gruvbox Dark, Ayu Light, Nord, Catppuccin Mocha, custom
     user JSONC themes from `<config>/dove/themes/`, and Match the system with configurable dark
     and light auto-slots plus live hover preview), accent colour, interface and code text
-    size, code font, line height, ligatures, density (Compact makes rows and tab bars shorter),
-    file type icons, which agent touched a file, and the motion, pace, panes overview and
-    graphics settings.
+    size, code font, line height, ligatures, density (`compact` / `default` / `comfortable`),
+    Component Preview launcher, file type icons, which agent touched a file, and the motion, pace,
+    panes overview and graphics settings.
   - **Editor:** tab size and spaces (a project's `.editorconfig` wins), close brackets, wrap long
     lines, line numbers (on, relative, off), minimap (the code shrunk down in its syntax colours;
     drag it to scroll), indent guides, spaces and tabs (never, in selections, always), change
@@ -1710,6 +1710,17 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   accent colour updates `accent`/`link`/`on_accent` without overwriting literal semantic `blue`;
   motion springs/eases scaled by the Pace setting (Calm / Balanced / Fast) apply on top, and the
   taskbar icon follows the active light/dark appearance.
+- **Design system & Component Preview** (`crates/dove/src/kit/`) — all UI controls consolidate into
+  one canonical `kit/` design system backed by semantic `Color` roles, five `ElevationIndex` tiers
+  (`Background`, `Surface`, `EditorSurface`, `ElevatedSurface`, `ModalSurface`), and
+  density-responsive `UiDensity` (`compact` / `default` / `comfortable`), `DynamicSpacing`,
+  `RadiusScale`, and `TextScale` ramps. Shared primitives (`Btn`, `IconBtn`, `Segmented`, `Toggle`,
+  `Checkbox` with binary and `Indeterminate` states, `Select` with shared `Popup`, `Stepper`,
+  `TextField`, `ChipsField`, `Card`, `Section`, `SettingRow`, `Dialog`, `Banner`, `Link`, `Tabs`,
+  `Menu`, badges, spinners, and progress rings) replace legacy overlapping button/toggle/settings
+  mini-kits across the app. **Developer: Component Preview** (`dove::OpenComponentPreview`, Ctrl+K,
+  or Settings › Appearance › Component Preview) opens an interactive in-app Storybook panel with a
+  searchable component catalogue, live theme switcher, and live `UiDensity` switcher.
 - **Desktop dock** (Windows, and Linux under X11; not macOS, whose windows can't take the
   mouse in only part of themselves, nor Wayland) — when dove is minimized while agents run (or always, per
   Settings › Agents › Desktop dock), a small glass bar floats on the desktop: the dove mark (click

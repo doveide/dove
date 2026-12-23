@@ -13,7 +13,7 @@ use super::{
     model::{self, Action, Chip},
 };
 use crate::{
-    pages::settings::kit,
+    kit,
     theme::{Tokens, with_alpha},
 };
 

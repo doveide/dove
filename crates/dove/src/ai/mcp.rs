@@ -26,11 +26,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    sheet::login::{self, Bridge, LoginEvent, LoginView, PanelButtons, Step},
+    login::{self, Bridge, LoginEvent, LoginView, PanelButtons, Step},
     ui,
 };
 use crate::{
-    pages::settings::kit,
+    kit,
     settings::store::RowCx,
     theme::{Tokens, tokens, with_alpha},
 };
@@ -74,7 +74,7 @@ pub struct Servers {
 impl Global for Servers {}
 
 fn project_root(cx: &App) -> Option<PathBuf> {
-    super::sheet::project_root(cx)
+    super::project_root(cx)
 }
 
 /// The folder whose servers show: the open project's, else dove's own.

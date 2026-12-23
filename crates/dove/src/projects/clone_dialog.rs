@@ -345,7 +345,7 @@ impl CloneDialog {
                                         .child("Off is faster: only recent history. Dove gets the rest when you look at older commits."),
                                 ),
                         )
-                        .child(crate::pages::settings::kit::toggle("clone-full", self.full, &t, {
+                        .child(crate::kit::toggle("clone-full", self.full, &t, {
                             let this = cx.entity().downgrade();
                             move |on, _, cx| {
                                 let _ = this.update(cx, |this, cx| {

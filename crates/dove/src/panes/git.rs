@@ -7,9 +7,7 @@ use std::path::PathBuf;
 use dove_git::{ChangeKind, FileStatus, LineStat};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
+    Icon, Sizable as _,
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
     h_flex,
     input::{Textarea, TextareaState},
@@ -220,9 +218,8 @@ impl GitPanel {
             .child(div().flex_1())
             .when(hovered && count > 0, |this| {
                 this.child(
-                    Button::new(action_id)
-                        .label(action_label)
-                        .xsmall()
+                    crate::kit::Btn::new(action_id, action_label)
+                        .small()
                         .ghost()
                         .disabled(self.busy)
                         .on_click(cx.listener(move |this, _, window, cx| on_action(this, window, cx))),
@@ -329,21 +326,20 @@ impl GitPanel {
                 // from shifting when it appears.
                 div().flex_none().size(px(22.)).when(self.hovered == Some(row), |this| {
                     this.child(
-                        Button::new(SharedString::from(format!("{id}:toggle")))
-                            .ghost()
-                            .size(px(22.))
-                            .p_0()
-                            .rounded(px(6.))
-                            .bg(t.raised_bg)
-                            .child(
-                                Icon::new(if staged { IconName::Minus } else { IconName::Plus }).size(px(13.)).text_color(t.text_secondary),
-                            )
-                            .disabled(self.busy)
-                            .tooltip(if staged { "Unstage" } else { "Stage" })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                if staged { this.unstage(path.clone(), window, cx) } else { this.stage(path.clone(), window, cx) }
-                            })),
+                        crate::kit::IconBtn::new(
+                            SharedString::from(format!("{id}:toggle")),
+                            if staged { IconName::Minus } else { IconName::Plus },
+                        )
+                        .size(22., 13.)
+                        .radius(6.)
+                        .bg(t.raised_bg)
+                        .color(t.text_secondary)
+                        .disabled(self.busy)
+                        .tooltip(if staged { "Unstage" } else { "Stage" })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if staged { this.unstage(path.clone(), window, cx) } else { this.stage(path.clone(), window, cx) }
+                        })),
                     )
                 }),
             )
@@ -566,30 +562,26 @@ impl Render for GitPanel {
                         .child(
                             h_flex()
                                 .gap(px(8.))
-                                .child(
-                                    Checkbox::new("git-amend")
-                                        .accessibility_label("Amend")
-                                        .checked(self.amend)
-                                        .disabled(busy)
-                                        .text_size(px(12.))
-                                        .child(div().text_color(if busy { t.text_muted } else { t.text_secondary }).child("Amend"))
-                                        .on_click(cx.listener(|this, checked: &bool, window, cx| this.set_amend(*checked, window, cx))),
-                                )
+                                .child({
+                                    let weak = cx.entity().downgrade();
+                                    crate::kit::Checkbox::new("git-amend").checked(self.amend).disabled(busy).label("Amend").on_click(
+                                        move |checked, window, cx| {
+                                            let _ = weak.update(cx, |this, cx| this.set_amend(checked, window, cx));
+                                        },
+                                    )
+                                })
                                 .child(div().flex_1())
                                 .child(
-                                    Button::new("git-commit")
+                                    crate::kit::Btn::new("git-commit", "")
                                         .primary()
                                         .small()
-                                        .icon(IconName::Check)
+                                        .when(!busy, |this| this.icon(IconName::Check))
                                         .h(px(27.))
                                         .px(px(12.))
                                         .child(
-                                            // The small Button's own icon gap is 0.25rem
-                                            // (3.25px at the 13px rem); with this it makes
-                                            // the design's 8px.
                                             h_flex()
-                                                .ml(px(4.75))
                                                 .gap(px(8.))
+                                                .when(busy, |this| this.child(crate::kit::spinner(13., t.on_primary)))
                                                 .child(
                                                     div()
                                                         .text_size(t.row_size)
@@ -604,9 +596,8 @@ impl Render for GitPanel {
                                                         .child(concat!(crate::actions::secondary_name!(), " ↵")),
                                                 ),
                                         )
-                                        .accessibility_label(commit_label)
-                                        .loading(busy)
-                                        .disabled(!can_commit)
+                                        .name(commit_label)
+                                        .disabled(!can_commit || busy)
                                         .on_click(cx.listener(|this, _, window, cx| this.commit(window, cx))),
                                 ),
                         ),

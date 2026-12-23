@@ -111,6 +111,8 @@ actions!(
         ToggleMarkdownMode,
         /// The settings sheet, on Appearance.
         OpenSettings,
+        /// In-app Component Preview (Storybook) for Dove's `kit/` design system.
+        OpenComponentPreview,
         /// The settings sheet, on MCP servers (an agent's "needs sign-in"
         /// notice).
         OpenMcpSettings,
@@ -680,6 +682,7 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<crate::projects::NewWindow>(),
         TypeId::of::<CloseWindow>(),
         TypeId::of::<OpenSettings>(),
+        TypeId::of::<OpenComponentPreview>(),
         TypeId::of::<OpenMcpSettings>(),
         TypeId::of::<OpenProvidersSettings>(),
         TypeId::of::<OpenKeyboardShortcuts>(),
@@ -798,6 +801,13 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
         spec(File, "Rename symbol", Some("everywhere it is used"), IconName::PencilLine, RenameSymbol),
         spec(File, "Format document", Some("with the file's language server"), IconName::WandSparkles, FormatDocument),
         spec(View, "Settings", Some("theme, material, navigation, toolchains"), IconName::Settings, OpenSettings),
+        spec(
+            View,
+            "Developer: Component Preview",
+            Some("inspect UI kit controls, themes, elevation, and density live"),
+            IconName::Shapes,
+            OpenComponentPreview,
+        ),
         spec(View, "Guards", Some("what watches the agents: packs, guard files, stats"), IconName::ShieldCheck, OpenGuardsSettings),
         spec(
             View,

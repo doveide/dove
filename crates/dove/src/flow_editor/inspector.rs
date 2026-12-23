@@ -332,7 +332,7 @@ pub(super) fn guards_control(
     cx: &mut App,
 ) -> Div {
     let library_entity = GuardLibrary::global(cx);
-    let root = crate::ai::sheet::project_root(cx);
+    let root = crate::ai::project_root(cx);
     library_entity.update(cx, |lib, cx| lib.ensure_loaded(root, cx));
     let catalog_guards: Vec<(String, String)> =
         library_entity.read(cx).catalog().guards.iter().map(|g| (g.id.to_string(), g.name.clone())).collect();
@@ -424,7 +424,7 @@ fn trigger_note(kind: &NodeKind) -> &'static str {
 impl Inspector {
     pub fn new(doc: Entity<FlowDoc>, cx: &mut Context<Self>) -> Self {
         let guard_library = GuardLibrary::global(cx);
-        let guard_root = crate::ai::sheet::project_root(cx);
+        let guard_root = crate::ai::project_root(cx);
         guard_library.update(cx, |lib, cx| lib.ensure_loaded(guard_root, cx));
         let subscriptions = vec![
             cx.subscribe(&doc, |this: &mut Self, _, event: &DocEvent, cx| {
@@ -442,7 +442,7 @@ impl Inspector {
             }),
             cx.observe(&guard_library, |_, _, cx| cx.notify()),
         ];
-        let cwd = crate::ai::sheet::project_root(cx);
+        let cwd = crate::ai::project_root(cx);
         let defs_task = cx.spawn(async move |this, cx| {
             let defs = cx.background_executor().spawn(async move { load_definitions(cwd) }).await;
             let _ = this.update(cx, |this, cx| {
@@ -537,7 +537,7 @@ impl Inspector {
             Mcp::Idle => {}
         }
         self.mcp = Mcp::Loading;
-        let cwd = crate::ai::sheet::project_root(cx).or_else(|| std::env::current_dir().ok());
+        let cwd = crate::ai::project_root(cx).or_else(|| std::env::current_dir().ok());
         self.mcp_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -2652,7 +2652,7 @@ impl Inspector {
                                 .child(div().text_size(px(12.5)).text_color(t.text).child("Save as a team you can reuse"))
                                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Shows up under Team in Add a node")),
                         )
-                        .child(crate::pages::settings::kit::toggle("flow-team-reuse", saved, &t, move |on, _, cx| {
+                        .child(crate::kit::toggle("flow-team-reuse", saved, &t, move |on, _, cx| {
                             let result = if on { teams::save(&swarm) } else { teams::remove(&swarm.name) };
                             if let Err(err) = result {
                                 let _ = this.update(cx, |_, cx| {
@@ -3124,7 +3124,7 @@ fn switch_row(id: &'static str, label: &'static str, on: bool, t: &Tokens, flip:
         .gap(px(8.))
         .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(label))
         .child(div().flex_1())
-        .child(crate::pages::settings::kit::toggle(id, on, t, flip))
+        .child(crate::kit::toggle(id, on, t, flip))
 }
 
 impl Render for Inspector {

@@ -685,17 +685,8 @@ impl Render for Menu {
         let open_submenu_bounds = self.submenu.as_ref().map(|(_, menu, _)| menu.read(cx).bounds.clone());
         let nested = self.nested;
         let icon_column = self.items.iter().any(|item| matches!(&item.kind, Kind::Row(row) if row.icon.is_some() || row.logo.is_some()));
-        let card = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .p(px(PAD))
-            .bg(t.raised_bg)
-            .border_1()
-            .border_color(t.border_default)
-            .rounded(px(10.))
-            .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
+        let card = crate::kit::ElevationIndex::ElevatedSurface
+            .apply(div().absolute().top_0().left_0().size_full().p(px(PAD)).rounded(crate::kit::RadiusScale::Xl.of(&t)), &t)
             .children(view.iter().enumerate().map(|(at, (origin, item))| {
                 // At its top inside the padding box.
                 let place = div().absolute().left(px(PAD)).right(px(PAD)).top(px(tops[at] - BORDER));

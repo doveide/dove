@@ -10,9 +10,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    Icon, Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
@@ -130,8 +128,8 @@ fn noted(label: impl Into<SharedString>, note: impl Into<SharedString>) -> Popup
 
 /// A chip of the bar's left: 25 high, radius 7, on a faint fill. What it
 /// holds is at most `max` wide; a longer label ends in an ellipsis.
-fn chip(id: &'static str, icon: Option<IconName>, label: SharedString, max: f32, t: &Tokens) -> Button {
-    Button::new(id)
+fn chip(id: &'static str, icon: Option<IconName>, label: SharedString, max: f32, t: &Tokens) -> crate::kit::Btn {
+    crate::kit::Btn::new(id, "")
         .ghost()
         .tab_stop(false)
         .rounded(px(7.))

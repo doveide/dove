@@ -4,9 +4,7 @@
 
 use dove_os::privacy::{Permission, Status};
 use gpui_kit::component::{
-    Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    WindowExt as _, h_flex,
     notification::{Notification, NotificationType},
 };
 use gpui_kit::*;
@@ -55,7 +53,7 @@ fn push(notification: Notification, buttons: Vec<(Permission, Action)>, window: 
         let mut row = h_flex().mt(px(8.)).gap(px(8.));
         for (ix, &(permission, action)) in buttons.iter().enumerate() {
             let label = if several { model::title(permission) } else { action.label() };
-            row = row.child(Button::new(("permission-notice", ix)).primary().small().label(label).on_click(cx.listener(
+            row = row.child(crate::kit::Btn::new(("permission-notice", ix), label).primary().small().on_click(cx.listener(
                 move |this, _: &ClickEvent, window, cx| {
                     Permissions::perform(permission, action, cx);
                     this.dismiss(window, cx);

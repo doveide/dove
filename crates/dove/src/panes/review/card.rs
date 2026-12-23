@@ -9,9 +9,7 @@
 use dove_review::{Author, Comment, Thread, ThreadId, ThreadState, line_label};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    Icon, Sizable as _, h_flex,
     input::Textarea,
     menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
@@ -565,9 +563,9 @@ impl ReviewThreads {
         let weak = cx.weak_entity();
         let author = thread.addressed_to.clone().map_or(Author::User, Author::Agent);
         let flock = self.is_flock_agent(&author, cx);
-        Button::new(("review-agent", id.0))
+        crate::kit::Btn::new(("review-agent", id.0), "")
             .ghost()
-            .xsmall()
+            .compact()
             .tab_stop(false)
             .child(
                 h_flex()

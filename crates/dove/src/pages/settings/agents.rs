@@ -258,7 +258,7 @@ fn hold_review(_: &crate::settings::store::RowCx, _: &mut gpui_kit::Window, cx: 
     use crate::panes::orchestration::{holding_for_review, save_hold_review};
     use gpui_kit::IntoElement as _;
     let t = crate::theme::tokens(cx);
-    crate::pages::settings::kit::toggle("agents.team.hold_review", holding_for_review(), &t, |on, window, cx| {
+    crate::kit::toggle("agents.team.hold_review", holding_for_review(), &t, |on, window, cx| {
         save_hold_review(on, window, cx);
         cx.refresh_windows();
     })

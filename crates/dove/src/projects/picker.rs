@@ -338,7 +338,7 @@ pub fn render(
     }
     if let Some(path) = &listing.typed_path {
         let ix = next();
-        let name = crate::pages::settings::kit::project_name(path);
+        let name = crate::pages::settings::rows::project_name(path);
         body = body.child(item_row(
             ix,
             Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary).into_any_element(),

@@ -4,7 +4,7 @@
 
 use gpui_kit::*;
 
-use super::sheet::guards::GuardsPage;
+use super::guards::GuardsPage;
 use crate::{desktop_dock::DesktopDockPage, settings::store::RowCx};
 
 struct Embedded {
@@ -18,7 +18,7 @@ fn embedded(cx: &mut App) -> &Embedded {
     if !cx.has_global::<Embedded>() {
         let guards = cx.new(GuardsPage::new);
         let dock = cx.new(DesktopDockPage::new);
-        let root = super::sheet::project_root(cx);
+        let root = super::project_root(cx);
         guards.update(cx, |page, cx| page.reload(root, cx));
         dock.update(cx, |page, cx| page.reload(cx));
         cx.set_global(Embedded { guards, dock });

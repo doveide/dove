@@ -5,7 +5,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
     h_flex, v_flex,
 };
@@ -93,9 +92,9 @@ impl Panel for WelcomePanel {
     }
 }
 
-fn action_button(id: &'static str, icon: IconName, label: &'static str, action: impl Action) -> Button {
+fn action_button(id: &'static str, icon: IconName, label: &'static str, action: impl Action) -> crate::kit::Btn {
     let action: Box<dyn Action> = Box::new(action);
-    Button::new(id).icon(icon).label(label).ghost().on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    crate::kit::Btn::new(id, label).icon(icon).ghost().on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
 impl Render for WelcomePanel {

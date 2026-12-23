@@ -12,9 +12,7 @@ use std::path::Path;
 use dove_config::{DynamicEnums, SchemaTarget, paths};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    Icon, WindowExt as _, h_flex,
     notification::{Notification, NotificationType},
 };
 use gpui_kit::*;
@@ -187,7 +185,7 @@ pub fn unreadable_notice(why: String, window: &mut Window, cx: &mut App) {
             let label = format!("Open {filename}");
             h_flex()
                 .mt(px(8.))
-                .child(Button::new("settings-unreadable-open").primary().small().label(label).on_click(cx.listener(
+                .child(crate::kit::Btn::new("settings-unreadable-open", label).primary().small().on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| {
                         if let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) {
                             let file = store::user_file();

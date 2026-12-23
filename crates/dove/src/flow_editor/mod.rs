@@ -2117,7 +2117,7 @@ impl FlowEditor {
                                         step(&move |ask: &mut dove_flow::model::Ask| ask.max = next, cx)
                                     }))
                                     .child(div().flex_1())
-                                    .child(crate::pages::settings::kit::toggle("flow-ask-both", both, t, move |on, _, cx| {
+                                    .child(crate::kit::toggle("flow-ask-both", both, t, move |on, _, cx| {
                                         flip(&move |ask: &mut dove_flow::model::Ask| ask.both_ways = on, cx)
                                     }))
                                     .child(div().text_size(px(12.5)).text_color(t.text).child("Both ways")),

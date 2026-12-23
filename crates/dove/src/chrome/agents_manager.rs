@@ -1319,7 +1319,7 @@ fn held(session: &Entity<AgentSession>, cx: &App) -> bool {
 pub(crate) fn open_projects(cx: &App) -> Vec<(SharedString, PathBuf, PathBuf)> {
     crate::projects::open_roots(cx)
         .into_iter()
-        .map(|root| (crate::pages::settings::kit::project_name(&root), crate::shell::branches::task_trees(&root), root))
+        .map(|root| (crate::pages::settings::rows::project_name(&root), crate::shell::branches::task_trees(&root), root))
         .collect()
 }
 

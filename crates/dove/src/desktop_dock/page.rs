@@ -33,9 +33,6 @@ const SEG_PAD_X: f32 = 12.;
 const SEG_PAD_Y: f32 = 5.;
 const SEG_RADIUS: f32 = 7.;
 const TRACK_RADIUS: f32 = 9.;
-const TOGGLE_W: f32 = 34.;
-const TOGGLE_H: f32 = 20.;
-const KNOB: f32 = 16.;
 /// The position picker: a small screen with the eight snap points.
 const PICKER_W: f32 = 64.;
 const PICKER_H: f32 = 40.;
@@ -235,25 +232,11 @@ impl DesktopDockPage {
 
     fn render_switch(&self, switch: Switch, settings: &DockSettings, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let on = switch.get(settings);
-        let track_off = t.line_number;
-        let track_on = t.accent;
-        let knob = if t.dark { t.text } else { t.on_primary };
-        let travel = TOGGLE_W - KNOB - 4.;
-        div()
-            .id(("dock-switch", switch as usize))
-            .relative()
-            .flex_none()
-            .w(px(TOGGLE_W))
-            .h(px(TOGGLE_H))
-            .rounded(px(TOGGLE_H / 2.))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, |settings| switch.flip(settings))))
-            .with_spring(("dock-switch-knob", switch as usize), SpringAnimation::new(motion::spring_move()).to(on), move |track, phase| {
-                track.bg(phase.interpolate_clamped(track_off, track_on)).child(
-                    div().absolute().top(px(2.)).left(px(2. + travel * phase.0.clamp(0., 1.))).size(px(KNOB)).rounded_full().bg(knob),
-                )
-            })
-            .into_any_element()
+        let weak = cx.entity().downgrade();
+        crate::kit::toggle(("dock-switch", switch as usize), on, t, move |_, _, cx| {
+            let _ = weak.update(cx, |this, cx| this.change(cx, |settings| switch.flip(settings)));
+        })
+        .into_any_element()
     }
 
     fn render_chips(&self, settings: &DockSettings, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {

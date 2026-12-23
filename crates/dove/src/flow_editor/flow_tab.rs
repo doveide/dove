@@ -49,7 +49,7 @@ impl FlowTab {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(name_value));
         let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Short description of this flow").default_value(summary_value));
         let guard_library = crate::guards::GuardLibrary::global(cx);
-        let guard_root = crate::ai::sheet::project_root(cx);
+        let guard_root = crate::ai::project_root(cx);
         guard_library.update(cx, |lib, cx| lib.ensure_loaded(guard_root, cx));
         let subscriptions = vec![
             cx.observe(&guard_library, |_, _, cx| cx.notify()),

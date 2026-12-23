@@ -46,11 +46,7 @@ use dove_flow::{
     model::{Flow, FlowId, NodeId, NodeKind, PrCommentFilter, Schedule},
     store::{FlowStore, Index},
 };
-use gpui_kit::component::{
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    notification::Notification,
-};
+use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::*;
 
 use crate::{
@@ -967,11 +963,17 @@ fn toast(text: String, root: PathBuf, session: Entity<AgentSession>, cx: &mut Ap
         let (text, root, session) = (text.clone(), root.clone(), session.downgrade());
         let _ = handle.update(cx, |_, window, cx| {
             let note = Notification::info(text.clone())
-                .action(move |_, _, _| {
+                .content(move |_, _, cx| {
                     let (root, session) = (root.clone(), session.clone());
-                    Button::new("flow-trigger-open").label("Open").ghost().on_click(move |_, window, cx| {
-                        open(root.clone(), session.clone(), window, cx);
-                    })
+                    div()
+                        .mt(px(6.))
+                        .child(crate::kit::Btn::new("flow-trigger-open", "Open").ghost().small().on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                open(root.clone(), session.clone(), window, cx);
+                                this.dismiss(window, cx);
+                            },
+                        )))
+                        .into_any_element()
                 })
                 .autohide(true);
             window.push_notification(note, cx);

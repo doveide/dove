@@ -47,7 +47,8 @@ pub use self::bring::{BringDialog, BringEvent};
 pub use self::migrate::first_run_done;
 use self::{connect::Connect, roles::Lean};
 use crate::{
-    pages::settings::{about, kit},
+    kit,
+    pages::settings::about,
     projects::ui,
     system_permissions::Permissions,
     theme::{Tokens, tokens, with_alpha},

@@ -26,7 +26,11 @@ const LINE_HEIGHTS: &[Choice] = &[
     Choice::new(Def::Float(2.0), "2.0"),
 ];
 
-const DENSITIES: &[Choice] = &[Choice::new(Def::Str("comfortable"), "Comfortable"), Choice::new(Def::Str("compact"), "Compact")];
+const DENSITIES: &[Choice] = &[
+    Choice::new(Def::Str("compact"), "Compact"),
+    Choice::new(Def::Str("default"), "Default"),
+    Choice::new(Def::Str("comfortable"), "Comfortable"),
+];
 
 const OPENS_AS: &[Choice] = &[
     Choice::new(Def::Str("Hold"), "Hold").desc("Shows while Ctrl is held; let go to jump to the pane you picked."),
@@ -124,10 +128,20 @@ pub const SETTINGS: &[Setting] = &[
         .desc("Font ligatures.")
         .words("ligatures arrows")
         .on_change(crate::theme::apply_look),
-    Setting::new("appearance.density", Page::Appearance, "Window", "Density", Def::Str("comfortable"), Control::Segmented(DENSITIES))
-        .desc("Compact fits more on small screens.")
-        .words("compact comfortable spacing rows small screen")
+    Setting::new("appearance.density", Page::Appearance, "Window", "Density", Def::Str("default"), Control::Segmented(DENSITIES))
+        .desc("Compact fits more on small screens; Comfortable adds extra breathing room.")
+        .words("compact default comfortable spacing rows small screen density")
         .on_change(crate::theme::apply_look),
+    Setting::new(
+        "appearance.component_preview",
+        Page::Appearance,
+        "Window",
+        "Component Preview",
+        Def::Null,
+        Control::Custom(controls::component_preview_button),
+    )
+    .desc("Inspect Dove's UI kit primitives live across themes and densities.")
+    .words("component preview storybook design system kit tokens"),
     Setting::new("appearance.file_icons", Page::Appearance, "Window", "File type icons", Def::Bool(true), Control::Toggle)
         .words("icons files tabs tree")
         .on_change(crate::theme::apply_look),

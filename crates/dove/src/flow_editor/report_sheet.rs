@@ -147,7 +147,7 @@ pub fn render(
         let toggle_doc = doc.clone();
         let toggle_node = node_id.clone();
         let enabled = dest.enabled;
-        let toggle = crate::pages::settings::kit::toggle(("flow-dest-on", ix), enabled, &t, move |on, _, cx| {
+        let toggle = crate::kit::toggle(("flow-dest-on", ix), enabled, &t, move |on, _, cx| {
             edit_report(
                 &toggle_doc,
                 &toggle_node,

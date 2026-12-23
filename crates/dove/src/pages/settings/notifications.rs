@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::json;
 
-use super::kit;
+use crate::kit;
 use crate::{
     kit::Control as _,
     notify::{self, Kind, Pause, ids},

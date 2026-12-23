@@ -42,9 +42,6 @@ const ROW_HEIGHT: f32 = 58.;
 const ICON: f32 = 16.;
 const NAME_WIDTH: f32 = 168.;
 const NAME_SIZE: f32 = 13.;
-const SWITCH_WIDTH: f32 = 32.;
-const SWITCH_HEIGHT: f32 = 18.;
-const KNOB: f32 = 14.;
 
 /// The language servers' rows of Settings › Editor › Languages.
 pub struct LanguageServersPage {
@@ -343,8 +340,10 @@ impl LanguageServersPage {
 
         let actions = self.render_actions(row, job, t, cx);
         let language = id.to_owned();
-        let switch = switch(("language-server-switch", row_index(row)), enabled, t)
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_enabled(&language, !enabled, cx)));
+        let weak = cx.entity().downgrade();
+        let switch = crate::kit::toggle(("language-server-switch", row_index(row)), enabled, t, move |next, _, cx| {
+            let _ = weak.update(cx, |this, cx| this.set_enabled(&language, next, cx));
+        });
         let language = id.to_owned();
         let more = h_flex()
             .id(("language-server-custom", row_index(row)))
@@ -646,21 +645,6 @@ impl Tone {
 /// A stable number for the row's element ids.
 fn row_index(row: &LanguageRow) -> usize {
     dove_lsp::registry::registry().languages.iter().position(|language| language.id == row.language.id).unwrap_or_default()
-}
-
-/// A small on/off switch; the caller adds the click.
-fn switch(id: impl Into<ElementId>, on: bool, t: &Tokens) -> Stateful<Div> {
-    let travel = SWITCH_WIDTH - KNOB - 4.;
-    div()
-        .id(id)
-        .relative()
-        .flex_none()
-        .w(px(SWITCH_WIDTH))
-        .h(px(SWITCH_HEIGHT))
-        .rounded(px(SWITCH_HEIGHT / 2.))
-        .cursor_pointer()
-        .bg(if on { t.blue } else { t.border_strong })
-        .child(div().absolute().top(px(2.)).left(px(2. + if on { travel } else { 0. })).size(px(KNOB)).rounded_full().bg(t.toggle_knob))
 }
 
 /// Whether an install job should override a language row's status and message.

@@ -20,11 +20,8 @@ use gpui_kit::component::Icon;
 use gpui_kit::*;
 
 use crate::{
-    kit::{Btn, Control as _},
-    pages::{
-        flows::add::{fetch_text, github_api},
-        settings::kit,
-    },
+    kit::{self, Btn, Control as _},
+    pages::flows::add::{fetch_text, github_api},
     settings::state::AppState,
     theme::{Tokens, tokens, with_alpha},
 };

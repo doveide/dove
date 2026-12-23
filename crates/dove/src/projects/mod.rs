@@ -67,7 +67,7 @@ use crate::{
     theme::{tokens, with_alpha},
 };
 use crate::{
-    actions::{CloseWindow, CommandList, CommandPalette, FileFinder, OpenSettings, secondary},
+    actions::{CloseWindow, CommandList, CommandPalette, FileFinder, OpenComponentPreview, OpenSettings, secondary},
     agents::{AgentSession, AgentStore, AgentStoreEvent},
     chrome::confirm::Confirm,
     panes::{PaneDeps, build, file::FilePanel, tests as test_panes},
@@ -2456,6 +2456,9 @@ impl Render for ProjectShell {
                     .on_action(cx.listener(|this, _: &CommandList, window, cx| this.run_in_project(Box::new(CommandList), window, cx)))
                     .on_action(cx.listener(|this, _: &FileFinder, window, cx| this.run_in_project(Box::new(FileFinder), window, cx)))
                     .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.run_in_project(Box::new(OpenSettings), window, cx)))
+                    .on_action(cx.listener(|this, _: &OpenComponentPreview, window, cx| {
+                        this.run_in_project(Box::new(OpenComponentPreview), window, cx)
+                    }))
                 })
                 .child(shown)
                 .children(drop)

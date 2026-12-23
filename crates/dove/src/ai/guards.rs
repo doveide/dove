@@ -31,18 +31,94 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{
-    ROW_TITLE_SIZE, TOGGLE_HEIGHT, TOGGLE_KNOB, TOGGLE_WIDTH, card, knob_color, outline_button, page_status, section, section_label,
-    small_shadow,
-    surface::{accent_button, enter},
-};
 use crate::{
     agents::AgentStore,
     guards::{self as library, GuardLibrary},
+    kit::{self, Color, DynamicSpacing, ElevationIndex, RadiusScale, TextScale},
     motion,
     panes::{agent::guard_subject, home_relative},
     theme::{Tokens, tokens},
 };
+
+const ROW_TITLE_SIZE: f32 = 13.5;
+const ROW_IN: Duration = Duration::from_millis(200);
+const ROW_LIFT: f32 = 4.;
+
+fn card(t: &Tokens) -> Div {
+    ElevationIndex::EditorSurface
+        .apply(v_flex().w_full().rounded(RadiusScale::Xl.of(t)).overflow_hidden(), t)
+        .border_color(Color::BorderStrong.resolve(t))
+}
+
+fn section(header: impl IntoElement, body: impl IntoElement) -> AnyElement {
+    v_flex().flex_none().w_full().gap(px(8.)).child(header).child(body).into_any_element()
+}
+
+fn section_label(text: impl Into<SharedString>, t: &Tokens) -> Div {
+    div().text_size(TextScale::Base.of(t)).font_weight(FontWeight::MEDIUM).text_color(Color::Muted.resolve(t)).child(text.into())
+}
+
+fn outline_button(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_none()
+        .gap(DynamicSpacing::Base06.of(t))
+        .px(px(11.))
+        .py(px(5.))
+        .rounded(RadiusScale::Lg.of(t))
+        .bg(Color::Panel.resolve(t))
+        .border_1()
+        .border_color(Color::BorderStrong.resolve(t))
+        .text_size(TextScale::Base.of(t))
+        .text_color(Color::Default.resolve(t))
+}
+
+fn accent_button(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool, t: &Tokens) -> Stateful<Div> {
+    let accent = Color::Accent.resolve(t);
+    let hover = accent.opacity(0.88);
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(11.))
+        .py(px(5.))
+        .rounded(RadiusScale::Lg.of(t))
+        .bg(accent)
+        .text_size(TextScale::Base.of(t))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(Color::OnAccent.resolve(t))
+        .child(label.into())
+        .map(|button| if enabled { button.cursor_pointer().hover(move |style| style.bg(hover)) } else { button.opacity(0.45) })
+}
+
+fn page_status(text: &'static str, loading: bool, t: &Tokens) -> Div {
+    h_flex()
+        .w_full()
+        .py(px(40.))
+        .justify_center()
+        .gap(px(10.))
+        .text_size(TextScale::Md.of(t))
+        .text_color(Color::Muted.resolve(t))
+        .when(loading, |status| status.child(kit::spinner(14., Color::Muted.resolve(t))))
+        .child(text)
+}
+
+fn enter(element: impl IntoElement, id: &'static str, generation: u64, index: &mut usize, cx: &App) -> AnyElement {
+    let delay = motion::stagger(*index, cx);
+    let total = (delay + motion::duration(ROW_IN, cx)).max(Duration::from_millis(1));
+    let id = ElementId::NamedInteger(id.into(), (generation << 16) | *index as u64);
+    *index += 1;
+    div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .child(element)
+        .with_animation(id, Animation::new(total), move |wrapper, t| {
+            let t = motion::delayed(t, delay, total);
+            let eased = 1. - (1. - t).powi(5);
+            wrapper.opacity(eased).top(px(ROW_LIFT * (1. - eased)))
+        })
+        .into_any_element()
+}
 
 /// The latest firings the page lists.
 const RECENT: usize = 6;
@@ -719,7 +795,7 @@ impl GuardsPage {
             let toggle_pack = {
                 let (pack_id, on) = (pack.id.clone(), pack.enabled);
                 let library = self.library.clone();
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                move |_: bool, _: &mut Window, cx: &mut App| {
                     library.update(cx, |library, cx| library.set_pack_enabled(pack_id.clone(), !on, cx))
                 }
             };
@@ -768,10 +844,7 @@ impl GuardsPage {
                     pack.enabled && all,
                     t,
                     (ix == 0).then(|| self.probe("pack-0")),
-                    move |event, window, cx| {
-                        cx.stop_propagation();
-                        toggle_pack(event, window, cx)
-                    },
+                    move |next, window, cx| toggle_pack(next, window, cx),
                 ))
                 .when(ix == 0, |row| row.child(self.probe("pack-0-row")));
             body = body.child(header);
@@ -1367,49 +1440,15 @@ impl GuardsPage {
     }
 }
 
-/// A switch in the settings style: the knob springs across, the track eases
-/// to the accent; a tab stop that Enter and Space flip.
+/// Canonical `kit::toggle` switch with an optional layout probe child for tests.
 fn switch(
     id: impl Into<ElementId>,
     on: bool,
     t: &Tokens,
     probe: Option<AnyElement>,
-    flip: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    flip: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let id = id.into();
-    let track_off = t.text_muted.opacity(0.45);
-    let track_on = t.accent;
-    let knob = knob_color(t);
-    let shadow = t.shadow;
-    let ring = t.accent_border;
-    let travel = TOGGLE_WIDTH - TOGGLE_KNOB - 4.;
-    let knob_id = ElementId::Name(format!("{id}-knob").into());
-    div()
-        .id(id)
-        .relative()
-        .flex_none()
-        .w(px(TOGGLE_WIDTH))
-        .h(px(TOGGLE_HEIGHT))
-        .rounded(px(TOGGLE_HEIGHT / 2.))
-        .cursor_pointer()
-        .tab_index(0)
-        .border_1()
-        .border_color(transparent_black())
-        .focus_visible(move |style| style.border_color(ring))
-        .children(probe)
-        .on_click(flip)
-        .with_spring(knob_id, SpringAnimation::new(motion::spring_move()).to(on), move |track, phase| {
-            track.bg(phase.interpolate_clamped(track_off, track_on)).child(
-                div()
-                    .absolute()
-                    .top(px(1.))
-                    .left(px(1. + travel * phase.0.clamp(0., 1.)))
-                    .size(px(TOGGLE_KNOB))
-                    .rounded_full()
-                    .bg(knob)
-                    .shadow(vec![small_shadow(shadow, 2.)]),
-            )
-        })
+    kit::toggle(id, on, t, flip).children(probe)
 }
 
 /// "Pattern", "Behaviour" or "Judge" on a faint tile.

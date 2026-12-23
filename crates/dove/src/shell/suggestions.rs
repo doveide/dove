@@ -218,7 +218,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
             row(&t)
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Suggestions as you type"))
                 .child(div().flex_1())
-                .child(crate::pages::settings::kit::toggle("suggest-on", on, &t, |on, _, cx| {
+                .child(crate::kit::toggle("suggest-on", on, &t, |on, _, cx| {
                     store::set(ON, &Scope::User, Some(serde_json::Value::Bool(on)), cx);
                 })),
         )
@@ -250,7 +250,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
         )
         .child(
             row(&t)
-                .child(crate::pages::settings::kit::outline_button("suggest-pause", pause_label, &t, move |_, cx| {
+                .child(crate::kit::outline_button("suggest-pause", pause_label, &t, move |_, cx| {
                     suggest::pause((!suggest::paused(cx)).then_some(Duration::from_secs(60 * 60)), cx);
                     cx.refresh_windows();
                 }))

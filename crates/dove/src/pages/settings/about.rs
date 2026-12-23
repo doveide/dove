@@ -9,7 +9,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::kit;
+use crate::kit;
 use crate::{
     settings::{
         registry::{Control, Def, Page, PageDef, Setting},

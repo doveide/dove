@@ -11,10 +11,8 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use crate::{
-    pages::settings::{
-        import::{self, Found, Picks, Source},
-        kit,
-    },
+    kit,
+    pages::settings::import::{self, Found, Picks, Source},
     projects::ui,
     settings::registry,
     theme::tokens,
