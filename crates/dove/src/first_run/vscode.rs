@@ -4,6 +4,8 @@
 //!
 //! VS Code's `settings.json` is JSON with comments and trailing commas.
 
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
 
 use super::{keymap::Keymap, theme_choice::ThemeChoice};
@@ -38,6 +40,57 @@ pub fn parse(text: &str) -> Option<Imported> {
     };
     let vim = settings.keys().any(|key| key.starts_with("vim."));
     Some(Imported { theme, keymap: if vim { Keymap::Vim } else { Keymap::VsCode } })
+}
+
+/// Locate a VS Code color theme JSON file by display name (`workbench.colorTheme`)
+/// inside an installed VS Code / Cursor `extensions` directory by scanning each
+/// extension's `package.json` `contributes.themes` entries.
+pub fn find_extension_theme(extensions_dir: &Path, theme_name: &str) -> Option<PathBuf> {
+    let target = theme_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir(extensions_dir).ok()?;
+    for entry in entries.flatten() {
+        let ext_root = entry.path();
+        if !ext_root.is_dir() {
+            continue;
+        }
+        let manifest_path = ext_root.join("package.json");
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Some(pkg) = parse_object(&raw) else {
+            continue;
+        };
+        let Some(themes) = pkg.get("contributes").and_then(|c| c.get("themes")).and_then(Value::as_array) else {
+            continue;
+        };
+        for theme in themes {
+            let label = theme.get("label").and_then(Value::as_str).map(str::trim);
+            let id = theme.get("id").and_then(Value::as_str).map(str::trim);
+            let matches = label.is_some_and(|l| l.eq_ignore_ascii_case(target)) || id.is_some_and(|i| i.eq_ignore_ascii_case(target));
+            if !matches {
+                continue;
+            }
+            if let Some(rel_path) = theme.get("path").and_then(Value::as_str) {
+                let candidate = ext_root.join(rel_path);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Import a VS Code extension theme matching `theme_name` into `themes_dir`
+/// using `dove_theme::import_theme_file_to_dir`.
+// Exposed for first-run and unit tests importing VS Code extension themes directly.
+#[allow(dead_code)]
+pub fn import_extension_theme_to_dir(extensions_dir: &Path, theme_name: &str, themes_dir: &Path) -> Option<Vec<PathBuf>> {
+    let src = find_extension_theme(extensions_dir, theme_name)?;
+    dove_theme::import_theme_file_to_dir(&src, themes_dir).ok()
 }
 
 /// VS Code's commands with an action of dove's that does the same.
@@ -182,5 +235,49 @@ mod tests {
             vec![("dove::NewTerminal".to_string(), "ctrl-k ctrl-t".to_string()), ("dove::FileFinder".to_string(), "alt-p".to_string())]
         );
         assert_eq!(custom_keys("{}"), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn finds_and_imports_installed_vscode_extension_theme() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("dove-vscode-ext-{}-{nanos}", std::process::id()));
+        let ext_dir = root.join("extensions").join("sample.my-theme-1.0.0");
+        let themes_sub = ext_dir.join("themes");
+        std::fs::create_dir_all(&themes_sub).unwrap();
+        std::fs::write(
+            ext_dir.join("package.json"),
+            r#"{
+                "name": "my-theme",
+                "contributes": {
+                    "themes": [
+                        { "label": "Midnight Sample", "uiTheme": "vs-dark", "path": "./themes/midnight.json" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            themes_sub.join("midnight.json"),
+            r##"{
+                "name": "Midnight Sample",
+                "type": "dark",
+                "colors": { "editor.background": "#10141e", "editor.foreground": "#d8dee9", "focusBorder": "#88c0d0" },
+                "tokenColors": [
+                    { "scope": "keyword", "settings": { "foreground": "#81a1c1" } }
+                ]
+            }"##,
+        )
+        .unwrap();
+
+        let found = find_extension_theme(&root.join("extensions"), "Midnight Sample").expect("theme file found");
+        assert!(found.ends_with("midnight.json"));
+
+        let out_dir = root.join("dove-themes");
+        let written = import_extension_theme_to_dir(&root.join("extensions"), "Midnight Sample", &out_dir).expect("imported");
+        assert_eq!(written.len(), 1);
+        let reg = dove_theme::ThemeRegistry::load(&out_dir);
+        assert!(reg.get("midnight-sample").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

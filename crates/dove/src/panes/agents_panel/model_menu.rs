@@ -104,7 +104,7 @@ impl<'a> ContextCard<'a> {
         };
         let size = window_size.unwrap_or_else(|| parts.iter().map(|(_, tokens, _)| tokens).sum::<u64>().max(1)) as f32;
         let bar =
-            h_flex().w_full().h(px(6.)).rounded(px(3.)).bg(t.veil(0x14)).overflow_hidden().children(
+            h_flex().w_full().h(px(6.)).rounded(px(3.)).bg(t.surface_active).overflow_hidden().children(
                 parts.iter().map(|(_, tokens, color)| div().h_full().w(relative((*tokens as f32 / size).clamp(0., 1.))).bg(*color)),
             );
         let rows = parts.iter().map(|(label, tokens, color)| {
@@ -125,7 +125,7 @@ impl<'a> ContextCard<'a> {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![t.drop_shadow(10., 28., 0xa0)])
             .occlude()
             .child(

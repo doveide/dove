@@ -252,7 +252,7 @@ pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
 
     let id: dove_flow::FlowId = dove_flow::FlowId::new(flow.id.to_string());
     let ran = graph.clone();
-    let hover = t.veil(0x0d);
+    let hover = t.surface_hover;
     let toggle_label = match &summary {
         Some(summary) => format!("{} flow, {}", flow.name, summary.text),
         None => format!("{} flow", flow.name),
@@ -321,15 +321,31 @@ pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
 
     if !open {
         return Some(
-            v_flex().w_full().flex_none().py(px(8.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(top_row).into_any_element(),
+            v_flex()
+                .w_full()
+                .flex_none()
+                .py(px(8.))
+                .px(px(14.))
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .child(top_row)
+                .into_any_element(),
         );
     }
 
     let chips = h_flex().w_full().flex_wrap().gap(px(4.)).children(step_looks.into_iter().map(|(name, look)| step_chip(&name, look, &t)));
     let head = v_flex().w_full().gap(px(8.)).child(top_row).child(chips);
 
-    let mut body =
-        v_flex().w_full().flex_none().gap(px(14.)).pt(px(8.)).pb(px(12.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(head);
+    let mut body = v_flex()
+        .w_full()
+        .flex_none()
+        .gap(px(14.))
+        .pt(px(8.))
+        .pb(px(12.))
+        .px(px(14.))
+        .border_b_1()
+        .border_color(t.border_subtle)
+        .child(head);
     let mut asking = false;
     for approval in &mine {
         if ask::is_ask(&approval.id) {
@@ -372,13 +388,13 @@ pub fn loose(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) 
 fn step_chip(name: &str, look: Chip, t: &Tokens) -> Div {
     let chip = h_flex().gap(px(4.)).py(px(2.)).pl(px(6.)).pr(px(7.)).rounded(px(5.));
     let (bg, mark, text): (Hsla, AnyElement, Hsla) = match look {
-        Chip::Done => (t.veil(0x0d), Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element(), t.text),
+        Chip::Done => (t.surface_subtle, Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element(), t.text),
         Chip::Running => (with_alpha(t.blue, 0x1f), crate::kit::spinner(12., t.blue).into_any_element(), t.text),
         Chip::NeedsYou => (with_alpha(t.yellow, 0x29), dot(t.yellow).size(px(6.)).into_any_element(), t.text),
         Chip::Stopped => {
             (with_alpha(t.red, 0x29), Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red).into_any_element(), t.text)
         }
-        Chip::Ahead => (t.veil(0x0d), dot(t.text_faint).size(px(6.)).into_any_element(), t.text_muted),
+        Chip::Ahead => (t.surface_subtle, dot(t.text_faint).size(px(6.)).into_any_element(), t.text_muted),
     };
     chip.bg(bg).child(mark).child(div().text_size(px(11.)).text_color(text).child(name.to_owned()))
 }
@@ -426,7 +442,7 @@ fn answered(record: &RunRecord, t: &Tokens) -> Option<AnyElement> {
             v_flex()
                 .w_full()
                 .gap(px(8.))
-                .child(v_flex().w_full().gap(px(5.)).p(px(10.)).rounded(px(8.)).bg(t.veil(0x08)).children(lines.into_iter().map(
+                .child(v_flex().w_full().gap(px(5.)).p(px(10.)).rounded(px(8.)).bg(t.surface_subtle).children(lines.into_iter().map(
                     |(icon, line)| {
                         h_flex()
                             .gap(px(7.))
@@ -464,7 +480,7 @@ fn answered(record: &RunRecord, t: &Tokens) -> Option<AnyElement> {
                             .py(px(8.))
                             .px(px(10.))
                             .rounded(px(8.))
-                            .bg(t.veil(0x08))
+                            .bg(t.surface_subtle)
                             .child(div().text_size(px(12.)).text_color(t.text).child(format!("You sent it back to {name}")))
                             .children(note.as_ref().map(|note| {
                                 h_flex()

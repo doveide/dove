@@ -139,7 +139,7 @@ pub fn seg(
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let on_pick = Rc::new(on_pick);
-    div().id(id).flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(
+    div().id(id).flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(
         labels.iter().enumerate().map(|(ix, label)| {
             let on = ix == picked;
             let on_pick = on_pick.clone();
@@ -156,7 +156,7 @@ pub fn seg(
                 .line_height(px(15.))
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
                 .when(!on, |this| this.text_color(t.text_secondary).hover(|this| this.text_color(t.text)))
                 .on_click(move |_, window, cx| on_pick(ix, window, cx))
                 .child(label.clone())

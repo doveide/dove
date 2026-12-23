@@ -339,8 +339,8 @@ impl Render for ThoughtPanel {
             .px(px(16.))
             .py(px(10.))
             .border_b_1()
-            .border_color(t.veil(0x14))
-            .bg(t.veil(0x05))
+            .border_color(t.border_subtle)
+            .bg(t.surface_subtle)
             .child(if self.live {
                 spinner(14., t.blue).into_any_element()
             } else {

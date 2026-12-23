@@ -890,7 +890,7 @@ impl ProblemsPanel {
                     .gap(px(7.))
                     .rounded(px(7.))
                     .cursor_pointer()
-                    .when(hover > 0.01, |this| this.bg(t.veil(0x0a).opacity(hover)))
+                    .when(hover > 0.01, |this| this.bg(t.surface_subtle.opacity(hover)))
                     .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted).rotate(radians(-FRAC_PI_2 * folded)))
                     .child(icon.size(px(14.)).flex_none())
                     .child(
@@ -913,7 +913,7 @@ impl ProblemsPanel {
                             .px(px(7.))
                             .py(px(2.))
                             .rounded(px(5.))
-                            .bg(t.veil(0x14))
+                            .bg(t.surface_active)
                             .text_size(px(10.5))
                             .text_color(t.text_secondary)
                             .child(count.clone()),
@@ -939,7 +939,7 @@ impl ProblemsPanel {
                     .gap(px(8.))
                     .rounded(px(7.))
                     .cursor_pointer()
-                    .when(hover > 0.01 && !selected, |this| this.bg(t.veil(0x0a).opacity(hover)))
+                    .when(hover > 0.01 && !selected, |this| this.bg(t.surface_subtle.opacity(hover)))
                     .when(picked > 0.01, |this| this.bg(with_alpha(t.blue, 0x24).opacity(picked)))
                     .child(
                         div()
@@ -1016,7 +1016,7 @@ impl ProblemsPanel {
                     .py(px(2.))
                     .rounded(px(20.))
                     .border_1()
-                    .border_color(t.veil(0x24).opacity(1. - on))
+                    .border_color(t.border_strong.opacity(1. - on))
                     .bg(with_alpha(t.blue, 0x24).opacity(on))
                     .text_size(px(11.5))
                     .text_color(mix(t.text_secondary, t.blue, on))
@@ -1105,8 +1105,8 @@ impl ProblemsPanel {
                     .size(px(24.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .when(searching, |this| this.bg(t.veil(0x1f)))
-                    .hover(|this| this.bg(t.veil(0x14)))
+                    .when(searching, |this| this.bg(t.surface_active))
+                    .hover(|this| this.bg(t.surface_hover))
                     .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_secondary))
                     .managed_tooltip(|window, cx| Tooltip::new("Search problems").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_search(window, cx))),
@@ -1225,7 +1225,7 @@ impl Render for ProblemsPanel {
                             .rounded(px(9.))
                             .bg(t.input_bg)
                             .border_1()
-                            .border_color(t.veil(0x14))
+                            .border_color(t.border_subtle)
                             .child(Icon::new(IconName::Search).small().text_color(t.text_muted))
                             .child(
                                 div()

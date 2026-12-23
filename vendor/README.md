@@ -596,3 +596,12 @@ dove's syntax-highlighted selectable code blocks and chat outputs (`crates/dove/
 - `gpui-component/src/highlighter/registry.rs` (`ThemeStyle`, `StatusColors`): expose fields as `pub` (and derive `Default` on `ThemeStyle`).
 
 Dove constructs `Rc<ThemeConfig>` directly in Rust from `dove-theme`'s `ThemePalette` (`crates/dove/src/theme.rs`) instead of serializing a JSON theme file and re-parsing it through `ThemeRegistry::load_themes_from_str` on every theme or look change. Marked `// dove patch (direct theme config)`.
+
+## gpui-component: syntax theme scopes and longest dot-prefix fallback
+
+- `gpui-component/src/highlighter/registry.rs` and `wasm_stub.rs` (`SyntaxColors`, `ThemeStyle`, `FontStyle`):
+  - Add `SyntaxColors::extra: BTreeMap<String, ThemeStyle>` for arbitrary dotted capture scopes (`function.method`, `function.method.call`, `variable.parameter`, `variable.builtin`, `keyword.control`, `type.builtin`, etc.).
+  - Extend `ThemeStyle` with `background_color`, `underline`, `underline_wavy`, and `strikethrough` (and `FontStyle::Oblique`), converting them into `gpui::HighlightStyle`.
+  - Change `SyntaxColors::style` to perform longest dot-prefix fallback (`"function.method.call"` -> `"function.method"` -> `"function"`) instead of jumping directly to the first dot segment.
+
+Dove populates `SyntaxColors` directly from `dove_theme::SyntaxTheme` (`crates/dove/src/theme.rs`) so the code editor, hover cards, diffs, markdown code blocks, and minimap all resolve full theme-driven scopes with font style, weight, and decorations. Marked `// dove patch (syntax theme)`.

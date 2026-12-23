@@ -698,11 +698,11 @@ impl Palette {
                 .px(px(10.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(t.veil(0x24))
+                .border_color(t.border_strong)
                 .text_size(px(12.))
                 .text_color(t.text)
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0d)))
+                .hover(|this| this.bg(t.surface_hover))
                 .control(accesskit::Role::Button, label, t)
                 .on_click(move |_, window, cx| {
                     let run = run.clone();
@@ -770,13 +770,13 @@ impl Palette {
                                 .pl(px(5.))
                                 .pr(px(6.))
                                 .rounded(px(5.))
-                                .bg(t.veil(0x12))
+                                .bg(t.surface_active)
                                 .font_family(t.mono_font.clone())
                                 .text_size(px(11.5))
                                 .text_color(t.text)
                                 .when_some(path, |this, path| {
                                     this.cursor_pointer()
-                                        .hover(|this| this.bg(t.veil(0x1a)))
+                                        .hover(|this| this.bg(t.surface_hover))
                                         .control(accesskit::Role::Link, format!("{name}:{line}"), t)
                                         .on_click(move |_, window, cx| {
                                             let run = Run::Line(path.clone(), line, 1);
@@ -865,7 +865,7 @@ impl Palette {
                 .px(px(10.))
                 .rounded(px(5.))
                 .text_size(px(12.))
-                .when(selected, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(selected, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
                 .when(!selected, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.text_color(t.text)))
                 .control(accesskit::Role::Tab, label, t)
                 .aria_selected(selected)
@@ -890,7 +890,7 @@ impl Palette {
                     .gap(px(2.))
                     .p(px(2.))
                     .rounded(px(7.))
-                    .bg(t.veil(0x0f))
+                    .bg(t.surface_subtle)
                     .role(accesskit::Role::TabList)
                     .child(option("ctrl-k-scope-file", "This file", false))
                     .child(option("ctrl-k-scope-project", "Whole project", true)),
@@ -1053,7 +1053,7 @@ impl Palette {
                     .w(px(120.))
                     .h(px(4.))
                     .rounded(px(2.))
-                    .bg(t.veil(0x1a))
+                    .bg(t.surface_active)
                     .child(div().h_full().w(px(120. * part)).rounded(px(2.)).bg(t.blue)),
             )
             .into_any_element()

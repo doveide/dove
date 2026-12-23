@@ -819,7 +819,7 @@ fn render_gap(panel: &WeakEntity<FilePanel>, gap: Gap, _: &mut Window, cx: &mut 
                     .h_full()
                     .pl(px(57.))
                     .bg(with_alpha(t.purple, 0x0d))
-                    .child(div().w(px(220.)).h(px(CURSOR_LINE)).rounded(px(4.5)).bg(t.veil(0x1f))),
+                    .child(div().w(px(220.)).h(px(CURSOR_LINE)).rounded(px(4.5)).bg(t.surface_active)),
             )
             .into_any_element(),
     }
@@ -946,7 +946,7 @@ fn render_follow(change: &AiChange, typed: bool, panel: WeakEntity<FilePanel>, t
                                 .px(px(6.))
                                 .py(px(1.))
                                 .rounded(px(4.))
-                                .bg(t.veil(0x12))
+                                .bg(t.surface_active)
                                 .font_family(t.mono_font.clone())
                                 .text_size(px(10.5))
                                 .text_color(t.text_muted)
@@ -1011,7 +1011,7 @@ fn chips(ix: usize, panel: WeakEntity<FilePanel>, t: &Tokens) -> Div {
             .py(px(1.))
             .rounded(px(4.))
             .cursor_pointer()
-            .bg(if keep { with_alpha(t.purple, 0x38) } else { t.veil(0x14) })
+            .bg(if keep { with_alpha(t.purple, 0x38) } else { t.border_subtle })
             .hover(|style| style.opacity(0.85))
             .font_family(t.ui_font.clone())
             .text_size(px(11.))

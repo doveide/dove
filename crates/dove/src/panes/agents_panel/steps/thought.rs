@@ -94,7 +94,7 @@ pub(super) fn body(
     let running = step.end == End::Running;
 
     let copy_text = format_markdown(text);
-    let hover = t.veil(0x14);
+    let hover = t.surface_hover;
 
     let (content, note, open_label) = if running {
         let tail = live_tail(text, LIVE_MAX_BYTES, LIVE_MAX_LINES);

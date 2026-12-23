@@ -435,7 +435,7 @@ impl TrayMenu {
 impl Render for TrayMenu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let rule = t.veil(0x0f);
+        let rule = t.surface_subtle;
         let head = div()
             .flex()
             .items_center()
@@ -474,7 +474,7 @@ impl Render for TrayMenu {
                 .h(px(height))
                 .px(px(14.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0f)))
+                .hover(|this| this.bg(t.surface_hover))
                 .child(Icon::new(icon).size(px(icon_size)).text_color(t.text_secondary))
                 .child(div().text_size(px(12.5)).text_color(t.text).child(label))
                 .on_click(move |_, _, cx| {
@@ -497,7 +497,7 @@ impl Render for TrayMenu {
                 crate::kit::popover(&t)
                     .w(px(MENU_WIDTH))
                     .bg(t.raised_bg)
-                    .border_color(t.veil(0x1a))
+                    .border_color(t.border_default)
                     .shadow(vec![t.drop_shadow(12., 32., 0xa0)])
                     .child(head)
                     .child(status)

@@ -232,9 +232,9 @@ impl FlowsPage {
                             .pr(px(8.))
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(t.veil(0x24))
+                            .border_color(t.border_strong)
                             .cursor_pointer()
-                            .hover(|this| this.bg(t.veil(0x0d)))
+                            .hover(|this| this.bg(t.surface_hover))
                             .child(Icon::new(IconName::ChevronLeft).size(px(12.)).text_color(t.text))
                             .child(div().text_size(px(12.)).text_color(t.text).child("Flows"))
                             .on_click(cx.listener(|this, _, _, cx| this.go(Route::List, cx))),
@@ -331,7 +331,9 @@ impl FlowsPage {
             .pb(px(12.))
             .rounded(px(12.))
             .when(chosen, |this| this.bg(with_alpha(t.blue, 0x12)).border(px(1.5)).border_color(t.blue))
-            .when(!chosen, |this| this.bg(t.raised_bg).border_1().border_color(t.veil(0x14)).hover(|this| this.border_color(t.veil(0x29))))
+            .when(!chosen, |this| {
+                this.bg(t.raised_bg).border_1().border_color(t.border_subtle).hover(|this| this.border_color(t.border_strong))
+            })
             .cursor_pointer()
             .child(super::thumb::thumbnail(&flow, 316., 92., &self.models, &Default::default(), false, cx))
             .child(
@@ -410,7 +412,7 @@ impl FlowsPage {
                 .bg(t.raised_bg)
                 .overflow_hidden()
                 .border_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .children(repos.iter().enumerate().map(|(ix, repo)| {
                     let chosen = self.gallery.chosen == Chosen::Community(ix);
                     div()
@@ -420,7 +422,7 @@ impl FlowsPage {
                         .gap(px(12.))
                         .py(px(10.))
                         .px(px(12.))
-                        .when(ix > 0, |this| this.border_t_1().border_color(t.veil(0x0f)))
+                        .when(ix > 0, |this| this.border_t_1().border_color(t.border_subtle))
                         .when(chosen, |this| this.bg(with_alpha(t.blue, 0x12)))
                         .cursor_pointer()
                         .child(Icon::new(IconName::Github).size(px(14.)).text_color(t.text_secondary))
@@ -486,7 +488,7 @@ impl FlowsPage {
 
     fn render_preview(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let section = || div().flex().flex_col().flex_none().border_b_1().border_color(t.veil(0x0f));
+        let section = || div().flex().flex_col().flex_none().border_b_1().border_color(t.border_subtle);
         let header = div()
             .flex()
             .flex_none()
@@ -495,9 +497,9 @@ impl FlowsPage {
             .px(px(16.))
             .bg(t.chrome_bg)
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Preview"));
-        let mut body = div().flex().flex_col().flex_1().min_h_0().bg(t.chrome_bg).border_l_1().border_color(t.veil(0x0f));
+        let mut body = div().flex().flex_col().flex_1().min_h_0().bg(t.chrome_bg).border_l_1().border_color(t.border_subtle);
         match self.gallery.chosen {
             Chosen::Dove(id) => {
                 let (Some(entry), Some(flow)) = (GALLERY.iter().find(|entry| entry.id == id), dove_flow::gallery::gallery(id)) else {
@@ -537,7 +539,7 @@ impl FlowsPage {
                                             .size(px(14.))
                                             .rounded(px(3.))
                                             .bg(t.mark_bg)
-                                            .child(crate::kit::dove_mark(9.35, crate::kit::Ground::Light)),
+                                            .child(crate::kit::dove_mark(9.35, crate::kit::Ground::Light, &t)),
                                     )
                                     .child(div().text_size(px(12.)).text_color(t.text_muted).child("Comes with Dove")),
                             ),
@@ -567,7 +569,7 @@ impl FlowsPage {
                                             .justify_center()
                                             .size(px(18.))
                                             .rounded(px(9.))
-                                            .bg(t.veil(0x14))
+                                            .bg(t.surface_active)
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.text_secondary)
@@ -682,7 +684,7 @@ impl FlowsPage {
             .px(px(16.))
             .pb(px(14.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(
                 div().flex().child(
                     button("template-use", if community { "Look at it before adding" } else { "Use this template" }, Look::Blue, &t)
@@ -730,7 +732,7 @@ fn segmented(
         .gap(px(2.))
         .p(px(2.))
         .rounded(px(7.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .children(options.into_iter().enumerate().map(|(ix, (label, on))| {
             let on_pick = on_pick.clone();
             div()
@@ -741,8 +743,8 @@ fn segmented(
                 .px(px(10.))
                 .rounded(px(5.))
                 .text_size(px(12.))
-                .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
-                .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
+                .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.surface_hover)))
                 .child(label)
                 .on_click(move |_, window, cx| on_pick(&ix, window, cx))
         }))

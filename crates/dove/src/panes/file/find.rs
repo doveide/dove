@@ -365,7 +365,7 @@ impl FilePanel {
                 .items_center()
                 .justify_center()
                 .rounded(px(4.))
-                .when(enabled, |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
+                .when(enabled, |this| this.cursor_pointer().hover(|this| this.bg(t.surface_hover)))
                 .child(Icon::new(icon).size(px(size)).text_color(if enabled { t.text_secondary } else { t.text_faint }))
         };
         let has_matches = !find.matches.is_empty();
@@ -411,7 +411,7 @@ impl FilePanel {
                         .rounded(px(6.))
                         .bg(t.input_bg)
                         .border_1()
-                        .border_color(if focused { with_alpha(t.blue, 0xcc) } else { t.veil(0x14) })
+                        .border_color(if focused { with_alpha(t.blue, 0xcc) } else { t.border_subtle })
                         .when(meaning, |this| this.child(Icon::new(IconName::Sparkles).flex_none().size(px(12.)).text_color(t.purple)))
                         .child(div().flex_1().min_w_0().child(
                             Input::new(&find.query).small().appearance(false).px_0().text_size(px(12.5)).placeholder_color(t.text_faint),
@@ -452,7 +452,7 @@ impl FilePanel {
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(1, window, cx))),
                 )
                 .when(!replacing, |this| {
-                    this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))).child(
+                    this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.surface_active)).child(
                         h_row()
                             .id("find-by-meaning")
                             .gap(px(4.))
@@ -486,7 +486,7 @@ impl FilePanel {
                         .rounded(px(6.))
                         .bg(t.input_bg)
                         .border(px(if replace_focused { 1.5 } else { 1. }))
-                        .border_color(if replace_focused { t.blue } else { t.veil(0x1a) })
+                        .border_color(if replace_focused { t.blue } else { t.border_default })
                         .child(div().flex_1().min_w_0().child(
                             Input::new(&find.replace).small().appearance(false).px_0().text_size(px(12.5)).placeholder_color(t.text_faint),
                         )),
@@ -518,7 +518,7 @@ impl FilePanel {
                 .when(!replacing, |this| this.gap(px(5.)).py(px(5.)).px(px(6.)))
                 .bg(t.raised_bg)
                 .border_1()
-                .border_color(t.veil(0x1f))
+                .border_color(t.border_default)
                 .rounded(px(9.))
                 .shadow(vec![Tokens::drop_shadow(&t, 8., 20., if replacing { 0xa0 } else { 0x80 })])
                 .font_family(t.ui_font.clone())
@@ -556,7 +556,7 @@ fn option(id: &'static str, label: &'static str, on: bool, t: &Tokens) -> Statef
         .rounded(px(4.))
         .cursor_pointer()
         .when(on, |this| this.bg(with_alpha(t.blue, 0x40)))
-        .when(!on, |this| this.hover(|this| this.bg(t.veil(0x0d))))
+        .when(!on, |this| this.hover(|this| this.bg(t.surface_hover)))
         .font_family(t.mono_font.clone())
         .font_weight(FontWeight::MEDIUM)
         .text_size(px(10.5))
@@ -575,12 +575,12 @@ fn outline_button(id: &'static str, label: SharedString, enabled: bool, t: &Toke
         .items_center()
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .text_size(px(12.))
         .line_height(px(15.))
         .text_color(if enabled { t.text } else { t.text_faint })
         .whitespace_nowrap()
-        .when(enabled, |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
+        .when(enabled, |this| this.cursor_pointer().hover(|this| this.bg(t.surface_hover)))
         .child(label)
 }
 

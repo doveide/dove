@@ -526,7 +526,7 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             cells
                 .into_iter()
                 .enumerate()
-                .map(|(ix, cell)| div().w_full().when(ix + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f))).child(cell)),
+                .map(|(ix, cell)| div().w_full().when(ix + 1 < count, |this| this.border_b_1().border_color(t.border_subtle)).child(cell)),
         )
         .children(empty)
         .into_any_element()
@@ -777,7 +777,7 @@ impl ServerDialog {
                         .rounded(px(6.))
                         .bg(t.input_bg)
                         .border_1()
-                        .border_color(t.veil(0x1a))
+                        .border_color(t.border_default)
                         .when(mono, |this| this.font_family(t.mono_font.clone()))
                         .child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.5))),
                 )
@@ -790,7 +790,7 @@ impl ServerDialog {
                 .py(px(3.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(on, |this| this.bg(t.veil(0x24)))
+                .when(on, |this| this.bg(t.surface_active))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.by_url = url;
                     this.tested = Tested::None;
@@ -911,7 +911,7 @@ impl ServerDialog {
                             .gap(px(2.))
                             .p(px(2.))
                             .rounded(px(7.))
-                            .bg(t.veil(0x0f))
+                            .bg(t.surface_subtle)
                             .child(seg("A command", false, cx))
                             .child(seg("A URL", true, cx)),
                     ),
@@ -954,7 +954,7 @@ impl ServerDialog {
                 .gap(px(10.))
                 .w_full()
                 .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(label))
-                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().map(
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(options.into_iter().map(
                     |(text, policy)| {
                         let on = current == policy;
                         let server = name.to_string();
@@ -964,7 +964,7 @@ impl ServerDialog {
                             .py(px(3.))
                             .rounded(px(5.))
                             .cursor_pointer()
-                            .when(on, |this| this.bg(t.veil(0x24)))
+                            .when(on, |this| this.bg(t.surface_active))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 let server = server.clone();
                                 change(move |dir| dove_agent::permissions::save_mcp_policy(dir, Some(&server), read_side, policy), cx);

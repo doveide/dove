@@ -83,7 +83,7 @@ pub fn toolbar(store: &DebugStore, t: &Tokens, cx: &App) -> Option<AnyElement> {
             .pr(px(8.))
             .rounded(px(6.))
             .when(enabled, |this| {
-                this.cursor_pointer().hover(|style| style.bg(t.veil(0x14))).active(|style| style.opacity(0.8)).on_click(
+                this.cursor_pointer().hover(|style| style.bg(t.surface_hover)).active(|style| style.opacity(0.8)).on_click(
                     move |_, window, cx| {
                         cx.stop_propagation();
                         window.dispatch_action(action.boxed_clone(), cx)
@@ -98,7 +98,7 @@ pub fn toolbar(store: &DebugStore, t: &Tokens, cx: &App) -> Option<AnyElement> {
     };
     let continue_or_pause = if paused || !live {
         button("dbg-continue", IconName::Play, 15., "Continue", Some("F5"), t.text, "Continue (F5)", paused, Box::new(StartDebugging))
-            .when(paused, |this| this.bg(t.veil(0x1a)))
+            .when(paused, |this| this.bg(t.surface_active))
     } else {
         button("dbg-pause", IconName::Pause, 14., "Pause", Some("F6"), t.text, "Pause (F6)", true, Box::new(PauseDebugging))
     };
@@ -112,7 +112,7 @@ pub fn toolbar(store: &DebugStore, t: &Tokens, cx: &App) -> Option<AnyElement> {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![t.drop_shadow(8., 22., 0x90)])
             .font_family(t.ui_font.clone())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -125,7 +125,7 @@ pub fn toolbar(store: &DebugStore, t: &Tokens, cx: &App) -> Option<AnyElement> {
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(tone))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(tone).child(label)),
             )
-            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
+            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.surface_active))
             .child(continue_or_pause)
             .child(button(
                 "dbg-over",
@@ -153,7 +153,7 @@ pub fn toolbar(store: &DebugStore, t: &Tokens, cx: &App) -> Option<AnyElement> {
             ))
             .child(button("dbg-stop", IconName::Square, BUTTON_ICON, "Stop", None, t.red, "Stop (Shift+F5)", true, Box::new(StopDebugging)))
             .when(!yours, |this| {
-                this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
+                this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.surface_active))
                     .child(Btn::new("dbg-take-over", "Take over").small().on_click(|_, _, cx| super::driver::set_taken(true, cx)))
             })
             .into_any_element(),

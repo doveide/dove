@@ -264,13 +264,12 @@ impl VersionsView {
             let (is_a, is_b) = (ix == self.a, Some(ix) == self.b);
             let mark = div().flex().flex_none().items_center().justify_center().size(px(20.)).rounded(px(10.)).map(|this| {
                 if is_a {
-                    this.bg(t.blue)
-                        .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child("A"))
+                    this.bg(t.accent).child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).child("A"))
                 } else if is_b {
-                    this.bg(t.veil(0x33))
-                        .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child("B"))
+                    this.bg(t.surface_active)
+                        .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("B"))
                 } else {
-                    this.bg(t.veil(0x0d)).child(div().size(px(6.)).rounded(px(3.)).bg(t.text_faint))
+                    this.bg(t.surface_subtle).child(div().size(px(6.)).rounded(px(3.)).bg(t.text_faint))
                 }
             });
             let hash = match &version.source {
@@ -285,8 +284,8 @@ impl VersionsView {
                 .px(px(10.))
                 .rounded(px(8.))
                 .when(is_a, |this| this.bg(with_alpha(t.blue, 0x24)))
-                .when(is_b, |this| this.bg(t.veil(0x0f)))
-                .when(!is_a && !is_b, |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x08))))
+                .when(is_b, |this| this.bg(t.surface_subtle))
+                .when(!is_a && !is_b, |this| this.cursor_pointer().hover(|this| this.bg(t.surface_hover)))
                 .child(mark)
                 .child(
                     div()
@@ -330,7 +329,7 @@ impl VersionsView {
             .h_full()
             .bg(t.chrome_bg)
             .border_r_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex()
@@ -370,7 +369,7 @@ impl VersionsView {
                     .px(px(14.))
                     .pb(px(14.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .when_some(self.file.clone(), |this, file| {
                         this.child(
                             div()
@@ -407,7 +406,7 @@ impl VersionsView {
             .rounded(px(8.))
             .bg(with_alpha(t.chrome_bg, 0xeb))
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .children([("added", t.green), ("changed", t.yellow), ("removed", t.red)].into_iter().map(|(word, color)| {
                 div()
                     .flex()
@@ -446,8 +445,8 @@ impl VersionsView {
     fn render_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let now = Local::now();
-        let section = || div().flex().flex_none().border_b_1().border_color(t.veil(0x0f));
-        let mut panel = div().flex().flex_col().flex_none().w(px(320.)).h_full().bg(t.chrome_bg).border_l_1().border_color(t.veil(0x0f));
+        let section = || div().flex().flex_none().border_b_1().border_color(t.border_subtle);
+        let mut panel = div().flex().flex_col().flex_none().w(px(320.)).h_full().bg(t.chrome_bg).border_l_1().border_color(t.border_subtle);
         let Some((a, b)) = self.compared() else {
             return panel
                 .child(
@@ -474,7 +473,7 @@ impl VersionsView {
                 .pl(px(4.))
                 .pr(px(6.))
                 .rounded(px(5.))
-                .bg(if ours { with_alpha(t.blue, 0x2e) } else { t.veil(0x1a) })
+                .bg(if ours { with_alpha(t.blue, 0x2e) } else { t.border_default })
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -529,7 +528,7 @@ impl VersionsView {
                             .gap(px(9.))
                             .py(px(8.))
                             .border_b_1()
-                            .border_color(t.veil(0x0f))
+                            .border_color(t.border_subtle)
                             .child(
                                 div()
                                     .flex()
@@ -585,7 +584,7 @@ impl VersionsView {
                     .px(px(14.))
                     .pb(px(14.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(
                         div().flex().child(
                             button("version-restore", format!("Restore {b_label}"), Look::Light, &t)

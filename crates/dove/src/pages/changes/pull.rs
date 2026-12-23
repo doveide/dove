@@ -227,7 +227,7 @@ impl ChangesPage {
             .h(px(44.))
             .px(px(14.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(Icon::new(IconName::GitPullRequest).size(px(12.)).text_color(if pr.state == PrState::Merged {
                 t.purple
             } else {
@@ -289,7 +289,7 @@ impl ChangesPage {
             .h(px(40.))
             .px(px(14.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(gitkit::seg("pull-tabs", &labels, picked, t, move |ix, _, cx| {
                 let _ = page.update(cx, |this, cx| {
                     if let Some(view) = this.pull_view() {
@@ -472,8 +472,8 @@ impl ChangesPage {
                     .cursor_pointer()
                     .hover(|this| this.opacity(0.9))
                     .on_click(move |_, window, cx| window.dispatch_action(Box::new(AskFlock { number }), cx))
-                    .child(Icon::new(IconName::Play).size(px(15.)).text_color(white()))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child("Fix with agents")),
+                    .child(Icon::new(IconName::Play).size(px(15.)).text_color(t.on_accent))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).child("Fix with agents")),
             )
     }
 
@@ -546,13 +546,13 @@ impl ChangesPage {
                 .pl(px(6.))
                 .pr(px(7.))
                 .rounded(px(5.))
-                .bg(if step == Step::Now { with_alpha(t.blue, 0x24) } else { t.veil(0x0d) })
+                .bg(if step == Step::Now { with_alpha(t.blue, 0x24) } else { t.surface_subtle })
                 .text_size(px(11.))
                 .text_color(if step == Step::Later { t.text_muted } else { t.text });
             chip = match step {
                 Step::Done => chip.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green)),
                 Step::Now => chip.child(crate::kit::spinner(13., t.blue)),
-                Step::Later => chip.child(div().size(px(6.)).rounded(px(3.)).bg(t.veil(0x30))),
+                Step::Later => chip.child(div().size(px(6.)).rounded(px(3.)).bg(t.surface_step(0.188))),
             };
             chip.child(label)
         };
@@ -646,9 +646,9 @@ impl ChangesPage {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x14)))
+            .hover(|this| this.bg(t.surface_hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(view) = this.pull_view() {
                     view.expanded.insert(id.clone());
@@ -689,16 +689,16 @@ impl ChangesPage {
         let path = thread.path.clone();
         let line = thread.line.or(thread.original_line).unwrap_or(1);
         let mut snippet =
-            div().flex().flex_col().rounded(px(7.)).bg(t.panel_bg).border_1().border_color(t.veil(0x12)).overflow_hidden().child(
+            div().flex().flex_col().rounded(px(7.)).bg(t.panel_bg).border_1().border_color(t.border_subtle).overflow_hidden().child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .h(px(26.))
                     .px(px(10.))
-                    .bg(t.veil(0x08))
+                    .bg(t.surface_subtle)
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(file_icon(std::path::Path::new(&thread.path), t.text_secondary, t).size(px(14.)))
                     .child(
                         div()
@@ -736,7 +736,7 @@ impl ChangesPage {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(snippet);
         let now = gitkit::now_unix();
         for comment in &thread.comments {
@@ -854,7 +854,7 @@ impl ChangesPage {
                             .rounded(px(7.))
                             .bg(t.input_bg)
                             .border_1()
-                            .border_color(t.veil(0x1a))
+                            .border_color(t.border_default)
                             .child(div().flex_1().child(Input::new(&input).appearance(false).px_0().py_0().text_size(px(12.5))))
                             .child(
                                 div()
@@ -1017,7 +1017,7 @@ impl ChangesPage {
             .h(px(56.))
             .px(px(14.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex()
@@ -1059,7 +1059,7 @@ impl ChangesPage {
                         .rounded(px(7.))
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .when(!can, |this| this.bg(t.veil(0x14)).text_color(t.text).opacity(0.5))
+                        .when(!can, |this| this.bg(t.surface_active).text_color(t.text).opacity(0.5))
                         .when(can, |this| {
                             this.bg(t.primary)
                                 .text_color(t.on_primary)
@@ -1256,7 +1256,7 @@ impl ChangesPage {
                     .py(px(7.))
                     .px(px(14.))
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x08)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_pr_diff(number, window, cx)))
                     .child(file_icon(std::path::Path::new(&file.path), t.text_secondary, t).size(px(14.)))
                     .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(name))

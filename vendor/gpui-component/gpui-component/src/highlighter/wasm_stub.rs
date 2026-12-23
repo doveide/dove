@@ -122,7 +122,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{LazyLock, Mutex},
 };
 
@@ -131,6 +131,8 @@ use std::{
 pub enum FontStyle {
     Normal,
     Italic,
+    // dove patch (syntax theme)
+    Oblique,
     Underline,
 }
 
@@ -148,18 +150,40 @@ pub enum FontWeightContent {
     Black = 900,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
-#[non_exhaustive]
+// dove patch (syntax theme): match registry.rs ThemeStyle fields for wasm_stub parity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
 pub struct ThemeStyle {
     pub color: Option<gpui::Hsla>,
+    #[serde(default)]
+    pub background_color: Option<gpui::Hsla>,
     pub font_style: Option<FontStyle>,
     pub font_weight: Option<FontWeightContent>,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub underline_wavy: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
 }
 
 impl From<ThemeStyle> for HighlightStyle {
     fn from(style: ThemeStyle) -> Self {
+        let underline = if style.underline || style.font_style == Some(FontStyle::Underline) {
+            Some(gpui::UnderlineStyle {
+                thickness: gpui::px(1.0),
+                color: style.color,
+                wavy: style.underline_wavy,
+            })
+        } else {
+            None
+        };
+        let strikethrough = style.strikethrough.then_some(gpui::StrikethroughStyle {
+            thickness: gpui::px(1.0),
+            color: style.color,
+        });
         HighlightStyle {
             color: style.color,
+            background_color: style.background_color,
             font_weight: style.font_weight.map(|w| match w {
                 FontWeightContent::Thin => gpui::FontWeight::THIN,
                 FontWeightContent::ExtraLight => gpui::FontWeight::EXTRA_LIGHT,
@@ -174,8 +198,11 @@ impl From<ThemeStyle> for HighlightStyle {
             font_style: style.font_style.map(|s| match s {
                 FontStyle::Normal => gpui::FontStyle::Normal,
                 FontStyle::Italic => gpui::FontStyle::Italic,
+                FontStyle::Oblique => gpui::FontStyle::Oblique,
                 FontStyle::Underline => gpui::FontStyle::Normal,
             }),
+            underline,
+            strikethrough,
             ..Default::default()
         }
     }
@@ -242,15 +269,32 @@ pub struct SyntaxColors {
     #[serde(rename = "variable.special")]
     pub variable_special: Option<ThemeStyle>,
     pub variant: Option<ThemeStyle>,
+    // dove patch (syntax theme)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, ThemeStyle>,
 }
 
 impl SyntaxColors {
+    // dove patch (syntax theme): longest dot-prefix fallback matching registry.rs.
     pub fn style(&self, name: &str) -> Option<HighlightStyle> {
-        if name.is_empty() {
-            return None;
+        let mut current = name.trim();
+        while !current.is_empty() {
+            if let Some(style) = self.exact_style(current) {
+                return Some(style.into());
+            }
+            match current.rfind('.') {
+                Some(dot) => current = &current[..dot],
+                None => break,
+            }
         }
+        None
+    }
 
-        let style = match name {
+    fn exact_style(&self, name: &str) -> Option<ThemeStyle> {
+        if let Some(style) = self.extra.get(name) {
+            return Some(*style);
+        }
+        match name {
             "attribute" => self.attribute,
             "boolean" => self.boolean,
             "comment" => self.comment,
@@ -293,15 +337,6 @@ impl SyntaxColors {
             "variable.special" => self.variable_special,
             "variant" => self.variant,
             _ => None,
-        }
-        .map(|s| s.into());
-
-        if style.is_some() {
-            style
-        } else if name.contains('.') {
-            name.split('.').next().and_then(|prefix| self.style(prefix))
-        } else {
-            None
         }
     }
 

@@ -111,7 +111,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
             .size(px(22.))
             .rounded(px(5.))
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x12)))
+            .hover(|this| this.bg(t.surface_hover))
             .on_click(move |event, window, cx| {
                 let paused = super::paused_until(Local::now()).is_some();
                 let mut items = Vec::new();
@@ -145,7 +145,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
         .pl(px(14.))
         .pr(px(if paused.is_some() { 12. } else { 10. }))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(
             div()
                 .text_size(px(if paused.is_some() || entries.is_empty() { 13. } else { 13.5 }))
@@ -196,7 +196,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
                 .px(px(14.))
                 .bg(with_alpha(t.yellow, 0x0f))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(Icon::new(IconName::Clock).size(px(15.)).text_color(t.yellow))
                 .child(
                     div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!(
@@ -232,7 +232,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
                             .justify_center()
                             .size(px(40.))
                             .rounded(px(12.))
-                            .bg(t.veil(0x0f))
+                            .bg(t.surface_subtle)
                             .child(Icon::new(IconName::Bell).size(px(16.)).text_color(t.text_muted)),
                     )
                     .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("You're all caught up"))
@@ -277,7 +277,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
                 .py(px(10.))
                 .px(px(14.))
                 .border_t_1()
-                .border_color(t.veil(0x12))
+                .border_color(t.border_subtle)
                 .child(Icon::new(IconName::Bell).size(px(16.)).text_color(t.text_muted))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(footnote()))
                 .child(
@@ -317,7 +317,7 @@ fn card(t: &Tokens) -> Div {
         .w(px(WIDTH))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .rounded(px(12.))
         .shadow(vec![t.drop_shadow(18., 44., 0xb0)])
         .overflow_hidden()
@@ -335,8 +335,8 @@ fn segment(needs_only: bool, needs: usize, t: &Tokens) -> impl IntoElement {
             .rounded(px(5.))
             .text_size(px(12.))
             .line_height(px(15.))
-            .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
-            .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.veil(0x0a))))
+            .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
+            .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.surface_hover)))
             .on_click(move |_, _, cx| {
                 cx.default_global::<Ui>().needs_only = pick;
                 cx.refresh_windows();
@@ -350,7 +350,7 @@ fn segment(needs_only: bool, needs: usize, t: &Tokens) -> impl IntoElement {
         .gap(px(2.))
         .p(px(2.))
         .rounded(px(7.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .child(option("notify-all", "All".into(), !needs_only, false))
         .child(option("notify-needs", if needs > 0 { format!("Needs you {needs}") } else { "Needs you".into() }, needs_only, true))
 }
@@ -418,9 +418,9 @@ fn row(
         .pl(px(12.))
         .pr(px(14.))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0a)))
+        .hover(|this| this.bg(t.surface_hover))
         .on_click(move |_, window, cx| {
             close_popover(&open_popups, window, cx);
             super::open(id, window, cx);
@@ -477,7 +477,7 @@ fn row(
                 .justify_center()
                 .size(px(22.))
                 .rounded(px(5.))
-                .bg(t.veil(0x1f))
+                .bg(t.surface_active)
                 .invisible()
                 .group_hover(hovered, |this| this.visible())
                 .cursor_pointer()

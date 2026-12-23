@@ -320,11 +320,11 @@ impl FirstRun {
             let badge = if ix < at || (*step == Step::Permissions && answered) {
                 badge.bg(with_alpha(t.green, 0x2e)).child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green))
             } else if ix == at {
-                badge.bg(t.blue).child(number(gpui_kit::white()))
+                badge.bg(t.accent).child(number(t.on_accent))
             } else {
-                badge.bg(t.veil(0x14)).child(number(t.text_muted))
+                badge.bg(t.surface_active).child(number(t.text_muted))
             };
-            row.when(ix > 0, |row| row.child(div().w(px(28.)).h(px(1.)).bg(t.veil(0x29)))).child(
+            row.when(ix > 0, |row| row.child(div().w(px(28.)).h(px(1.)).bg(t.border_strong))).child(
                 div().flex().items_center().gap(px(7.)).child(badge).child(
                     div()
                         .text_size(px(12.5))
@@ -354,9 +354,9 @@ impl FirstRun {
                     .rounded(px(12.))
                     .bg(t.raised_bg)
                     .border_1()
-                    .border_color(t.veil(0x14))
+                    .border_color(t.border_subtle)
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.raised_bg.blend(t.veil(0x08))).border_color(t.veil(0x33)))
+                    .hover(|this| this.bg(t.raised_bg.blend(t.surface_subtle)).border_color(t.border_strong))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
                     .child(ui::tile(34., 8., tile_bg, icon))
                     .child(div().h(px(2.)))
@@ -436,9 +436,9 @@ impl FirstRun {
                             .pl(px(14.))
                             .pr(px(16.))
                             .rounded(px(10.))
-                            .bg(t.veil(0x08))
+                            .bg(t.surface_subtle)
                             .border_1()
-                            .border_color(t.veil(0x12))
+                            .border_color(t.border_subtle)
                             .child(Icon::new(IconName::ArrowDown).size(px(12.)).text_color(t.text_secondary))
                             .child(
                                 div()
@@ -598,7 +598,7 @@ impl FirstRun {
                     .h(px(52.))
                     .px(px(24.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(
                         ui::outline_btn("first-run-back", "Back", Some(IconName::ChevronLeft), &t)
                             .on_click(cx.listener(move |this, _, _, cx| this.go(back, cx))),
@@ -688,7 +688,7 @@ impl FirstRun {
                         }))),
                 ),
         };
-        Some(ui::scrim("first-run-scrim", card, dismiss).into_any_element())
+        Some(ui::scrim("first-run-scrim", card, &t, dismiss).into_any_element())
     }
 }
 

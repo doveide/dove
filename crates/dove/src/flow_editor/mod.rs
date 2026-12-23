@@ -1591,10 +1591,10 @@ impl FlowEditor {
             .gap(px(4.))
             .rounded(px(6.))
             .border_1()
-            .border_color(t.veil(0x24))
+            .border_color(t.border_strong)
             .cursor_pointer()
             .hover({
-                let hover = t.veil(0x0d);
+                let hover = t.surface_hover;
                 move |style| style.bg(hover)
             })
             .child(Icon::new(IconName::ChevronLeft).size(px(12.)).text_color(t.text))
@@ -1795,7 +1795,7 @@ impl FlowEditor {
             .flex()
             .items_center()
             .rounded(px(6.))
-            .bg(t.veil(0x0d))
+            .bg(t.surface_subtle)
             .text_size(px(12.))
             .text_color(t.text_secondary)
             .child(cost_text);
@@ -1894,7 +1894,7 @@ impl FlowEditor {
         let tab = |id: &'static str, label: &'static str, which: Left, this: &Self, cx: &mut Context<Self>| {
             let selected = this.left == which;
             let ai = which == Left::Ai;
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             h_flex()
                 .id(id)
                 .flex_none()
@@ -1905,7 +1905,7 @@ impl FlowEditor {
                 .rounded(px(6.))
                 .cursor_pointer()
                 .when(selected && ai, |tab| tab.bg(with_alpha(t.purple, 0x29)))
-                .when(selected && !ai, |tab| tab.bg(t.veil(0x17)))
+                .when(selected && !ai, |tab| tab.bg(t.surface_active))
                 .when(!selected, |tab| tab.hover(move |style| style.bg(hover)))
                 .when(ai, |tab| tab.child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple)))
                 .child(
@@ -1932,7 +1932,7 @@ impl FlowEditor {
             .px(px(8.))
             .gap(px(2.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(tab("flow-tab-ai", "Build with AI", Left::Ai, self, cx))
             .child(tab("flow-tab-nodes", "Nodes", Left::Nodes, self, cx))
             .child(tab("flow-tab-flow", "Flow", Left::Flow, self, cx));
@@ -2104,7 +2104,7 @@ impl FlowEditor {
                                         .rounded(px(7.))
                                         .bg(t.input_bg)
                                         .border_1()
-                                        .border_color(if purpose_focused { t.accent } else { t.veil(0x1a) })
+                                        .border_color(if purpose_focused { t.accent } else { t.border_default })
                                         .child(Textarea::new(purpose).appearance(false).xsmall().text_size(px(12.5))),
                                 ),
                             )
@@ -2422,9 +2422,9 @@ impl Render for FlowEditor {
                         .bg(if ai {
                             with_alpha(t.purple, 0x2e)
                         } else if open {
-                            t.veil(0x1a)
+                            t.border_default
                         } else {
-                            t.veil(0x0a)
+                            t.surface_subtle
                         })
                         .child(Icon::new(icon).size(px(if ai { 13. } else { 15. })).text_color(if ai { t.purple } else { t.text }))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2485,7 +2485,7 @@ impl Render for FlowEditor {
                     .rounded(px(8.))
                     .bg(t.tooltip_bg)
                     .border_1()
-                    .border_color(t.veil(0x14))
+                    .border_color(t.border_subtle)
                     .shadow(vec![t.drop_shadow(10., 24., 0x80)])
                     .text_size(px(12.5))
                     .text_color(t.text)

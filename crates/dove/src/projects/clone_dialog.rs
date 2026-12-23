@@ -434,9 +434,9 @@ impl CloneDialog {
                 .pl(px(12.))
                 .pr(px(14.))
                 .rounded(px(10.))
-                .bg(t.veil(0x0a))
+                .bg(t.surface_subtle)
                 .border_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .child(ui::tile(36., 8., with_alpha(t.text, 0x2e), ui::mark(ui::GITHUB_MARK, 14., t.text)))
                 .child(
                     div()
@@ -678,7 +678,7 @@ impl CloneDialog {
                             .py(px(8.))
                             .px(px(10.))
                             .rounded(px(8.))
-                            .bg(t.veil(0x0a))
+                            .bg(t.surface_subtle)
                             .child(Icon::new(IconName::Lightbulb).size(px(14.)).text_color(t.yellow))
                             .child(
                                 div()

@@ -133,9 +133,9 @@ fn projects_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .py(px(3.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0a)))
+        .hover(|this| this.bg(t.surface_hover))
         .child(Icon::new(IconName::Plus).size(px(14.)).text_color(t.text))
         .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child("Add a project"))
         .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenFolder), cx))
@@ -174,7 +174,7 @@ fn project_list(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .px(px(14.))
                 .py(px(10.))
                 .when(current, |this| this.bg(crate::theme::with_alpha(t.blue, 0x14)))
-                .when(ix < last, |this| this.border_b_1().border_color(t.veil(0x0f)))
+                .when(ix < last, |this| this.border_b_1().border_color(t.border_subtle))
                 .child(
                     div()
                         .flex_1()
@@ -296,7 +296,7 @@ fn project_changes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
             let root = root.clone();
             div()
                 .w_full()
-                .when(ix < last, |this| this.border_b_1().border_color(t.veil(0x0f)))
+                .when(ix < last, |this| this.border_b_1().border_color(t.border_subtle))
                 .child(kit::plain_row(
                     format!("{page} \u{203a} {}", setting.label),
                     Some(everywhere_note(setting, &own).into()),

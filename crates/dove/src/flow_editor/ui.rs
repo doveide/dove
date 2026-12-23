@@ -21,7 +21,7 @@ pub const TABS_H: f32 = 44.;
 /// A details section: its heading (and what's at the heading's right),
 /// then its rows, 7 apart, a hairline under it.
 pub fn section(title: impl Into<SharedString>, right: Option<AnyElement>, t: &Tokens) -> Div {
-    v_flex().w_full().flex_none().gap(px(7.)).pt(px(11.)).pb(px(11.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(
+    v_flex().w_full().flex_none().gap(px(7.)).pt(px(11.)).pb(px(11.)).px(px(14.)).border_b_1().border_color(t.border_subtle).child(
         h_flex()
             .w_full()
             .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(title.into()))
@@ -44,7 +44,7 @@ pub fn caps(text: &'static str, t: &Tokens) -> Div {
 /// value (the inspector's Model row beside the effort), the value ends
 /// in "…".
 pub fn select(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Option<AnyElement>, t: &Tokens) -> Stateful<Div> {
-    let hover = t.veil(0x17);
+    let hover = t.surface_hover;
     h_flex()
         .id(id)
         .min_w_0()
@@ -53,9 +53,9 @@ pub fn select(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Op
         .pr(px(8.))
         .gap(px(6.))
         .rounded(px(6.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .border_1()
-        .border_color(t.veil(0x1a))
+        .border_color(t.border_default)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .children(icon.map(|icon| h_flex().flex_none().child(icon)))
@@ -65,7 +65,7 @@ pub fn select(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Op
 
 /// The outline button (23 tall, 12px words).
 pub fn outline(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Option<IconName>, t: &Tokens) -> Stateful<Div> {
-    let hover = t.veil(0x0d);
+    let hover = t.surface_hover;
     h_flex()
         .id(id)
         .flex_none()
@@ -75,7 +75,7 @@ pub fn outline(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: O
         .gap(px(5.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .children(icon.map(|icon| Icon::new(icon).size(px(13.)).text_color(t.text)))
@@ -103,7 +103,7 @@ pub fn white(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Opt
 
 /// The blue primary button ("Save flow" on a template's copy).
 pub fn blue(id: impl Into<ElementId>, label: impl Into<SharedString>, t: &Tokens) -> Stateful<Div> {
-    let bg = t.blue;
+    let bg = t.accent;
     h_flex()
         .id(id)
         .flex_none()
@@ -113,9 +113,7 @@ pub fn blue(id: impl Into<ElementId>, label: impl Into<SharedString>, t: &Tokens
         .bg(bg)
         .cursor_pointer()
         .hover(move |style| style.bg(bg.opacity(0.88)))
-        .child(
-            div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::white()).whitespace_nowrap().child(label.into()),
-        )
+        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).whitespace_nowrap().child(label.into()))
 }
 
 /// Option segments ("Only what the Lead sends | Also the request",
@@ -128,11 +126,11 @@ pub fn options(
     on: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let on = std::rc::Rc::new(on);
-    h_flex().id(id).flex_none().p(px(2.)).gap(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(labels.iter().enumerate().map(
+    h_flex().id(id).flex_none().p(px(2.)).gap(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(labels.iter().enumerate().map(
         |(ix, label)| {
             let on = on.clone();
             let selected = ix == picked;
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             div()
                 .id((id, ix))
                 .h(px(21.))
@@ -143,7 +141,7 @@ pub fn options(
                 .text_size(px(12.))
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .when(selected, |opt| opt.bg(t.veil(0x24)).text_color(t.text).font_weight(FontWeight::MEDIUM))
+                .when(selected, |opt| opt.bg(t.surface_active).text_color(t.text).font_weight(FontWeight::MEDIUM))
                 .when(!selected, |opt| opt.text_color(t.text_secondary).hover(move |style| style.bg(hover)))
                 // The one picked already changes nothing.
                 .when(!selected, |opt| opt.on_click(move |_, window, cx| on(ix, window, cx)))
@@ -163,7 +161,7 @@ pub fn stepper(
     let on_step = std::rc::Rc::new(on_step);
     let button = |up: bool| {
         let on_step = on_step.clone();
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         div()
             .id((id, usize::from(up)))
             .size(px(26.))
@@ -183,9 +181,9 @@ pub fn stepper(
         .flex_none()
         .h(px(28.))
         .rounded(px(6.))
-        .bg(t.veil(0x0a))
+        .bg(t.surface_subtle)
         .border_1()
-        .border_color(t.veil(0x1a))
+        .border_color(t.border_default)
         .child(button(false))
         .child(
             h_flex()
@@ -194,7 +192,7 @@ pub fn stepper(
                 .gap(px(4.))
                 .border_l_1()
                 .border_r_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .child(div().text_size(px(12.5)).text_color(t.text).child(value.into()))
                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child(unit)),
         )
@@ -203,7 +201,7 @@ pub fn stepper(
 
 /// The field box a text input sits in (`#1a1a1c`, hairline, radius 6).
 pub fn field_box(t: &Tokens) -> Div {
-    h_flex().w_full().px(px(10.)).rounded(px(6.)).bg(t.input_bg).border_1().border_color(t.veil(0x1a))
+    h_flex().w_full().px(px(10.)).rounded(px(6.)).bg(t.input_bg).border_1().border_color(t.border_default)
 }
 
 /// A 7px dot in `color`.
@@ -230,7 +228,7 @@ pub fn floating(id: impl Into<ElementId>, width: f32, t: &Tokens) -> Stateful<Di
         .rounded(px(10.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
         .font_family(t.ui_font.clone())
         .occlude()

@@ -479,8 +479,11 @@ fn intercept(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
 
 /// One key chip: `conflict` draws it in yellow.
 fn chip(text: SharedString, conflict: bool, t: &Tokens) -> Div {
-    let (fill, line, ink) =
-        if conflict { (with_alpha(t.yellow, 0x24), with_alpha(t.yellow, 0x80), t.yellow) } else { (t.veil(0x14), t.veil(0x1a), t.text) };
+    let (fill, line, ink) = if conflict {
+        (with_alpha(t.yellow, 0x24), with_alpha(t.yellow, 0x80), t.yellow)
+    } else {
+        (t.border_subtle, t.border_default, t.text)
+    };
     div()
         .flex()
         .flex_none()
@@ -542,7 +545,7 @@ fn record_box(pending: Option<&Pending>, window: &Window, cx: &App) -> Div {
                         .px(px(6.))
                         .py(px(1.))
                         .rounded(px(4.))
-                        .bg(t.veil(0x1a))
+                        .bg(t.surface_active)
                         .font_family(t.mono_font.clone())
                         .text_size(px(11.5))
                         .line_height(px(15.))
@@ -678,7 +681,7 @@ fn entry_row(
         .id(ElementId::Name(format!("keys-{name}").into()))
         .group(group)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x05)))
+        .hover(|this| this.bg(t.surface_subtle))
         .on_click(move |_, window, cx| start_recording(name, window, cx))
         .child(kit::row(
             div()
@@ -714,9 +717,9 @@ fn tools(search: &Entity<InputState>, only_changed: bool, t: &Tokens, cx: &App) 
                 .h(px(30.))
                 .px(px(10.))
                 .rounded(px(7.))
-                .bg(t.veil(0x0f))
+                .bg(t.surface_subtle)
                 .border_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_faint))
                 .child(div().flex_1().min_w_0().child(Input::new(search).appearance(false).px_0().py_0().text_size(px(12.5)))),
         )

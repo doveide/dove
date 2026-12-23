@@ -96,9 +96,9 @@ impl AgentsPage {
             .rounded(px(7.))
             .map(|this| {
                 if focused {
-                    this.bg(t.veil(0x12)).border(px(1.5)).border_color(t.blue)
+                    this.bg(t.surface_active).border(px(1.5)).border_color(t.blue)
                 } else {
-                    this.bg(t.veil(0x0d)).border_1().border_color(t.veil(0x14))
+                    this.bg(t.surface_subtle).border_1().border_color(t.border_subtle)
                 }
             })
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
@@ -169,7 +169,7 @@ impl AgentsPage {
             .pr(px(16.))
             .bg(t.chrome_bg)
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(crate::pages::flows::tasks_flows_switch(false, &t))
             .child(div().text_size(px(12.5)).text_color(t.text_muted).whitespace_nowrap().child(format!("in {project} · {state}")))
             .child(div().flex_1())
@@ -255,7 +255,7 @@ impl AgentsPage {
                 .px(px(18.))
                 .bg(crate::theme::with_alpha(t.yellow, 0x14))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 // The design's lucide history has no asset; the clock, as
                 // the usage limit's banner.
                 .child(Icon::new(IconName::Clock).size(px(15.)).text_color(t.yellow))
@@ -419,7 +419,7 @@ impl AgentsPage {
                 .px(px(18.))
                 .bg(crate::theme::with_alpha(t.yellow, 0x14))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(Icon::new(icon).size(px(15.)).text_color(t.yellow))
                 .child(
                     div()
@@ -602,7 +602,7 @@ impl AgentsPage {
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(8.))
-            .bg(t.veil(0x0f))
+            .bg(t.surface_subtle)
             .role(gpui_kit::accesskit::Role::TabList)
             .aria_label("Columns")
             .children(Column::ALL.into_iter().enumerate().map(|(ix, column)| {
@@ -628,7 +628,7 @@ impl AgentsPage {
                     }
                 };
                 let label = if column == Column::Done { "Done today" } else { column.label() };
-                let hover = t.veil(0x0d);
+                let hover = t.surface_hover;
                 div()
                     .id(("board-column", ix))
                     .flex()
@@ -641,7 +641,7 @@ impl AgentsPage {
                     .pr(px(11.))
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(on, |this| this.bg(t.veil(0x24)))
+                    .when(on, |this| this.bg(t.surface_active))
                     .when(!on, |this| this.hover(move |this| this.bg(hover)))
                     .control(gpui_kit::accesskit::Role::Tab, format!("{label}, {count}"), &t)
                     .aria_selected(on)
@@ -823,7 +823,7 @@ impl AgentsPage {
                     .pl(px(14.))
                     .pr(px(8.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(
                         div()
                             .flex_1()
@@ -914,7 +914,7 @@ fn no_matches(cx: &App) -> Div {
         .px(px(12.))
         .rounded(px(10.))
         .border_1()
-        .border_color(t.veil(0x12))
+        .border_color(t.border_subtle)
         .child(div().text_size(px(12.)).text_color(t.text_faint).child("No matches"))
 }
 

@@ -323,7 +323,7 @@ fn hide_hint(drag: Drag, vertical_edge: bool, edges: &Edges, cx: &App) -> AnyEle
         .rounded(px(8.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .child(Icon::new(icon).size(px(15.)).text_color(t.text_secondary))
         .child(div().text_size(px(11.5)).text_color(t.text).whitespace_nowrap().child("Let go to hide"));
     match edges.dock(drag.placement).filter(|_| vertical_edge && drag.pointer != Point::default()) {

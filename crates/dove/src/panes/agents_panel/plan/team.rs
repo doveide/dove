@@ -189,7 +189,7 @@ impl TaskView {
         let keyboard = window.last_input_was_keyboard();
         let title = if started == 1 { "Started 1 agent".to_string() } else { format!("Started {started} agents") };
         let more_bounds = self.step_more_bounds.clone();
-        let more_hover = t.veil(0x1a);
+        let more_hover = t.border_default;
         let head = h_flex()
             .id("team-head")
             .w_full()
@@ -252,7 +252,7 @@ impl TaskView {
             .px(px(9.))
             .bg(t.shade(0x24))
             .border_t_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex_none()
@@ -276,9 +276,9 @@ impl TaskView {
             .group(TEAM_CARD)
             .w_full()
             .rounded(px(8.))
-            .bg(t.veil(0x08))
+            .bg(t.surface_subtle)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .overflow_hidden()
             .child(head)
             .child(body)
@@ -316,7 +316,7 @@ impl TaskView {
                 .py(px(2.))
                 .px(px(4.))
                 .rounded(px(5.))
-                .bg(t.veil(0x1a))
+                .bg(t.surface_active)
                 .cursor_pointer()
                 .child(Icon::new(IconName::Ellipsis).size(px(14.)).text_color(t.text_secondary))
                 .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
@@ -327,7 +327,7 @@ impl TaskView {
         });
         let request = row.request.clone().map(|approval| self.render_request(&approval, false, keyboard, t, cx));
         let agent = row.agent.clone();
-        let row_hover = t.veil(0x0d);
+        let row_hover = t.surface_subtle;
         v_flex()
             .id(("plan-step", ix))
             .map(|this| {
@@ -393,7 +393,7 @@ impl TaskView {
         let title = folded_title(started, stopped);
         let rest: String = rest.into_iter().map(|part| format!(" · {part}")).collect();
         let key = self.session.entity_id();
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         h_flex()
             .id("team-folded")
             .control(accesskit::Role::Button, format!("{title}{rest}"), t)

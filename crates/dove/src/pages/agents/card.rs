@@ -131,9 +131,9 @@ impl AgentsPage {
             )
         });
         let rest_bg = t.raised_bg;
-        let hover_bg = t.raised_bg.blend(t.veil(0x08));
-        let rest_border = t.veil(0x12);
-        let hover_border = t.veil(0x24);
+        let hover_bg = t.raised_bg.blend(t.surface_subtle);
+        let rest_border = t.border_subtle;
+        let hover_border = t.border_strong;
         let is_plain = matches!(mark, Mark::None | Mark::Hovered);
         let mut body = div()
             .id(("task-card", id.as_u64()))
@@ -358,8 +358,8 @@ impl AgentsPage {
                         .pl(px(5.))
                         .pr(px(6.))
                         .rounded(px(5.))
-                        .bg(t.veil(0x14))
-                        .hover(|this| this.bg(t.veil(0x24)))
+                        .bg(t.surface_active)
+                        .hover(|this| this.bg(t.surface_active))
                         .child(Icon::new(IconName::FileText).size(px(13.)).text_color(t.text_secondary))
                         .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("Open in Code"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -408,7 +408,7 @@ impl AgentsPage {
             .items_center()
             .gap(px(7.))
             .rounded(px(5.))
-            .when(open, |this| this.bg(t.veil(0x12)).mx(px(-4.)).px(px(4.)).py(px(2.)).my(px(-2.)))
+            .when(open, |this| this.bg(t.surface_active).mx(px(-4.)).px(px(4.)).py(px(2.)).my(px(-2.)))
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if *hovered && matches!(this.popup, None | Some(Popup::Agent { .. })) {
                     let anchor = window.mouse_position();
@@ -476,7 +476,8 @@ impl AgentsPage {
     fn render_section(&self, card: &Card, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let task = &card.task;
         let session = task.session.clone();
-        let section = |gap: f32, pt: f32| div().flex().flex_col().w_full().gap(px(gap)).pt(px(pt)).border_t_1().border_color(t.veil(0x12));
+        let section =
+            |gap: f32, pt: f32| div().flex().flex_col().w_full().gap(px(gap)).pt(px(pt)).border_t_1().border_color(t.border_subtle);
         if let Some(denied) = self.denied.get(&card.id) {
             let send = session.clone();
             let skip = session.clone();
@@ -637,7 +638,7 @@ impl AgentsPage {
                                     .child(format!("{} stopped: {line}", failure.who.label())),
                             ),
                     )
-                    .when_some(detail, |this, detail| this.child(command_box(detail, t.red.blend(t.veil(0x99)), 11., t)))
+                    .when_some(detail, |this, detail| this.child(command_box(detail, t.red.blend(t.surface_step(0.6)), 11., t)))
                     .child(
                         div()
                             .id("see-what-happened")
@@ -765,7 +766,7 @@ impl AgentsPage {
                     .gap(px(6.))
                     .pt(px(8.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow))
                     .child(div().text_size(px(12.)).text_color(t.yellow).child("Context almost full"))
                     .child(div().flex_1())
@@ -893,8 +894,8 @@ impl AgentsPage {
             .map(|this| match mark {
                 Mark::Open => this.bg(with_alpha(t.blue, 0x12)).border(px(1.5)).border_color(t.blue),
                 Mark::Selected => this.border(px(1.5)).border_color(t.blue),
-                Mark::Hovered => this.bg(t.veil(0x08)).border_1().border_color(t.veil(0x1a)),
-                _ => this.border_1().border_color(t.veil(0x0f)),
+                Mark::Hovered => this.bg(t.surface_subtle).border_1().border_color(t.border_default),
+                _ => this.border_1().border_color(t.border_subtle),
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
@@ -994,9 +995,9 @@ impl AgentsPage {
             .cursor_pointer()
             .map(|this| {
                 if hovered {
-                    this.bg(t.veil(0x08)).border_1().border_color(t.veil(0x1a))
+                    this.bg(t.surface_subtle).border_1().border_color(t.border_default)
                 } else {
-                    this.border_1().border_color(t.veil(0x0f))
+                    this.border_1().border_color(t.border_subtle)
                 }
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1066,8 +1067,8 @@ impl AgentsPage {
                     .w(px(22.))
                     .h(px(20.))
                     .rounded(px(5.))
-                    .bg(t.veil(0x14))
-                    .hover(|this| this.bg(t.veil(0x29)))
+                    .bg(t.surface_active)
+                    .hover(|this| this.bg(t.border_strong))
                     .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -1151,8 +1152,8 @@ fn more_button(id: EntityId, open: bool, t: &Tokens, on_click: impl Fn(&ClickEve
         .w(px(22.))
         .h(px(20.))
         .rounded(px(5.))
-        .bg(t.veil(if open { 0x29 } else { 0x14 }))
-        .hover(|this| this.bg(t.veil(0x29)))
+        .bg(if open { t.surface_step(0.16) } else { t.surface_active })
+        .hover(|this| this.bg(t.border_strong))
         .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
         .on_click(on_click)
 }
@@ -1175,7 +1176,7 @@ fn command_box(text: impl Into<SharedString>, color: Hsla, size: f32, t: &Tokens
 /// Compacting's bar: how far the notes are; a sweep while the model still
 /// reads the conversation and has written nothing yet.
 fn compacting_bar(id: EntityId, done: Option<f32>, t: &Tokens, cx: &App) -> AnyElement {
-    let track = div().relative().w_full().h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).overflow_hidden();
+    let track = div().relative().w_full().h(px(4.)).rounded(px(2.)).bg(t.surface_active).overflow_hidden();
     if let Some(done) = done {
         return track.child(div().absolute().top_0().bottom_0().left_0().w(relative(done)).rounded(px(2.)).bg(t.purple)).into_any_element();
     }

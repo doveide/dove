@@ -360,7 +360,7 @@ impl LanguageServersPage {
 
         v_flex()
             .w_full()
-            .when(!last, |column| column.border_b_1().border_color(t.veil(0x0f)))
+            .when(!last, |column| column.border_b_1().border_color(t.border_subtle))
             .child(
                 h_flex()
                     .w_full()
@@ -659,8 +659,8 @@ fn switch(id: impl Into<ElementId>, on: bool, t: &Tokens) -> Stateful<Div> {
         .h(px(SWITCH_HEIGHT))
         .rounded(px(SWITCH_HEIGHT / 2.))
         .cursor_pointer()
-        .bg(if on { t.blue } else { t.veil(0x29) })
-        .child(div().absolute().top(px(2.)).left(px(2. + if on { travel } else { 0. })).size(px(KNOB)).rounded_full().bg(gpui_kit::white()))
+        .bg(if on { t.blue } else { t.border_strong })
+        .child(div().absolute().top(px(2.)).left(px(2. + if on { travel } else { 0. })).size(px(KNOB)).rounded_full().bg(t.toggle_knob))
 }
 
 /// Whether an install job should override a language row's status and message.
@@ -730,9 +730,9 @@ fn row_button(id: impl Into<ElementId>, label: impl Into<SharedString>, t: &Toke
         .py(px(3.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0a)))
+        .hover(|this| this.bg(t.surface_hover))
         .text_size(px(12.))
         .line_height(px(15.))
         .text_color(t.text)

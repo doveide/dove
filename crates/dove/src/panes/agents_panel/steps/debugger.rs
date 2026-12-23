@@ -360,7 +360,7 @@ fn stop_card(card: &DebugCard, paused_at: Option<SystemTime>, body: &Body, cx: &
                 );
             inner = inner.child(match frame.location.clone() {
                 Some(place) => {
-                    let hover = t.veil(0x0d);
+                    let hover = t.surface_hover;
                     row.control(accesskit::Role::Link, format!("Open {} at {}", frame.name, frame.place), t)
                         .cursor_pointer()
                         .when(!top, |this| this.hover(move |this| this.bg(hover)))

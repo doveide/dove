@@ -19,6 +19,7 @@ pub use dove_theme::{
     ThemeSelection, ThemeSpec,
 };
 use dove_theme::{ThemeManager, ThemeReloadEvent, ThemeWatcher};
+use dove_types::{FontStyle as DoveFontStyle, HighlightStyle as DoveHighlightStyle};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Theme, ThemeConfig, ThemeConfigColors, ThemeMode as ComponentThemeMode, WindowExt as _,
@@ -67,7 +68,21 @@ impl ThemePreview {
     }
 }
 
+/// Hue-steered OKLCH agent role colors in GPUI [`Hsla`].
+#[derive(Clone, Copy, Debug)]
+pub struct AgentRoleTokens {
+    pub worker: Hsla,
+    pub reviewer: Hsla,
+    pub tester: Hsla,
+    // Kept accessible for Lead/orchestrator role UI views.
+    #[allow(dead_code)]
+    pub lead: Hsla,
+    pub ai: Hsla,
+}
+
 /// Syntax colours for the editor and markdown code blocks.
+// Core fields mirror `dove_theme::SyntaxPalette`; full highlighting resolves via `palette.syntax_theme`.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SyntaxTokens {
     pub keyword: Hsla,
@@ -262,12 +277,19 @@ pub struct Tokens {
     pub panel_bg: Hsla,
     pub raised_bg: Hsla,
     pub hover_bg: Hsla,
+    pub surface_subtle: Hsla,
+    pub surface_hover: Hsla,
+    pub surface_active: Hsla,
+    pub surface_selected: Hsla,
     pub border: Hsla,
+    pub border_subtle: Hsla,
+    pub border_default: Hsla,
     pub border_strong: Hsla,
     /// Hairline around floating cards/popovers (mirrors `border_strong`).
     pub glass_border: Hsla,
     pub shadow: Hsla,
     pub scrim: Hsla,
+    pub toggle_knob: Hsla,
     pub popover_bg: Hsla,
     pub sheet_bg: Hsla,
     pub popover_shadow: BoxShadow,
@@ -280,18 +302,27 @@ pub struct Tokens {
     pub text_muted: Hsla,
     pub line_number: Hsla,
 
-    // Accent.
+    // Accent & WCAG-safe foregrounds.
     pub accent: Hsla,
     pub accent_tint: Hsla,
     pub accent_border: Hsla,
+    pub on_accent: Hsla,
     pub link: Hsla,
     pub primary: Hsla,
     pub on_primary: Hsla,
     pub danger: Hsla,
+    pub on_danger: Hsla,
     pub warning: Hsla,
+    // Kept accessible for warning badge/button foregrounds across views.
+    #[allow(dead_code)]
+    pub on_warning: Hsla,
 
     // Agent / task status.
     pub status_done: Hsla,
+    // Exposed on Tokens for WCAG-safe foreground text over success badges and fills.
+    #[allow(dead_code)]
+    pub on_success: Hsla,
+    pub agent_roles: AgentRoleTokens,
     pub well_bg: Hsla,
     pub pill_bg: Hsla,
 
@@ -334,6 +365,9 @@ pub struct Tokens {
 
     pub flock_tile: Hsla,
     pub flock_mark: Hsla,
+    pub brand_tile_bg: Hsla,
+    pub brand_mark_dark: [Hsla; 3],
+    pub brand_mark_light: [Hsla; 3],
 
     // Typography & appearance prefs.
     pub ui_font: SharedString,
@@ -350,6 +384,9 @@ pub struct Tokens {
     pub compact: bool,
     pub file_icons: bool,
     pub agent_labels: bool,
+    // Exposed for accessibility-aware widgets and tests.
+    #[allow(dead_code)]
+    pub color_blind_mode: bool,
     pub avatars: [Hsla; 8],
 
     // Window chrome and semantic inks.
@@ -357,6 +394,8 @@ pub struct Tokens {
     pub hairline: Hsla,
     pub input_bg: Hsla,
     pub tooltip_bg: Hsla,
+    pub tooltip_text: Hsla,
+    pub tooltip_border: Hsla,
     pub mark_bg: Hsla,
     pub text_faint: Hsla,
     pub code_text: Hsla,
@@ -379,7 +418,6 @@ pub struct Tokens {
     pub indigo: Hsla,
     pub purple: Hsla,
     pub orange: Hsla,
-    pub veil_base: Hsla,
 }
 
 impl Tokens {
@@ -415,11 +453,18 @@ impl Tokens {
             panel_bg,
             raised_bg: c(p.raised_bg),
             hover_bg: c(p.hover_bg),
+            surface_subtle: c(p.surface_subtle),
+            surface_hover: c(p.surface_hover),
+            surface_active: c(p.surface_active),
+            surface_selected: c(p.surface_selected),
             border: c(p.border),
+            border_subtle: c(p.border_subtle),
+            border_default: c(p.border_default),
             border_strong,
             glass_border: border_strong,
             shadow: c(p.shadow),
             scrim: c(p.scrim),
+            toggle_knob: c(p.toggle_knob),
             popover_bg,
             sheet_bg,
             popover_shadow,
@@ -432,12 +477,23 @@ impl Tokens {
             accent: c(p.accent),
             accent_tint: c(p.accent_tint),
             accent_border: c(p.accent_border),
+            on_accent: c(p.on_accent),
             link: c(p.link),
             primary: c(p.primary),
             on_primary: c(p.on_primary),
             danger: c(p.danger),
+            on_danger: c(p.on_danger),
             warning: c(p.warning),
+            on_warning: c(p.on_warning),
             status_done: c(p.status_done),
+            on_success: c(p.on_success),
+            agent_roles: AgentRoleTokens {
+                worker: c(p.agent_roles.worker),
+                reviewer: c(p.agent_roles.reviewer),
+                tester: c(p.agent_roles.tester),
+                lead: c(p.agent_roles.lead),
+                ai: c(p.agent_roles.ai),
+            },
             well_bg: c(p.well_bg),
             pill_bg: c(p.pill_bg),
             git_added: c(p.git_added),
@@ -541,6 +597,9 @@ impl Tokens {
             bottom_dock_min_height: px(m.bottom_dock_min_height),
             flock_tile: c(p.flock_tile),
             flock_mark: c(p.flock_mark),
+            brand_tile_bg: c(p.brand_tile_bg),
+            brand_mark_dark: p.brand_mark_dark.map(c),
+            brand_mark_light: p.brand_mark_light.map(c),
             ui_font: SharedString::from(m.ui_font.clone()),
             mono_font: SharedString::from(m.mono_font.clone()),
             ui_size: px(m.ui_size),
@@ -555,11 +614,14 @@ impl Tokens {
             compact: m.compact,
             file_icons: prefs.file_icons,
             agent_labels: prefs.agent_labels,
+            color_blind_mode: prefs.color_blind_mode,
             avatars: p.avatars.map(c),
             chrome_bg: c(p.chrome_bg),
             hairline: c(p.hairline),
             input_bg: c(p.input_bg),
             tooltip_bg: c(p.tooltip_bg),
+            tooltip_text: c(p.tooltip_text),
+            tooltip_border: c(p.tooltip_border),
             mark_bg: c(p.mark_bg),
             text_faint: c(p.text_faint),
             code_text: c(p.code_text),
@@ -582,7 +644,6 @@ impl Tokens {
             indigo: c(p.indigo),
             purple: c(p.purple),
             orange: c(p.orange),
-            veil_base: c(p.veil_base),
         }
     }
 
@@ -600,9 +661,9 @@ impl Tokens {
         Self::from_spec(reg.fallback(Appearance::Light), AppearancePrefs::default(), 0)
     }
 
-    /// Translucent overlay, `#ffffffNN` on dark themes and black on light themes.
-    pub fn veil(&self, alpha: u8) -> Hsla {
-        with_alpha(self.veil_base, if self.dark { alpha } else { dove_theme::light_veil(alpha) })
+    /// Perceptually uniform OKLab surface-blended overlay step (`strength` in `0.0..=1.0`).
+    pub fn surface_step(&self, strength: f32) -> Hsla {
+        hsla_to_gpui(self.palette.surface_step(strength))
     }
 
     /// Drop shadow `0 y blur` in black at `alpha` (scaled to ~30% on light themes).
@@ -613,7 +674,7 @@ impl Tokens {
 
     /// Sunken fill in black at `alpha` (scaled to 20% on light themes).
     pub fn shade(&self, alpha: u8) -> Hsla {
-        with_alpha(hex(0x000000), if self.dark { alpha } else { dove_theme::scale_alpha(alpha, 0.2) })
+        hsla_to_gpui(self.palette.shade(self.key.appearance, alpha))
     }
 
     /// Shadows for popovers and drawers.
@@ -666,7 +727,7 @@ impl Tokens {
     fn popup_style(&self) -> PopupStyle {
         PopupStyle {
             background: self.raised_bg,
-            border: self.veil(0x1f),
+            border: self.border_default,
             shadows: vec![self.drop_shadow(14., 36., 0xb0)],
             font_family: self.ui_font.clone(),
             menu_radius: px(10.),
@@ -681,10 +742,10 @@ impl Tokens {
             text_size: px(12.5),
             muted: self.text_muted,
             label_size: px(11.),
-            separator: self.veil(0x14),
+            separator: self.border_subtle,
             separator_inset: px(6.),
-            highlight: self.veil(0x17),
-            check: self.blue,
+            highlight: self.surface_hover,
+            check: self.accent,
             disabled_opacity: 0.4,
             entrance: motion::spring_pop(),
             highlight_spring: motion::spring_move(),
@@ -694,10 +755,10 @@ impl Tokens {
             key_text_size: px(11.),
             tooltip_radius: px(6.),
             tooltip_background: self.tooltip_bg,
-            tooltip_border: with_alpha(hexa(0xffffffff), 0x1a),
+            tooltip_border: self.tooltip_border,
             tooltip_padding_x: px(8.),
             tooltip_padding_y: px(4.),
-            tooltip_text: hex(0xececf1),
+            tooltip_text: self.tooltip_text,
             tooltip_text_size: px(11.5),
             tooltip_line_height: px(15.),
             tooltip_offset: px(6.),
@@ -710,7 +771,6 @@ impl Tokens {
     /// JSON serialization or `ThemeRegistry::load_themes_from_str` round-trip.
     pub(crate) fn to_component_theme_config(&self) -> ThemeConfig {
         let s = |color: Hsla| Some(SharedString::from(css(color)));
-        let st = |color: Hsla| Some(ThemeStyle { color: Some(color), font_style: None, font_weight: None });
 
         let mut colors = ThemeConfigColors::default();
         colors.background = s(self.panel_bg);
@@ -730,10 +790,10 @@ impl Tokens {
         colors.primary_active = s(self.primary.opacity(0.8));
         colors.secondary = s(self.raised_bg);
         colors.secondary_foreground = s(self.text);
-        colors.secondary_hover = s(self.hover_bg);
-        colors.secondary_active = s(self.border_strong);
+        colors.secondary_hover = s(self.surface_hover);
+        colors.secondary_active = s(self.surface_active);
         colors.danger = s(self.danger);
-        colors.danger_foreground = s(self.on_primary);
+        colors.danger_foreground = s(self.on_danger);
         colors.warning = s(self.warning);
         colors.success = s(self.git_added);
         colors.info = s(self.link);
@@ -742,9 +802,9 @@ impl Tokens {
         colors.link_hover = s(self.link);
         colors.link_active = s(self.link);
         colors.list = s(self.panel_bg);
-        colors.list_active = s(self.accent_tint);
+        colors.list_active = s(self.surface_selected);
         colors.list_active_border = s(self.accent_border);
-        colors.list_hover = s(self.hover_bg);
+        colors.list_hover = s(self.surface_hover);
         colors.list_even = s(self.panel_bg);
         colors.list_head = s(self.panel_bg);
         colors.popover = s(self.raised_bg);
@@ -754,7 +814,7 @@ impl Tokens {
         colors.scrollbar_thumb_hover = s(self.text_muted);
         colors.tab = s(self.panel_bg.opacity(0.));
         colors.tab_foreground = s(self.text_secondary);
-        colors.tab_active = s(self.hover_bg);
+        colors.tab_active = s(self.surface_hover);
         colors.tab_active_foreground = s(self.text);
         colors.tab_bar = s(self.panel_bg);
         colors.title_bar = s(self.window_bg);
@@ -780,39 +840,9 @@ impl Tokens {
             ..Default::default()
         };
 
-        let syn = &self.syntax;
-        let mut syntax = SyntaxColors::default();
-        syntax.attribute = st(syn.attribute);
-        syntax.boolean = st(syn.constant);
-        syntax.comment = st(syn.comment);
-        syntax.comment_doc = st(syn.comment);
-        syntax.constant = st(syn.constant);
-        syntax.constructor = st(syn.type_);
-        syntax.embedded = st(self.text);
-        syntax.emphasis = Some(ThemeStyle { color: None, font_style: Some(HighlightFontStyle::Italic), font_weight: None });
-        syntax.emphasis_strong = Some(ThemeStyle { color: None, font_style: None, font_weight: Some(FontWeightContent::Bold) });
-        syntax.function = st(syn.function);
-        syntax.keyword = st(syn.keyword);
-        syntax.label = st(syn.keyword);
-        syntax.link_text = Some(ThemeStyle { color: Some(self.link), font_style: Some(HighlightFontStyle::Underline), font_weight: None });
-        syntax.link_uri = st(self.link);
-        syntax.number = st(syn.number);
-        syntax.operator = st(self.text);
-        syntax.property = st(self.text);
-        syntax.punctuation = st(self.text);
-        syntax.punctuation_bracket = st(self.text);
-        syntax.punctuation_delimiter = st(self.text);
-        syntax.string = st(syn.string);
-        syntax.string_escape = st(syn.type_);
-        syntax.string_regex = st(syn.string);
-        syntax.string_special = st(syn.number);
-        syntax.string_special_symbol = st(syn.number);
-        syntax.tag = st(syn.tag);
-        syntax.text_literal = st(syn.string);
-        syntax.title = Some(ThemeStyle { color: Some(syn.title), font_style: None, font_weight: Some(FontWeightContent::Semibold) });
-        syntax.type_ = st(syn.type_);
-        syntax.variable = st(self.text);
-        syntax.variable_special = st(syn.keyword);
+        // Wire full theme-driven `dove_theme::SyntaxTheme` into `SyntaxColors`
+        // (including `extra` scopes + font style, weight, background, underline, strikethrough).
+        let syntax = syntax_colors_from_theme(&self.palette.syntax_theme);
 
         let mut highlight = HighlightThemeStyle::default();
         highlight.editor_background = Some(self.panel_bg.opacity(0.));
@@ -842,6 +872,101 @@ impl Tokens {
     }
 }
 
+fn font_weight_to_content(weight: dove_types::FontWeight) -> FontWeightContent {
+    let w = weight.0;
+    if w < 150.0 {
+        FontWeightContent::Thin
+    } else if w < 250.0 {
+        FontWeightContent::ExtraLight
+    } else if w < 350.0 {
+        FontWeightContent::Light
+    } else if w < 450.0 {
+        FontWeightContent::Normal
+    } else if w < 550.0 {
+        FontWeightContent::Medium
+    } else if w < 650.0 {
+        FontWeightContent::Semibold
+    } else if w < 750.0 {
+        FontWeightContent::Bold
+    } else if w < 850.0 {
+        FontWeightContent::ExtraBold
+    } else {
+        FontWeightContent::Black
+    }
+}
+
+fn highlight_style_to_theme_style(style: DoveHighlightStyle) -> ThemeStyle {
+    ThemeStyle {
+        color: style.color.map(hsla_to_gpui),
+        background_color: style.background_color.map(hsla_to_gpui),
+        font_style: style.font_style.map(|fs| match fs {
+            DoveFontStyle::Normal => HighlightFontStyle::Normal,
+            DoveFontStyle::Italic => HighlightFontStyle::Italic,
+            DoveFontStyle::Oblique => HighlightFontStyle::Oblique,
+        }),
+        font_weight: style.font_weight.map(font_weight_to_content),
+        underline: style.underline.is_some(),
+        underline_wavy: style.underline.is_some_and(|u| u.wavy),
+        strikethrough: style.strikethrough,
+    }
+}
+
+fn syntax_colors_from_theme(theme: &dove_theme::SyntaxTheme) -> SyntaxColors {
+    let mut syntax = SyntaxColors::default();
+    let resolve = |scope: &str| theme.style(scope).map(highlight_style_to_theme_style);
+
+    syntax.attribute = resolve("attribute");
+    syntax.boolean = resolve("boolean");
+    syntax.comment = resolve("comment");
+    syntax.comment_doc = resolve("comment.doc");
+    syntax.constant = resolve("constant");
+    syntax.constructor = resolve("constructor");
+    syntax.embedded = resolve("embedded");
+    syntax.emphasis = resolve("emphasis");
+    syntax.emphasis_strong = resolve("emphasis.strong");
+    syntax.enum_ = resolve("enum");
+    syntax.function = resolve("function");
+    syntax.hint = resolve("hint");
+    syntax.keyword = resolve("keyword");
+    syntax.label = resolve("label");
+    syntax.link_text = resolve("link_text");
+    syntax.link_uri = resolve("link_uri");
+    syntax.number = resolve("number");
+    syntax.operator = resolve("operator");
+    syntax.predictive = resolve("predictive");
+    syntax.preproc = resolve("preproc");
+    syntax.primary = resolve("primary");
+    syntax.property = resolve("property");
+    syntax.punctuation = resolve("punctuation");
+    syntax.punctuation_bracket = resolve("punctuation.bracket");
+    syntax.punctuation_delimiter = resolve("punctuation.delimiter");
+    syntax.punctuation_list_marker = resolve("punctuation.list_marker");
+    syntax.punctuation_special = resolve("punctuation.special");
+    syntax.string = resolve("string");
+    syntax.string_escape = resolve("string.escape");
+    syntax.string_regex = resolve("string.regex");
+    syntax.string_special = resolve("string.special");
+    syntax.string_special_symbol = resolve("string.special.symbol");
+    syntax.tag = resolve("tag");
+    syntax.tag_doctype = resolve("tag.doctype");
+    syntax.text_code_span = resolve("text.code.span");
+    syntax.text_literal = resolve("text.literal");
+    syntax.title = resolve("title");
+    syntax.type_ = resolve("type");
+    syntax.variable = resolve("variable");
+    syntax.variable_special = resolve("variable.special");
+    syntax.variant = resolve("variant");
+
+    // Populate every capture (including dotted sub-scopes like `function.method`,
+    // `variable.parameter`, `type.builtin`, `keyword.control`) into `extra` so
+    // longest dot-prefix fallback resolves every theme-defined scope cleanly.
+    for (scope, style) in theme.iter() {
+        syntax.extra.insert(scope.to_owned(), highlight_style_to_theme_style(style));
+    }
+
+    syntax
+}
+
 /// Convert GPUI [`WindowAppearance`] to GPUI-free [`Appearance`].
 pub fn appearance_from_window(appearance: WindowAppearance) -> Appearance {
     match appearance {
@@ -850,12 +975,17 @@ pub fn appearance_from_window(appearance: WindowAppearance) -> Appearance {
     }
 }
 
-/// Light theme ink hue promoted to its vivid tint counterpart.
-pub fn vivid(color: Hsla) -> Hsla {
-    hsla_to_gpui(dove_theme::vivid(crate::types_compat::hsla_from_gpui(color)))
+/// Promote a deepened chromatic ink to a vivid fill/tint hue in OKLCH.
+pub fn derive_vivid(color: Hsla) -> Hsla {
+    hsla_to_gpui(dove_theme::derive_vivid(crate::types_compat::hsla_from_gpui(color)))
 }
 
-/// `color` at the design's alpha byte, promoting deepened light inks to vivid.
+/// Pick a WCAG-safe (`>= 4.5:1`) foreground ink on top of `bg`.
+pub fn on_color(bg: Hsla) -> Hsla {
+    hsla_to_gpui(dove_theme::on_color(crate::types_compat::hsla_from_gpui(bg)))
+}
+
+/// `color` at the design's alpha byte, promoting deepened chromatic inks via OKLCH.
 pub fn with_alpha(color: Hsla, alpha: u8) -> Hsla {
     hsla_to_gpui(dove_theme::with_alpha(crate::types_compat::hsla_from_gpui(color), alpha))
 }
@@ -967,6 +1097,7 @@ struct Look {
     compact: bool,
     file_icons: bool,
     agent_labels: bool,
+    color_blind_mode: bool,
 }
 
 impl Look {
@@ -981,21 +1112,24 @@ impl Look {
             compact: get::<String>("appearance.density", None) == "compact",
             file_icons: get("appearance.file_icons", None),
             agent_labels: get("appearance.agent_labels", None),
+            color_blind_mode: get("appearance.color_blind_mode", None),
         }
     }
 
     fn prefs(&self) -> AppearancePrefs {
-        AppearancePrefs { code_ligatures: self.ligatures, file_icons: self.file_icons, agent_labels: self.agent_labels }
+        AppearancePrefs {
+            code_ligatures: self.ligatures,
+            file_icons: self.file_icons,
+            agent_labels: self.agent_labels,
+            color_blind_mode: self.color_blind_mode,
+        }
     }
 
     fn apply_to_spec(&self, spec: &mut ThemeSpec) {
-        if self.accent != Accent::Blue {
-            let color = self.accent.color(spec.key.appearance);
-            spec.palette.accent = color;
-            spec.palette.accent_tint = dove_theme::with_alpha(color, 0x24);
-            spec.palette.accent_border = dove_theme::with_alpha(color, 0x80);
-            spec.palette.link = color;
-            spec.palette.blue = color;
+        // Decoupled accent: never overwrites literal semantic `palette.blue`.
+        spec.palette.apply_accent(self.accent, spec.key.appearance);
+        if self.color_blind_mode {
+            spec.palette.apply_color_blind_mode();
         }
         if !self.code_font.trim().is_empty() {
             spec.metrics.mono_font = self.code_font.trim().to_owned();
@@ -1007,6 +1141,69 @@ impl Look {
         spec.metrics.editor_line_height = (size * line_height).round();
         spec.metrics.compact = self.compact;
     }
+}
+
+/// Import a VS Code, Zed, or native Dove theme file into `<config>/dove/themes/`,
+/// reload it into the live registry immediately, and activate the first imported
+/// theme.
+pub fn import_theme_from_path(src_path: &Path, cx: &mut App) -> anyhow::Result<Vec<ThemeKey>> {
+    let themes_dir = dove_theme::user_themes_dir();
+    let written = dove_theme::import_theme_file_to_dir(src_path, &themes_dir)?;
+    let mut keys = Vec::new();
+    {
+        let mut reg = SHARED_REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+        for path in &written {
+            if let Ok(loaded) = reg.reload_user_file(path) {
+                keys.extend(loaded);
+            }
+        }
+    }
+    if cx.has_global::<ThemeRuntime>() {
+        *cx.global_mut::<ThemeRuntime>().manager.registry_mut() = registry_snapshot();
+    }
+    crate::pages::settings::json::provide_schema();
+    if let Some(first) = keys.first() {
+        select_theme_by_id(&first.id, cx);
+    }
+    Ok(keys)
+}
+
+/// Open a native file picker to import a VS Code or Zed `.json`/`.jsonc` theme
+/// file into Dove and activate it immediately.
+pub fn prompt_import_theme(window: &mut Window, cx: &mut App) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Import VS Code or Zed theme (.json / .jsonc)".into()),
+    });
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = rx.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        cx.update(|cx| match import_theme_from_path(&path, cx) {
+            Ok(keys) => {
+                let names = keys.iter().map(|k| k.id.as_str()).collect::<Vec<_>>().join(", ");
+                let msg = if names.is_empty() { "Theme imported.".to_owned() } else { format!("Imported and activated: {names}") };
+                let _ = handle.update(cx, |_, window, cx| {
+                    let note = Notification::new().with_type(NotificationType::Success).title("Theme imported").message(msg);
+                    window.push_notification(note, cx);
+                });
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let _ = handle.update(cx, |_, window, cx| {
+                    let note = Notification::new().with_type(NotificationType::Warning).title("Couldn't import theme").message(msg);
+                    window.push_notification(note, cx);
+                });
+            }
+        });
+    })
+    .detach();
 }
 
 /// Read `appearance.theme` (supporting both legacy flat strings and structured
@@ -1322,57 +1519,50 @@ mod tests {
     }
 
     #[test]
-    fn every_light_hue_tints_with_its_vivid_hue() {
+    fn oklab_derive_vivid_lifts_light_inks_and_preserves_dark_and_greys() {
         let light = Tokens::light();
         let dark = Tokens::dark();
-        let pairs = [
-            (light.red, dark.red),
-            (light.yellow, dark.yellow),
-            (light.green, dark.green),
-            (light.blue, dark.blue),
-            (light.pink, dark.pink),
-            (light.teal, dark.teal),
-            (light.indigo, dark.indigo),
-            (light.purple, dark.purple),
-            (light.orange, dark.orange),
-            (light.flow.pin_text, dark.flow.pin_text),
-            (light.flow.pin_files, dark.flow.pin_files),
-            (light.flow.pin_list, dark.flow.pin_list),
-        ];
-        for (ink, bright) in pairs {
-            assert_ne!(rgba_hex(ink), rgba_hex(bright), "the light ink is deeper than the vivid hue");
-            assert_eq!(rgba_hex(with_alpha(ink, 0x14)), rgba_hex(with_alpha(bright, 0x14)));
-            assert_eq!(rgba_hex(vivid(ink)), rgba_hex(bright));
+        for ink in [light.red, light.yellow, light.green, light.blue, light.pink, light.teal, light.indigo, light.purple, light.orange] {
+            let lifted = derive_vivid(ink);
+            assert!(lifted.l >= ink.l, "expected light ink to lift in lightness");
+            assert_eq!(rgba_hex(with_alpha(ink, 0x14)) & 0xff, 0x14);
         }
-        assert_eq!(rgba_hex(with_alpha(light.green, 0x14)), 0x30d15814);
-    }
-
-    #[test]
-    fn vivid_leaves_dark_hues_and_greys_alone() {
-        let dark = Tokens::dark();
         for color in [dark.blue, dark.pink, dark.text, dark.panel_bg, hex(0x000000), hex(0xffffff)] {
-            assert_eq!(rgba_hex(vivid(color)), rgba_hex(color));
+            assert_eq!(rgba_hex(derive_vivid(color)), rgba_hex(color));
         }
-        assert_eq!(rgba_hex(with_alpha(dark.blue, 0x29)), 0x409cff29);
     }
 
     #[test]
-    fn light_veils_fall_between_the_frames_fills_and_lines() {
-        let pairs: [(u8, u8, u8); 6] =
-            [(0x0f, 0x0b, 0x0e), (0x12, 0x0c, 0x10), (0x14, 0x0e, 0x12), (0x1a, 0x12, 0x17), (0x1f, 0x15, 0x1c), (0x24, 0x19, 0x20)];
-        let light = Tokens::light();
-        for (dark, fill, line) in pairs {
-            let alpha = (light.veil(dark).a * 255.).round() as u8;
-            assert!((fill..=line).contains(&alpha), "veil({dark:#x}) = {alpha:#x}, not within {fill:#x}..={line:#x}");
+    fn surface_step_scales_monotonically_in_oklab_on_dark_and_light() {
+        for tokens in [Tokens::dark(), Tokens::light()] {
+            let s0 = tokens.surface_step(0.0);
+            let s1 = tokens.surface_step(0.05);
+            let s2 = tokens.surface_step(0.12);
+            let s3 = tokens.surface_step(0.20);
+            assert_eq!(s0.a, 0.0);
+            assert!(s1.a > 0.0 && s1.a < s2.a && s2.a < s3.a, "expected monotonic alpha: {}, {}, {}", s1.a, s2.a, s3.a);
         }
-        for (dark, fill) in [(0x0a, 0x07), (0x0d, 0x09)] {
-            assert_eq!((light.veil(dark).a * 255.).round() as u8, fill);
-        }
-        assert_eq!(rgba_hex(light.veil(0x14)) >> 8, 0x000000);
     }
 
     #[test]
-    fn direct_component_theme_config_populates_colors_and_syntax_without_json() {
+    fn popup_style_tooltip_is_theme_aware_with_wcag_contrast() {
+        let dark = Tokens::dark();
+        let light_spec = dove_theme::parse_theme_str(
+            r##"{ "name": "Pale Tooltip", "appearance": "light", "colors": { "tooltip_bg": "#f5f5f7" } }"##,
+            dove_theme::ThemeSource::BuiltIn,
+        )
+        .unwrap();
+        let light_tt = Tokens::from_spec(&light_spec[0], AppearancePrefs::default(), 1);
+        for tok in [&dark, &light_tt] {
+            let ps = tok.popup_style();
+            let bg = crate::types_compat::hsla_from_gpui(ps.tooltip_background).to_rgba();
+            let fg = crate::types_compat::hsla_from_gpui(ps.tooltip_text).to_rgba();
+            assert!(bg.contrast_ratio(fg) >= 4.5, "tooltip contrast too low: {}", bg.contrast_ratio(fg));
+        }
+    }
+
+    #[test]
+    fn direct_component_theme_config_populates_colors_and_full_syntax_scopes() {
         let dark = Tokens::dark();
         let cfg = dark.to_component_theme_config();
         assert_eq!(cfg.name.as_ref(), "Dark");
@@ -1385,6 +1575,76 @@ mod tests {
         assert_eq!(hl.editor_gutter_background, Some(dark.panel_bg));
         assert_eq!(hl.syntax.keyword.and_then(|s| s.color), Some(dark.syntax.keyword));
         assert_eq!(hl.status.created, Some(dark.git_added));
+        // Longest dot-prefix fallback through gpui-component `SyntaxColors::style`.
+        let fn_method = hl.syntax.style("function.method").expect("function.method style");
+        let fn_method_call = hl.syntax.style("function.method.call").expect("function.method.call fallback");
+        assert_eq!(fn_method_call.color, fn_method.color);
+        assert!(hl.syntax.style("comment.doc").and_then(|s| s.font_style).is_some());
+    }
+
+    #[test]
+    fn no_legacy_light_inks_vivid_or_hardcoded_ui_color_bypasses() {
+        fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        collect_rs(&crate_root.join("src"), &mut files);
+        collect_rs(&crate_root.join("../dove-theme/src"), &mut files);
+
+        let forbidden_legacy = ["LIGHT_INKS", "light_veil(", "theme::vivid(", "dove_theme::vivid("];
+        let mut legacy_hits = Vec::new();
+        let mut bypass_hits = Vec::new();
+
+        for file in files {
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let rel = file.strip_prefix(crate_root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+            let is_theme_rs = rel == "src/theme.rs";
+            let is_dove_src = file.starts_with(crate_root.join("src"));
+
+            let mut in_test_mod = false;
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("#[cfg(test)]") {
+                    in_test_mod = true;
+                }
+                if in_test_mod {
+                    continue;
+                }
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for pat in forbidden_legacy {
+                    if line.contains(pat) {
+                        legacy_hits.push(format!("{rel}:{}: {trimmed}", idx + 1));
+                    }
+                }
+                if is_dove_src && !is_theme_rs {
+                    let has_word_call = |haystack: &str, needle: &str| {
+                        haystack.match_indices(needle).any(|(pos, _)| {
+                            pos == 0 || !haystack.as_bytes()[pos - 1].is_ascii_alphanumeric() && haystack.as_bytes()[pos - 1] != b'_'
+                        })
+                    };
+                    for pat in ["white()", "black()", "rgb(0x", "rgba(0x", "hsla("] {
+                        if has_word_call(line, pat) {
+                            bypass_hits.push(format!("{rel}:{}: {trimmed}", idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(legacy_hits.is_empty(), "legacy LIGHT_INKS/vivid/light_veil found:\n{}", legacy_hits.join("\n"));
+        assert!(bypass_hits.is_empty(), "hardcoded UI color bypasses found:\n{}", bypass_hits.join("\n"));
     }
 
     #[test]

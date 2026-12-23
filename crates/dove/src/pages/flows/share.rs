@@ -154,9 +154,9 @@ pub fn share_button(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
                 .px(px(9.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(t.veil(0x24))
+                .border_color(t.border_strong)
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0d)))
+                .hover(|this| this.bg(t.surface_hover))
                 .child(Icon::new(IconName::ExternalLink).size(px(13.)).text_color(t.text))
                 .child(div().text_size(px(12.)).text_color(t.text).child("Share"))
                 .on_click(move |event, _, cx| {
@@ -207,7 +207,7 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
                 if on {
                     this.border(px(1.5)).border_color(t.blue).bg(with_alpha(t.blue, 0x0f))
                 } else {
-                    this.border_1().border_color(t.veil(0x14)).cursor_pointer().hover(|this| this.bg(t.veil(0x08)))
+                    this.border_1().border_color(t.border_subtle).cursor_pointer().hover(|this| this.bg(t.surface_hover))
                 }
             })
             .child(
@@ -243,7 +243,7 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
             .h(px(26.))
             .px(px(6.))
             .rounded(px(6.))
-            .when(enabled, |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
+            .when(enabled, |this| this.cursor_pointer().hover(|this| this.bg(t.surface_hover)))
             .when(!enabled, |this| this.opacity(0.5))
             .child(Icon::new(icon).size(px(13.)).text_color(t.text_secondary))
             .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child(label))
@@ -278,7 +278,7 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
         .rounded(px(10.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
         .on_mouse_down_out(|_, _, cx| close(cx))
         .child(
@@ -306,7 +306,7 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
                 .when(!in_project, |this| this.on_click(mover.clone())),
             )
         })
-        .child(div().my(px(2.)).h(px(1.)).bg(t.veil(0x0f)))
+        .child(div().my(px(2.)).h(px(1.)).bg(t.surface_subtle))
         .child(action("share-export", IconName::ArrowDown, "Export as a file…", ".json", export.is_some()).on_click(move |_, _, cx| {
             close(cx);
             if let Some(flow) = export.clone() {

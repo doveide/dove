@@ -161,7 +161,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
             .rounded(px(6.))
             .bg(t.input_bg)
             .border_1()
-            .border_color(if field.is_some() { t.blue } else { t.veil(0x24) })
+            .border_color(if field.is_some() { t.blue } else { t.border_strong })
             .flex()
             .items_center();
         match field {
@@ -227,12 +227,12 @@ fn option_row(id: String, label: String, recommended: bool, on: bool, several: b
         .flex_none()
         .size(px(14.))
         .border(px(1.5))
-        .border_color(if on { t.blue } else { t.veil(0x4d) })
+        .border_color(if on { t.blue } else { t.surface_step(0.302) })
         .flex()
         .items_center()
         .justify_center();
     let mark = if several {
-        mark.rounded(px(3.)).when(on, |this| this.bg(t.blue).child(Icon::new(IconName::Check).size(px(10.)).text_color(gpui_kit::white())))
+        mark.rounded(px(3.)).when(on, |this| this.bg(t.accent).child(Icon::new(IconName::Check).size(px(10.)).text_color(t.on_accent)))
     } else {
         mark.rounded_full().when(on, |this| this.child(div().size(px(6.)).rounded_full().bg(t.blue)))
     };
@@ -254,7 +254,7 @@ fn option_row(id: String, label: String, recommended: bool, on: bool, several: b
                     .flex_none()
                     .px(px(5.))
                     .rounded(px(4.))
-                    .bg(t.veil(0x0f))
+                    .bg(t.surface_subtle)
                     .text_size(px(10.5))
                     .line_height(px(13.))
                     .text_color(t.text_muted)

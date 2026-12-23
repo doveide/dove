@@ -346,9 +346,9 @@ impl Render for Palette {
                         .px(px(9.))
                         .gap(px(7.))
                         .rounded(px(7.))
-                        .bg(t.veil(0x0f))
+                        .bg(t.surface_subtle)
                         .border_1()
-                        .border_color(t.veil(0x14))
+                        .border_color(t.border_subtle)
                         .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_faint))
                         .child(div().flex_1().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5))))
                         .child(div().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_faint).child("Space")),
@@ -361,7 +361,7 @@ impl Render for Palette {
                     .px(px(12.))
                     .py(px(12.))
                     .border_t_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(t.text_muted)
@@ -608,7 +608,7 @@ impl Render for NodeSearch {
             let mut out: Vec<AnyElement> = Vec::new();
             if let Some(section) = &row.section {
                 if section.is_empty() {
-                    out.push(div().h(px(9.)).flex().items_center().child(div().w_full().h(px(1.)).bg(t.veil(0x14))).into_any_element());
+                    out.push(div().h(px(9.)).flex().items_center().child(div().w_full().h(px(1.)).bg(t.surface_active)).into_any_element());
                 } else {
                     out.push(
                         div()
@@ -624,7 +624,7 @@ impl Render for NodeSearch {
                 }
             }
             let pick = row.pick.clone();
-            let hover = t.veil(0x14);
+            let hover = t.surface_hover;
             out.push(
                 h_flex()
                     .id(("flow-search-row", ix))
@@ -634,7 +634,7 @@ impl Render for NodeSearch {
                     .gap(px(8.))
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(ix == self.selected, |row| row.bg(t.veil(0x14)))
+                    .when(ix == self.selected, |row| row.bg(t.surface_active))
                     .hover(move |style| style.bg(hover))
                     .children(row.tile.map(|(icon, color)| {
                         div()
@@ -690,7 +690,7 @@ impl Render for NodeSearch {
                     .rounded(px(12.))
                     .bg(t.raised_bg)
                     .border_1()
-                    .border_color(t.veil(0x1f))
+                    .border_color(t.border_default)
                     .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
                     .font_family(t.ui_font.clone())
                     .occlude()
@@ -703,7 +703,7 @@ impl Render for NodeSearch {
                             .px(px(9.))
                             .gap(px(7.))
                             .rounded(px(7.))
-                            .bg(t.veil(0x0f))
+                            .bg(t.surface_subtle)
                             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_faint))
                             .child(div().flex_1().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5)))),
                     )

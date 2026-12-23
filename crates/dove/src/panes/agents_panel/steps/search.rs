@@ -51,7 +51,7 @@ impl Kind for Search {
             let place = SharedString::from(format!("{}:{}", hit.file_name(), hit.line));
             let path = cwd.join(&hit.path);
             let line = hit.line;
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             h_flex()
                 .id(body.at.id(&format!("hit-{ix}")))
                 .control(accesskit::Role::Link, format!("Open {place}"), t)

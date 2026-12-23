@@ -149,7 +149,7 @@ pub(super) fn window_modal(name: &'static str, top: Pixels, width: Pixels, view:
         .rounded(px(14.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
         .overflow_hidden()
         .occlude()
@@ -171,7 +171,7 @@ pub(super) fn window_modal(name: &'static str, top: Pixels, width: Pixels, view:
         .left_0()
         .right_0()
         .bottom_0()
-        .bg(gpui_kit::black().opacity(0.45))
+        .bg(t.scrim)
         .flex()
         .justify_center()
         .items_start()
@@ -897,7 +897,7 @@ impl ProviderDialog {
             .pl(px(18.))
             .pr(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .when(back, |this| {
                 this.child(
                     div()
@@ -910,9 +910,9 @@ impl ProviderDialog {
                         .py(px(3.))
                         .rounded(px(6.))
                         .border_1()
-                        .border_color(t.veil(0x24))
+                        .border_color(t.border_strong)
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x0a)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .on_click(cx.listener(|this, _, window, cx| this.enter(Dialog::Catalog, window, cx)))
                         .child(Icon::new(IconName::ChevronLeft).size(px(15.)).text_color(t.text))
                         .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child("All providers")),
@@ -929,7 +929,7 @@ impl ProviderDialog {
                     .size(px(24.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x14)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(|_, _, cx| close(cx))
                     .child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_secondary)),
             )
@@ -966,9 +966,9 @@ impl ProviderDialog {
                 .h(px(32.))
                 .px(px(10.))
                 .rounded(px(8.))
-                .bg(t.veil(0x0f))
+                .bg(t.surface_subtle)
                 .border(px(if searching { 1.5 } else { 1. }))
-                .border_color(if searching { t.blue } else { t.veil(0x14) })
+                .border_color(if searching { t.blue } else { t.border_subtle })
                 .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                 .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(13.))))
                 .when(searching, |this| {
@@ -1006,7 +1006,7 @@ impl ProviderDialog {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .when(on, |this| this.bg(with_alpha(t.blue, 0x2e)))
-                    .when(!on, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+                    .when(!on, |this| this.hover(|this| this.bg(t.surface_hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.category = category;
                         this.search.update(cx, |field, cx| field.set_value("", window, cx));
@@ -1033,7 +1033,7 @@ impl ProviderDialog {
                     .px(px(10.))
                     .rounded(px(7.))
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x0a)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(cx.listener(|this, _, window, cx| this.enter(Dialog::Compatible, window, cx)))
                     .child(
                         div()
@@ -1078,7 +1078,7 @@ impl ProviderDialog {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .when(selected, |this| this.bg(with_alpha(t.blue, 0x29)))
-                    .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+                    .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let step = if connected { Dialog::Models(id.clone()) } else { Dialog::Connect(id.clone()) };
                         this.enter(step, window, cx);
@@ -1135,7 +1135,7 @@ impl ProviderDialog {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .when(selected, |this| this.bg(with_alpha(t.blue, 0x29)))
-                    .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+                    .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
                     .on_click(cx.listener(|this, _, window, cx| this.enter(Dialog::Compatible, window, cx)))
                     .child(
                         div()
@@ -1145,9 +1145,9 @@ impl ProviderDialog {
                             .justify_center()
                             .size(px(30.))
                             .rounded(px(7.))
-                            .bg(t.veil(0x12))
+                            .bg(t.surface_active)
                             .border_1()
-                            .border_color(t.veil(0x0f))
+                            .border_color(t.border_subtle)
                             .child(Icon::new(IconName::Braces).size(px(14.)).text_color(t.text_secondary)),
                     )
                     .child(
@@ -1219,7 +1219,7 @@ impl ProviderDialog {
                     .pb(px(12.))
                     .px(px(18.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(Icon::new(IconName::Braces).size(px(12.)).text_color(t.text_muted))
                     .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Not listed?"))
                     .child(kit::link("add-compatible", "Add any OpenAI-compatible server", 12., t, |window, cx| {
@@ -1352,7 +1352,7 @@ impl ProviderDialog {
                                 .rounded(px(6.))
                                 .bg(t.input_bg)
                                 .border(px(if invalid { 1.5 } else { 1. }))
-                                .border_color(if invalid { t.red } else { t.veil(0x1a) })
+                                .border_color(if invalid { t.red } else { t.border_default })
                                 .font_family(t.mono_font.clone())
                                 .child(Input::new(&key.field).appearance(false).px_0().py_0().text_size(px(12.5)))
                                 .into_any_element()
@@ -1369,7 +1369,7 @@ impl ProviderDialog {
                     .py(px(8.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(if on { with_alpha(t.blue, 0x80) } else { t.veil(0x14) })
+                    .border_color(if on { with_alpha(t.blue, 0x80) } else { t.border_subtle })
                     .when(on, |this| this.bg(with_alpha(t.blue, 0x14)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1405,7 +1405,7 @@ impl ProviderDialog {
                 .py(px(4.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(t.veil(0x24))
+                .border_color(t.border_strong)
                 .cursor_pointer()
                 .text_size(px(12.))
                 .text_color(t.text)
@@ -1563,7 +1563,7 @@ impl ProviderDialog {
                 .px(px(10.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0a)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     Self::toggle_shown(&provider, &model, &every, cx);
                     cx.notify();
@@ -1659,7 +1659,7 @@ impl ProviderDialog {
                     .py(px(3.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .when(on, |this| this.bg(t.veil(0x24)))
+                    .when(on, |this| this.bg(t.surface_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.only_shown = only;
                         cx.notify();
@@ -1697,9 +1697,9 @@ impl ProviderDialog {
                                     .h(px(30.))
                                     .px(px(10.))
                                     .rounded(px(7.))
-                                    .bg(t.veil(0x0f))
+                                    .bg(t.surface_subtle)
                                     .border_1()
-                                    .border_color(t.veil(0x14))
+                                    .border_color(t.border_subtle)
                                     .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                                     .child(
                                         div()
@@ -1714,7 +1714,7 @@ impl ProviderDialog {
                                     .gap(px(2.))
                                     .p(px(2.))
                                     .rounded(px(7.))
-                                    .bg(t.veil(0x0f))
+                                    .bg(t.surface_subtle)
                                     .child(seg("All".into(), !self.only_shown, false, cx))
                                     .child(seg(format!("Shown · {shown_count}"), self.only_shown, true, cx)),
                             ),
@@ -1728,7 +1728,7 @@ impl ProviderDialog {
                             .w_full()
                             .pt(px(8.))
                             .border_t_1()
-                            .border_color(t.veil(0x12))
+                            .border_color(t.border_subtle)
                             .child(match self.most_used(id, &all) {
                                 Some(top) => kit::link(
                                     "show-most-used",
@@ -1849,7 +1849,7 @@ impl ProviderDialog {
                         .rounded(px(6.))
                         .bg(t.input_bg)
                         .border_1()
-                        .border_color(if focused { t.blue } else { t.veil(0x1a) })
+                        .border_color(if focused { t.blue } else { t.border_default })
                         .when(mono_text, |this| this.font_family(t.mono_font.clone()))
                         .child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.5))),
                 )
@@ -1958,7 +1958,7 @@ impl ProviderDialog {
                             .rounded(px(6.))
                             .bg(t.input_bg)
                             .border_1()
-                            .border_color(if self.error.is_some() { t.red } else { t.veil(0x1a) })
+                            .border_color(if self.error.is_some() { t.red } else { t.border_default })
                             .child(Input::new(&self.budget).appearance(false).px_0().py_0().text_size(px(12.5))),
                     )
                     .children(self.error.clone().map(|error| error_line(error, t)))
@@ -2022,7 +2022,7 @@ fn radio(on: bool, t: &Tokens) -> Div {
         .size(px(15.))
         .rounded_full()
         .border(px(1.5))
-        .border_color(if on { t.blue } else { t.veil(0x4d) })
+        .border_color(if on { t.blue } else { t.surface_step(0.302) })
         .when(on, |this| this.child(div().size(px(7.)).rounded_full().bg(t.blue)))
 }
 

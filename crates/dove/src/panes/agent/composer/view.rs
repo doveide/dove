@@ -276,7 +276,7 @@ impl Composer {
     /// hint), right detail pane showing the highlighted command's description.
     fn render_slash(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let hover_bg = t.hover_bg;
-        let selected_bg = t.veil(0x18);
+        let selected_bg = t.border_default;
         let groups = slash::grouped(&self.slash_matches);
 
         let mut rows: Vec<AnyElement> = Vec::with_capacity(self.slash_matches.len() + groups.len());
@@ -346,7 +346,7 @@ impl Composer {
                                 .px(px(5.))
                                 .py(px(1.))
                                 .rounded(px(4.))
-                                .bg(t.veil(0x0d))
+                                .bg(t.surface_subtle)
                                 .text_size(px(10.))
                                 .text_color(t.text_muted)
                                 .child(SharedString::from(source)),
@@ -386,7 +386,7 @@ impl Composer {
                 .when(!side_by_side, |this| this.w_full().border_t_1().px(px(10.)).py(px(7.)).gap(px(3.)))
                 .min_w_0()
                 .overflow_hidden()
-                .border_color(t.veil(0x16))
+                .border_color(t.border_default)
                 .child(
                     h_flex()
                         .w_full()
@@ -449,7 +449,7 @@ impl Composer {
             .px(px(10.))
             .py(px(5.))
             .border_t_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .text_size(px(10.5))
             .text_color(t.text_muted)
             .child("↑↓ move · Tab complete · Enter pick · Esc close");
@@ -462,13 +462,7 @@ impl Composer {
             .bg(t.panel_bg)
             .border_1()
             .border_color(t.border_strong)
-            .shadow(vec![BoxShadow {
-                color: hsla(0., 0., 0., 0.22),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(vec![t.drop_shadow(4., 16., 0x38)])
             .overflow_hidden()
             .child(body)
             .child(footer)

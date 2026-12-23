@@ -3510,6 +3510,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NextArea, window, cx| this.move_area(true, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousArea, window, cx| this.move_area(false, window, cx)))
             .on_action(cx.listener(|this, action: &SelectTheme, _, cx| this.select_theme(&action.0, cx)))
+            .on_action(|_: &ImportTheme, window, cx| theme::prompt_import_theme(window, cx))
             // Everything else works in a project: with none open these
             // aren't handled (the palette lists them disabled).
             .when(!self.blank, |el| {

@@ -29,7 +29,7 @@ impl ChangesPage {
             .child(
                 empty_note(
                     IconName::GitBranch,
-                    t.veil(0x0f),
+                    t.surface_subtle,
                     t.text_secondary,
                     "dove isn't using Git yet",
                     "Git keeps a history of your changes, so you can go back to any point and work with others. Agents work either way.",
@@ -116,7 +116,7 @@ impl ChangesPage {
                         .rounded(px(10.))
                         .bg(t.raised_bg)
                         .border_1()
-                        .border_color(t.veil(0x1f))
+                        .border_color(t.border_default)
                         .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
                         .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
                         .children(counts)
@@ -141,10 +141,10 @@ impl ChangesPage {
                                         .h(px(21.))
                                         .px(px(10.))
                                         .rounded(px(6.))
-                                        .bg(t.red)
+                                        .bg(t.danger)
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(white())
+                                        .text_color(t.on_danger)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| confirm(this, window, cx)))
                                         .child(label),

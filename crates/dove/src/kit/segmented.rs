@@ -104,8 +104,8 @@ impl RenderOnce for Segmented {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
         let large = self.large;
-        let hover = t.veil(0x0d);
-        let selected_bg = t.veil(0x1a);
+        let hover = t.surface_hover;
+        let selected_bg = t.border_default;
         let count = self.segments.len();
         let key_tag = format!("{:?}", self.id);
         let state = window.use_keyed_state(SharedString::from(format!("segmented-bounds-{key_tag}")), cx, |_, _| BoundsState::default());
@@ -166,7 +166,7 @@ impl RenderOnce for Segmented {
             .gap(px(2.))
             .p(px(if large { 3. } else { 2. }))
             .rounded(px(if large { 9. } else { 7. }))
-            .bg(t.veil(0x0a))
+            .bg(t.surface_subtle)
             .role(accesskit::Role::TabList)
             .when_some(self.name, |this, name| this.aria_label(name))
             .child(row_probe)

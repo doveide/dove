@@ -406,7 +406,7 @@ impl Render for GhostTab {
                 .pr(px(10.))
                 .py(px(5.))
                 .opacity(0.92)
-                .border_color(t.veil(0x33))
+                .border_color(t.border_strong)
                 .shadow(vec![Tokens::drop_shadow(&t, 8., 20., 0xa0)])
                 .child(div().text_size(px(12.5)).child(self.name.clone()))
         };

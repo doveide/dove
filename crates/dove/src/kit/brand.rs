@@ -37,30 +37,27 @@ impl Ground {
 
     /// The silhouette's, the folds' and the shade's colours; the silhouette's
     /// alone is the one-colour mark's (white on dark, near-black on light).
-    fn colors(self) -> [Hsla; 3] {
+    fn colors(self, t: &Tokens) -> [Hsla; 3] {
         match self {
-            Ground::Dark => [rgb(0xaeb7bd).into(), rgb(0xffffff).into(), rgb(0xd0d4d8).into()],
-            Ground::Light => [rgb(0x56565e).into(), rgb(0x1c1c1e).into(), rgb(0x3a3a40).into()],
+            Ground::Dark => t.brand_mark_dark,
+            Ground::Light => t.brand_mark_light,
         }
     }
 
-    fn one_colour(self) -> Hsla {
-        match self {
-            Ground::Dark => rgb(0xffffff).into(),
-            Ground::Light => rgb(0x1c1c1e).into(),
-        }
+    fn one_colour(self, t: &Tokens) -> Hsla {
+        self.colors(t)[1]
     }
 }
 
 /// The mark, `width` wide, in its version for `ground`.
-pub fn dove_mark(width: f32, ground: Ground) -> Div {
+pub fn dove_mark(width: f32, ground: Ground, t: &Tokens) -> Div {
     let (w, h) = (px(width), px(width * ASPECT));
     let layer = |path: &'static str, color: Hsla| svg().path(path).absolute().top_0().left_0().w(w).h(h).text_color(color);
     let mark = div().relative().flex_none().w(w).h(h);
     if width < FOLDS_FROM {
-        return mark.child(layer(SILHOUETTE, ground.one_colour()));
+        return mark.child(layer(SILHOUETTE, ground.one_colour(t)));
     }
-    let [silhouette, folds, shade] = ground.colors();
+    let [silhouette, folds, shade] = ground.colors(t);
     mark.child(layer(SILHOUETTE, silhouette)).child(layer(FOLDS, folds)).child(layer(SHADE, shade))
 }
 
@@ -68,6 +65,14 @@ pub fn dove_mark(width: f32, ground: Ground) -> Div {
 /// tile in the dark theme and a near-black one in the light theme, as the app
 /// icon (the start page, the first-run welcome, the tray card).
 pub fn dove_tile(size: f32, radius: f32, mark_width: f32, t: &Tokens) -> Div {
-    let (bg, ground): (Hsla, _) = if t.dark { (rgb(0xffffff).into(), Ground::Light) } else { (rgb(0x1c1c1e).into(), Ground::Dark) };
-    div().flex().flex_none().items_center().justify_center().size(px(size)).rounded(px(radius)).bg(bg).child(dove_mark(mark_width, ground))
+    let ground = if t.dark { Ground::Light } else { Ground::Dark };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .rounded(px(radius))
+        .bg(t.brand_tile_bg)
+        .child(dove_mark(mark_width, ground, t))
 }

@@ -154,7 +154,7 @@ impl Render for BringDialog {
                 .items_start()
                 .gap(px(10.))
                 .py(px(9.))
-                .when(!last, |this| this.border_b_1().border_color(t.veil(0x0f)))
+                .when(!last, |this| this.border_b_1().border_color(t.border_subtle))
                 .when(enabled, |this| this.cursor_pointer())
                 .when(!enabled, |this| this.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -264,7 +264,7 @@ impl Render for BringDialog {
                         .px(px(6.))
                         .py(px(1.))
                         .rounded(px(5.))
-                        .bg(t.veil(0x12))
+                        .bg(t.surface_active)
                         .text_size(px(11.))
                         .line_height(px(13.))
                         .text_color(t.text_muted)

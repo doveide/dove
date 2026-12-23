@@ -404,7 +404,7 @@ fn render_jump(panel: &WeakEntity<FilePanel>, cx: &mut App) -> AnyElement {
                         .px(px(6.))
                         .py(px(1.))
                         .rounded(px(4.))
-                        .bg(t.veil(0x12))
+                        .bg(t.surface_active)
                         .font_family(t.mono_font.clone())
                         .text_size(px(10.5))
                         .text_color(t.text_muted)

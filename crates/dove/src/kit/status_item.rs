@@ -9,7 +9,7 @@ use crate::theme::Tokens;
 
 /// An empty clickable item; add its dot, icon and text in secondary ink.
 pub fn status_item(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
-    let hover = t.veil(0x0d);
+    let hover = t.surface_hover;
     div()
         .id(id)
         .flex()

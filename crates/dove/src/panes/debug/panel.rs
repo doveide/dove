@@ -656,7 +656,7 @@ impl DebugPanel {
             .h(px(16.))
             .rounded(px(8.))
             .bg(crate::panes::mix(t.border_strong, t.accent, shown))
-            .child(div().absolute().top(px(2.)).left(px(2. + 12. * shown)).size(px(12.)).rounded_full().bg(gpui_kit::white()))
+            .child(div().absolute().top(px(2.)).left(px(2. + 12. * shown)).size(px(12.)).rounded_full().bg(t.toggle_knob))
     }
 
     fn render_breakpoints(&self, rows: &mut Vec<AnyElement>, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) {

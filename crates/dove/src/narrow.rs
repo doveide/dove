@@ -109,7 +109,7 @@ pub fn agents_pin(t: &Tokens, cx: &App) -> Option<AnyElement> {
         return None;
     }
     let label = if pin.pinned { "Let the panel slide over the editor" } else { "Keep the panel open" };
-    let hover = t.veil(0x0d);
+    let hover = t.surface_hover;
     Some(
         div()
             .id("agents-panel-pin")
@@ -120,7 +120,7 @@ pub fn agents_pin(t: &Tokens, cx: &App) -> Option<AnyElement> {
             .px(px(4.))
             .rounded(px(6.))
             .cursor_pointer()
-            .when(pin.pinned, |this| this.bg(t.veil(0x1a)))
+            .when(pin.pinned, |this| this.bg(t.surface_active))
             .hover(move |this| this.bg(hover))
             .control(gpui_kit::accesskit::Role::Button, label, t)
             .aria_toggled(if pin.pinned { gpui_kit::accesskit::Toggled::True } else { gpui_kit::accesskit::Toggled::False })
@@ -144,7 +144,7 @@ fn with_workspace(window: &mut Window, cx: &mut App, then: impl FnOnce(&mut Work
 
 /// A rail's square button: 34px, radius 8, lit while `on`.
 fn rail_button(id: impl Into<ElementId>, icon: IconName, icon_size: f32, on: bool, label: SharedString, t: &Tokens) -> Stateful<Div> {
-    let hover = t.veil(0x0d);
+    let hover = t.surface_hover;
     let tip = label.clone();
     div()
         .id(id)
@@ -155,7 +155,7 @@ fn rail_button(id: impl Into<ElementId>, icon: IconName, icon_size: f32, on: boo
         .size(px(34.))
         .rounded(px(8.))
         .cursor_pointer()
-        .when(on, |this| this.bg(t.veil(0x1a)))
+        .when(on, |this| this.bg(t.surface_active))
         .when(!on, |this| this.hover(move |this| this.bg(hover)))
         .control(gpui_kit::accesskit::Role::Button, label, t)
         .managed_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -301,7 +301,7 @@ pub fn agents_rail(root: &std::path::Path, open: bool, cx: &App) -> impl IntoEle
                 .size(px(26.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0d)))
+                .hover(|this| this.bg(t.surface_hover))
                 .control(gpui_kit::accesskit::Role::Button, "Ask AI", &t)
                 .managed_tooltip(|window, cx| Tooltip::new("Ask AI").build(window, cx))
                 .on_click(|_, window, cx| {

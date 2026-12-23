@@ -204,7 +204,7 @@ fn common_folder(files: &[String]) -> Option<String> {
 fn key_chip(keys: SharedString, on_primary: Option<Hsla>, t: &Tokens) -> Div {
     let (bg, ink) = match on_primary {
         Some(ink) => (t.shade(0x1f), ink.opacity(0.8)),
-        None => (t.veil(0x14), t.text_muted),
+        None => (t.border_subtle, t.text_muted),
     };
     div()
         .flex_none()
@@ -288,7 +288,7 @@ pub(super) fn outline(id: SharedString, label: impl Into<SharedString>, lit: boo
 
 /// [`outline`] named `label`, showing `words`.
 fn outline_of(id: SharedString, label: SharedString, words: impl IntoElement, lit: bool, t: &Tokens) -> Stateful<Div> {
-    let hover = t.veil(0x0d);
+    let hover = t.surface_hover;
     div()
         .id(id)
         .control(accesskit::Role::Button, label, t)
@@ -299,8 +299,8 @@ fn outline_of(id: SharedString, label: SharedString, words: impl IntoElement, li
         .px(px(10.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
-        .when(lit, |this| this.bg(t.veil(0x14)))
+        .border_color(t.border_strong)
+        .when(lit, |this| this.bg(t.surface_active))
         .text_size(px(12.))
         .line_height(px(15.))
         .text_color(t.text)
@@ -327,11 +327,11 @@ fn primary_of(id: SharedString, label: SharedString, words: impl IntoElement, bl
         .py(px(3.))
         .px(px(9.))
         .rounded(px(6.))
-        .bg(if blue { t.blue } else { t.primary })
+        .bg(if blue { t.accent } else { t.primary })
         .text_size(px(12.))
         .line_height(px(15.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(if blue { gpui_kit::white() } else { t.on_primary })
+        .text_color(if blue { t.on_accent } else { t.on_primary })
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(|this| this.opacity(0.88))
@@ -513,7 +513,7 @@ fn answers(
     };
     let deny_why = {
         let (session, approval) = (session.clone(), approval.clone());
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         div()
             .id(SharedString::from(format!("deny-why-{id}")))
             .control(accesskit::Role::Button, "Deny and tell why", t)
@@ -525,7 +525,7 @@ fn answers(
             .px(px(6.))
             .rounded(px(6.))
             .border_1()
-            .border_color(t.veil(0x24))
+            .border_color(t.border_strong)
             .cursor_pointer()
             .hover(move |this| this.bg(hover))
             .tooltip(|window, cx| Tooltip::new("Deny and tell why (optional)").build(window, cx))
@@ -577,7 +577,7 @@ fn answers(
     let allow = {
         let (session, approval) = (session.clone(), approval.clone());
         let blue = request.kind == RequestKind::Push;
-        let ink = if blue { gpui_kit::white() } else { t.on_primary };
+        let ink = if blue { t.on_accent } else { t.on_primary };
         let label = SharedString::from(go);
         let words = words(&label, allow_keys.as_ref(), shown.hints);
         keyed(primary_of(format!("allow-{id}").into(), label, words, blue, t), allow_keys, shown.hints, Some(ink), t).on_click(
@@ -674,7 +674,7 @@ fn why_answers(
                 .gap(px(6.))
                 .pt(px(8.))
                 .border_t_1()
-                .border_color(t.veil(0x12))
+                .border_color(t.border_subtle)
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -735,7 +735,7 @@ fn always_button(
 fn always_menu(session: &Entity<AgentSession>, approval: &Approval, request: &PermissionRequest, t: &Tokens, cx: &mut App) -> AnyElement {
     let (scope, choices) = choices(session, approval, request, cx);
     let width = if request.kind == RequestKind::Internet { 300. } else { 320. };
-    let item_hover = t.veil(0x17);
+    let item_hover = t.surface_hover;
     let item =
         |id: SharedString, icon: IconName, icon_size: f32, label: String, detail: Option<String>| {
             let label = SharedString::from(label);
@@ -757,7 +757,7 @@ fn always_menu(session: &Entity<AgentSession>, approval: &Approval, request: &Pe
                     div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(detail)
                 }))
         };
-    let separator = || div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.veil(0x14)));
+    let separator = || div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.surface_active));
     let mut rows: Vec<AnyElement> = Vec::new();
     let mut task_shown = false;
     for (ix, choice) in choices.into_iter().enumerate() {
@@ -795,7 +795,7 @@ fn always_menu(session: &Entity<AgentSession>, approval: &Approval, request: &Pe
         .rounded(px(10.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
         .on_mouse_down_out(|_, _, cx| {
             let ui = cx.default_global::<Ui>();

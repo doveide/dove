@@ -555,7 +555,7 @@ impl Render for AiPanel {
                             .px(px(8.))
                             .gap(px(6.))
                             .rounded(px(6.))
-                            .bg(t.veil(0x0a))
+                            .bg(t.surface_subtle)
                             .child(
                                 Icon::new(if *fate == Fate::Kept { IconName::Check } else { IconName::Undo2 })
                                     .size(px(14.))
@@ -597,7 +597,7 @@ impl Render for AiPanel {
                     .rounded(px(10.))
                     .bg(t.input_bg)
                     .border_1()
-                    .border_color(t.veil(0x1a))
+                    .border_color(t.border_default)
                     .child(Textarea::new(&self.input).appearance(false).px_0().py_0().text_size(px(12.5)))
                     .child(
                         h_flex().w_full().child(div().text_size(px(11.)).text_color(t.text_faint).child(hint)).child(div().flex_1()).child(

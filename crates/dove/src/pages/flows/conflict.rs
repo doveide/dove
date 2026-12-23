@@ -135,7 +135,7 @@ impl Render for MergeView {
                     .px(px(10.))
                     .rounded(px(5.))
                     .text_size(px(12.))
-                    .when(on, |el| el.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                    .when(on, |el| el.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
                     .when(!on, |el| el.text_color(t.text_secondary).cursor_pointer())
                     .child(label)
             };
@@ -145,7 +145,7 @@ impl Render for MergeView {
                 .gap(px(10.))
                 .py(px(8.))
                 .px(px(10.))
-                .when(ix > 0, |this| this.border_t_1().border_color(t.veil(0x0f)))
+                .when(ix > 0, |this| this.border_t_1().border_color(t.border_subtle))
                 .child(
                     div()
                         .flex()
@@ -170,7 +170,7 @@ impl Render for MergeView {
                         .gap(px(2.))
                         .p(px(2.))
                         .rounded(px(7.))
-                        .bg(t.veil(0x0f))
+                        .bg(t.surface_subtle)
                         .child(option("merge-yours", "Yours".into(), Side::Yours, self).on_click(cx.listener(move |this, _, _, cx| {
                             this.picks[ix] = Side::Yours;
                             cx.notify();
@@ -224,7 +224,7 @@ impl Render for MergeView {
                     .when(self.read.merge.conflicts.is_empty(), |this| {
                         this.child(div().text_size(px(12.)).text_color(t.text_muted).child("Nothing left to pick: save the merge."))
                     })
-                    .child(div().flex().flex_col().rounded(px(8.)).border_1().border_color(t.veil(0x14)).children(rows))
+                    .child(div().flex().flex_col().rounded(px(8.)).border_1().border_color(t.border_subtle).children(rows))
                     .children(graphs),
             )
             .child(
@@ -235,7 +235,7 @@ impl Render for MergeView {
                     .py(px(12.))
                     .px(px(16.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(
                         button("merge-graphs", if self.graphs { "Hide the graphs" } else { "See both as graphs" }, Look::Outline, &t)
                             .on_click(cx.listener(|this, _, _, cx| {

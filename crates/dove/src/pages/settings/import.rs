@@ -358,10 +358,17 @@ pub fn apply(found: &Found, source: Source, picks: Picks, cx: &mut App) -> Strin
         }
     }
     if picks.theme
-        && let Some((_, theme)) = &found.theme
+        && let Some((theme_name, theme)) = &found.theme
     {
-        store::set("appearance.theme", &Scope::User, Some(Value::from(theme.setting())), cx);
-        parts.push("the theme".to_string());
+        if let Some(ext_dir) = source.extensions_dir()
+            && let Some(theme_path) = vscode::find_extension_theme(&ext_dir, theme_name)
+            && crate::theme::import_theme_from_path(&theme_path, cx).is_ok()
+        {
+            parts.push(format!("the {theme_name} theme"));
+        } else {
+            store::set("appearance.theme", &Scope::User, Some(Value::from(theme.setting())), cx);
+            parts.push("the theme".to_string());
+        }
     }
     if picks.extensions && !found.built_in.is_empty() {
         let mut servers = crate::settings::language_servers();
@@ -513,7 +520,7 @@ impl Render for ImportDialog {
                 .py(px(3.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(on, |this| this.bg(t.veil(0x24)))
+                .when(on, |this| this.bg(t.surface_active))
                 .on_click(cx.listener(move |this, _, _, cx| this.pick(which, cx)))
                 .child(
                     div()
@@ -534,7 +541,7 @@ impl Render for ImportDialog {
             .id("import-backdrop")
             .absolute()
             .inset_0()
-            .bg(gpui_kit::black().opacity(0.45))
+            .bg(t.scrim)
             .px(px(16.))
             .flex()
             .justify_center()
@@ -555,7 +562,7 @@ impl Render for ImportDialog {
                     .pb(px(16.))
                     .rounded(px(14.))
                     .border_1()
-                    .border_color(t.veil(0x1f))
+                    .border_color(t.border_default)
                     .bg(t.raised_bg)
                     .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -580,7 +587,7 @@ impl Render for ImportDialog {
                                     .gap(px(2.))
                                     .p(px(2.))
                                     .rounded(px(7.))
-                                    .bg(t.veil(0x0f))
+                                    .bg(t.surface_subtle)
                                     .child(source("import-vscode", "VS Code", Source::VsCode))
                                     .child(source("import-cursor", "Cursor", Source::Cursor)),
                             )
@@ -639,7 +646,7 @@ impl Render for ImportDialog {
                                     .py(px(3.))
                                     .rounded(px(6.))
                                     .border_1()
-                                    .border_color(t.veil(0x24))
+                                    .border_color(t.border_strong)
                                     .cursor_pointer()
                                     .text_size(px(12.))
                                     .line_height(px(15.))

@@ -292,15 +292,15 @@ impl Palette {
         Self {
             // A node is the chat card's wash (white 4%) in its 12% hairline;
             // a highlighted (`classDef`/`style`) node is blue, like a link.
-            node_fill: t.veil(0x0a),
-            node_stroke: t.veil(0x1f),
+            node_fill: t.surface_subtle,
+            node_stroke: t.border_default,
             hot_fill: with_alpha(t.blue, 0x1f),
             hot_stroke: with_alpha(t.blue, 0x99),
             edge: t.text_muted,
             message: t.text_muted,
-            rule: t.veil(0x1f),
-            cluster: t.veil(0x14),
-            tint: t.veil(0x0a),
+            rule: t.border_default,
+            cluster: t.border_subtle,
+            tint: t.surface_subtle,
             note_fill: t.raised_bg,
         }
     }

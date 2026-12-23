@@ -201,7 +201,7 @@ impl Render for RenamePopover {
             .rounded(px(6.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1a))
+            .border_color(t.border_default)
             .text_size(px(11.5))
             .whitespace_nowrap();
         let hint = match (&self.error, self.renaming.is_some(), self.count) {

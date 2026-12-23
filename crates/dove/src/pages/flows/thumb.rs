@@ -528,9 +528,9 @@ pub fn thumbnail(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<
         .max_w_full()
         .h(px(h))
         .rounded(px(8.))
-        .bg(gpui_kit::black().opacity(0x38 as f32 / 255.))
+        .bg(t.shade(0x38))
         .border_1()
-        .border_color(t.veil(0x0d))
+        .border_color(t.border_subtle)
         .overflow_hidden()
         .child(wires)
         .children(placed.iter().map(|node| node_box(node, &t)))
@@ -542,7 +542,7 @@ fn node_box(node: &Placed, t: &Tokens) -> AnyElement {
         (Some(Mark::Added), _) => (t.green, 1.5),
         (Some(Mark::Changed), _) => (t.yellow, 1.5),
         (Some(Mark::Removed), _) | (None, true) => (t.red, 1.5),
-        (None, false) => (t.veil(0x1f), 1.),
+        (None, false) => (t.border_default, 1.),
     };
     let stack = |offset: f32, alpha: u8| {
         div()
@@ -554,7 +554,7 @@ fn node_box(node: &Placed, t: &Tokens) -> AnyElement {
             .rounded(px(5.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(alpha))
+            .border_color(t.surface_step(f32::from(alpha) / 255.0))
     };
     let mut out = div().absolute().left_0().top_0().size_full();
     if node.copies > 1 {

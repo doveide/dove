@@ -128,7 +128,7 @@ impl Render for ConditionEditor {
                 .items_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .bg(t.veil(0x1a).opacity(on))
+                .bg(t.border_default.opacity(on))
                 .text_size(px(11.5))
                 .text_color(mix(t.text_secondary, t.text, on))
                 .when(on > 0.5, |this| this.font_weight(FontWeight::MEDIUM))
@@ -149,7 +149,7 @@ impl Render for ConditionEditor {
             .rounded(px(8.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![t.drop_shadow(8., 22., 0x90)])
             .font_family(t.ui_font.clone())
             .text_color(t.text)
@@ -168,7 +168,7 @@ impl Render for ConditionEditor {
                     .child(div().flex_none().size(px(9.)).rounded_full().bg(t.red))
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Breakpoint on line {}", self.line)))
                     .child(div().flex_1())
-                    .child(h_flex().p(px(2.)).gap(px(2.)).rounded(px(6.)).bg(t.veil(0x0d)).children(segments)),
+                    .child(h_flex().p(px(2.)).gap(px(2.)).rounded(px(6.)).bg(t.surface_subtle).children(segments)),
             )
             .child(
                 h_flex()

@@ -1345,7 +1345,7 @@ impl ShellPopups {
             .gap(px(1.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(10.))
             .shadow(vec![Tokens::drop_shadow(t, 14., 36., 0xb0)])
             .children(lines.iter().enumerate().map(|(ix, line)| {
@@ -1366,7 +1366,7 @@ impl ShellPopups {
                 .px(px(9.))
                 .child(kit::section_label(label.clone(), t.text_muted))
                 .into_any_element(),
-            Line::Separator => div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.veil(0x14))).into_any_element(),
+            Line::Separator => div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.surface_active)).into_any_element(),
             Line::Row(row) => {
                 let this = self.this.clone();
                 let hover = self.this.clone();
@@ -1385,7 +1385,7 @@ impl ShellPopups {
                     .h(px(26.))
                     .px(px(9.))
                     .rounded(px(6.))
-                    .when(selected, |this| this.bg(t.veil(0x17)))
+                    .when(selected, |this| this.bg(t.surface_active))
                     .when(!row.faint, |this| this.cursor_pointer())
                     .when_some(slot, |this, slot| {
                         // Hovering a submenu's row opens it; another row
@@ -1559,8 +1559,8 @@ impl ShellPopups {
                     .px(px(4.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .when(selected == ix, |this| this.bg(t.veil(0x17)))
-                    .hover(|this| this.bg(t.veil(0x0d)))
+                    .when(selected == ix, |this| this.bg(t.surface_active))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(move |_, window, cx| {
                         let _ = open.update(cx, |this, cx| this.run(target.clone(), window, cx));
                     })
@@ -1656,8 +1656,8 @@ impl ShellPopups {
                         .px(px(4.))
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .when(selected == ix, |this| this.bg(t.veil(0x17)))
-                        .hover(|this| this.bg(t.veil(0x0d)))
+                        .when(selected == ix, |this| this.bg(t.surface_active))
+                        .hover(|this| this.bg(t.surface_hover))
                         .on_click(move |_, window, cx| {
                             let _ = open.update(cx, |this, cx| this.run(target.clone(), window, cx));
                         })
@@ -1748,7 +1748,7 @@ impl ShellPopups {
                     if primary {
                         this.bg(t.primary).text_color(t.on_primary).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.88))
                     } else {
-                        this.border_1().border_color(t.veil(0x24)).text_color(t.text).hover(|this| this.bg(t.veil(0x0d)))
+                        this.border_1().border_color(t.border_strong).text_color(t.text).hover(|this| this.bg(t.surface_hover))
                     }
                 })
                 .when(selected == ix, |this| this.border_1().border_color(t.blue))
@@ -1813,7 +1813,7 @@ impl ShellPopups {
             .p(px(8.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(10.))
             .shadow(vec![Tokens::drop_shadow(&t, 12., 32., 0xb0)])
             .child(
@@ -1852,7 +1852,7 @@ impl ShellPopups {
             .p(px(6.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(10.))
             .shadow(vec![Tokens::drop_shadow(&t, 12., 32., 0xb0)])
             .child(
@@ -1884,7 +1884,7 @@ impl ShellPopups {
         }
         let mut auto_row = Row::new(Glyph::Blank, "Auto-detect", Target::Language(None));
         auto_row.trailing = Some((if auto { "on" } else { "off" }.into(), auto));
-        card.child(div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.veil(0x14))))
+        card.child(div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.surface_active)))
             .child(self.list_row(count, auto_row, selected == count, &t))
             .into_any_element()
     }
@@ -2014,7 +2014,7 @@ fn popup_card(width: f32, t: &Tokens) -> Div {
         .w(px(width))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .rounded(px(10.))
         .shadow(vec![Tokens::drop_shadow(t, 12., 32., 0xb0)])
         .overflow_hidden()
@@ -2163,7 +2163,7 @@ impl ShellPopups {
             .p(px(8.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(10.))
             .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
             .child(

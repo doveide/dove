@@ -227,7 +227,7 @@ impl StartScreen {
                 .px(px(12.))
                 .rounded(px(9.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0a)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
                 .child(ui::tile(32., 8., tile_bg, icon))
                 .child(
@@ -253,7 +253,7 @@ impl StartScreen {
                 .px(px(12.))
                 .rounded(px(8.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0a)))
+                .hover(|this| this.bg(t.surface_hover))
                 .child(Icon::new(icon).size(px(icon_size)).text_color(t.text_secondary))
                 .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_secondary).child(text))
                 .children(right)
@@ -282,7 +282,7 @@ impl StartScreen {
             .pl(px(56.))
             .bg(t.chrome_bg)
             .border_r_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div().flex().items_center().gap(px(12.)).child(kit::dove_tile(44., 11., 24.29, &t)).child(
                     div()
@@ -481,7 +481,7 @@ impl StartScreen {
             .h(px(56.))
             .px(px(10.))
             .rounded(px(9.))
-            .when(hovered || selected, |this| this.bg(t.veil(0x0f)))
+            .when(hovered || selected, |this| this.bg(t.surface_subtle))
             // The row the keys are on is ringed in the accent, as keyboard
             // focus is (a border: the list clips a ring's shadow).
             .border_2()
@@ -517,7 +517,9 @@ impl StartScreen {
                     .rounded(px(7.))
                     .bg(hue)
                     .when(missing, |this| this.opacity(0.4))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child(letter)),
+                    .child(
+                        div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(crate::theme::on_color(hue)).child(letter),
+                    ),
             )
             .child(
                 div()
@@ -563,7 +565,7 @@ impl StartScreen {
             .items_center()
             .justify_center()
             .gap(px(10.))
-            .child(ui::tile(32., 8., t.veil(0x0f), Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary)))
+            .child(ui::tile(32., 8., t.surface_subtle, Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary)))
             .child(
                 div()
                     .text_size(px(13.5))
@@ -601,9 +603,9 @@ impl StartScreen {
                             .px(px(10.))
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(t.veil(0x24))
+                            .border_color(t.border_strong)
                             .cursor_pointer()
-                            .hover(|this| this.bg(t.veil(0x0a)))
+                            .hover(|this| this.bg(t.surface_hover))
                             .text_size(px(12.))
                             .line_height(px(15.))
                             .text_color(t.text)
@@ -692,9 +694,9 @@ impl StartScreen {
                     .rounded(px(9.))
                     .border_1()
                     .border_dashed()
-                    .border_color(t.veil(0x1f))
+                    .border_color(t.border_default)
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x08)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::PickFolder)))
                     .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary))
                     .child(
@@ -719,7 +721,7 @@ impl StartScreen {
                 .rounded(px(10.))
                 .border_1()
                 .border_dashed()
-                .border_color(t.veil(0x1f))
+                .border_color(t.border_default)
                 .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_muted))
                 .child(div().text_size(px(12.5)).text_color(t.text_muted).child("Drop a folder here to open it")),
         )

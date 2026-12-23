@@ -146,8 +146,8 @@ impl Render for OutputPanel {
                 .rounded(px(6.))
                 .text_size(px(12.))
                 .cursor_pointer()
-                .when(selected, |chip| chip.bg(t.veil(0x17)).text_color(t.text).font_weight(FontWeight::MEDIUM))
-                .when(!selected, |chip| chip.text_color(t.text_secondary).hover(|chip| chip.bg(t.veil(0x0a))))
+                .when(selected, |chip| chip.bg(t.surface_active).text_color(t.text).font_weight(FontWeight::MEDIUM))
+                .when(!selected, |chip| chip.text_color(t.text_secondary).hover(|chip| chip.bg(t.surface_hover)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.pick(kind, cx)))
         };

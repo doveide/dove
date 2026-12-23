@@ -1690,12 +1690,26 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   `<config>/dove/themes/` (with reusable `vars` palette aliases, partial overrides that inherit
   cleanly from Dark or Light defaults, Draft 2019-09 JSON Schema autocomplete, and safe hot-reload
   that keeps the previous valid theme active with a warning toast if a file has invalid JSON).
+  Semantic surfaces (`surface_subtle`, `surface_hover`, `surface_active`, `surface_selected`),
+  borders (`border_subtle`, `border_default`, `border_strong`), theme-aware tooltips/scrims,
+  WCAG-safe button foregrounds (`on_accent`, `on_danger`, `on_warning`, `on_success`), and
+  hue-steered OKLCH `agent_roles` colors are derived perceptually in OKLab/OKLCH so any tinted
+  dark, light, or high-contrast theme stays legible without hex lookup tables or hardcoded UI
+  color bypasses. `SyntaxTheme` maps full dotted tree-sitter capture scopes with O(1) style IDs,
+  longest dot-prefix fallback (`function.method.call` → `function.method` → `function`), and
+  theme-driven `font_style`, `font_weight`, `underline`, `strikethrough`, and `background_color`.
+  **VS Code & Zed theme import** (`Theme: Import VS Code or Zed theme…` in Ctrl+K, the Import
+  button in Settings › Appearance, and VS Code settings import) converts VS Code workbench
+  `colors` + TextMate `tokenColors` and Zed theme families into Dove theme files in
+  `<config>/dove/themes/` with OKLab-derived Flow, Flame, and agent role tokens.
   `appearance.theme` supports both flat names and dual dark/light auto-slots (`{ "mode": "system",
-  "dark": "gruvbox-dark", "light": "ayu-light" }`), and `appearance.theme_overrides` layers global
-  or per-theme overrides in `settings.jsonc`. Hovering theme cards in Settings › Appearance or
-  browsing `Theme:` commands in Ctrl+K previews live and reverts cleanly on leave/Esc. An accent
-  colour and motion springs/eases scaled by the Pace setting (Calm / Balanced / Fast) apply on
-  top; the taskbar icon follows the active light/dark appearance.
+  "dark": "gruvbox-dark", "light": "ayu-light" }`), `appearance.theme_overrides` layers global
+  or per-theme overrides in `settings.jsonc`, and `appearance.color_blind_mode` shifts added diff
+  green toward distinguishable cyan-blue in OKLCH. Hovering theme cards in Settings › Appearance or
+  browsing `Theme:` commands in Ctrl+K previews live and reverts cleanly on leave/Esc. Choosing an
+  accent colour updates `accent`/`link`/`on_accent` without overwriting literal semantic `blue`;
+  motion springs/eases scaled by the Pace setting (Calm / Balanced / Fast) apply on top, and the
+  taskbar icon follows the active light/dark appearance.
 - **Desktop dock** (Windows, and Linux under X11; not macOS, whose windows can't take the
   mouse in only part of themselves, nor Wayland) — when dove is minimized while agents run (or always, per
   Settings › Agents › Desktop dock), a small glass bar floats on the desktop: the dove mark (click

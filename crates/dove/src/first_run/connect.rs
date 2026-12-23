@@ -408,7 +408,7 @@ impl FirstRun {
             (Filter::All, "All"),
         ];
         let segmented = filters.iter().fold(
-            div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)),
+            div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle),
             |row, (filter, label)| {
                 let on = self.connect.filter == *filter;
                 let filter = *filter;
@@ -419,7 +419,7 @@ impl FirstRun {
                         .px(px(10.))
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .when(on, |this| this.bg(t.veil(0x24)))
+                        .when(on, |this| this.bg(t.surface_active))
                         .text_size(px(12.))
                         .line_height(px(15.))
                         .text_color(if on { t.text } else { t.text_secondary })
@@ -611,7 +611,10 @@ impl FirstRun {
                             if on {
                                 this.bg(with_alpha(t.blue, 0x14)).border(px(1.5)).border_color(t.blue)
                             } else {
-                                this.bg(t.raised_bg).border_1().border_color(t.veil(0x14)).hover(|this| this.border_color(t.veil(0x24)))
+                                this.bg(t.raised_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .hover(|this| this.border_color(t.border_strong))
                             }
                         })
                         .when(dim, |this| this.opacity(0.45))
@@ -667,8 +670,8 @@ impl FirstRun {
                 .gap(px(10.))
                 .py(px(10.))
                 .px(px(12.))
-                .when(ix > 0, |this| this.border_t_1().border_color(t.veil(0x0f)))
-                .when(self.connect.selected.as_ref() == Some(&id), |this| this.bg(t.veil(0x0a)))
+                .when(ix > 0, |this| this.border_t_1().border_color(t.border_subtle))
+                .when(self.connect.selected.as_ref() == Some(&id), |this| this.bg(t.surface_subtle))
                 .child(providers::tile(&id, 26., t))
                 .child(
                     div()
@@ -715,7 +718,7 @@ impl FirstRun {
                     .rounded(px(10.))
                     .bg(t.raised_bg)
                     .border_1()
-                    .border_color(t.veil(0x14))
+                    .border_color(t.border_subtle)
                     .children(rows),
             )
             .child(
@@ -727,7 +730,7 @@ impl FirstRun {
                     .px(px(12.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(t.veil(0x24))
+                    .border_color(t.border_strong)
                     .child(Icon::new(IconName::Braces).size(px(12.)).text_color(t.text_secondary))
                     .child(
                         div()
@@ -822,9 +825,9 @@ impl FirstRun {
             .pb(px(14.))
             .px(px(16.))
             .rounded(px(10.))
-            .bg(t.veil(0x08))
+            .bg(t.surface_subtle)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .child(header);
         let models_line = |count: usize| {
             let names: Vec<String> = models::picker_models(cx)

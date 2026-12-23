@@ -110,19 +110,21 @@ impl ChangesPage {
             .text_size(px(12.))
             .map(|this| {
                 if lit {
-                    this.bg(t.blue).text_color(white()).font_weight(FontWeight::SEMIBOLD)
+                    this.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD)
                 } else if rejected {
                     this.border_1().border_color(with_alpha(t.red, 0x80)).text_color(t.red)
                 } else {
-                    this.border_1().border_color(t.veil(0x24)).text_color(t.text)
+                    this.border_1().border_color(t.border_strong).text_color(t.text)
                 }
             })
             .when(count == 0 || busy.is_some(), |this| this.opacity(0.5))
             .when(count > 0 && busy.is_none(), |this| {
-                this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d))).on_click(cx.listener(|this, _, window, cx| this.push(window, cx)))
+                this.cursor_pointer()
+                    .hover(|this| this.bg(t.surface_hover))
+                    .on_click(cx.listener(|this, _, window, cx| this.push(window, cx)))
             })
             .child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(if lit {
-                white()
+                t.on_accent
             } else if rejected {
                 t.red
             } else {
@@ -138,7 +140,7 @@ impl ChangesPage {
             .pl(px(14.))
             .pr(px(10.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_secondary))
             .child(
                 div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(branch),
@@ -306,7 +308,7 @@ impl ChangesPage {
                 } else if selected {
                     this.bg(with_alpha(t.blue, 0x24))
                 } else if hovered {
-                    this.bg(t.veil(0x0f))
+                    this.bg(t.surface_subtle)
                 } else {
                     this
                 }
@@ -560,7 +562,7 @@ impl ChangesPage {
             .rounded(px(6.))
             .cursor_pointer()
             .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
-            .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0f))))
+            .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.pick(pick.clone(), cx)))
             .on_mouse_down(
                 MouseButton::Right,
@@ -642,7 +644,7 @@ impl ChangesPage {
             .py(px(4.))
             .px(px(16.))
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x08)))
+            .hover(|this| this.bg(t.surface_hover))
             .on_click(cx.listener({
                 let session = session.clone();
                 move |this, _, _, cx| this.review_task(session.clone(), None, cx)
@@ -658,7 +660,7 @@ impl ChangesPage {
     /// What the last action did, over the commit box.
     fn render_banner(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let banner = self.banner.as_ref()?;
-        let row = div().flex().flex_none().items_center().gap(px(7.)).py(px(8.)).px(px(12.)).border_t_1().border_color(t.veil(0x12));
+        let row = div().flex().flex_none().items_center().gap(px(7.)).py(px(8.)).px(px(12.)).border_t_1().border_color(t.border_subtle);
         let undo = link("changes-banner-undo", "Undo", t.blue, t, cx.listener(|this, _, window, cx| this.undo_banner(window, cx)))
             .text_size(px(12.));
         Some(match banner {
@@ -972,7 +974,7 @@ fn icon_button(
     t: &Tokens,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let hover = t.veil(0x1f);
+    let hover = t.border_default;
     div()
         .id(id)
         .flex()
@@ -981,7 +983,7 @@ fn icon_button(
         .justify_center()
         .size(px(22.))
         .rounded(px(5.))
-        .when(strong, |this| this.bg(t.veil(0x1f)))
+        .when(strong, |this| this.bg(t.surface_active))
         .hover(move |this| this.bg(hover))
         .managed_tooltip_at(gpui_kit::component::Placement::Bottom, move |window, cx| {
             Tooltip::element(move |_, cx| {
@@ -1006,9 +1008,9 @@ fn icon_button(
 pub(super) fn checkbox(state: Staged, t: &Tokens) -> Div {
     let box_ = div().flex().flex_none().items_center().justify_center().size(px(14.)).rounded(px(4.));
     match state {
-        Staged::All => box_.bg(t.blue).child(Icon::new(IconName::Check).size(px(14.)).text_color(white())),
-        Staged::Partly => box_.bg(t.blue).child(div().w(px(8.)).h(px(2.)).rounded(px(1.)).bg(white())),
-        Staged::No => box_.border_1().border_color(t.veil(0x4d)),
+        Staged::All => box_.bg(t.accent).child(Icon::new(IconName::Check).size(px(14.)).text_color(t.on_accent)),
+        Staged::Partly => box_.bg(t.accent).child(div().w(px(8.)).h(px(2.)).rounded(px(1.)).bg(t.on_accent)),
+        Staged::No => box_.border_1().border_color(t.border_strong),
     }
 }
 
@@ -1130,7 +1132,7 @@ fn working_bar(t: &Tokens, cx: &App) -> AnyElement {
         part.with_animation("changes-working-bar", Animation::new(sweep).repeat(), |part, delta| part.left(relative(delta * 1.55 - 0.55)))
             .into_any_element()
     };
-    div().relative().h(px(3.)).rounded(px(2.)).overflow_hidden().bg(t.veil(0x1a)).child(part).into_any_element()
+    div().relative().h(px(3.)).rounded(px(2.)).overflow_hidden().bg(t.surface_active).child(part).into_any_element()
 }
 
 /// 214000 → "214,000".

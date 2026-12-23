@@ -657,7 +657,7 @@ impl Trying {
             .px(px(14.))
             .py(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex_none()
@@ -714,7 +714,7 @@ impl Trying {
                         .rounded(px(7.))
                         .bg(t.input_bg)
                         .border_1()
-                        .border_color(t.veil(0x14))
+                        .border_color(t.border_subtle)
                         .children(lines.into_iter().map(|(heading, line)| {
                             div()
                                 .text_size(px(10.5))
@@ -927,7 +927,7 @@ impl Render for Trying {
                 Some(NodeState::Running | NodeState::Waiting) => crate::kit::spinner(13., t.blue).into_any_element(),
                 Some(NodeState::NeedsYou) => Icon::new(IconName::CircleAlert).size(px(13.)).text_color(t.yellow).into_any_element(),
                 Some(NodeState::Failed(_)) => Icon::new(IconName::CircleX).size(px(13.)).text_color(t.red).into_any_element(),
-                _ => div().size(px(6.)).rounded_full().bg(t.veil(0x2e)).into_any_element(),
+                _ => div().size(px(6.)).rounded_full().bg(t.surface_step(0.18)).into_any_element(),
             };
             let spend = run.as_ref().and_then(|run| run.nodes.get(node.id.as_str())).map(|node| node.spend_usd).filter(|spend| *spend > 0.);
             let id = node.id.clone();
@@ -970,7 +970,7 @@ impl Render for Trying {
             .pt(px(8.))
             .px(px(8.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(div().text_size(px(12.5)).text_color(t.text).child(format!("{} so far", ui::money(spent))))
             .child(div().flex_1())
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("about {}", ui::money(models::run_cost(flow)))));
@@ -1025,7 +1025,7 @@ impl Render for Trying {
                     .px(px(14.))
                     .gap(px(8.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(Icon::new(IconName::Play).size(px(15.)).text_color(t.blue))
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Trying the flow"))
                     .child(div().flex_1())
@@ -1064,7 +1064,7 @@ impl Render for Trying {
                                     .rounded(px(8.))
                                     .bg(t.input_bg)
                                     .border_1()
-                                    .border_color(t.veil(0x1a))
+                                    .border_color(t.border_default)
                                     .child(Textarea::new(&self.request).appearance(false).text_size(px(12.5))),
                             )
                             .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(note)),

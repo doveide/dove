@@ -164,7 +164,7 @@ impl EditorDebug {
             let (kind, mark, tint) = match pointer {
                 Pointer::Stop => (DebugMarkKind::ExecutionPointer, t.yellow, with_alpha(t.yellow, 0x29)),
                 Pointer::Panic => (DebugMarkKind::ExecutionPointer, t.red, with_alpha(t.red, 0x38)),
-                Pointer::Picked => (DebugMarkKind::FramePointer, t.text_muted, t.veil(0x0f)),
+                Pointer::Picked => (DebugMarkKind::FramePointer, t.text_muted, t.surface_subtle),
             };
             // A panic's arrow sits on a dark red chip (#3a1f1e in the design).
             let drawn_mark = DebugMark::new(line_range(*line), kind, mark);
@@ -203,7 +203,7 @@ impl EditorDebug {
             for (row, parts) in inline::inline_values(&borrowed, stop - first, &variables, language) {
                 let range = line_range((first + row) as u32 + 1);
                 // "debounce = 150ms · edits: 3 pending", on the design's chip.
-                values.push(InlineValue::new(range, parts.join(" · ")).with_color(t.text_muted).with_background(t.veil(0x0f)));
+                values.push(InlineValue::new(range, parts.join(" · ")).with_color(t.text_muted).with_background(t.surface_subtle));
             }
         }
         self.values.set(values, cx);
@@ -477,7 +477,7 @@ fn add_breakpoint_tooltip(cx: &App) -> AnyElement {
         .py(px(4.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x1a))
+        .border_color(t.border_default)
         .bg(t.tooltip_bg)
         .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text).child("Add a breakpoint"))
         .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).line_height(px(15.)).text_color(t.text_muted).child("F9"))

@@ -107,7 +107,7 @@ impl FileTree {
             .border_color(if target { t.blue } else { transparent_black() })
             .when(target, |this| this.bg(with_alpha(t.blue, 0x2e)))
             .when(!target && selected, |this| this.bg(with_alpha(t.blue, 0x24)))
-            .when(!target && !selected && hovered, |this| this.bg(t.veil(0x0a)))
+            .when(!target && !selected && hovered, |this| this.bg(t.surface_subtle))
             .when(dimmed, |this| this.opacity(0.4))
             .when(keyed, |this| this.shadow(crate::kit::focus_ring(&t)))
             .role(accesskit::Role::TreeItem)
@@ -506,7 +506,7 @@ impl FileTree {
                     .pr(px(10.))
                     .gap(px(7.))
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x0a)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted))
                     .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(if skipped { t.text_faint } else { t.text_muted }))
                     .child(

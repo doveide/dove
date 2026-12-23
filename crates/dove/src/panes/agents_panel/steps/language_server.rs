@@ -186,7 +186,7 @@ fn reference_row(ix: usize, reference: &Reference, body: &Body, cx: &mut Context
     let t = body.t;
     let place = format!("{}:{}", file_name(&reference.path), reference.line);
     let (path, line) = (reference.path.clone(), reference.line);
-    let hover = t.veil(0x0d);
+    let hover = t.surface_hover;
     h_flex()
         .id(body.at.id(&format!("lsp-ref-{ix}")))
         .control(accesskit::Role::Link, format!("Open {place}"), t)

@@ -168,7 +168,7 @@ fn elsewhere_parts(needs: usize, working: usize, compact: bool) -> Vec<(AgentsPa
 /// The 6px either side is the pressed fill's, taken back by the margin so
 /// the text sits where the design puts it.
 fn item(id: &'static str, popup: Popup, info: (&WeakEntity<ShellPopups>, Option<Popup>), slot: &Slot, t: &Tokens) -> Stateful<Div> {
-    let hover = t.veil(0x0d);
+    let hover = t.surface_hover;
     let open = info.1 == Some(popup);
     let popups = info.0.clone();
     div()
@@ -183,7 +183,7 @@ fn item(id: &'static str, popup: Popup, info: (&WeakEntity<ShellPopups>, Option<
         .mx(px(-6.))
         .rounded(px(5.))
         .cursor_pointer()
-        .when(open, |this| this.bg(t.veil(0x1a)))
+        .when(open, |this| this.bg(t.surface_active))
         .when(!open, |this| this.hover(move |this| this.bg(hover)))
         .control(accesskit::Role::Button, popup_name(popup), t)
         .aria_expanded(open)
@@ -276,7 +276,7 @@ impl RenderOnce for StatusBar {
         let agents = (!parts.is_empty()).then(|| {
             let label =
                 agents_parts(working, paused, waiting, needs_you, true).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join(", ");
-            let hover = t.veil(0x14);
+            let hover = t.surface_hover;
             item("status-agents", Popup::Agents, info, &anchors.agents, &t)
                 .aria_label(label)
                 .when(open != Some(Popup::Agents), |this| {
@@ -289,7 +289,7 @@ impl RenderOnce for StatusBar {
                         .items_center()
                         .gap(px(6.))
                         .when(!fit.compact_bar, |this| {
-                            this.py(px(2.)).px(px(8.)).rounded(px(6.)).bg(t.veil(0x0d)).hover(move |this| this.bg(hover))
+                            this.py(px(2.)).px(px(8.)).rounded(px(6.)).bg(t.surface_subtle).hover(move |this| this.bg(hover))
                         })
                         .when(fit.compact_bar, |this| this.gap(px(5.)))
                         .children(parts.into_iter().flat_map(|(part, text)| {
@@ -312,7 +312,7 @@ impl RenderOnce for StatusBar {
         let parts = elsewhere_parts(needs_elsewhere, working_elsewhere, fit.compact_bar);
         let elsewhere = (!parts.is_empty()).then(|| {
             let label = parts.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(", ");
-            let (popups, hover) = (popups.clone(), t.veil(0x0d));
+            let (popups, hover) = (popups.clone(), t.surface_subtle);
             div()
                 .id("status-elsewhere")
                 .flex()
@@ -400,7 +400,7 @@ impl RenderOnce for StatusBar {
                         .pl(px(7.))
                         .pr(px(8.))
                         .h(px(18.))
-                        .when(on, |this| this.bg(t.veil(0x1f)))
+                        .when(on, |this| this.bg(t.surface_active))
                         .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(if on { t.text } else { t.text_muted }))
                         .child(div().text_color(if on { t.text } else { t.text_muted }).child(words)),
                 )
@@ -416,7 +416,7 @@ impl RenderOnce for StatusBar {
                         .pl(px(7.))
                         .pr(px(8.))
                         .h(px(19.))
-                        .bg(t.veil(0x1f))
+                        .bg(t.surface_active)
                         .child(Icon::new(IconName::Wallet).size(px(15.)).text_color(t.text_secondary))
                         .child(div().text_color(t.text).child(spent)),
                 )

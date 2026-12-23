@@ -258,7 +258,7 @@ impl FirstRun {
         let t = tokens(cx);
         let leans = [(Lean::Best, "Best results"), (Lean::Balanced, "Balanced"), (Lean::Cheapest, "Lowest cost")];
         let segmented = leans.iter().fold(
-            div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)),
+            div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle),
             |row, (lean, label)| {
                 let on = self.lean == *lean;
                 let lean = *lean;
@@ -269,7 +269,7 @@ impl FirstRun {
                         .px(px(10.))
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM))
+                        .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM))
                         .text_size(px(12.))
                         .line_height(px(15.))
                         .text_color(if on { t.text } else { t.text_secondary })
@@ -312,7 +312,7 @@ impl FirstRun {
                     .gap(px(16.))
                     .py(px(11.))
                     .px(px(14.))
-                    .when(ix + 1 < ROWS.len(), |this| this.border_b_1().border_color(t.veil(0x0f)))
+                    .when(ix + 1 < ROWS.len(), |this| this.border_b_1().border_color(t.border_subtle))
                     .child(
                         div()
                             .flex_1()
@@ -350,7 +350,7 @@ impl FirstRun {
                 .justify_center()
                 .size(px(26.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0a)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(cx.listener(move |this, _, _, cx| this.step_limit(by, cx)))
                 .child(Icon::new(icon).size(px(15.)).text_color(t.text_secondary))
         };
@@ -414,9 +414,9 @@ impl FirstRun {
                                 .items_center()
                                 .p(px(1.))
                                 .rounded(px(6.))
-                                .bg(t.veil(0x0a))
+                                .bg(t.surface_subtle)
                                 .border_1()
-                                .border_color(t.veil(0x1a))
+                                .border_color(t.border_default)
                                 .child(stepper_button("limit-less", IconName::Minus, -1.))
                                 .child(
                                     div()
@@ -427,7 +427,7 @@ impl FirstRun {
                                         .px(px(8.))
                                         .border_l_1()
                                         .border_r_1()
-                                        .border_color(t.veil(0x14))
+                                        .border_color(t.border_subtle)
                                         .map(|this| {
                                             if limit > 0. {
                                                 this.child(div().text_size(px(12.5)).text_color(t.text).child(format!("${limit:.0}")))
@@ -456,7 +456,7 @@ impl FirstRun {
 }
 
 fn card(t: &Tokens) -> Div {
-    div().flex().flex_col().rounded(px(10.)).bg(t.raised_bg).border_1().border_color(t.veil(0x0f))
+    div().flex().flex_col().rounded(px(10.)).bg(t.raised_bg).border_1().border_color(t.border_subtle)
 }
 
 #[cfg(test)]

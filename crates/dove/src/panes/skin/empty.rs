@@ -68,7 +68,7 @@ pub(super) fn render(
             let _ = area.update(cx, |area, cx| area.move_panel(panel, target, window, cx));
         })
         .drag_over::<DragPanel>(move |style, _, _, _| style.bg(blue))
-        .child(div().flex_none().h(t.editor_bar()).w_full().bg(t.chrome_bg).border_b_1().border_color(t.veil(0x0f)))
+        .child(div().flex_none().h(t.editor_bar()).w_full().bg(t.chrome_bg).border_b_1().border_color(t.border_subtle))
         .child(div().flex_1().flex().flex_col().items_center().justify_center().pb(px(30.)).map(|this| {
             if reading {
                 this.child(welcome::reading_note(&t))
@@ -123,7 +123,7 @@ fn recent_row(ix: usize, path: PathBuf, shown: PathBuf, workspace: &WeakEntity<W
         .px(px(8.))
         .rounded(px(6.))
         .cursor_pointer()
-        .hover(|row| row.bg(t.veil(0x0a)))
+        .hover(|row| row.bg(t.surface_hover))
         .child(file_icon(&path, t.text_muted, t).size(px(14.)))
         .child(div().text_size(px(12.5)).text_color(t.blue).child(name))
         .child(div().text_size(px(11.5)).text_color(t.text_muted).child(folder))
@@ -181,7 +181,7 @@ fn shortcut_row(
         .px(px(8.))
         .rounded(px(6.))
         .cursor_pointer()
-        .hover(|row| row.bg(t.veil(0x0a)))
+        .hover(|row| row.bg(t.surface_hover))
         .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(label))
         .child(div().flex_1())
         .children(keys.into_iter().map(|key| {
@@ -189,9 +189,9 @@ fn shortcut_row(
                 .px(px(6.))
                 .py(px(1.))
                 .rounded(px(4.))
-                .bg(t.veil(0x14))
+                .bg(t.surface_active)
                 .border_1()
-                .border_color(t.veil(0x1a))
+                .border_color(t.border_default)
                 .font_family(t.mono_font.clone())
                 .text_size(px(11.))
                 .text_color(t.text_secondary)

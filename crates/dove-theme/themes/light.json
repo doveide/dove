@@ -41,7 +41,6 @@
     "agent_stack_ring": "$chrome_bg",
     "warning_surface": "#fbf1cf",
     "error_surface": "#fce8e6",
-    "veil_base": "#000000",
 
     "text": "$text",
     "text_secondary": "#48484d",

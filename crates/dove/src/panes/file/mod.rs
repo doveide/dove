@@ -159,7 +159,7 @@ fn suggestion_hint(cx: &App) -> input::InlineCompletionHint {
         key: "Tab".into(),
         key_font: t.mono_font.clone(),
         key_text: t.text_secondary,
-        key_background: t.veil(0x14),
+        key_background: t.border_subtle,
         label: "accept all".into(),
         label_font: t.ui_font.clone(),
         label_text: t.text_muted,
@@ -173,7 +173,7 @@ fn suggestion_hint(cx: &App) -> input::InlineCompletionHint {
 pub(crate) fn install_completion_look(t: &crate::theme::Tokens, cx: &mut App) {
     cx.set_global(input::CompletionLook {
         background: t.raised_bg,
-        border: t.veil(0x1f),
+        border: t.border_default,
         shadow: vec![t.drop_shadow(12., 32., 0xb0)],
         radius: px(10.),
         width: px(400.),

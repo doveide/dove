@@ -286,7 +286,7 @@ impl ChangesPage {
                             .px(px(14.))
                             .bg(t.chrome_bg)
                             .border_b_1()
-                            .border_color(t.veil(0x0f))
+                            .border_color(t.border_subtle)
                             .child(skeleton_veiled("changes-diff-skeleton-icon", px(14.).into(), 14., 0x12, &t, cx))
                             .child(skeleton("changes-diff-skeleton-name", px(120.).into(), 10., &t, cx)),
                     )
@@ -313,7 +313,7 @@ impl ChangesPage {
                 .items_center()
                 .justify_center()
                 .bg(t.panel_bg)
-                .child(empty_note(icon, t.veil(0x0f), t.text_secondary, title, body, 260., &t))
+                .child(empty_note(icon, t.surface_subtle, t.text_secondary, title, body, 260., &t))
                 .into_any_element();
         };
         let (path, display) = match &pick {
@@ -375,7 +375,7 @@ impl ChangesPage {
             .pr(px(12.))
             .bg(t.chrome_bg)
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(file_icon(path, t.text_secondary, t).size(px(14.)))
             .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(folder))
@@ -425,7 +425,7 @@ impl ChangesPage {
                         .pr(px(9.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x0d)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), line, window, cx)))
                         .child(Icon::new(IconName::FileText).size(px(13.)).text_color(t.text_secondary))
                         .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Open file")),
@@ -448,7 +448,7 @@ impl ChangesPage {
                 .rounded(px(5.))
                 .text_size(px(11.5))
                 .cursor_pointer()
-                .when(on, |this| this.bg(t.veil(0x1a)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
                 .when(!on, |this| this.text_color(t.text_secondary).hover(|this| this.text_color(t.text)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.diff.split = label == "Split";
@@ -464,7 +464,7 @@ impl ChangesPage {
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(6.))
-            .bg(t.veil(0x0d))
+            .bg(t.surface_subtle)
             .child(item("changes-unified", "Unified", !split, cx))
             .child(item("changes-split", "Split", split, cx))
     }
@@ -505,7 +505,7 @@ impl ChangesPage {
             .px(px(14.))
             .bg(with_alpha(role.color(t), 0x12))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(role_icon(role, 13., t))
             .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(what))
             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(note))
@@ -551,7 +551,7 @@ impl ChangesPage {
             Status::Binary => {
                 return centered(empty_note(
                     IconName::File,
-                    t.veil(0x0f),
+                    t.surface_subtle,
                     t.text_secondary,
                     "Not text",
                     "This file isn't text, so there are no lines to compare.",
@@ -754,7 +754,7 @@ impl ChangesPage {
             .h(px(HEADER))
             .pl(px(14.))
             .pr(px(12.))
-            .bg(t.veil(0x08))
+            .bg(t.surface_subtle)
             .child(
                 div()
                     .min_w_0()
@@ -818,12 +818,12 @@ impl ChangesPage {
                         .justify_center()
                         .size(px(15.))
                         .rounded(px(4.))
-                        .bg(t.blue)
+                        .bg(t.accent)
                         .cursor_pointer()
                         .hover(|this| this.opacity(0.85))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| this.comment_on_rows(section, row..row + 1, window, cx)))
-                        .child(Icon::new(IconName::Plus).size(px(11.)).text_color(white())),
+                        .child(Icon::new(IconName::Plus).size(px(11.)).text_color(t.on_accent)),
                 )
             },
         );
@@ -864,7 +864,7 @@ impl ChangesPage {
             .items_center()
             .h(px(ROW))
             .when_some(bg, |this, bg| this.bg(bg))
-            .when(hovered && !picked, |this| this.bg(t.veil(0x0d)))
+            .when(hovered && !picked, |this| this.bg(t.surface_subtle))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 let next = if *hovered {
                     Some((section, row))
@@ -955,7 +955,7 @@ impl ChangesPage {
                 .text_size(px(11.5))
                 .text_color(color)
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x12)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(cx.listener(move |this, _, window, cx| this.act_on_rows(section, row..row + 1, act, window, cx)))
                 .child(label)
         };
@@ -983,7 +983,7 @@ impl ChangesPage {
             .rounded(px(6.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .children(chips)
             .child(
                 div()
@@ -993,7 +993,7 @@ impl ChangesPage {
                     .px(px(5.))
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x12)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(cx.listener(move |this, _, window, cx| this.comment_on_rows(section, row..row + 1, window, cx)))
                     .child(Icon::new(IconName::MessagesSquare).size(px(13.)).text_color(t.blue)),
             )
@@ -1005,7 +1005,7 @@ impl ChangesPage {
                     .px(px(5.))
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x12)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(cx.listener(move |this, _, window, cx| this.ask_about_rows(section, row..row + 1, window, cx)))
                     .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple)),
             )
@@ -1037,7 +1037,7 @@ impl ChangesPage {
                 .text_size(px(12.))
                 .text_color(t.text)
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x12)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.act_on_rows(picked.section, rows.clone(), act, window, cx);
                     this.diff.picked = None;
@@ -1077,7 +1077,7 @@ impl ChangesPage {
                 .text_size(px(12.))
                 .text_color(t.blue)
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x12)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(cx.listener(move |this, _, window, cx| this.comment_on_rows(picked.section, rows.clone(), window, cx)))
                 .child(Icon::new(IconName::MessagesSquare).size(px(13.)).text_color(t.blue))
                 .child("Comment")
@@ -1097,7 +1097,7 @@ impl ChangesPage {
                 .text_size(px(12.))
                 .text_color(t.text)
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x12)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(cx.listener(move |this, _, window, cx| this.back_to_agent(picked.section, rows.clone(), window, cx)))
                 .child(Icon::new(IconName::Pencil).size(px(13.)).text_color(t.pink))
                 .child("Back to Worker")
@@ -1112,7 +1112,7 @@ impl ChangesPage {
                 .rounded(px(8.))
                 .bg(t.raised_bg)
                 .border_1()
-                .border_color(t.veil(0x1f))
+                .border_color(t.border_default)
                 .shadow(vec![t.drop_shadow(8., 22., 0x90)])
                 .child(div().py(px(3.)).px(px(8.)).text_size(px(12.)).text_color(t.text_muted).child(if lines == 1 {
                     "1 line".to_string()
@@ -1120,7 +1120,7 @@ impl ChangesPage {
                     format!("{lines} lines")
                 }))
                 .children(acts)
-                .when(has_acts || kind != SectionKind::View, |this| this.child(div().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))))
+                .when(has_acts || kind != SectionKind::View, |this| this.child(div().w(px(1.)).h(px(16.)).bg(t.surface_active)))
                 .children(comment)
                 .child(
                     div()
@@ -1136,7 +1136,7 @@ impl ChangesPage {
                         .text_size(px(12.))
                         .text_color(t.purple)
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x12)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .on_click(cx.listener(move |this, _, window, cx| this.ask_about_rows(picked.section, ask_rows.clone(), window, cx)))
                         .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
                         .child("Ask"),
@@ -1182,7 +1182,7 @@ impl ChangesPage {
     fn render_too_big(&self, path: &Path, lines: usize, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let open = path.to_path_buf();
         let summarise = path.to_path_buf();
-        empty_note(IconName::FileText, t.veil(0x0f), t.text_secondary, "This change is too big to show right away", &format!("{} lines changed. Showing it can take a few seconds.", super::files::thousands(lines)), 300., t)
+        empty_note(IconName::FileText, t.surface_subtle, t.text_secondary, "This change is too big to show right away", &format!("{} lines changed. Showing it can take a few seconds.", super::files::thousands(lines)), 300., t)
             .child(
                 div()
                     .flex()
@@ -1424,7 +1424,7 @@ impl ChangesPage {
                             .cursor_pointer()
                             .hover(|this| this.opacity(0.85))
                             .on_click(cx.listener(move |this, _, window, cx| this.comment_on_side_row(section, side, row, window, cx)))
-                            .child(Icon::new(IconName::Plus).size(px(11.)).text_color(white())),
+                            .child(Icon::new(IconName::Plus).size(px(11.)).text_color(t.on_accent)),
                     )
                 }))
                 .child(
@@ -1446,7 +1446,7 @@ impl ChangesPage {
             .flex()
             .flex_none()
             .h(px(ROW))
-            .when(hovered, |this| this.bg(t.veil(0x0d)))
+            .when(hovered, |this| this.bg(t.surface_subtle))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 let next = if *hovered {
                     Some((section, row))
@@ -1461,7 +1461,7 @@ impl ChangesPage {
                 }
             }))
             .child(half(at.old, Side::Old, cx))
-            .child(div().flex_none().w(px(1.)).h_full().bg(t.veil(0x0f)))
+            .child(div().flex_none().w(px(1.)).h_full().bg(t.surface_subtle))
             .child(half(at.new, Side::New, cx))
             .into_any_element()
     }
@@ -1553,7 +1553,7 @@ fn split_columns(kind: Option<SectionKind>, t: &Tokens) -> Div {
         .h(px(COLUMNS))
         .px(px(14.))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .text_size(px(11.5))
         .text_color(t.text_muted)
         .child(div().flex_1().child(before))
@@ -1580,7 +1580,7 @@ fn kept_note(t: &Tokens) -> Div {
         .px(px(14.))
         .bg(t.panel_bg)
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green))
         .child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Kept. This file is now part of your changes."))
 }

@@ -100,8 +100,8 @@ fn segment(
     t: &Tokens,
     pick: impl Fn(usize, &mut App) + Clone + 'static,
 ) -> Div {
-    div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(labels.iter().enumerate().map(
-        |(ix, label)| {
+    div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(
+        labels.iter().enumerate().map(|(ix, label)| {
             let on = ix == selected;
             let pick = pick.clone();
             div()
@@ -113,15 +113,15 @@ fn segment(
                 .rounded(px(5.))
                 .text_size(px(12.))
                 .line_height(px(15.))
-                .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
-                .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.veil(0x0a))))
+                .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.surface_hover)))
                 .on_click(move |_, _, cx| {
                     pick(ix, cx);
                     cx.refresh_windows();
                 })
                 .child(*label)
-        },
-    ))
+        }),
+    )
 }
 
 fn stat_card(label: impl Into<SharedString>, amount: f64, below: impl IntoElement, t: &Tokens) -> Div {
@@ -136,7 +136,7 @@ fn stat_card(label: impl Into<SharedString>, amount: f64, below: impl IntoElemen
         .px(px(14.))
         .rounded(px(10.))
         .border_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .bg(t.card_bg)
         .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(label.into()))
         .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(super::usd(amount)))
@@ -185,7 +185,7 @@ pub fn summary(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                             .w_full()
                             .h(px(4.))
                             .rounded(px(2.))
-                            .bg(t.veil(0x1a))
+                            .bg(t.surface_active)
                             .overflow_hidden()
                             .child(div().h_full().w(relative(share as f32)).rounded(px(2.)).bg(fill)),
                     )
@@ -243,7 +243,7 @@ pub fn chart(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         } else if hit {
             t.yellow
         } else {
-            t.veil(0x38)
+            t.surface_step(0.22)
         };
         div()
             .flex()
@@ -289,7 +289,7 @@ pub fn chart(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .px(px(20.))
         .rounded(px(10.))
         .border_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .bg(t.card_bg)
         .child(
             div()
@@ -477,7 +477,7 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
                 .max_w(px(if by == By::Models { 160. } else { 72. }))
                 .h(px(6.))
                 .rounded(px(3.))
-                .bg(t.veil(0x12))
+                .bg(t.surface_active)
                 .child(div().h_full().w(relative(share)).rounded(px(3.)).bg(fill)),
         )
         .child(div().flex().flex_none().min_w(px(52.)).justify_end().child(if line.free {
@@ -609,7 +609,7 @@ fn money_stepper(row: &RowCx, unit: &'static str, window: &mut Window, cx: &mut 
             .justify_center()
             .size(px(26.))
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x0a)))
+            .hover(|this| this.bg(t.surface_hover))
             .child(Icon::new(icon).size(px(size)).text_color(t.text_secondary))
     };
     // Room for the amount and the caret after it, or for "No limit".
@@ -621,9 +621,9 @@ fn money_stepper(row: &RowCx, unit: &'static str, window: &mut Window, cx: &mut 
         .items_center()
         .h(px(28.))
         .rounded(px(6.))
-        .bg(t.veil(0x0a))
+        .bg(t.surface_subtle)
         .when(bad, |this| this.border(px(1.5)).border_color(t.red))
-        .when(!bad, |this| this.border_1().border_color(t.veil(0x1a)))
+        .when(!bad, |this| this.border_1().border_color(t.border_default))
         .child(
             button("minus", IconName::Minus, 16.)
                 .control(accesskit::Role::Button, format!("Lower the {}", limit_name(unit)), &t)
@@ -638,7 +638,7 @@ fn money_stepper(row: &RowCx, unit: &'static str, window: &mut Window, cx: &mut 
                 .px(px(8.))
                 .border_l_1()
                 .border_r_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .child(
                     div()
                         .w(px(width))
@@ -763,7 +763,7 @@ fn price_card(provider: &str, model: &str, price: Option<Price>, window: &mut Wi
                 .rounded(px(6.))
                 .bg(t.input_bg)
                 .border_1()
-                .border_color(t.veil(0x1a))
+                .border_color(t.border_default)
                 .when(is_free, |this| this.opacity(0.4))
                 .child(Input::new(state).appearance(false).px_0().py_0().text_size(px(12.5))),
         )
@@ -777,7 +777,7 @@ fn price_card(provider: &str, model: &str, price: Option<Price>, window: &mut Wi
         .p(px(12.))
         .rounded(px(10.))
         .border_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .bg(t.card_bg)
         .child(
             div()
@@ -875,9 +875,9 @@ pub fn privacy(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .py(px(10.))
         .px(px(12.))
         .rounded(px(9.))
-        .bg(t.veil(0x08))
+        .bg(t.surface_subtle)
         .border_1()
-        .border_color(t.veil(0x12))
+        .border_color(t.border_subtle)
         .child(Icon::new(IconName::Lock).size(px(15.)).text_color(t.text_muted))
         .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child(
             "Dove has no account, so nobody else sees this. Your provider's bill is the final word; this is an estimate from their prices.",

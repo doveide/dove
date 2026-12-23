@@ -22,7 +22,7 @@ pub(super) fn render(local: Option<LocalModel>, t: &Tokens) -> AnyElement {
         .gap(px(8.))
         .px(px(14.))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
         .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Ask AI"));
     let empty = v_flex()
@@ -125,7 +125,7 @@ fn provider(icon: Icon, name: &'static str, detail: Div, button: Btn, found: boo
         .rounded(px(9.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(if found { with_alpha(t.green, 0x59) } else { t.veil(0x14) })
+        .border_color(if found { with_alpha(t.green, 0x59) } else { t.border_subtle })
         .child(icon.text_color(t.text))
         .child(
             v_flex()

@@ -647,7 +647,7 @@ impl ChatHistory {
                                     .flex_none()
                                     .px(px(5.))
                                     .rounded(px(10.))
-                                    .bg(t.veil(0x14))
+                                    .bg(t.surface_active)
                                     .text_size(px(10.))
                                     .text_color(t.text_secondary)
                                     .child(badge),

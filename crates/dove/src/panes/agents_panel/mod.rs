@@ -265,15 +265,15 @@ pub fn promote_session(session: &Entity<AgentSession>, window: &mut Window, cx: 
 pub(super) fn parent_tether_style(root_id: &str, t: &Tokens, cx: &App) -> (SharedString, Hsla, Hsla, Option<Hsla>, Hsla) {
     let store = AgentStore::read_global(cx);
     let Some(parent) = store.session_of_chat(root_id, cx) else {
-        return (SharedString::new_static("Main task"), t.text_muted, t.veil(0x0d), None, t.text_secondary);
+        return (SharedString::new_static("Main task"), t.text_muted, t.surface_subtle, None, t.text_secondary);
     };
     let title = tasks::title_of(&parent, cx);
     let summary = tasks::summarize(&parent, cx);
     match summary.column {
         tasks::Column::NeedsYou => (title, t.yellow, with_alpha(t.yellow, 0x24), Some(with_alpha(t.yellow, 0x55)), t.yellow),
-        tasks::Column::Working => (title, t.blue, t.veil(0x0d), None, t.text_secondary),
+        tasks::Column::Working => (title, t.blue, t.surface_subtle, None, t.text_secondary),
         tasks::Column::ReadyToReview => (title, t.green, with_alpha(t.green, 0x24), Some(with_alpha(t.green, 0x55)), t.green),
-        tasks::Column::Done => (title, t.green, t.veil(0x0d), None, t.text_secondary),
+        tasks::Column::Done => (title, t.green, t.surface_subtle, None, t.text_secondary),
     }
 }
 
@@ -796,7 +796,7 @@ impl AgentsPanel {
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let header = h_flex().flex_none().w_full().h(px(44.)).gap(px(8.)).border_b_1().border_color(t.veil(0x0f));
+        let header = h_flex().flex_none().w_full().h(px(44.)).gap(px(8.)).border_b_1().border_color(t.border_subtle);
         // Sliding over a narrow window's editor: New task is its + alone,
         // and the pin keeps the panel docked (`crate::narrow`).
         let pin = crate::narrow::agents_pin(&t, cx);
@@ -810,9 +810,9 @@ impl AgentsPanel {
                 .w(px(31.))
                 .h(px(23.))
                 .rounded(px(7.))
-                .bg(t.veil(0x12))
+                .bg(t.surface_active)
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x1a)))
+                .hover(|this| this.bg(t.surface_hover))
                 .control(gpui_kit::accesskit::Role::Button, "New task", &t)
                 .managed_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("New task").build(window, cx))
                 .on_click(cx.listener(|this, _, window, cx| this.new_task(window, cx)))
@@ -917,9 +917,9 @@ impl AgentsPanel {
                 .py(px(3.))
                 .px(px(5.))
                 .rounded(px(6.))
-                .when(menu_open, |this| this.bg(t.veil(0x12)).border_1().border_color(with_alpha(t.purple, 0x66)))
+                .when(menu_open, |this| this.bg(t.surface_active).border_1().border_color(with_alpha(t.purple, 0x66)))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0d)))
+                .hover(|this| this.bg(t.surface_hover))
                 .items_center()
                 .child(
                     div()
@@ -951,9 +951,9 @@ impl AgentsPanel {
                     .w(px(27.))
                     .h(px(23.))
                     .rounded(px(7.))
-                    .bg(t.veil(0x12))
+                    .bg(t.surface_active)
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x1a)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .managed_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open in split").build(window, cx))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.pop_out_btw(split_session.clone(), window, cx);
@@ -973,7 +973,7 @@ impl AgentsPanel {
                 .pl(px(8.))
                 .pr(px(10.))
                 .child(back_pill)
-                .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
+                .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.surface_active))
                 .child(title_switcher)
                 .child(split_btn)
                 .children(pin)
@@ -1025,7 +1025,7 @@ impl AgentsPanel {
                     cx.notify();
                 }))
         });
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         let back_max = if btw_chip.is_some() { 108. } else { 150. };
         let back_button = h_flex()
             .id("agents-panel-back")
@@ -1063,7 +1063,7 @@ impl AgentsPanel {
             .pl(px(8.))
             .pr(px(10.))
             .child(back_button)
-            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
+            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.surface_active))
             .child(
                 h_flex()
                     // An agent's name shows whole; the task's title gives
@@ -1099,7 +1099,7 @@ impl AgentsPanel {
             parent_session.as_ref().map(|parent| tasks::title_of(parent, cx)).unwrap_or_else(|| SharedString::new_static("main task"));
         let threads = store.side_threads_of(&root_id, cx);
         let count_label = SharedString::from(format!("{} active", threads.len()));
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         let rows: Vec<AnyElement> = threads
             .into_iter()
             .enumerate()
@@ -1134,7 +1134,7 @@ impl AgentsPanel {
                     .py(px(6.))
                     .px(px(8.))
                     .rounded(px(7.))
-                    .when(is_current, |this| this.bg(t.veil(0x12)))
+                    .when(is_current, |this| this.bg(t.surface_active))
                     .hover(move |this| this.bg(hover))
                     .cursor_pointer()
                     .items_center()
@@ -1166,8 +1166,8 @@ impl AgentsPanel {
                             .py(px(2.))
                             .px(px(6.))
                             .rounded(px(5.))
-                            .bg(t.veil(0x0d))
-                            .hover(|this| this.bg(t.veil(0x1a)))
+                            .bg(t.surface_subtle)
+                            .hover(|this| this.bg(t.surface_hover))
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text_secondary)
@@ -1188,7 +1188,7 @@ impl AgentsPanel {
                             .items_center()
                             .justify_center()
                             .rounded(px(5.))
-                            .hover(|this| this.bg(t.veil(0x1a)))
+                            .hover(|this| this.bg(t.surface_hover))
                             .child(Icon::new(IconName::X).size(px(12.)).text_color(t.text_muted))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1226,7 +1226,7 @@ impl AgentsPanel {
                             .rounded(px(10.))
                             .bg(t.popover_bg)
                             .border_1()
-                            .border_color(t.veil(0x1f))
+                            .border_color(t.border_default)
                             .shadow(t.popover_shadows())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
@@ -1257,7 +1257,7 @@ impl AgentsPanel {
                                     ),
                             )
                             .child(v_flex().id("btw-menu-list").max_h(px(260.)).overflow_y_scroll().gap(px(2.)).children(rows))
-                            .child(div().w_full().h(px(1.)).my(px(2.)).bg(t.veil(0x14)))
+                            .child(div().w_full().h(px(1.)).my(px(2.)).bg(t.surface_active))
                             .child(
                                 h_flex()
                                     .id("btw-menu-new")
@@ -1398,7 +1398,7 @@ impl Render for AgentsPanel {
                             .w_full()
                             .px(px(10.))
                             .pb(px(10.))
-                            .when(overflows, |this| this.pt(px(8.)).border_t_1().border_color(t.veil(0x0f)))
+                            .when(overflows, |this| this.pt(px(8.)).border_t_1().border_color(t.border_subtle))
                             .child(self.new_task.clone()),
                     )
                     .child(task_view::drop_target(&t))

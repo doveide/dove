@@ -62,8 +62,8 @@ impl Kind for Read {
             let spans = lines.as_deref().map(line_spans).unwrap_or_default();
             let primary = spans.first().copied();
             let label = format!("Open {name}{}", lines.as_deref().map(|lines| format!(", {lines}")).unwrap_or_default());
-            let hover = t.veil(0x0d);
-            let pill_hover = t.veil(0x1a);
+            let hover = t.surface_hover;
+            let pill_hover = t.border_default;
             let row_path = path.clone();
             let mut row = h_flex()
                 .id(body.at.id(&format!("read-{ix}")))
@@ -90,7 +90,7 @@ impl Kind for Read {
                             .flex_none()
                             .px(px(4.))
                             .rounded(px(3.))
-                            .bg(t.veil(0x0d))
+                            .bg(t.surface_subtle)
                             .hover(move |this| this.bg(pill_hover))
                             .text_size(px(10.5))
                             .text_color(t.text_muted)

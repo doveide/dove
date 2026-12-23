@@ -121,7 +121,7 @@ impl ChangesPage {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
-                    .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0f))))
+                    .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let super::Mode::Review(review) = &mut this.mode {
                             review.picked = Some(id);
@@ -166,7 +166,7 @@ impl ChangesPage {
                     .h(px(44.))
                     .px(px(10.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(back_button(
                         "changes-review-back",
                         "All changes",
@@ -188,7 +188,7 @@ impl ChangesPage {
                     .py(px(12.))
                     .px(px(14.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(task.title.clone()))
                     .child(
                         div()
@@ -209,7 +209,7 @@ impl ChangesPage {
                                     .flex_1()
                                     .h(px(4.))
                                     .rounded(px(2.))
-                                    .bg(t.veil(0x1a))
+                                    .bg(t.surface_active)
                                     .child(div().h_full().w(relative(progress)).rounded(px(2.)).bg(t.green)),
                             )
                             .child(
@@ -226,7 +226,7 @@ impl ChangesPage {
                     .gap(px(8.))
                     .p(px(12.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(
                         div()
                             .flex()
@@ -289,7 +289,7 @@ impl ChangesPage {
         let reviewed = task.agents.iter().any(|agent| agent.role == Role::Reviewer);
         let chat = session.clone();
         let block =
-            |t: &Tokens| div().flex().flex_col().flex_none().gap(px(6.)).py(px(12.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f));
+            |t: &Tokens| div().flex().flex_col().flex_none().gap(px(6.)).py(px(12.)).px(px(14.)).border_b_1().border_color(t.border_subtle);
         let mut column = div().flex().flex_col().size_full().bg(t.chrome_bg).child(
             div()
                 .flex()
@@ -298,7 +298,7 @@ impl ChangesPage {
                 .h(px(44.))
                 .px(px(14.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("About this task"))
                 .child(div().flex_1())
                 .child({
@@ -401,7 +401,7 @@ impl ChangesPage {
                     .gap(px(8.))
                     .p(px(12.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Want something different?"))
                     .child(
                         div()
@@ -411,7 +411,7 @@ impl ChangesPage {
                             .rounded(px(8.))
                             .bg(t.input_bg)
                             .border_1()
-                            .border_color(t.veil(0x1a))
+                            .border_color(t.border_default)
                             .child(super::commit::message_text(&self.ask, t)),
                     )
                     .child(

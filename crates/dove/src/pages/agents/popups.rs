@@ -370,7 +370,7 @@ impl AgentsPage {
                 )
                 .when(!task.is_empty(), |this| this.child(div().text_size(px(12.5)).text_color(t.text_secondary).child(task)))
                 .when(!steps.is_empty(), |this| {
-                    this.child(div().flex().flex_col().w_full().gap(px(6.)).pt(px(8.)).border_t_1().border_color(t.veil(0x12)).children(
+                    this.child(div().flex().flex_col().w_full().gap(px(6.)).pt(px(8.)).border_t_1().border_color(t.border_subtle).children(
                         steps.into_iter().map(|(running, title, ago)| {
                             div()
                                 .flex()
@@ -630,7 +630,7 @@ fn menu(rows: Vec<Row>, t: &Tokens, cx: &mut Context<AgentsPage>) -> AnyElement 
     let mut list = popover(t).gap(px(1.)).p(px(5.));
     for (ix, row) in rows.into_iter().enumerate() {
         match row {
-            Row::Sep => list = list.child(div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.veil(0x14)))),
+            Row::Sep => list = list.child(div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.surface_active))),
             Row::Item(item) => {
                 let color = if item.danger { t.red } else { t.text };
                 let run = item.run;
@@ -645,7 +645,7 @@ fn menu(rows: Vec<Row>, t: &Tokens, cx: &mut Context<AgentsPage>) -> AnyElement 
                         .px(px(9.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x12)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .child(Icon::new(item.icon).size(px(14.)).text_color(if item.danger { t.red } else { t.text_secondary }))
                         .child(div().text_size(px(12.5)).text_color(color).whitespace_nowrap().child(item.label))
                         .when_some(item.note, |this, note| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(note)))

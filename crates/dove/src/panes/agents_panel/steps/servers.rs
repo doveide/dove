@@ -64,7 +64,7 @@ impl Kind for Servers {
         let head = card::header(IconName::Server, "Service", Some(service.name.clone().into()), Some(end), t);
         let head = if folds {
             let (from, item) = (body.at.from, body.at.item);
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             head.id(body.at.id("service-head"))
                 .control(accesskit::Role::Button, format!("Service {}", service.name), t)
                 .aria_expanded(whole)

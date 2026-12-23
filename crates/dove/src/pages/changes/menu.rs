@@ -111,12 +111,12 @@ impl ChangesPage {
             .w(px(width))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(10.))
             .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)]);
         for (ix, row) in open.rows.iter().enumerate() {
             list = list.child(match row {
-                Row::Sep => div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.veil(0x14))).into_any_element(),
+                Row::Sep => div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.surface_active)).into_any_element(),
                 Row::Item(item) => {
                     let color = item.color.map_or(t.text, |color| color(&t));
                     div()
@@ -130,7 +130,7 @@ impl ChangesPage {
                         .px(px(9.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x12)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .text_size(px(12.5))
                         .text_color(color)
                         .when_some(item.icon, |this, (icon, size)| {

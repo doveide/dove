@@ -304,7 +304,7 @@ pub fn render(
         .gap(px(2.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .rounded(px(12.))
         .shadow(vec![Tokens::drop_shadow(&t, 16., 40., 0xb0)])
         .child(
@@ -318,7 +318,7 @@ pub fn render(
                 .rounded(px(7.))
                 .bg(t.input_bg)
                 .border_1()
-                .border_color(t.veil(0x1a))
+                .border_color(t.border_default)
                 .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                 .child(div().flex_1().min_w_0().child(field)),
         );
@@ -377,7 +377,7 @@ pub fn render(
             body = body.child(project_row(ix, entry, ix == selected, &on_pick, &on_hover, &t));
         }
     }
-    body = body.child(div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.veil(0x14))));
+    body = body.child(div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.surface_active)));
     let open_folder = next();
     let clone = next();
     let new_project = next();
@@ -456,7 +456,7 @@ fn project_row(
         .rounded(px(7.))
         .cursor_pointer()
         .when(entry.shown, |this| this.bg(with_alpha(t.blue, 0x33)))
-        .when(selected && !entry.shown, |this| this.bg(t.veil(0x12)))
+        .when(selected && !entry.shown, |this| this.bg(t.surface_active))
         .on_mouse_move(move |_, window, cx| on_move(ix, window, cx))
         .on_click(move |_, window, cx| on_click(pick.clone(), window, cx))
         .child(kit::avatar(entry.letter.clone(), color, 28.).rounded(px(7.)).text_size(px(12.5)))
@@ -501,10 +501,10 @@ fn project_row(
                     .pr(px(7.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(t.veil(0x24))
+                    .border_color(t.border_strong)
                     .text_size(px(11.5))
                     .text_color(t.text)
-                    .hover(|this| this.bg(t.veil(0x0d)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         new_window(Pick::NewWindow(root.clone()), window, cx)
@@ -554,7 +554,7 @@ fn cloning_row(name: SharedString, phase: SharedString, t: &Tokens) -> Div {
                 .justify_center()
                 .size(px(22.))
                 .rounded(px(6.))
-                .bg(t.veil(0x14))
+                .bg(t.surface_active)
                 .child(kit::spinner(13., t.text_muted)),
         )
         .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(name))
@@ -584,7 +584,7 @@ fn item_row(
         .px(px(9.))
         .rounded(px(6.))
         .cursor_pointer()
-        .when(selected, |this| this.bg(t.veil(0x17)))
+        .when(selected, |this| this.bg(t.surface_active))
         .on_mouse_move(move |_, window, cx| on_move(ix, window, cx))
         .on_click(move |_, window, cx| on_click(pick.clone(), window, cx))
         .child(div().flex().flex_none().w(px(19.)).justify_center().child(icon))

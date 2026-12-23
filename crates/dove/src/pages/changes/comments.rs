@@ -1059,13 +1059,13 @@ impl ChangesPage {
                                     .px(px(7.))
                                     .py(px(2.))
                                     .rounded(px(5.))
-                                    .bg(t.veil(0x12))
+                                    .bg(t.surface_active)
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.text)
                                     .when(can_cycle, |this| {
                                         this.cursor_pointer()
-                                            .hover(|this| this.bg(t.veil(0x1f)))
+                                            .hover(|this| this.bg(t.surface_active))
                                             .on_click(cx.listener(move |this, _, _, cx| this.cycle_comment_recipient(id, cx)))
                                             .managed_tooltip_at(gpui_kit::component::Placement::Top, |window, cx| {
                                                 Tooltip::new("Click to address another agent").build(window, cx)
@@ -1082,7 +1082,7 @@ impl ChangesPage {
                             .rounded(px(7.))
                             .bg(t.input_bg)
                             .border_1()
-                            .border_color(t.veil(0x1a))
+                            .border_color(t.border_default)
                             .child(Textarea::new(&body).appearance(false).xsmall().text_size(px(12.5))),
                     )
                     .when_some(suggestion, |this, input| {
@@ -1091,15 +1091,15 @@ impl ChangesPage {
                                 .rounded(px(7.))
                                 .bg(t.panel_bg)
                                 .border_1()
-                                .border_color(t.veil(0x18))
+                                .border_color(t.border_default)
                                 .overflow_hidden()
                                 .child(
                                     h_flex()
                                         .px(px(8.))
                                         .py(px(4.))
-                                        .bg(t.veil(0x0a))
+                                        .bg(t.surface_subtle)
                                         .border_b_1()
-                                        .border_color(t.veil(0x10))
+                                        .border_color(t.surface_step(0.063))
                                         .child(div().text_size(px(11.)).text_color(t.text_muted).child("Suggested change"))
                                         .child(div().flex_1())
                                         .child(
@@ -1129,9 +1129,9 @@ impl ChangesPage {
                     .px(px(10.))
                     .py(px(7.))
                     .gap(px(6.))
-                    .bg(t.veil(0x06))
+                    .bg(t.surface_subtle)
                     .border_t_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(
                         Btn::new(("changes-comment-suggest", id.0), if has_suggestion { "Hide suggestion" } else { "Suggest" })
                             .outline()
@@ -1184,7 +1184,7 @@ impl ChangesPage {
             .rounded(px(8.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .items_center()
             .child(Icon::new(icon).size(px(13.)).text_color(color))
             .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(label))
@@ -1226,7 +1226,7 @@ impl ChangesPage {
         let border = match thread.state {
             ThreadState::Working | ThreadState::Open => with_alpha(t.blue, 0x55),
             ThreadState::ToCheck | ThreadState::Finding => with_alpha(t.yellow, 0x66),
-            _ => t.veil(0x1a),
+            _ => t.border_default,
         };
         let pill = thread_state_pill(thread, t);
         let mut body = v_flex().px(px(12.)).py(px(10.)).gap(px(10.));
@@ -1274,7 +1274,7 @@ impl ChangesPage {
                     .px(px(9.))
                     .py(px(6.))
                     .rounded(px(7.))
-                    .bg(t.veil(0x0c))
+                    .bg(t.surface_step(0.047))
                     .items_center()
                     .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child("Outdated: these lines changed."))
                     .when(!move_to.is_empty(), |this| {
@@ -1309,16 +1309,16 @@ impl ChangesPage {
             .rounded(px(7.))
             .bg(t.panel_bg)
             .border_1()
-            .border_color(t.veil(0x16))
+            .border_color(t.border_default)
             .overflow_hidden()
             .child(
                 h_flex()
                     .px(px(9.))
                     .py(px(5.))
                     .gap(px(6.))
-                    .bg(t.veil(0x08))
+                    .bg(t.surface_subtle)
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .items_center()
                     .child(Icon::new(IconName::Replace).size(px(12.)).text_color(t.text_muted))
                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if applied {
@@ -1364,7 +1364,8 @@ impl ChangesPage {
     /// Footer actions / reply box for a thread card.
     fn render_thread_footer(&mut self, thread: &Thread, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = thread.id;
-        let bar = || h_flex().px(px(10.)).py(px(7.)).gap(px(6.)).bg(t.veil(0x06)).border_t_1().border_color(t.veil(0x0f)).items_center();
+        let bar =
+            || h_flex().px(px(10.)).py(px(7.)).gap(px(6.)).bg(t.surface_subtle).border_t_1().border_color(t.border_subtle).items_center();
         match thread.state {
             ThreadState::Pending => {
                 let recipient = thread.addressed_to.as_ref().map_or_else(|| "Flock".to_string(), |agent| agent.name.clone());
@@ -1404,7 +1405,7 @@ impl ChangesPage {
                                 .rounded(px(6.))
                                 .bg(t.input_bg)
                                 .border_1()
-                                .border_color(t.veil(0x1a))
+                                .border_color(t.border_default)
                                 .child(Textarea::new(&input).appearance(false).xsmall().text_size(px(12.))),
                         )
                         .child(
@@ -1488,7 +1489,7 @@ impl ChangesPage {
             .gap(px(8.))
             .bg(t.chrome_bg)
             .border_t_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .items_center();
 
         if let (true, Some(flight)) = (sending, &flight) {
@@ -1623,7 +1624,7 @@ fn thread_state_pill(thread: &Thread, t: &Tokens) -> Option<(SharedString, Hsla)
 
 fn render_comment_entry(comment: &Comment, range: Option<String>, pill: Option<(SharedString, Hsla)>, t: &Tokens) -> Div {
     let (name, badge_text, badge_bg, badge_ink) = match &comment.author {
-        Author::User => ("You".to_string(), crate::user::letter().to_string(), t.veil(0x16), t.text_secondary),
+        Author::User => ("You".to_string(), crate::user::letter().to_string(), t.border_default, t.text_secondary),
         Author::Agent(agent) => {
             let initial = agent.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "A".to_string());
             (agent.name.clone(), initial, with_alpha(t.purple, 0x26), t.purple)

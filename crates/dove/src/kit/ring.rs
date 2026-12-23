@@ -10,7 +10,7 @@ use crate::theme::Tokens;
 
 /// A `size`px ring with a `stroke`px line, `used` full (0..=1) in `color`.
 pub fn ring(size: f32, stroke: f32, used: f32, color: Hsla, t: &Tokens) -> Div {
-    let track = t.veil(0x1a);
+    let track = t.border_default;
     let radius = (size - stroke) / 2. - 0.5;
     let arcs = canvas(
         |_, _, _| {},

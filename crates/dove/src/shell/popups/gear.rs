@@ -170,7 +170,7 @@ impl ShellPopups {
             .p(px(6.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(12.))
             .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
             .child(gear_section("Appearance", &t))
@@ -243,7 +243,7 @@ impl ShellPopups {
             .pl(px(10.))
             .pr(px(8.))
             .rounded(px(6.))
-            .when(selected, |this| this.bg(t.veil(0x17)))
+            .when(selected, |this| this.bg(t.surface_active))
             .child(div().flex_none().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(label))
             .child(div().flex_1())
     }
@@ -265,7 +265,7 @@ impl ShellPopups {
     fn text_size_control(&self, t: &Tokens, cx: &App) -> AnyElement {
         let size = text_size::current(cx);
         let button = |id: &'static str, icon: IconName, icon_size: f32, delta: f32| {
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             div()
                 .id(id)
                 .role(accesskit::Role::Button)
@@ -287,7 +287,7 @@ impl ShellPopups {
             .flex_none()
             .items_center()
             .border_1()
-            .border_color(t.veil(0x1a))
+            .border_color(t.border_default)
             .rounded(px(6.))
             .managed_tooltip_aligned(Placement::Bottom, Align::End, |window, cx| {
                 Tooltip::new(concat!(
@@ -310,7 +310,7 @@ impl ShellPopups {
                     .px(px(8.))
                     .border_l_1()
                     .border_r_1()
-                    .border_color(t.veil(0x14))
+                    .border_color(t.border_subtle)
                     .text_size(px(12.5))
                     .text_color(t.text)
                     .child(format!("{size:.0}")),
@@ -361,7 +361,7 @@ impl ShellPopups {
                                     .w(px(60.))
                                     .h(px(4.))
                                     .rounded(px(2.))
-                                    .bg(t.veil(0x1a))
+                                    .bg(t.surface_active)
                                     .child(div().h_full().w(px(60. * used)).rounded(px(2.)).bg(if used >= 1. { t.red } else { t.blue })),
                             )
                         }),
@@ -450,7 +450,7 @@ impl ShellPopups {
             .pr(px(9.))
             .rounded(px(6.))
             .cursor_pointer()
-            .when(self.selected == slot, |this| this.bg(t.veil(0x17)))
+            .when(self.selected == slot, |this| this.bg(t.surface_active))
             .on_mouse_move(self.hover_row(Some(slot), None))
             .when_some(target, |this_row, target| {
                 this_row.on_click(move |_, window, cx| {
@@ -489,7 +489,7 @@ fn compact_chord(keys: &str) -> String {
 }
 
 fn gear_separator(t: &Tokens) -> Div {
-    div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.veil(0x14)))
+    div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.surface_active))
 }
 
 /// A row's mark, in the secondary ink; room for one when blank.
@@ -515,11 +515,11 @@ fn seg(
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let on_select = Rc::new(on_select);
-    div().id(id).flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(
+    div().id(id).flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(
         options.iter().enumerate().map(|(ix, label)| {
             let on = selected == Some(ix);
             let on_select = on_select.clone();
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             div()
                 .id((id, ix))
                 .role(accesskit::Role::RadioButton)
@@ -534,7 +534,7 @@ fn seg(
                 .text_size(px(12.))
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
                 .when(!on, |this| this.text_color(t.text_secondary).hover(move |this| this.bg(hover)))
                 .when_some(tip.clone().filter(|(at, _)| *at == ix), |this, (_, tip)| {
                     this.managed_tooltip_aligned(Placement::Bottom, Align::End, move |window, cx| {

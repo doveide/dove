@@ -1036,7 +1036,7 @@ impl HoverCard {
             .rounded(px(RADIUS))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![Tokens::drop_shadow(&t, 12., 32., 0xb0)])
             .font_family(t.ui_font.clone())
             .text_size(px(12.5))
@@ -1462,7 +1462,7 @@ impl HoverCard {
             .rounded(px(RADIUS))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![t.drop_shadow(12., 30., 0xb0)])
             .font_family(t.ui_font.clone())
             .cursor_default()
@@ -1514,7 +1514,7 @@ impl HoverCard {
                     .gap(px(12.))
                     .pt(px(6.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(link("hover-watch", "Add to watch").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.watch(cx);
@@ -1705,7 +1705,7 @@ fn footer(actions: Vec<AnyElement>, trailing: Option<AnyElement>, t: &Tokens) ->
 }
 
 fn divider(t: &Tokens) -> AnyElement {
-    div().w_full().flex_none().h(px(1.)).bg(t.veil(0x14)).into_any_element()
+    div().w_full().flex_none().h(px(1.)).bg(t.surface_active).into_any_element()
 }
 
 /// The signature as the card shows it: highlighted mono lines, "…" past
@@ -2030,7 +2030,7 @@ impl Element for CardAnchor {
         };
         if let Some(word) = layout.word {
             let alpha = if self.value { 0x1a } else { 0x14 };
-            window.paint_quad(fill(word, tokens(cx).veil(alpha)).corner_radii(px(3.)));
+            window.paint_quad(fill(word, tokens(cx).surface_step(alpha as f32 / 255.0)).corner_radii(px(3.)));
         }
         card.paint(window, cx);
 
