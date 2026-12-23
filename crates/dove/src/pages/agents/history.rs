@@ -11,10 +11,10 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use dove_agent::{Entry, EntryBody, SessionStore};
+use dove_agent::{ChatSummary, Entry, EntryBody, SessionInfo, SessionStore};
 use dove_llm::{Content, Message};
 use gpui_kit::{App, AppContext as _, SharedString, Subscription};
 
@@ -28,6 +28,30 @@ use crate::{
 
 /// The most chats read: a project's history, not every chat ever.
 const CHAT_LIMIT: usize = 300;
+/// Maximum number of full `Past` records kept in the process-wide cache so
+/// reopening the Agents tab doesn't re-deserialize unchanged transcripts.
+const CACHE_LIMIT: usize = 512;
+
+fn past_cache() -> &'static Mutex<HashMap<(Arc<str>, i64, usize), Past>> {
+    static CACHE: OnceLock<Mutex<HashMap<(Arc<str>, i64, usize), Past>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_get(id: &Arc<str>, updated_at: i64, interrupted_agents: usize) -> Option<Past> {
+    past_cache().lock().ok()?.get(&(id.clone(), updated_at, interrupted_agents)).cloned()
+}
+
+fn cache_put(past: &Past, interrupted_agents: usize) {
+    if !past.detailed {
+        return;
+    }
+    if let Ok(mut map) = past_cache().lock() {
+        if map.len() >= CACHE_LIMIT {
+            map.clear();
+        }
+        map.insert((past.id.clone(), past.updated_at, interrupted_agents), past.clone());
+    }
+}
 
 /// A task that ran before, as its done card shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +74,10 @@ pub struct Past {
     pub report: Option<String>,
     /// What dove's closing cut off, for a chat that waits for a Resume.
     pub interrupted: Option<Interruption>,
+    /// Whether the full transcript (files, roles, brief, notes, report) has
+    /// been loaded from SQLite. Older finished tasks start lightweight so
+    /// opening the Agents tab never blocks on reading months of history.
+    pub detailed: bool,
 }
 
 impl Past {
@@ -91,62 +119,152 @@ pub struct Times {
 }
 
 /// Read the chats of the project at `root` (it or a folder inside it, or
-/// its task worktrees). `known` are the tasks read before: one that didn't
-/// change since is not read again. Blocking (SQLite): call it off the UI
-/// thread.
+/// its task worktrees) with full transcript details. `known` are the tasks
+/// read before: one that didn't change since is not read again. Blocking
+/// (SQLite): call it off the UI thread.
 pub fn load(root: &Path, known: &[Past]) -> anyhow::Result<Loaded> {
     let store = dove_agents::native::sessions()?;
-    let ours = crate::tasks::in_project(root);
-    let mut loaded = Loaded::default();
-    for summary in store.chats(CHAT_LIMIT)? {
-        if !ours(&summary.session.cwd) {
+    load_with_store(&store, root, known, None)
+}
+
+/// Fast initial read for the Agents board: reads lightweight session metadata
+/// in a single indexed pass, loads full details only for today's chats and
+/// interrupted chats (plus any already cached), and leaves older finished
+/// chats lightweight (`detailed = false`) until the user expands earlier
+/// tasks or searches. Blocking (SQLite): call it off the UI thread.
+pub fn load_fast(root: &Path, known: &[Past], today_start_ms: i64) -> anyhow::Result<Loaded> {
+    let store = dove_agents::native::sessions()?;
+    load_with_store(&store, root, known, Some(today_start_ms))
+}
+
+/// Batch enrichment result: newly loaded full [`Past`] records plus any
+/// session IDs that no longer exist in SQLite.
+pub struct Enriched {
+    pub updated: Vec<(Arc<str>, i64, Past)>,
+    pub missing: Vec<Arc<str>>,
+}
+
+/// Load full details for lightweight (`detailed == false`) past tasks, up to
+/// `batch` items at a time. Blocking (SQLite): call it off the UI thread.
+pub fn enrich(past: &[Past], batch: usize) -> anyhow::Result<Enriched> {
+    let store = dove_agents::native::sessions()?;
+    let interrupted_agents = store.interrupted_agent_sessions()?;
+    let mut updated = Vec::new();
+    let mut missing = Vec::new();
+    for item in past.iter().filter(|p| !p.detailed).take(batch) {
+        let agents = interrupted_agents.get(&item.id).copied().unwrap_or(0);
+        if let Some(cached) = cache_get(&item.id, item.updated_at, agents) {
+            updated.push((item.id.clone(), item.updated_at, cached));
             continue;
         }
-        loaded.times.insert(summary.session.id.clone(), Times { created: summary.session.created_at, updated: summary.session.updated_at });
-        if let Some(past) = known.iter().find(|past| past.id == summary.session.id && past.updated_at == summary.session.updated_at) {
+        let Ok(session) = store.open_session(&item.id) else {
+            missing.push(item.id.clone());
+            continue;
+        };
+        let full = load_full_session(&store, session, agents)?;
+        cache_put(&full, agents);
+        updated.push((item.id.clone(), item.updated_at, full));
+    }
+    Ok(Enriched { updated, missing })
+}
+
+fn load_with_store(store: &SessionStore, root: &Path, known: &[Past], today_start_ms: Option<i64>) -> anyhow::Result<Loaded> {
+    let ours = crate::tasks::in_project(root);
+    let sessions = store.list_all_recent(CHAT_LIMIT)?;
+    let interrupted_agents = store.interrupted_agent_sessions()?;
+    let mut loaded = Loaded::default();
+    for session in sessions {
+        if !ours(&session.cwd) {
+            continue;
+        }
+        loaded.times.insert(session.id.clone(), Times { created: session.created_at, updated: session.updated_at });
+        let agents = interrupted_agents.get(&session.id).copied().unwrap_or(0);
+        let needs_detail = match today_start_ms {
+            None => true,
+            Some(today_ms) => session.updated_at >= today_ms || agents > 0 || store.is_turn_interrupted(&session.id).unwrap_or(false),
+        };
+        if let Some(past) = known.iter().find(|p| {
+            p.id == session.id
+                && p.updated_at == session.updated_at
+                && p.interrupted.map_or(0, |i| i.agents) == agents
+                && (p.detailed || !needs_detail)
+        }) {
             loaded.past.push(past.clone());
             continue;
         }
-        let chat = Chat::new(summary);
-        let entries = store.branch(&chat.id)?;
-        let mut came = came_to(&entries);
-        // Its agents' edits are in their own transcripts.
-        for (name, _) in &came.agents {
-            let Ok(items) = dove_agents::native::worker_transcript(&chat.id, name) else { continue };
-            for (item, _) in items {
-                if let dove_agents::Item::Tool(call) = item
-                    && call.status == dove_agents::ToolStatus::Done
-                    && matches!(call.kind, dove_agents::ToolKind::Edit | dove_agents::ToolKind::Delete | dove_agents::ToolKind::Move)
-                {
-                    for path in call.locations {
-                        let path = path.strip_prefix(&chat.cwd).map(Path::to_path_buf).unwrap_or(path);
-                        came.files.insert(path.to_string_lossy().replace('\\', "/"));
-                    }
-                }
-            }
+        if let Some(cached) = cache_get(&session.id, session.updated_at, agents) {
+            loaded.past.push(cached);
+            continue;
         }
-        let said = said(&entries);
-        let interrupted = interruption(&store, &chat.id, &entries)?;
-        loaded.past.push(past(chat, came, said, interrupted));
+        if !needs_detail {
+            let first_prompt = if session.title.as_deref().map(str::trim).is_some_and(|t| !t.is_empty()) {
+                None
+            } else {
+                store.first_prompt_of(&session.id)?
+            };
+            let chat = Chat::new(ChatSummary { session, messages: 0, model: None, first_prompt, source: None });
+            loaded.past.push(Past {
+                id: chat.id,
+                title: chat.title,
+                cwd: chat.cwd,
+                updated_at: chat.updated_at,
+                outcome: Outcome::Done,
+                roles: vec![Role::Ai],
+                brief: None,
+                plan: Vec::new(),
+                files: Vec::new(),
+                notes: None,
+                report: None,
+                interrupted: None,
+                detailed: false,
+            });
+            continue;
+        }
+        let full = load_full_session(store, session, agents)?;
+        cache_put(&full, agents);
+        loaded.past.push(full);
     }
     Ok(loaded)
 }
 
-/// What dove's closing cut off in chat `id` whose branch is `entries`: its
-/// own turn, or agents it had started; `None` when it ended.
-fn interruption(store: &SessionStore, id: &str, entries: &[Entry]) -> anyhow::Result<Option<Interruption>> {
-    let agents = store.interrupted_agents(id)?;
-    Ok((agents > 0 || dove_agent::session::interrupted_turn(entries)).then_some(Interruption { agents }))
+fn load_full_session(store: &SessionStore, session: SessionInfo, interrupted_agents: usize) -> anyhow::Result<Past> {
+    let entries = store.branch(&session.id)?;
+    let said_parts = said(&entries);
+    let first_prompt = said_parts.0.clone();
+    let chat = Chat::new(ChatSummary { session, messages: 0, model: None, first_prompt, source: None });
+    let mut came = came_to(&entries);
+    // Its agents' edits are in their own transcripts.
+    for (name, _) in &came.agents {
+        let Ok(items) = dove_agents::native::worker_transcript(&chat.id, name) else { continue };
+        for (item, _) in items {
+            if let dove_agents::Item::Tool(call) = item
+                && call.status == dove_agents::ToolStatus::Done
+                && matches!(call.kind, dove_agents::ToolKind::Edit | dove_agents::ToolKind::Delete | dove_agents::ToolKind::Move)
+            {
+                for path in call.locations {
+                    let path = path.strip_prefix(&chat.cwd).map(Path::to_path_buf).unwrap_or(path);
+                    came.files.insert(path.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let interrupted =
+        (interrupted_agents > 0 || dove_agent::session::interrupted_turn(&entries)).then_some(Interruption { agents: interrupted_agents });
+    Ok(past(chat, came, said_parts, interrupted))
 }
 
 /// The chats in `store` dove's closing cut off whose folder `keep` takes,
 /// with the folder each ran in. Blocking (SQLite): call it off the UI
 /// thread.
 fn cut_off(store: &SessionStore, keep: impl Fn(&Path) -> bool) -> anyhow::Result<Vec<(Arc<str>, PathBuf)>> {
+    let interrupted_agents = store.interrupted_agent_sessions()?;
     let mut found = Vec::new();
-    for summary in store.chats(CHAT_LIMIT)? {
-        let session = summary.session;
-        if keep(&session.cwd) && interruption(store, &session.id, &store.branch(&session.id)?)?.is_some() {
+    for session in store.list_all_recent(CHAT_LIMIT)? {
+        if !keep(&session.cwd) {
+            continue;
+        }
+        let has_agents = interrupted_agents.contains_key(&session.id);
+        if has_agents || store.is_turn_interrupted(&session.id)? {
             found.push((session.id, session.cwd));
         }
     }
@@ -290,6 +408,7 @@ fn past(
         notes,
         report,
         interrupted,
+        detailed: true,
     }
 }
 
@@ -313,6 +432,7 @@ mod tests {
             notes: None,
             report: Some("Debounced the diff by 150 ms".into()),
             interrupted: None,
+            detailed: true,
         };
         assert!(past.matches("gutter"));
         assert!(past.matches("flickers typing"), "its first prompt");
@@ -338,6 +458,7 @@ mod tests {
             notes: None,
             report: None,
             interrupted: None,
+            detailed: true,
         };
         assert_eq!(past.label(), "Kept · 4 files");
         past.interrupted = Some(Interruption { agents: 2 });
@@ -389,6 +510,49 @@ mod tests {
         chat(&other, vec![turn(TURN_START), asked("elsewhere")]);
         let found: Vec<_> = super::cut_off(&store, crate::tasks::in_project(&project)).unwrap().into_iter().map(|(id, _)| id).collect();
         assert_eq!(found, [cut]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_load_skips_full_transcripts_of_older_finished_chats() {
+        use dove_agent::{
+            EntryBody, SessionStore,
+            session::context::{TURN_END, TURN_START},
+        };
+        use dove_llm::{Content, Message, UserMessage};
+        let dir = std::env::temp_dir().join(format!("dove-fast-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
+        let store = SessionStore::open(&dir.join("agent")).unwrap();
+        let turn = |kind: &str| EntryBody::Custom { custom_type: kind.into(), data: serde_json::Value::Null };
+        let asked = |text: &str| EntryBody::Message {
+            message: Message::User(UserMessage { content: vec![Content::Text { text: text.into(), text_signature: None }], timestamp: 0 }),
+        };
+        // Older finished chat (updated_at will be before a future "today" cutoff).
+        let old_id = store.create(&project).unwrap().id;
+        store.set_title(&old_id, "Old finished task", false).unwrap();
+        store.append(&old_id, turn(TURN_START)).unwrap();
+        store.append(&old_id, asked("old work")).unwrap();
+        store.append(&old_id, turn(TURN_END)).unwrap();
+        // Interrupted chat (must always be loaded in full even if older than today).
+        let cut_id = store.create(&project).unwrap().id;
+        store.set_title(&cut_id, "Interrupted task", false).unwrap();
+        store.append(&cut_id, turn(TURN_START)).unwrap();
+        store.append(&cut_id, asked("cut off work")).unwrap();
+
+        let future_today_ms = i64::MAX / 2;
+        let loaded = super::load_with_store(&store, &project, &[], Some(future_today_ms)).unwrap();
+        let old = loaded.past.iter().find(|p| p.id == old_id).unwrap();
+        let cut = loaded.past.iter().find(|p| p.id == cut_id).unwrap();
+        assert!(!old.detailed, "older finished chats stay lightweight on initial board open");
+        assert_eq!(old.title.as_ref(), "Old finished task");
+        assert!(cut.detailed, "interrupted chats load in full immediately");
+        assert!(cut.interrupted.is_some());
+        assert_eq!(loaded.times.len(), 2);
+
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

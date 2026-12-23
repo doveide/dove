@@ -341,11 +341,33 @@ impl AgentsPage {
         };
         let right = if hovered {
             let more = session.clone();
+            let graph_session = session.clone();
             let controls = div()
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap(px(2.))
+                .child(
+                    div()
+                        .id(("open-card-graph", card.id.as_u64()))
+                        .control(gpui_kit::accesskit::Role::Button, "Open live graph", t)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .pt(px(1.))
+                        .pb(px(1.))
+                        .pl(px(5.))
+                        .pr(px(6.))
+                        .rounded(px(5.))
+                        .bg(with_alpha(t.blue, 0x20))
+                        .hover(|this| this.bg(with_alpha(t.blue, 0x33)))
+                        .child(Icon::new(IconName::Workflow).size(px(12.5)).text_color(t.blue))
+                        .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.blue).child("Graph"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_graph(graph_session.clone(), window, cx)
+                        })),
+                )
                 .child(
                     div()
                         .id("open-in-code")
@@ -379,7 +401,45 @@ impl AgentsPage {
                 ));
             crate::motion::pop_in(ElementId::NamedInteger("card-top-actions".into(), card.id.as_u64()), controls, -2., cx)
         } else {
-            age(crate::tasks::age(card.started.elapsed().unwrap_or_default(), false), t.text_muted).into_any_element()
+            let msg_count = session.read(cx).messages().len();
+            let show_graph_pill = !card.agents.is_empty() || msg_count > 0;
+            let graph_session = session.clone();
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .when(show_graph_pill, |row| {
+                    let pill_label = if msg_count > 0 { format!("💬 {msg_count} · Graph") } else { "Graph".to_owned() };
+                    row.child(
+                        div()
+                            .id(("card-graph-pill", card.id.as_u64()))
+                            .control(gpui_kit::accesskit::Role::Button, "Open live graph", t)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(with_alpha(if msg_count > 0 { t.purple } else { t.blue }, 0x1c))
+                            .border_1()
+                            .border_color(with_alpha(if msg_count > 0 { t.purple } else { t.blue }, 0x44))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if msg_count > 0 { t.purple } else { t.blue })
+                                    .child(pill_label),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_graph(graph_session.clone(), window, cx)
+                            })),
+                    )
+                })
+                .child(age(crate::tasks::age(card.started.elapsed().unwrap_or_default(), false), t.text_muted))
+                .into_any_element()
         };
         div()
             .flex()

@@ -769,6 +769,116 @@ impl SessionStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every non-empty session across all folders, newest first, at most
+    /// `limit`, without scanning `entries_fts` or parsing entry JSON across
+    /// the whole database.
+    pub fn list_all_recent(&self, limit: usize) -> anyhow::Result<Vec<SessionInfo>> {
+        let db = self.db();
+        let mut statement = db.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions s
+             WHERE EXISTS (SELECT 1 FROM entries e WHERE e.session_id = s.id)
+             ORDER BY s.updated_at DESC, s.id DESC LIMIT ?1"
+        ))?;
+        let rows = statement.query_map([limit_param(limit)], session_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// First user prompt text for a single session (skipping injected project
+    /// digest and memory blocks), stopping at the first matching entry.
+    pub fn first_prompt_of(&self, session: &str) -> anyhow::Result<Option<String>> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT (SELECT json_extract(part.value, '$.text') FROM json_each(e.body, '$.message.content') part
+                     WHERE json_extract(part.value, '$.type') = 'text'
+                       AND substr(json_extract(part.value, '$.text'), 1, length(?2)) <> ?2
+                       AND substr(json_extract(part.value, '$.text'), 1, length(?3)) <> ?3
+                     ORDER BY part.key LIMIT 1)
+             FROM entries e
+             WHERE e.session_id = ?1 AND e.kind = 'message' AND json_extract(e.body, '$.message.role') = 'user'
+             ORDER BY e.seq ASC LIMIT 1",
+        )?;
+        let prompt = statement
+            .query_row(params![session, crate::prompt::digest::OPEN, crate::memory::OPEN], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+        Ok(prompt)
+    }
+
+    /// Count of interrupted/running Flock agents per session in one pass over
+    /// `flock_agents` (empty when the table does not exist yet).
+    pub fn interrupted_agent_sessions(&self) -> anyhow::Result<HashMap<Arc<str>, usize>> {
+        let db = self.db();
+        if !table_exists(&db, "flock_agents")? {
+            return Ok(HashMap::new());
+        }
+        let mut statement = db.prepare(
+            "SELECT session_id, COUNT(*) FROM flock_agents
+             WHERE status IN ('interrupted', 'running')
+             GROUP BY session_id",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, count) = row?;
+            let count = usize::try_from(count).unwrap_or_default();
+            if count > 0 {
+                out.insert(Arc::<str>::from(id), count);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `session`'s active branch ends in an interrupted turn
+    /// ([`super::interrupted_turn`]), walking backward from its leaf one entry
+    /// at a time and stopping immediately at `TURN_END` or `TURN_START` instead
+    /// of deserializing the entire branch.
+    pub fn is_turn_interrupted(&self, session: &str) -> anyhow::Result<bool> {
+        let db = self.db();
+        let Some(mut cursor) = find_session(&db, session)?.and_then(|info| info.leaf) else {
+            return Ok(false);
+        };
+        let mut statement = db.prepare_cached("SELECT parent_id, kind, body FROM entries WHERE id = ?1 AND session_id = ?2")?;
+        let mut unfinished: Option<bool> = None;
+        for _ in 0..MAX_BRANCH_HOPS {
+            let Some((parent_id, kind, body_str)) = statement
+                .query_row(params![cursor.as_ref(), session], |row| {
+                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                })
+                .optional()?
+            else {
+                break;
+            };
+            if kind == "custom" {
+                let body: EntryBody = serde_json::from_str(&body_str)?;
+                if let EntryBody::Custom { custom_type, .. } = body {
+                    if custom_type == super::context::TURN_END {
+                        return Ok(false);
+                    }
+                    if custom_type == super::context::TURN_START {
+                        return Ok(unfinished.unwrap_or(false));
+                    }
+                }
+            } else if kind == "message" && unfinished.is_none() {
+                let body: EntryBody = serde_json::from_str(&body_str)?;
+                if let EntryBody::Message { message } = body {
+                    unfinished = match &message {
+                        Message::User(_) => Some(true),
+                        Message::ToolResult(_) => None,
+                        Message::Assistant(reply) => {
+                            let failed = matches!(reply.stop_reason, dove_llm::StopReason::Error | dove_llm::StopReason::Aborted);
+                            Some(!failed && reply.content.iter().any(|block| matches!(block, Content::ToolCall { .. })))
+                        }
+                    };
+                }
+            }
+            match parent_id {
+                Some(parent) => cursor = parent.into(),
+                None => break,
+            }
+        }
+        Ok(false)
+    }
+
     /// Every non-empty session, newest first, at most `limit`, with what a
     /// chat history shows of it. Four statements, each one pass over its
     /// table, whatever the number of sessions.
@@ -2521,5 +2631,58 @@ mod tests {
             panic!("expected copy import");
         };
         assert_ne!(copy_id, session_id);
+    }
+
+    #[test]
+    fn fast_queries_handle_recent_first_prompt_and_interrupted_turns() {
+        use dove_llm::{Content, Message, UserMessage};
+        use serde_json::Value;
+
+        use crate::session::context;
+
+        let store = memory();
+        let cwd = Path::new("/project");
+
+        // Missing session returns false instead of failing.
+        assert!(!store.is_turn_interrupted("nonexistent").unwrap());
+        assert!(store.first_prompt_of("nonexistent").unwrap().is_none());
+        assert!(store.interrupted_agent_sessions().unwrap().is_empty());
+
+        // Empty session is excluded from list_all_recent.
+        let empty = store.create(cwd).unwrap().id;
+        assert!(store.list_all_recent(10).unwrap().is_empty());
+        assert!(!store.is_turn_interrupted(&empty).unwrap());
+
+        // Finished turn: TURN_START -> User -> TURN_END.
+        let done = store.create(cwd).unwrap().id;
+        store.append(&done, EntryBody::Custom { custom_type: context::TURN_START.into(), data: Value::Null }).unwrap();
+        store
+            .append(
+                &done,
+                EntryBody::Message {
+                    message: Message::User(UserMessage {
+                        content: vec![
+                            Content::Text { text: format!("{}digest", crate::prompt::digest::OPEN), text_signature: None },
+                            Content::Text { text: "real first prompt".into(), text_signature: None },
+                        ],
+                        timestamp: 0,
+                    }),
+                },
+            )
+            .unwrap();
+        store.append(&done, EntryBody::Custom { custom_type: context::TURN_END.into(), data: Value::Null }).unwrap();
+        assert!(!store.is_turn_interrupted(&done).unwrap());
+        assert_eq!(store.first_prompt_of(&done).unwrap().as_deref(), Some("real first prompt"));
+
+        // Interrupted turn: TURN_START -> User (no TURN_END).
+        let cut = store.create(cwd).unwrap().id;
+        store.append(&cut, EntryBody::Custom { custom_type: context::TURN_START.into(), data: Value::Null }).unwrap();
+        store.append(&cut, message(user("cut off mid-turn"))).unwrap();
+        assert!(store.is_turn_interrupted(&cut).unwrap());
+
+        let recent = store.list_all_recent(10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert!(recent.iter().any(|s| s.id == done));
+        assert!(recent.iter().any(|s| s.id == cut));
     }
 }

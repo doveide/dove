@@ -186,6 +186,8 @@ pub struct AgentsPage {
     composing: bool,
     /// Tasks to start from in a project with none ("Add tests for …").
     ideas: Vec<SharedString>,
+    /// Whether `find_ideas` has already been started for an empty project.
+    ideas_scanned: bool,
     denied: HashMap<EntityId, Denied>,
     /// Tasks allowed on their card, and when: their card is outlined green.
     allowed: HashMap<EntityId, Instant>,
@@ -193,6 +195,9 @@ pub struct AgentsPage {
     /// The Flows page the header's Tasks | Flows switch shows instead of
     /// the board (made the first time it shows).
     flows: Option<Entity<crate::pages::flows::FlowsPage>>,
+    /// The Auto-Organized Live Agent Graph open for a task (replaces the
+    /// board inside the Agents tab, with `‹ Board` returning).
+    graph: Option<(Entity<AgentSession>, Entity<crate::flow_runs::graph_view::AgentGraphView>, Subscription)>,
     /// The task the composer carries into the next one it starts, and
     /// whether that one branches off it (else it follows it up).
     carry: Option<(SharedString, bool)>,
@@ -206,6 +211,12 @@ pub struct AgentsPage {
     /// The chats were read once: until then the board is loading.
     past_read: bool,
     past_load: Option<Task<()>>,
+    /// Background task enriching lightweight older chats when "Show earlier
+    /// tasks" or search is used.
+    past_enrich: Option<Task<()>>,
+    /// Session entity ids last seen in `AgentStore`, so streaming activity
+    /// notifications don't repeatedly re-query SQLite.
+    known_sessions: HashSet<EntityId>,
     /// Drawn since the last tick: the page shows, and its chats are read
     /// again (a hidden page reads none).
     drawn: bool,
@@ -231,6 +242,9 @@ impl AgentsPage {
                 InputEvent::Change => {
                     this.query = input.read(cx).value();
                     this.selected = None;
+                    if !this.query.trim().is_empty() {
+                        this.enrich_past(cx);
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.open_first_match(cx),
@@ -253,11 +267,16 @@ impl AgentsPage {
                 NewTaskEvent::ResumePick => crate::panes::agents_panel::resume(None, true, window, cx),
             }),
             cx.observe(&store, |this, _, cx| {
-                this.observe_sessions(cx);
-                if this.drawn {
+                let changed = this.observe_sessions(cx);
+                if this.drawn && changed {
                     this.read_past(cx);
                 }
                 cx.notify();
+            }),
+            cx.subscribe(&store, |this, _, event: &crate::agents::AgentStoreEvent, cx| {
+                if matches!(event, crate::agents::AgentStoreEvent::ChatDeleted) && this.drawn {
+                    this.read_past(cx);
+                }
             }),
             // A finished card's "1 server still running" follows its servers.
             cx.subscribe(&background, |_, _, _: &crate::pages::run::background::ServersChanged, cx| cx.notify()),
@@ -306,16 +325,20 @@ impl AgentsPage {
             narrow_column: None,
             composing: false,
             ideas: Vec::new(),
+            ideas_scanned: false,
             denied: HashMap::new(),
             allowed: HashMap::new(),
             renaming: None,
             flows: None,
+            graph: None,
             carry: None,
             observed: HashMap::new(),
             past: Vec::new(),
             chat_times: HashMap::new(),
             past_read: false,
             past_load: None,
+            past_enrich: None,
+            known_sessions: HashSet::new(),
             drawn: false,
             hovered_past: None,
             cleared_past: HashSet::new(),
@@ -324,7 +347,6 @@ impl AgentsPage {
         };
         page.observe_sessions(cx);
         page.read_past(cx);
-        page.find_ideas(cx);
         page
     }
 
@@ -340,7 +362,8 @@ impl AgentsPage {
             return;
         }
         let known = self.past.clone();
-        let read = cx.background_spawn(async move { history::load(&root, &known) });
+        let today_ms = start_of_today_ms();
+        let read = cx.background_spawn(async move { history::load_fast(&root, &known, today_ms) });
         // Automation may hold the first read back, to see the board load
         // as it does on a slow disk or a large history.
         let hold = (!self.past_read && std::env::var_os("DOVE_AUTOMATION").is_some())
@@ -359,10 +382,45 @@ impl AgentsPage {
                     Ok(loaded) => {
                         this.past = loaded.past;
                         this.chat_times = loaded.times;
+                        if this.show_earlier || !this.query.trim().is_empty() {
+                            this.enrich_past(cx);
+                        }
                     }
                     Err(error) => log::warn!("reading the project's earlier tasks failed: {error:#}"),
                 }
                 cx.notify();
+            });
+        }));
+    }
+
+    /// Lazily fill in full transcript details for lightweight older past tasks
+    /// when the user expands "Show earlier tasks" or searches.
+    pub(super) fn enrich_past(&mut self, cx: &mut Context<Self>) {
+        if self.past_enrich.is_some() || self.past.iter().all(|p| p.detailed) {
+            return;
+        }
+        let snapshot = self.past.clone();
+        let job = cx.background_spawn(async move { history::enrich(&snapshot, 24) });
+        self.past_enrich = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.past_enrich = None;
+                if let Ok(enriched) = result
+                    && (!enriched.updated.is_empty() || !enriched.missing.is_empty())
+                {
+                    if !enriched.missing.is_empty() {
+                        this.past.retain(|p| !enriched.missing.contains(&p.id));
+                    }
+                    for (id, updated_at, full) in enriched.updated {
+                        if let Some(slot) = this.past.iter_mut().find(|p| p.id == id && p.updated_at == updated_at) {
+                            *slot = full;
+                        }
+                    }
+                    cx.notify();
+                    if (this.show_earlier || !this.query.trim().is_empty()) && this.past.iter().any(|p| !p.detailed) {
+                        this.enrich_past(cx);
+                    }
+                }
             });
         }));
     }
@@ -461,10 +519,13 @@ impl AgentsPage {
         .detach();
     }
 
-    /// Redraw when any task changes; forget tasks that closed.
-    fn observe_sessions(&mut self, cx: &mut Context<Self>) {
+    /// Redraw when any task changes; forget tasks that closed. Returns
+    /// whether the set of open sessions changed.
+    fn observe_sessions(&mut self, cx: &mut Context<Self>) -> bool {
         let sessions: Vec<Entity<AgentSession>> = AgentStore::read_global(cx).sessions().to_vec();
         let live: HashSet<EntityId> = sessions.iter().map(Entity::entity_id).collect();
+        let changed = live != self.known_sessions;
+        self.known_sessions = live.clone();
         self.observed.retain(|id, _| live.contains(id));
         for session in sessions {
             self.observed.entry(session.entity_id()).or_insert_with(|| cx.observe(&session, |_, _, cx| cx.notify()));
@@ -474,6 +535,10 @@ impl AgentsPage {
         if self.open.as_ref().is_some_and(|open| !live.contains(&open.session.entity_id())) {
             self.open = None;
         }
+        if self.graph.as_ref().is_some_and(|(s, _, _)| !live.contains(&s.entity_id())) {
+            self.graph = None;
+        }
+        changed
     }
 
     fn workspace(&self) -> WeakEntity<Workspace> {
@@ -577,6 +642,35 @@ impl AgentsPage {
                 self.open = Some(OpenTask { session, view, _subscription: subscription });
             }
         }
+        cx.notify();
+    }
+
+    /// Open the Auto-Organized Live Agent Graph for `session` inside the
+    /// Agents tab (`‹ Board` returns to the board; `Chat` opens its chat).
+    pub(super) fn open_graph(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup = None;
+        self.selected = Some(session.entity_id());
+        if let Some((current, _, _)) = &self.graph
+            && *current == session
+        {
+            return;
+        }
+        let deps = self.deps.clone();
+        let target = session.clone();
+        let view = cx.new(|cx| crate::flow_runs::graph_view::AgentGraphView::new(session.clone(), "Board", Some(deps), window, cx));
+        let sub =
+            cx.subscribe_in(&view, window, move |this, _, event: &crate::flow_runs::graph_view::AgentGraphEvent, window, cx| match event {
+                crate::flow_runs::graph_view::AgentGraphEvent::Back => {
+                    this.graph = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                crate::flow_runs::graph_view::AgentGraphEvent::OpenChat => {
+                    this.graph = None;
+                    this.open_task(target.clone(), window, cx);
+                }
+            });
+        self.graph = Some((session, view, sub));
         cx.notify();
     }
 
@@ -1587,6 +1681,9 @@ impl Render for AgentsPage {
             let flows = self.flows.get_or_insert_with(|| cx.new(|cx| crate::pages::flows::FlowsPage::new(deps, window, cx))).clone();
             return div().size_full().child(flows).into_any_element();
         }
+        if let Some((_, graph, _)) = &self.graph {
+            return div().size_full().child(graph.clone()).into_any_element();
+        }
         // Open task, from the notice in another view.
         if let Some(session) = cx.try_global::<notice::OpenRequest>().and_then(|request| request.0.clone()) {
             cx.global_mut::<notice::OpenRequest>().0 = None;
@@ -1619,6 +1716,10 @@ impl Render for AgentsPage {
         let total = cards.len() + past.len();
         let found = columns.iter().map(Vec::len).sum::<usize>() + past_shown.len();
         let empty = !loading && total == 0;
+        if empty && !self.ideas_scanned {
+            self.ideas_scanned = true;
+            self.find_ideas(cx);
+        }
         let no_match = !loading && !empty && !self.query.trim().is_empty() && found == 0;
         let board_tabs = self.board_tabs(window);
         let dock = Dock::of(self.composing, self.open.is_some(), self.carry.is_some(), empty, board_tabs);
@@ -1719,6 +1820,14 @@ pub fn read_past(root: &std::path::Path) -> Vec<Past> {
 fn day_of_ms(ms: i64) -> chrono::NaiveDate {
     use chrono::TimeZone as _;
     chrono::Local.timestamp_millis_opt(ms).single().map_or_else(|| chrono::Local::now().date_naive(), |at| at.date_naive())
+}
+
+/// Start of today (00:00 local time) as Unix milliseconds.
+fn start_of_today_ms() -> i64 {
+    use chrono::TimeZone as _;
+    let today = chrono::Local::now().date_naive();
+    let midnight = today.and_hms_opt(0, 0, 0).expect("midnight is valid");
+    chrono::Local.from_local_datetime(&midnight).earliest().map_or(0, |dt| dt.timestamp_millis())
 }
 
 /// Whether the board shows its composer, and its "New task" button.

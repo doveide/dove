@@ -8,6 +8,8 @@
 //! goes on now is one of an open session's ([`live_runs`]).
 
 pub mod ask;
+pub mod graph_layout;
+pub mod graph_view;
 pub mod live;
 pub mod notices;
 pub mod paused;
