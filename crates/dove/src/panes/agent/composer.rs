@@ -317,6 +317,9 @@ pub struct Composer {
     /// highlight. Hosts that provide a panel-wide drop target (`TaskView`,
     /// `AgentsPanel`) turn this off so two outlines never show.
     own_drop_target: bool,
+    /// Per-composer GPUI-free Vim modal engine adapter (#494).
+    vim: crate::vim::GpuiEditorAdapter,
+    vim_synced_enabled: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -427,6 +430,8 @@ impl Composer {
             ring_bounds: Default::default(),
             permission_tip: [false; 2],
             own_drop_target: true,
+            vim: crate::vim::GpuiEditorAdapter::new(),
+            vim_synced_enabled: false,
             _subscriptions: subscriptions,
         };
         if this.steer_box.is_none() {
@@ -1074,37 +1079,100 @@ impl Composer {
     /// Intercept Ctrl+P/Ctrl+N (and unbound Up/Down/Tab/Enter/Esc) while the
     /// slash popup is open; keymap-bound Input actions are captured via
     /// `capture_action` so GPUI action dispatch doesn't bypass us.
+    ///
+    /// When Vim mode is enabled in the composer, also enforces layered Escape
+    /// fallthrough (slash popup -> popover -> Vim Insert/Visual/pending ->
+    /// voice dictation -> busy task stop -> fallthrough) without shadowing
+    /// composer app chords.
     pub(super) fn capture_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_dictating() || !self.slash_popup_open() {
+        if self.is_dictating() {
             return;
         }
         let ks = &event.keystroke;
         let no_mods = ks.modifiers.number_of_modifiers() == 0;
         let ctrl_only = ks.modifiers.control && !ks.modifiers.shift && !ks.modifiers.alt && !ks.modifiers.platform;
-        if (no_mods && ks.key == "up") || (ctrl_only && ks.key.eq_ignore_ascii_case("p")) {
-            self.slash_move(-1, cx);
-            cx.stop_propagation();
-            window.prevent_default();
-        } else if (no_mods && ks.key == "down") || (ctrl_only && ks.key.eq_ignore_ascii_case("n")) {
-            self.slash_move(1, cx);
-            cx.stop_propagation();
-            window.prevent_default();
-        } else if no_mods && ks.key == "tab" {
-            if let Some(cmd) = self.slash_matches.get(self.slash_selected).cloned() {
-                self.pick_slash(cmd, false, window, cx);
+        if self.slash_popup_open() {
+            if (no_mods && ks.key == "up") || (ctrl_only && ks.key.eq_ignore_ascii_case("p")) {
+                self.slash_move(-1, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+            } else if (no_mods && ks.key == "down") || (ctrl_only && ks.key.eq_ignore_ascii_case("n")) {
+                self.slash_move(1, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+            } else if no_mods && ks.key == "tab" {
+                if let Some(cmd) = self.slash_matches.get(self.slash_selected).cloned() {
+                    self.pick_slash(cmd, false, window, cx);
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+            } else if no_mods && ks.key == "enter" {
+                if let Some(cmd) = self.slash_matches.get(self.slash_selected).cloned() {
+                    self.pick_slash(cmd, true, window, cx);
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+            } else if no_mods && ks.key == "escape" {
+                self.dismiss_slash(cx);
+                cx.stop_propagation();
+                window.prevent_default();
             }
-            cx.stop_propagation();
-            window.prevent_default();
-        } else if no_mods && ks.key == "enter" {
-            if let Some(cmd) = self.slash_matches.get(self.slash_selected).cloned() {
-                self.pick_slash(cmd, true, window, cx);
+            return;
+        }
+
+        if !crate::vim::is_vim_enabled(cx) || !self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+
+        // Never shadow composer app chords (`Ctrl+Space` push-to-talk, `Ctrl+Shift+K` compact).
+        #[cfg(feature = "voice")]
+        if keys::is_push_to_talk(ks) {
+            return;
+        }
+        if keys::is_compact(ks) {
+            return;
+        }
+
+        if no_mods && ks.key == "escape" {
+            let escape_state = keys::ComposerEscapeState {
+                slash_open: false,
+                popover_open: self.permission_tip.contains(&true),
+                vim_will_consume: self.vim.will_consume_escape(),
+                #[cfg(feature = "voice")]
+                dictating: false,
+                busy: self.busy,
+                is_task_box: self.task.is_some(),
+            };
+            match keys::composer_escape(escape_state) {
+                keys::ComposerEscape::CloseSlashPopup => {
+                    self.dismiss_slash(cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+                keys::ComposerEscape::ClosePopover => {
+                    self.permission_tip = [false; 2];
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    cx.notify();
+                }
+                keys::ComposerEscape::VimConsume => {
+                    if self.vim.handle_key_down_textarea(event, &self.input, window, cx) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        cx.notify();
+                    }
+                }
+                #[cfg(feature = "voice")]
+                keys::ComposerEscape::CancelVoice => {}
+                keys::ComposerEscape::StopTask | keys::ComposerEscape::Ignore => {}
             }
+            return;
+        }
+
+        if self.vim.handle_key_down_textarea(event, &self.input, window, cx) {
             cx.stop_propagation();
             window.prevent_default();
-        } else if no_mods && ks.key == "escape" {
-            self.dismiss_slash(cx);
-            cx.stop_propagation();
-            window.prevent_default();
+            cx.notify();
         }
     }
 

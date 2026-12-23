@@ -18,6 +18,7 @@ dove-theme.workspace = true
 dove-scheduler.workspace = true
 dove-layout.workspace = true
 dove-commands.workspace = true
+dove-vim.workspace = true
 dove-terminal.workspace = true
 dove-git.workspace = true
 # Change sets (src/changes): file facts, rename pairing and per-file line counts.

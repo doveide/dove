@@ -87,6 +87,7 @@ crates/
     actions.rs     actions, key bindings, palette command table
     commands.rs    global `dove-commands` registry and `CommandInvocation` -> GPUI action bridge
     layout_compat.rs bidirectional adapter between GPUI `DockAreaState` and `dove-layout::LayoutTree`
+    vim/           thin `GpuiEditorAdapter` bridging GPUI-free `dove-vim` onto `EditorState`/`TextareaState` hooks
     app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
                    submenus of the dove mark's menu, after the places visited most
     history.rs     Back and Forward through the files that were in front
@@ -109,6 +110,9 @@ crates/
                    chorded context-aware `KeymapDispatcher`, standalone `keymap.jsonc` loader,
                    editable document, legacy migration, Draft 2019-09 schema generator, VS Code &
                    Zed importers, and symlink-safe `KeymapWatcher` hot-reload
+  dove-vim/        GPUI-free modal Vim editing engine (`VimEngine`, `EditorBuffer`, `VimEffect`,
+                   `VimShared`, motions, operators, text/syntax objects, marks, visual block,
+                   layered Escape fallthrough, atomic inline chip protection, and `StringBuffer`)
   dove-config/     GPUI-free configuration engine: JSONC parsing and tree-sitter surgical editing,
                    per-field validation diagnostics, in-memory versioned migrations, layered merge
                    (User, OS, Project, Language), Draft 2019-09 JSON Schema generation, and global

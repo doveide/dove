@@ -1338,6 +1338,25 @@ impl<M: InputModeKind> TextElement<M> {
             let cursor_pos = caret_for(cursor_row, cursor, affinity);
             let cursor_start = caret_for(sel_start_row, selected_range.start, false);
             let cursor_end = caret_for(sel_end_row, selected_range.end, false);
+            // dove patch (vim hooks): measure the grapheme cell advance under the caret
+            // (falling back to monospace space width at EOL/empty lines) for Block/Underline/HollowBlock.
+            let cell_width = {
+                let raw_cursor = selection.cursor_offset();
+                let line_end = state.text.line_end_offset(cursor_row);
+                let measured = if !state.masked && raw_cursor < line_end {
+                    visible_buffer_lines.iter().position(|&bl| bl == cursor_row).and_then(|vi| {
+                        let line = &lines[vi];
+                        let line_start = last_layout.visible_line_byte_offsets[vi];
+                        let next_offset = state.next_boundary(raw_cursor).min(line_end);
+                        let p0 = line.position_for_index(raw_cursor.saturating_sub(line_start), last_layout, affinity)?;
+                        let p1 = line.position_for_index(next_offset.saturating_sub(line_start), last_layout, false)?;
+                        (p1.y == p0.y && p1.x > p0.x).then_some(p1.x - p0.x)
+                    })
+                } else {
+                    None
+                };
+                measured.unwrap_or_else(|| last_layout.space_width.max(px(6.)))
+            };
 
             if is_active {
                 current_row = Some(cursor_row);
@@ -1406,15 +1425,32 @@ impl<M: InputModeKind> TextElement<M> {
 
             // Apply the final horizontal offset to every caret after cursor-follow and
             // deferred scrolling have been resolved, regardless of selection order.
+            // dove patch (vim hooks): size the caret bounds according to `CursorShape`.
             let cursor_x = bounds.left() + cursor_pos.x + line_number_width;
-            cursor_infos.push(CursorRenderInfo {
-                bounds: Bounds::new(
+            let cursor_bounds = match state.cursor_shape {
+                crate::input::CursorShape::Bar => Bounds::new(
                     point(
                         cursor_x,
                         bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.),
                     ),
                     size(CURSOR_WIDTH, cursor_height),
                 ),
+                crate::input::CursorShape::Block | crate::input::CursorShape::HollowBlock => {
+                    Bounds::new(
+                        point(
+                            cursor_x,
+                            bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.),
+                        ),
+                        size(cell_width, cursor_height),
+                    )
+                }
+                crate::input::CursorShape::Underline => Bounds::new(
+                    point(cursor_x, bounds.top() + cursor_pos.y + line_height - px(2.)),
+                    size(cell_width, px(2.)),
+                ),
+            };
+            cursor_infos.push(CursorRenderInfo {
+                bounds: cursor_bounds,
                 is_active,
             });
         }
@@ -4157,6 +4193,8 @@ pub(super) struct PrepaintState {
     scroll_size: Size<Pixels>,
     /// Caret bounds for every selection, active flagged.
     cursor_infos: Vec<CursorRenderInfo>,
+    /// dove patch (vim hooks): visual caret shape laid out for this frame.
+    cursor_shape: crate::input::CursorShape,
     cursor_scroll_offset: Point<Pixels>,
     /// row index (zero based), no wrap, same line as the cursor.
     current_row: Option<usize>,
@@ -5246,6 +5284,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             }
         });
 
+        let cursor_shape = self.state.read(cx).cursor_shape;
         PrepaintState {
             token_elements,
             hitbox,
@@ -5254,6 +5293,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             scroll_size,
             line_numbers,
             cursor_infos,
+            cursor_shape,
             cursor_scroll_offset,
             current_row,
             selection_paths,
@@ -5673,10 +5713,30 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     cursor_info.bounds.origin =
                         point(origin.x, origin.y + prepaint.cursor_scroll_offset.y);
                 }
-                window.paint_quad(fill(
-                    snap_caret_to_device_pixels(cursor_info.bounds, window.scale_factor()),
-                    editor_style.caret.opacity(caret_opacity),
-                ));
+                let snapped =
+                    snap_caret_to_device_pixels(cursor_info.bounds, window.scale_factor());
+                // dove patch (vim hooks): draw Bar, Block, Underline, or HollowBlock caret.
+                match prepaint.cursor_shape {
+                    crate::input::CursorShape::Bar | crate::input::CursorShape::Underline => {
+                        window.paint_quad(fill(snapped, editor_style.caret.opacity(caret_opacity)));
+                    }
+                    crate::input::CursorShape::Block => {
+                        window.paint_quad(fill(
+                            snapped,
+                            editor_style.caret.opacity(0.45 * caret_opacity),
+                        ));
+                    }
+                    crate::input::CursorShape::HollowBlock => {
+                        window.paint_quad(
+                            gpui::outline(
+                                snapped,
+                                editor_style.caret.opacity(caret_opacity),
+                                gpui::BorderStyle::Solid,
+                            )
+                            .border_widths(Edges::all(px(1.))),
+                        );
+                    }
+                }
             }
         }
         if focused && caret_fading {

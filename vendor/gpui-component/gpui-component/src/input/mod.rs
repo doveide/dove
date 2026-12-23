@@ -41,6 +41,8 @@ pub use popovers::CompletionLook;
 pub use gpui_base::input::RopeBuilder;
 // dove patch (inline hint)
 pub use gpui_base::input::InlineCompletionHint;
+// dove patch (vim hooks)
+pub use gpui_base::input::{CursorShape, SyntaxObjectKind};
 /// The shared editing engine. Internal to the framework: components reach it
 /// through the concrete state of their control, never across the public API.
 pub(crate) use gpui_base::input::InputBaseState;

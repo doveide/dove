@@ -95,6 +95,58 @@ pub(super) fn task_escape(state: KeyState, open: bool) -> TaskEscape {
     }
 }
 
+/// Layered Escape precedence for the composer (#494):
+///
+/// 1. Slash command popup
+/// 2. Open composer popover (e.g. permission card)
+/// 3. Active Vim modal layer (Insert -> Normal, Visual -> Normal, pending count/op)
+/// 4. Active voice dictation
+/// 5. Busy task turn (asks to stop while keeping any draft)
+/// 6. Fall through (`Ignore`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ComposerEscapeState {
+    pub slash_open: bool,
+    pub popover_open: bool,
+    pub vim_will_consume: bool,
+    #[cfg(feature = "voice")]
+    pub dictating: bool,
+    pub busy: bool,
+    pub is_task_box: bool,
+}
+
+/// Ordered action taken when plain Escape arrives in the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComposerEscape {
+    CloseSlashPopup,
+    ClosePopover,
+    VimConsume,
+    #[cfg(feature = "voice")]
+    CancelVoice,
+    StopTask,
+    Ignore,
+}
+
+/// Resolve plain Escape according to the composer's layered fallthrough order.
+pub(super) fn composer_escape(state: ComposerEscapeState) -> ComposerEscape {
+    if state.slash_open {
+        return ComposerEscape::CloseSlashPopup;
+    }
+    if state.popover_open {
+        return ComposerEscape::ClosePopover;
+    }
+    if state.vim_will_consume {
+        return ComposerEscape::VimConsume;
+    }
+    #[cfg(feature = "voice")]
+    if state.dictating {
+        return ComposerEscape::CancelVoice;
+    }
+    if state.busy && state.is_task_box {
+        return ComposerEscape::StopTask;
+    }
+    ComposerEscape::Ignore
+}
+
 /// The buttons at the right end of a task's box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TaskButtons {
@@ -342,5 +394,64 @@ mod tests {
         assert_eq!(bound_key(&Keymap::new(bindings), &prompt(), &STEER), None);
         // No keymap at all binds nothing.
         assert_eq!(send_key(&Keymap::default(), &prompt()), None);
+    }
+
+    #[test]
+    fn layered_escape_precedence_with_vim_popovers_dictation_and_busy_turn() {
+        // 1. Slash popup beats everything.
+        assert_eq!(
+            composer_escape(ComposerEscapeState {
+                slash_open: true,
+                popover_open: true,
+                vim_will_consume: true,
+                #[cfg(feature = "voice")]
+                dictating: true,
+                busy: true,
+                is_task_box: true,
+            }),
+            ComposerEscape::CloseSlashPopup
+        );
+
+        // 2. Popover beats Vim, dictation, and busy turn.
+        assert_eq!(
+            composer_escape(ComposerEscapeState {
+                popover_open: true,
+                vim_will_consume: true,
+                #[cfg(feature = "voice")]
+                dictating: true,
+                busy: true,
+                is_task_box: true,
+                ..ComposerEscapeState::default()
+            }),
+            ComposerEscape::ClosePopover
+        );
+
+        // 3. Vim Insert/Visual/pending consumes Escape before dictation or stopping a busy turn.
+        assert_eq!(
+            composer_escape(ComposerEscapeState {
+                vim_will_consume: true,
+                #[cfg(feature = "voice")]
+                dictating: true,
+                busy: true,
+                is_task_box: true,
+                ..ComposerEscapeState::default()
+            }),
+            ComposerEscape::VimConsume
+        );
+
+        // 4. Once Vim is idle in Normal mode (`vim_will_consume == false`), Escape falls through
+        //    to voice dictation first, then busy task stop, then Ignore!
+        #[cfg(feature = "voice")]
+        assert_eq!(
+            composer_escape(ComposerEscapeState { dictating: true, busy: true, is_task_box: true, ..ComposerEscapeState::default() }),
+            ComposerEscape::CancelVoice
+        );
+
+        assert_eq!(
+            composer_escape(ComposerEscapeState { busy: true, is_task_box: true, ..ComposerEscapeState::default() }),
+            ComposerEscape::StopTask
+        );
+
+        assert_eq!(composer_escape(ComposerEscapeState::default()), ComposerEscape::Ignore);
     }
 }

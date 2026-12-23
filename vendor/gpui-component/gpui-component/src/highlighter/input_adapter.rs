@@ -12,9 +12,10 @@ use std::{
 use gpui::{HighlightStyle, SharedString, Task};
 use gpui_base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit as BaseInputEdit, InputHighlighter,
-    InputHighlighterFactory,
+    InputHighlighterFactory, RopeExt as _, SyntaxObjectKind,
 };
 use ropey::Rope;
+use sum_tree::Bias;
 use tree_sitter::{InputEdit, ParseOptions, Point};
 
 use super::{LanguageRegistry, SyntaxHighlighter, highlighter::parse_input_bytes};
@@ -249,6 +250,19 @@ impl InputHighlighter for TreeSitterInputHighlighter {
     fn revision(&self) -> Option<u64> {
         Some(self.inner.borrow().revision())
     }
+
+    // dove patch (vim hooks): parser-agnostic syntax text objects (`af`/`if`, `ac`/`ic`, `aa`/`ia`, `as`/`is`).
+    fn syntax_node_range(
+        &self,
+        text: &Rope,
+        offset: usize,
+        kind: SyntaxObjectKind,
+        inner: bool,
+    ) -> Option<Range<usize>> {
+        let highlighter = self.inner.borrow();
+        let tree = highlighter.tree()?;
+        find_syntax_object(tree, text, offset, kind, inner)
+    }
 }
 
 fn to_tree_sitter_edit(edit: BaseInputEdit) -> InputEdit {
@@ -442,4 +456,199 @@ fn extract_fold_ranges_in_range(
     ranges.sort_by_key(|range| range.start_line);
     ranges.dedup_by_key(|range| range.start_line);
     ranges
+}
+
+/// dove patch (vim hooks): locate the innermost tree-sitter syntax object matching `kind`
+/// around `offset` across Rust, C/C++, Go, TypeScript/JavaScript, and Python.
+fn find_syntax_object(
+    tree: &tree_sitter::Tree,
+    text: &Rope,
+    offset: usize,
+    kind: SyntaxObjectKind,
+    inner: bool,
+) -> Option<Range<usize>> {
+    let len = text.len();
+    if len == 0 {
+        return None;
+    }
+    let clamped = offset.min(len);
+    let mut node = tree.root_node().descendant_for_byte_range(clamped, clamped)?;
+    let matched = loop {
+        if matches_syntax_object(node, kind) {
+            break Some(node);
+        }
+        let Some(parent) = node.parent() else {
+            break None;
+        };
+        node = parent;
+    }?;
+
+    let range = match kind {
+        SyntaxObjectKind::Argument => {
+            let base = matched.byte_range();
+            if inner {
+                base
+            } else {
+                expand_argument_separator(text, base)
+            }
+        }
+        SyntaxObjectKind::Scope => {
+            let base = matched.byte_range();
+            if inner {
+                strip_outer_braces(text, base)
+            } else {
+                base
+            }
+        }
+        SyntaxObjectKind::Function | SyntaxObjectKind::Class => {
+            if !inner {
+                matched.byte_range()
+            } else {
+                let body = matched.child_by_field_name("body").or_else(|| {
+                    let mut cursor = matched.walk();
+                    matched.named_children(&mut cursor).find(|child| is_scope_node(*child))
+                })?;
+                strip_outer_braces(text, body.byte_range())
+            }
+        }
+    };
+
+    let start = range.start.min(len);
+    let end = range.end.min(len).max(start);
+    Some(start..end)
+}
+
+fn is_scope_node(node: tree_sitter::Node) -> bool {
+    matches!(
+        node.kind(),
+        "block"
+            | "compound_statement"
+            | "statement_block"
+            | "declaration_list"
+            | "field_declaration_list"
+            | "enum_variant_list"
+            | "match_block"
+            | "class_body"
+            | "interface_body"
+            | "object_type"
+            | "suite"
+    )
+}
+
+fn matches_syntax_object(node: tree_sitter::Node, kind: SyntaxObjectKind) -> bool {
+    match kind {
+        SyntaxObjectKind::Function => matches!(
+            node.kind(),
+            "function_item"
+                | "closure_expression"
+                | "function_definition"
+                | "function_declaration"
+                | "function_expression"
+                | "function"
+                | "generator_function_declaration"
+                | "generator_function"
+                | "method_declaration"
+                | "method_definition"
+                | "arrow_function"
+                | "func_literal"
+                | "lambda"
+        ),
+        SyntaxObjectKind::Class => match node.kind() {
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
+                node.child_by_field_name("body").is_some()
+            }
+            "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "impl_item"
+            | "class_definition"
+            | "class_declaration"
+            | "class"
+            | "abstract_class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "type_spec"
+            | "type_declaration" => true,
+            _ => false,
+        },
+        SyntaxObjectKind::Argument => {
+            if matches!(
+                node.kind(),
+                "parameter"
+                    | "self_parameter"
+                    | "parameter_declaration"
+                    | "optional_parameter"
+                    | "required_parameter"
+                    | "rest_parameter"
+                    | "default_parameter"
+                    | "typed_parameter"
+                    | "typed_default_parameter"
+                    | "variadic_parameter_declaration"
+                    | "keyword_argument"
+            ) {
+                return true;
+            }
+            node.is_named()
+                && node.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "arguments"
+                            | "argument_list"
+                            | "parameters"
+                            | "formal_parameters"
+                            | "parameter_list"
+                            | "closure_parameters"
+                    )
+                })
+        }
+        SyntaxObjectKind::Scope => is_scope_node(node),
+    }
+}
+
+fn strip_outer_braces(text: &Rope, range: Range<usize>) -> Range<usize> {
+    let start = text.clip_offset(range.start, Bias::Left);
+    let end = text.clip_offset(range.end, Bias::Right).max(start);
+    if end.saturating_sub(start) >= 2 {
+        let slice = text.slice(start..end).to_string();
+        if slice.starts_with('{') && slice.ends_with('}') {
+            return (start + 1)..(end - 1);
+        }
+    }
+    start..end
+}
+
+fn expand_argument_separator(text: &Rope, range: Range<usize>) -> Range<usize> {
+    let len = text.len();
+    let start = text.clip_offset(range.start, Bias::Left);
+    let end = text.clip_offset(range.end, Bias::Right).max(start);
+
+    // Prefer absorbing a trailing `,` + horizontal whitespace.
+    let mut after = end;
+    let tail_end = text.clip_offset(len.min(end + 32), Bias::Left).max(end);
+    let tail = text.slice(end..tail_end).to_string();
+    let mut chars = tail.chars().peekable();
+    let mut skipped_ws = 0usize;
+    while chars.peek().is_some_and(|&c| c == ' ' || c == '\t') {
+        skipped_ws += chars.next().unwrap().len_utf8();
+    }
+    if chars.peek() == Some(&',') {
+        after += skipped_ws + 1;
+        chars.next();
+        while chars.peek().is_some_and(|&c| c == ' ' || c == '\t') {
+            after += chars.next().unwrap().len_utf8();
+        }
+        return start..after;
+    }
+
+    // Otherwise, for the final argument, absorb a leading `,` + horizontal whitespace.
+    let head_start = text.clip_offset(start.saturating_sub(32), Bias::Right).min(start);
+    let head = text.slice(head_start..start).to_string();
+    let trimmed = head.trim_end_matches([' ', '\t']);
+    if let Some(before_comma) = trimmed.strip_suffix(',') {
+        let new_start = head_start + before_comma.len();
+        return new_start..end;
+    }
+
+    start..end
 }

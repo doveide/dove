@@ -239,6 +239,54 @@ impl Selections {
 
         self.selections = merged;
     }
+
+    /// dove patch (vim hooks): merge overlapping selections while preserving
+    /// distinct zero-width carets (such as Visual Block `<C-v>` across
+    /// consecutive empty lines or adjacent to a non-empty range).
+    pub(super) fn merge_overlapping_preserving_empty(&mut self) {
+        if self.selections.len() <= 1 {
+            return;
+        }
+
+        let active_id = self.active().id;
+
+        self.selections.sort_by_key(|s| (s.start, s.end));
+
+        let mut merged: Vec<CursorSelection> = Vec::with_capacity(self.selections.len());
+        for selection in &self.selections {
+            if let Some(last) = merged.last_mut() {
+                let overlaps = if selection.is_empty() && last.is_empty() {
+                    selection.start == last.start
+                } else if !selection.is_empty() && !last.is_empty() {
+                    selection.start < last.end
+                } else if selection.is_empty() {
+                    selection.start > last.start && selection.start < last.end
+                } else {
+                    last.start > selection.start && last.start < selection.end
+                };
+                if overlaps {
+                    let did_merge = selection.start != last.start || selection.end != last.end;
+                    last.start = last.start.min(selection.start);
+                    last.end = last.end.max(selection.end);
+                    if selection.id == active_id {
+                        last.id = active_id;
+                        last.reversed = selection.reversed;
+                    }
+                    if did_merge {
+                        last.column_anchor = None;
+                    }
+                    continue;
+                }
+            }
+            merged.push(*selection);
+        }
+
+        if let Some(pos) = merged.iter().position(|s| s.id == active_id) {
+            merged.swap(0, pos);
+        }
+
+        self.selections = merged;
+    }
 }
 
 impl Default for Selections {

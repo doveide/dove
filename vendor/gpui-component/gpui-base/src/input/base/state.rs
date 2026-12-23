@@ -427,6 +427,16 @@ impl PrepaintCaretGeometry {
 /// The shared text-editing engine behind [`crate::input::InputState`],
 /// [`crate::input::TextareaState`] and [`crate::input::EditorState`].
 ///
+/// dove patch (vim hooks): visual caret shape for modal editing (e.g. Vim normal/insert/replace).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CursorShape {
+    #[default]
+    Bar,
+    Block,
+    Underline,
+    HollowBlock,
+}
+
 /// `M` is the mode marker: it carries no data and only decides which methods
 /// exist, so an ordinary input cannot reach the editor's language features.
 ///
@@ -622,6 +632,12 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) line_margin: Option<crate::input::LineMargin>,
     /// dove patch (line notes): where the last frame drew a line note.
     pub(super) line_note_bounds: Option<Bounds<Pixels>>,
+    /// dove patch (vim hooks): visual caret shape (Bar/Block/Underline/HollowBlock).
+    pub(super) cursor_shape: CursorShape,
+    /// dove patch (vim hooks): ignore OS text/dead-key input while Vim holds modal control.
+    pub(super) block_text_input: bool,
+    /// dove patch (vim hooks): explicit preferred character column (`curswant`) for vertical motions.
+    pub(super) preferred_column_override: Option<usize>,
 
     context_menu_handler: Option<
         Rc<dyn Fn(NativeMenu, InputContextMenuCapabilities, Point<Pixels>, &mut Window, &mut App)>,
@@ -1228,6 +1244,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             gap_rows: crate::input::GapRows::default(),
             line_margin: None,       // dove patch (line margin)
             line_note_bounds: None,  // dove patch (line notes)
+            cursor_shape: CursorShape::Bar,       // dove patch (vim hooks)
+            block_text_input: false,              // dove patch (vim hooks)
+            preferred_column_override: None,      // dove patch (vim hooks)
             context_menu_handler: None,
             pending_context_menu: None,
             enable_context_menu: true,
@@ -1553,10 +1572,14 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// The `disabled` and `readonly` modes only reject the changes made by the
     /// user, the programmatic APIs must always be able to update the text.
     pub(super) fn with_edits_allowed(&mut self, f: impl FnOnce(&mut Self)) {
-        let (was_disabled, was_readonly) = (self.disabled, self.readonly);
-        (self.disabled, self.readonly) = (false, false);
+        // dove patch (vim hooks): lift `block_text_input` alongside disabled/readonly
+        // so programmatic edits (`replace`, `set_value`, Vim edits) still succeed.
+        let (was_disabled, was_readonly, was_blocked) =
+            (self.disabled, self.readonly, self.block_text_input);
+        (self.disabled, self.readonly, self.block_text_input) = (false, false, false);
         f(self);
-        (self.disabled, self.readonly) = (was_disabled, was_readonly);
+        (self.disabled, self.readonly, self.block_text_input) =
+            (was_disabled, was_readonly, was_blocked);
     }
 
     /// Insert text at the current cursor position.
@@ -3775,9 +3798,182 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.replay_history(false, window, cx);
     }
 
-    fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_editable() {
+    // dove patch (vim hooks): public cursor shape, atomic undo groups, IME safety,
+    // selection/curswant, and inline token accessors for GPUI-free modal editing.
+
+    /// Visual caret shape (`Bar`, `Block`, `Underline`, `HollowBlock`).
+    pub fn cursor_shape(&self) -> CursorShape {
+        self.cursor_shape
+    }
+
+    /// Set the visual caret shape and repaint if it changed.
+    pub fn set_cursor_shape(&mut self, shape: CursorShape, cx: &mut Context<Self>) {
+        if self.cursor_shape != shape {
+            self.cursor_shape = shape;
+            cx.notify();
+        }
+    }
+
+    /// Open an explicit atomic undo transaction (nestable).
+    pub fn begin_undo_group(&mut self) {
+        self.undo_manager.begin_transaction();
+    }
+
+    /// Close the matching atomic undo transaction opened by [`Self::begin_undo_group`].
+    pub fn commit_undo_group(&mut self) {
+        self.undo_manager.commit_transaction();
+    }
+
+    /// Prevent subsequent edits from coalescing into the preceding undo transaction.
+    pub fn break_undo_coalescing(&mut self) {
+        self.undo_manager.break_transaction_coalescing();
+    }
+
+    /// Undo one transaction; returns `true` if a transaction was undone.
+    pub fn undo_once(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.replay_history(true, window, cx)
+    }
+
+    /// Redo one transaction; returns `true` if a transaction was redone.
+    pub fn redo_once(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.replay_history(false, window, cx)
+    }
+
+    /// Execute `f` inside one atomic undo transaction.
+    pub fn edit_atomic<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.undo_manager.begin_transaction();
+        let out = f(self);
+        self.undo_manager.commit_transaction();
+        out
+    }
+
+    /// Apply disjoint UTF-8 byte-range edits atomically (lifting `block_text_input` for
+    /// programmatic edits while preserving any open outer undo group).
+    pub fn apply_edits_atomic(
+        &mut self,
+        edits: &[(Range<usize>, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edits.is_empty() {
             return;
+        }
+        self.with_edits_allowed(|this| {
+            this.undo_manager.set_pending_intent(EditIntent::Atomic);
+            this.replace_text_in_ranges(edits, window, cx);
+        });
+    }
+
+    /// True while an IME preedit / marked text composition is in progress.
+    pub fn is_composing(&self) -> bool {
+        self.ime_marked_range.is_some()
+    }
+
+    /// Block (`true`) or allow (`false`) OS text/dead-key input through `EntityInputHandler`.
+    /// Programmatic edits (`replace`, `set_value`, `apply_edits_atomic`) still work while blocked.
+    pub fn set_block_text_input(&mut self, block: bool) {
+        self.block_text_input = block;
+    }
+
+    /// Whether OS text/dead-key input is currently blocked.
+    pub fn block_text_input(&self) -> bool {
+        self.block_text_input
+    }
+
+    /// Replace all selections using UTF-8 byte ranges (index 0 is active; a range with
+    /// `start > end` denotes a reversed selection). When `preserve_zero_width` is `true`,
+    /// distinct zero-width carets (e.g. Visual Block `<C-v>` across empty lines) do not collapse.
+    pub fn set_selections(
+        &mut self,
+        ranges: Vec<Range<usize>>,
+        preserve_zero_width: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut built = Vec::with_capacity(ranges.len());
+        for raw in ranges {
+            let reversed = raw.start > raw.end;
+            let ordered = if reversed { raw.end..raw.start } else { raw };
+            let normalized = self.normalize_token_range(ordered);
+            let end_bias = if normalized.start == normalized.end {
+                Bias::Left
+            } else {
+                Bias::Right
+            };
+            let start = self.text.clip_offset(normalized.start, Bias::Left);
+            let end = self.text.clip_offset(normalized.end, end_bias).max(start);
+            let id = self.selections.generate_id();
+            let mut sel = CursorSelection::new(id, start, end);
+            sel.reversed = reversed && start != end;
+            built.push(sel);
+        }
+        self.selections.replace_all(built);
+        if preserve_zero_width {
+            self.selections.merge_overlapping_preserving_empty();
+        } else {
+            self.selections.merge_overlapping();
+        }
+        self.cursor_line_end_affinity = false;
+        self.selected_word_range = None;
+        self.pause_blink_cursor(cx);
+        cx.notify();
+    }
+
+    /// Remembered preferred column (`curswant`) for vertical motions, if set.
+    pub fn preferred_column(&self) -> Option<usize> {
+        self.preferred_column_override
+            .or_else(|| self.active_selection().column_anchor.map(|(_, col)| col))
+    }
+
+    /// Explicitly set or clear the remembered preferred column (`curswant`).
+    pub fn set_preferred_column(&mut self, col: Option<usize>) {
+        self.preferred_column_override = col;
+        if col.is_none() {
+            self.active_selection_mut().column_anchor = None;
+        } else if let Some(c) = col {
+            let offset = self.cursor();
+            let line = self.text.offset_to_point(offset).row;
+            let start = self.text.line_start_offset(line);
+            let end = self.text.line_end_offset(line);
+            let target = (start + c).min(end);
+            let target = self.text.clip_offset(target, Bias::Left);
+            if let Some((px_x, _)) = self.preferred_column_for(target) {
+                self.active_selection_mut().column_anchor = Some((px_x, c));
+            }
+        }
+    }
+
+    /// Clamp the active cursor so Normal mode never rests on `\n` of a non-empty line.
+    pub fn clamp_cursor_for_normal_mode(&mut self, cx: &mut Context<Self>) {
+        let cursor = self.cursor().min(self.text.len());
+        let line = self.text.offset_to_point(cursor).row;
+        let start = self.text.line_start_offset(line);
+        let end = self.text.line_end_offset(line);
+        let clamped = if end > start && cursor >= end {
+            self.previous_boundary(end)
+        } else {
+            cursor
+        };
+        let clamped = self.token_boundary(clamped, Bias::Left);
+        self.selections.remove_all_but_active();
+        let active = self.active_selection_mut();
+        active.start = clamped;
+        active.end = clamped;
+        active.reversed = false;
+        cx.notify();
+    }
+
+    /// Atomic inline token spans present in this input/editor.
+    pub fn inline_token_spans(&self) -> &[super::InlineTokenSpan] {
+        self.token_spans()
+    }
+
+    fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.is_editable() {
+            return false;
         }
         let replay = if undo {
             self.undo_manager.undo()
@@ -3785,7 +3981,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.undo_manager.redo()
         };
         let Some(replay) = replay else {
-            return;
+            return false;
         };
         let token_aware = self.inline_tokens.is_some()
             || replay
@@ -3828,6 +4024,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
         cx.notify();
+        true
     }
 
     /// Restore a set of selections captured in a transaction, clamping offsets
@@ -5095,6 +5292,11 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         if !self.is_editable() {
             return;
         }
+        // dove patch (vim hooks): drop OS text/dead-key input while Vim holds
+        // modal control outside Insert/Replace; programmatic edits lift this.
+        if self.block_text_input && !self.silent_replace_text && !self.replaying_history {
+            return;
+        }
         // dove patch (completion): a commit character accepts the highlighted
         // completion first; the character is then typed after it.
         if range_utf16.is_none()
@@ -5375,6 +5577,11 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
     ) {
         let requested_intent = self.undo_manager.take_pending_intent();
         if !self.is_editable() {
+            return;
+        }
+        // dove patch (vim hooks): ignore OS dead-key/IME composition starts while
+        // Vim holds modal control outside Insert/Replace.
+        if self.block_text_input && !self.silent_replace_text && !self.replaying_history {
             return;
         }
         let selection_before = *self.active_selection();

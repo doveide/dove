@@ -80,6 +80,10 @@ mod types_compat;
 mod user;
 mod viewport_math;
 mod views;
+// GPUI adapter for GPUI-free `dove-vim` (#494); some helpers (`set_vim_enabled`,
+// `send_keys_editor`, `last_yank_highlight`) are wired up incrementally by #30.
+#[allow(dead_code)]
+mod vim;
 mod win_icon;
 mod workspace;
 
@@ -336,6 +340,7 @@ fn main() {
         driving::DrivingIndicator::init(cx);
         actions::bind_keys(cx);
         commands::init(cx);
+        vim::init(cx);
         first_run::keymap::install(cx);
         dove_terminal::init(cx);
         // Before the first window: each opens at the text size.

@@ -134,6 +134,8 @@ pub use highlighting::{
     InputEditorStyle, InputHighlighter, InputHighlighterFactory, SharedHighlightStyleResolver,
     SyntaxContext, SyntaxContextProvider,
 };
+// dove patch (vim hooks)
+pub use highlighting::SyntaxObjectKind;
 pub use indent::TabSize;
 pub use input::{Input, InputState};
 pub use input_motion::InputMotion;

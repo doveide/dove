@@ -301,6 +301,24 @@ impl EditorState {
         highlighter.borrow().as_ref()?.symbol_at(&self.text, offset)
     }
 
+    /// dove patch (vim hooks): byte range of the innermost syntax text object
+    /// of `kind` enclosing `offset`, as the highlighter's syntax tree has it;
+    /// see [`InputHighlighter::syntax_node_range`](super::InputHighlighter::syntax_node_range).
+    pub fn syntax_node_range(
+        &self,
+        offset: usize,
+        kind: super::SyntaxObjectKind,
+        inner: bool,
+    ) -> Option<std::ops::Range<usize>> {
+        let super::mode::LayoutMode::CodeEditor { highlighter, .. } = &self.mode else {
+            return None;
+        };
+        highlighter
+            .borrow()
+            .as_ref()?
+            .syntax_node_range(&self.text, offset, kind, inner)
+    }
+
     /// dove patch (minimap): the highlighter's revision (see
     /// [`InputHighlighter::revision`](super::InputHighlighter::revision)):
     /// [`Self::syntax_styles`] answers the same until it changes. `None`

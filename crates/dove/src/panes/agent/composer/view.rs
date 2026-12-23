@@ -39,12 +39,17 @@ impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         self.sync_keys(window, cx);
+        let vim_enabled = crate::vim::is_vim_enabled(cx);
+        if self.vim_synced_enabled != vim_enabled {
+            self.vim_synced_enabled = vim_enabled;
+            self.vim.sync_textarea(vim_enabled, &self.input, cx);
+        }
         let composer_width = self.composer_width.clone();
         let slash_open = !self.is_dictating() && self.slash_popup_open();
         let root = v_flex()
             .relative()
             .w_full()
-            .key_context(COMPOSER_CONTEXT)
+            .key_context(self.vim.key_context(COMPOSER_CONTEXT, vim_enabled))
             .capture_action(cx.listener(Self::paste))
             .when(slash_open, |this| {
                 this.capture_action(cx.listener(Self::slash_move_up))
