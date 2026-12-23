@@ -4,12 +4,13 @@
 //! adds or removes are listed a moment later ([`disk`]).
 
 mod disk;
+pub mod trigram;
 
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -75,6 +76,11 @@ pub struct Project {
     watch_task: Option<Task<()>>,
     /// Where the watcher sends what it sees, to [`Self::listen`].
     seen: smol::channel::Sender<disk::Seen>,
+    /// Live trigram inverted index for instant project-wide text search, kept
+    /// fresh by [`Self::_watcher`].
+    trigrams: Arc<trigram::TrigramTracker>,
+    trigram_task: Option<Task<()>>,
+    trigram_cancel: Arc<AtomicBool>,
     /// Set by the filesystem watcher whenever `.git` refs/index/HEAD or a
     /// non-ignored worktree file changes, so active polling only runs
     /// `dove_git::read_state` when needed (with a calm fallback interval).
@@ -92,6 +98,12 @@ pub struct Project {
 }
 
 impl EventEmitter<ProjectEvent> for Project {}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        self.trigram_cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 impl Project {
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -112,6 +124,9 @@ impl Project {
             _watcher: None,
             watch_task: None,
             seen,
+            trigrams: Arc::new(trigram::TrigramTracker::new()),
+            trigram_task: None,
+            trigram_cancel: Arc::new(AtomicBool::new(false)),
             git_dirty: Arc::new(AtomicBool::new(false)),
             last_git_poll: Instant::now(),
             active: true,
@@ -136,6 +151,9 @@ impl Project {
                     let dirty = this.git_dirty.swap(false, Ordering::AcqRel);
                     if dirty || this.last_git_poll.elapsed() >= IDLE_GIT_POLL_INTERVAL {
                         this.refresh_git(cx);
+                    }
+                    if this.trigrams.needs_rebuild() {
+                        this.maybe_rebuild_trigrams(cx);
                     }
                     cx.emit(ProjectEvent::Tick);
                 });
@@ -189,6 +207,9 @@ impl Project {
             _watcher: None,
             watch_task: None,
             seen: smol::channel::unbounded().0,
+            trigrams: Arc::new(trigram::TrigramTracker::new()),
+            trigram_task: None,
+            trigram_cancel: Arc::new(AtomicBool::new(false)),
             git_dirty: Arc::new(AtomicBool::new(false)),
             last_git_poll: Instant::now(),
             active: false,
@@ -236,6 +257,12 @@ impl Project {
         &self.files
     }
 
+    /// Snapshot of the live trigram index for fast project search, available
+    /// once the filesystem watcher is active and the background build finishes.
+    pub fn trigrams(&self) -> Option<trigram::TrigramSnapshot> {
+        self._watcher.is_some().then(|| self.trigrams.snapshot()).flatten()
+    }
+
     pub fn is_indexing(&self) -> bool {
         self.indexing
     }
@@ -267,11 +294,45 @@ impl Project {
         self.git = None;
         self.git_error = None;
         self.files = Arc::default();
+        self.cancel_trigrams();
+        self.trigrams.clear();
         cx.emit(ProjectEvent::RootChanged);
         self.refresh_git(cx);
         self.reindex(cx);
         self.watch(cx);
         cx.notify();
+    }
+
+    fn cancel_trigrams(&mut self) {
+        self.trigram_cancel.store(true, Ordering::Relaxed);
+        self.trigram_cancel = Arc::new(AtomicBool::new(false));
+        self.trigram_task = None;
+    }
+
+    /// Build or refresh the trigram inverted index in the background once the
+    /// live filesystem watcher is installed and the file list is ready.
+    fn maybe_rebuild_trigrams(&mut self, cx: &mut Context<Self>) {
+        if self.none || self.indexing || self.files.is_empty() || self._watcher.is_none() || crate::remote::fs::is_ssh_path(&self.root) {
+            return;
+        }
+        self.cancel_trigrams();
+        let generation = self.trigrams.begin_build();
+        let root = self.root.clone();
+        let files = self.files.clone();
+        let cancel = self.trigram_cancel.clone();
+        let tracker = self.trigrams.clone();
+        let build = cx.background_executor().spawn(async move {
+            match trigram::TrigramIndex::build(&root, files, &cancel) {
+                Some(index) => tracker.finish_build(generation, Arc::new(index)),
+                None => tracker.abort_build(generation),
+            }
+        });
+        self.trigram_task = Some(cx.spawn(async move |this, cx| {
+            build.await;
+            let _ = this.update(cx, |this, _| {
+                this.trigram_task = None;
+            });
+        }));
     }
 
     /// Watch the root for files that come and go, from the background:
@@ -282,13 +343,17 @@ impl Project {
             self.watch_task = None;
             return;
         }
-        let (root, git_root, seen, git_dirty) = (self.root.clone(), self.git_root.clone(), self.seen.clone(), self.git_dirty.clone());
-        let start = cx.background_executor().spawn(async move { disk::watch(root, git_root, seen, git_dirty) });
+        let (root, git_root, seen, git_dirty, trigrams) =
+            (self.root.clone(), self.git_root.clone(), self.seen.clone(), self.git_dirty.clone(), self.trigrams.clone());
+        let start = cx.background_executor().spawn(async move { disk::watch(root, git_root, seen, git_dirty, trigrams) });
         self.watch_task = Some(cx.spawn(async move |this, cx| {
             let watcher = start.await;
-            let _ = this.update(cx, |this, _| {
+            let _ = this.update(cx, |this, cx| {
                 this._watcher = watcher;
                 this.watch_task = None;
+                if this._watcher.is_some() && this.trigrams.needs_rebuild() {
+                    this.maybe_rebuild_trigrams(cx);
+                }
             });
         }));
     }
@@ -414,6 +479,9 @@ impl Project {
                     cx.emit(ProjectEvent::FilesChanged);
                     cx.notify();
                 }
+                if changed || this.trigrams.needs_rebuild() {
+                    this.maybe_rebuild_trigrams(cx);
+                }
                 if this.stale {
                     this.files_moved(cx);
                 }
@@ -453,29 +521,55 @@ impl Project {
     }
 }
 
-fn index_files(root: &Path, read: &std::sync::atomic::AtomicUsize) -> Vec<String> {
-    let walker = ignore::WalkBuilder::new(root)
+fn index_files(root: &Path, read: &AtomicUsize) -> Vec<String> {
+    struct Flush<'a> {
+        local: Vec<String>,
+        target: &'a Mutex<Vec<String>>,
+    }
+    impl Drop for Flush<'_> {
+        fn drop(&mut self) {
+            if !self.local.is_empty() {
+                self.target.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append(&mut self.local);
+            }
+        }
+    }
+    let collected: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    ignore::WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .parents(true)
         .filter_entry(|entry| entry.file_name() != ".git")
-        .build();
-    let mut files = Vec::new();
-    for entry in walker.flatten() {
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-            continue;
-        }
-        if let Some(relative) = dove_git::relative_path(root, entry.path()) {
-            files.push(relative);
-            read.store(files.len(), std::sync::atomic::Ordering::Relaxed);
-        }
-        if files.len() >= MAX_INDEXED_FILES {
-            break;
-        }
+        .build_parallel()
+        .run(|| {
+            let mut batch = Flush { local: Vec::with_capacity(256), target: &collected };
+            Box::new(move |entry| {
+                if read.load(Ordering::Relaxed) >= MAX_INDEXED_FILES {
+                    return ignore::WalkState::Quit;
+                }
+                let Ok(entry) = entry else { return ignore::WalkState::Continue };
+                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                    return ignore::WalkState::Continue;
+                }
+                if let Some(relative) = dove_git::relative_path(root, entry.path()) {
+                    let count = read.fetch_add(1, Ordering::Relaxed) + 1;
+                    batch.local.push(relative);
+                    if batch.local.len() >= 256 {
+                        batch.target.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append(&mut batch.local);
+                    }
+                    if count >= MAX_INDEXED_FILES {
+                        return ignore::WalkState::Quit;
+                    }
+                }
+                ignore::WalkState::Continue
+            })
+        });
+    let mut files = collected.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    files.sort_unstable();
+    if files.len() > MAX_INDEXED_FILES {
+        files.truncate(MAX_INDEXED_FILES);
     }
-    files.sort();
     files
 }
 

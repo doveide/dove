@@ -412,15 +412,15 @@ impl SearchView {
         self.places = None;
         self.places_task = None;
         let query = self.query.read(cx).value().to_string();
-        let matcher = match self.mode {
+        let plan = match self.mode {
             Mode::Meaning => match &self.meaning {
-                Some(Meaning::Searches(patterns, _)) => find::any_of(patterns).map(Some),
+                Some(Meaning::Searches(patterns, _)) => find::SearchPlan::for_any_of(patterns).map(Some),
                 _ => Ok(None),
             },
-            Mode::Exact => find::matcher(&query, self.options),
+            Mode::Exact => find::SearchPlan::for_query(&query, self.options),
         };
-        let matcher = match matcher {
-            Ok(Some(matcher)) => matcher,
+        let plan = match plan {
+            Ok(Some(plan)) => plan,
             Ok(None) => {
                 self.rebuild(cx);
                 return;
@@ -447,12 +447,13 @@ impl SearchView {
         let hidden = if self.include_ignored { None } else { crate::pages::settings::general::hidden(Some(&root)) };
         let scope = Scope { folder: None, include, exclude, hidden };
         let indexed = (!self.include_ignored).then(|| project.files().clone());
+        let trigrams = (!self.include_ignored).then(|| project.trigrams()).flatten();
         let partial_index = indexed.is_some() && project.is_indexing();
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = smol::channel::unbounded::<Batch>();
+        let matcher = plan.text.clone();
         let work = {
             let cancel = cancel.clone();
-            let matcher = matcher.clone();
             cx.background_executor().spawn(async move {
                 let files = match indexed {
                     Some(files) => files,
@@ -462,16 +463,16 @@ impl SearchView {
                 // (a replace changes open files there), not as on disk.
                 let found: Vec<FileHits> = buffers
                     .iter()
-                    .filter(|(relative, ..)| scope.takes(relative) && files.iter().any(|file| file == relative))
+                    .filter(|(relative, ..)| scope.takes(relative) && files.binary_search(relative).is_ok())
                     .filter_map(|(relative, path, text)| {
-                        let hits = find::find_in_text(text, &matcher);
+                        let hits = find::find_in_text(text, &plan.text);
                         (!hits.is_empty()).then(|| FileHits { path: path.clone(), relative: relative.clone(), hits })
                     })
                     .collect();
                 if !found.is_empty() {
                     let _ = sender.try_send(Batch { found, searched: 0, total: files.len(), done: false });
                 }
-                find::search(&root, &files, &scope, &matcher, &cancel, |mut batch| {
+                find::search_indexed(&root, &files, &scope, &plan, trigrams.as_ref(), &cancel, |mut batch| {
                     batch.found.retain(|file| !buffers.iter().any(|(relative, ..)| *relative == file.relative));
                     sender.try_send(batch).is_ok()
                 });

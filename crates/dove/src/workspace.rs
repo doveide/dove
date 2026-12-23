@@ -3564,6 +3564,7 @@ impl Workspace {
             // `@` lists the file that is (or was last) in front.
             symbol_doc: self.active_file().and_then(|file| file.read(cx).language_server()),
             files: project.files().clone(),
+            trigrams: project.trigrams(),
             root: project.root().to_path_buf(),
             recent: self.history.recent(3),
             new_files,
