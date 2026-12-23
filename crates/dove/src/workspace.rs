@@ -57,6 +57,7 @@ use crate::{
         skin,
         terminal::TerminalPanel,
         tests::{self as test_panes, detail::TestDetailPanel, explorer::TestsPanel, store::Request as TestRequest},
+        thought_view::ThoughtPanel,
         tool_output::ToolOutputPanel,
         welcome::WelcomePanel,
     },
@@ -409,6 +410,9 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     }
     if let Ok(output) = view.clone().downcast::<ToolOutputPanel>() {
         return PanelSummary { label: output.read(cx).label(), ..simple(NestKind::Terminal, "") };
+    }
+    if let Ok(thought) = view.clone().downcast::<ThoughtPanel>() {
+        return PanelSummary { label: thought.read(cx).label(), ..simple(NestKind::Welcome, "") };
     }
     // The orchestration view's chips, as frame 16520's flight bar names them.
     if view.clone().downcast::<crate::panes::orchestration::lead::LeadPanel>().is_ok() {
@@ -1711,6 +1715,25 @@ impl Workspace {
             return;
         }
         let panel = cx.new(|cx| ToolOutputPanel::new(self.deps(), session, call, window, cx));
+        self.add_to_center(panel_handle(panel), window, cx);
+    }
+
+    /// A thought's full reasoning, formatted as Markdown with a Raw toggle and
+    /// Copy, in the centre workspace. Focuses the pane already showing it.
+    pub(crate) fn open_thought(
+        &mut self,
+        session: Entity<AgentSession>,
+        item: dove_agents::ItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enter_code(window, cx);
+        let existing = self.panels_of::<ThoughtPanel>(cx).into_iter().find(|panel| panel.read(cx).shows(&session, &item));
+        if let Some(existing) = existing {
+            self.focus_panel(PanelId::from(existing.entity_id()), window, cx);
+            return;
+        }
+        let panel = cx.new(|cx| ThoughtPanel::new(self.deps(), session, item, window, cx));
         self.add_to_center(panel_handle(panel), window, cx);
     }
 

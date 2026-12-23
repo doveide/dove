@@ -30,6 +30,7 @@ pub mod sidebar;
 pub mod skin;
 pub mod terminal;
 pub mod tests;
+pub(crate) mod thought_view;
 pub(crate) mod tool_output;
 pub mod welcome;
 
@@ -252,6 +253,10 @@ pub fn register(cx: &mut App) {
     register_panel(cx, tool_output::PANEL_NAME, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| tool_output::ToolOutputPanel::orphan(deps, window, cx)))
+    });
+    register_panel(cx, thought_view::PANEL_NAME, |_, window, cx| {
+        let deps = cx.global::<PaneDeps>().clone();
+        panel_handle(cx.new(|cx| thought_view::ThoughtPanel::orphan(deps, window, cx)))
     });
     // A tab of the agent watch view dove no longer has, in a layout saved
     // before it went, removes itself the same way.

@@ -784,6 +784,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   output is truncated). Logs that contain failures also show a clickable `N failed` pill on
   their header (and a footer toggle) that filters the rail to only failed steps—auto-expanding
   them, including failures inside folded kind groups—with a **Show all** button to return.
+- **Thoughts box and thought viewer** — clicking a folded single-thought work log (`› Thought 4s`)
+  opens its formatted thoughts box directly without a second nested dropdown, and expandable
+  thought steps in multi-step and grouped logs keep stable chevrons so rows never shift sideways.
+  Each thoughts box renders Markdown (preserving lists, headings, code blocks, and clickable
+  links) with Copy and "Open thought →" (or "Open full thought →" when truncated inline) to open
+  the complete reasoning in a centre tab with a Formatted / Raw toggle, Copy, and live streaming
+  updates.
 - **Clickable Markdown links** — Markdown links in agent replies, user messages, thinking
   blocks, orchestration lead answers, rendered Markdown previews, and hover cards open local
   files (relative paths, absolute paths, and `file://` URLs, with optional `#L42`, `#L42-L50`,

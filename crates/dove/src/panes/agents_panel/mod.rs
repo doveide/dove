@@ -33,7 +33,7 @@ mod new_task;
 mod no_model;
 mod plan;
 mod queued;
-mod steps;
+pub(crate) mod steps;
 mod symbol_picker;
 mod task_panel;
 mod task_view;
