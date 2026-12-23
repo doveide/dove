@@ -3,7 +3,10 @@
 use std::ops::Range;
 
 use dove_commands::CommandInvocation;
-use dove_vim::{AtomicSpan, EditorBuffer, FeedResult, SyntaxObjectKind, VimEffect, VimEngine, VimKey, VimMode};
+use dove_types::KeyContext as DoveKeyContext;
+use dove_vim::{
+    AtomicSpan, ClipboardOption, EditorBuffer, FeedResult, RegisterEntry, SyntaxObjectKind, VimEffect, VimEngine, VimKey, VimMode,
+};
 use gpui_kit::component::input::{EditorState, Rope, RopeExt as _, TextareaState};
 use gpui_kit::*;
 
@@ -208,6 +211,9 @@ impl EditorBuffer for TextareaBufferView<'_> {
 pub struct GpuiEditorAdapter {
     engine: VimEngine,
     last_yank_highlight: Option<(Vec<Range<usize>>, u32)>,
+    pending_yank_highlight: Option<(Vec<Range<usize>>, u32)>,
+    timeout_generation: u64,
+    pending_timeout_ms: Option<u32>,
 }
 
 impl GpuiEditorAdapter {
@@ -225,6 +231,21 @@ impl GpuiEditorAdapter {
 
     pub fn engine_mut(&mut self) -> &mut VimEngine {
         &mut self.engine
+    }
+
+    /// Monotonic generation bumped on every keystroke so stale mapping timeouts never fire.
+    pub fn timeout_generation(&self) -> u64 {
+        self.timeout_generation
+    }
+
+    /// Take any `(generation, ms)` mapping timeout armed by the most recent keystroke.
+    pub fn take_armed_timeout(&mut self) -> Option<(u64, u32)> {
+        self.pending_timeout_ms.take().map(|ms| (self.timeout_generation, ms))
+    }
+
+    /// Take any yank highlight flash emitted by the most recent keystroke or timeout.
+    pub fn take_yank_highlight(&mut self) -> Option<(Vec<Range<usize>>, u32)> {
+        self.pending_yank_highlight.take()
     }
 
     /// True if Vim is currently in a mode or pending state where Escape should be consumed by Vim
@@ -282,7 +303,7 @@ impl GpuiEditorAdapter {
         });
     }
 
-    /// Handle a keystroke targeted at an [`EditorState`].
+    /// Handle a keystroke targeted at an [`EditorState`] using a default `Editor` context.
     ///
     /// Returns `true` when Vim consumed the keystroke (caller must stop propagation and call
     /// `window.prevent_default()`); returns `false` for IME composition in Insert/Replace,
@@ -294,6 +315,19 @@ impl GpuiEditorAdapter {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        let ctx = self.default_dove_context();
+        self.handle_key_down_editor_in_context(event, editor, &ctx, window, cx)
+    }
+
+    /// Handle a keystroke targeted at an [`EditorState`] against an explicit focus context stack.
+    pub fn handle_key_down_editor_in_context(
+        &mut self,
+        event: &KeyDownEvent,
+        editor: &Entity<EditorState>,
+        context: &[DoveKeyContext],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         // IME safety: never intercept keys while an IME preedit is active in Insert/Replace mode.
         if editor.read(cx).is_composing() && matches!(self.engine.mode(), VimMode::Insert | VimMode::Replace) {
             return false;
@@ -301,11 +335,19 @@ impl GpuiEditorAdapter {
         let Some(vim_key) = vim_key_from_gpui(&event.keystroke) else {
             return false;
         };
+        // Bump generation immediately so any in-flight prefix timer is invalidated.
+        self.timeout_generation = self.timeout_generation.wrapping_add(1);
+        self.pending_timeout_ms = None;
+
+        if self.engine.key_may_read_clipboard(vim_key, &cx.default_global::<GlobalVimShared>().shared, context) {
+            sync_system_clipboard_into_shared(cx);
+        }
+
         let mut shared = std::mem::take(&mut cx.default_global::<GlobalVimShared>().shared);
         let (result, effects) = {
             let state = editor.read(cx);
             let view = EditorBufferView { state };
-            self.engine.feed_key(vim_key, &view, &mut shared)
+            self.engine.feed_key_in_context(vim_key, &view, &mut shared, context)
         };
         cx.default_global::<GlobalVimShared>().shared = shared;
 
@@ -313,6 +355,69 @@ impl GpuiEditorAdapter {
             self.apply_effects_editor(editor, &effects, window, cx);
         }
         result == FeedResult::Handled
+    }
+
+    /// Flush buffered mapping keys on an [`EditorState`] when the armed `timeout_ms` timer expires.
+    pub fn handle_timeout_editor(
+        &mut self,
+        editor: &Entity<EditorState>,
+        context: &[DoveKeyContext],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.pending_timeout_ms = None;
+        if self.engine.pending_may_read_clipboard(&cx.default_global::<GlobalVimShared>().shared, context) {
+            sync_system_clipboard_into_shared(cx);
+        }
+        let mut shared = std::mem::take(&mut cx.default_global::<GlobalVimShared>().shared);
+        let mut effects = Vec::new();
+        let result = {
+            let state = editor.read(cx);
+            let view = EditorBufferView { state };
+            self.engine.on_timeout_in_context(&view, &mut shared, context, &mut effects)
+        };
+        cx.default_global::<GlobalVimShared>().shared = shared;
+
+        if !effects.is_empty() {
+            self.apply_effects_editor(editor, &effects, window, cx);
+        }
+        result == FeedResult::Handled
+    }
+
+    /// Flush buffered mapping keys on a [`TextareaState`] when the armed `timeout_ms` timer expires.
+    pub fn handle_timeout_textarea(&mut self, textarea: &Entity<TextareaState>, window: &mut Window, cx: &mut App) -> bool {
+        self.pending_timeout_ms = None;
+        let ctx = self.default_dove_context();
+        if self.engine.pending_may_read_clipboard(&cx.default_global::<GlobalVimShared>().shared, &ctx) {
+            sync_system_clipboard_into_shared(cx);
+        }
+        let mut shared = std::mem::take(&mut cx.default_global::<GlobalVimShared>().shared);
+        let mut effects = Vec::new();
+        let result = {
+            let state = textarea.read(cx);
+            let view = TextareaBufferView { state };
+            self.engine.on_timeout(&view, &mut shared, &mut effects)
+        };
+        cx.default_global::<GlobalVimShared>().shared = shared;
+
+        if !effects.is_empty() {
+            self.apply_effects_textarea(textarea, &effects, window, cx);
+        }
+        result == FeedResult::Handled
+    }
+
+    fn default_dove_context(&self) -> Vec<DoveKeyContext> {
+        let mut ws = DoveKeyContext::new();
+        ws.add("Workspace");
+        let mut ed = DoveKeyContext::new();
+        ed.add("DoveFile");
+        ed.add("Editor");
+        let mode = self.engine.mode();
+        if mode.is_vim_control() {
+            ed.add("VimControl");
+        }
+        ed.set("vim_mode", mode.context_value());
+        vec![ws, ed]
     }
 
     /// Handle a keystroke targeted at a [`TextareaState`] (such as the agent composer).
@@ -329,6 +434,13 @@ impl GpuiEditorAdapter {
         let Some(vim_key) = vim_key_from_gpui(&event.keystroke) else {
             return false;
         };
+        self.timeout_generation = self.timeout_generation.wrapping_add(1);
+        self.pending_timeout_ms = None;
+        let ctx = self.default_dove_context();
+        if self.engine.key_may_read_clipboard(vim_key, &cx.default_global::<GlobalVimShared>().shared, &ctx) {
+            sync_system_clipboard_into_shared(cx);
+        }
+
         let mut shared = std::mem::take(&mut cx.default_global::<GlobalVimShared>().shared);
         let (result, effects) = {
             let state = textarea.read(cx);
@@ -388,15 +500,21 @@ impl GpuiEditorAdapter {
         let mut clipboard_writes = Vec::new();
         let mut commands = Vec::new();
         let mut last_yank = None;
+        let mut armed_timeout = None;
 
         editor.update(cx, |state, cx| {
-            apply_effects_to_state!(state, effects, window, cx, clipboard_writes, commands, last_yank);
+            apply_effects_to_state!(state, effects, window, cx, clipboard_writes, commands, last_yank, armed_timeout);
         });
 
+        if let Some(ms) = armed_timeout {
+            self.pending_timeout_ms = Some(ms);
+        }
         if let Some(yank) = last_yank {
-            self.last_yank_highlight = Some(yank);
+            self.last_yank_highlight = Some(yank.clone());
+            self.pending_yank_highlight = Some(yank);
         }
         for text in clipboard_writes {
+            cx.default_global::<GlobalVimShared>().last_system_clipboard = Some(text.clone());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         for (action, args) in commands {
@@ -410,15 +528,21 @@ impl GpuiEditorAdapter {
         let mut clipboard_writes = Vec::new();
         let mut commands = Vec::new();
         let mut last_yank = None;
+        let mut armed_timeout = None;
 
         textarea.update(cx, |state, cx| {
-            apply_effects_to_state!(state, effects, window, cx, clipboard_writes, commands, last_yank);
+            apply_effects_to_state!(state, effects, window, cx, clipboard_writes, commands, last_yank, armed_timeout);
         });
 
+        if let Some(ms) = armed_timeout {
+            self.pending_timeout_ms = Some(ms);
+        }
         if let Some(yank) = last_yank {
-            self.last_yank_highlight = Some(yank);
+            self.last_yank_highlight = Some(yank.clone());
+            self.pending_yank_highlight = Some(yank);
         }
         for text in clipboard_writes {
+            cx.default_global::<GlobalVimShared>().last_system_clipboard = Some(text.clone());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         for (action, args) in commands {
@@ -428,8 +552,26 @@ impl GpuiEditorAdapter {
     }
 }
 
+/// Mirror external OS clipboard text into `+` (and `"` when `vim.clipboard == "system"`)
+/// whenever the OS clipboard changed outside of Vim's own yanks.
+fn sync_system_clipboard_into_shared(cx: &mut App) {
+    let Some(sys_text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        return;
+    };
+    let global = cx.default_global::<GlobalVimShared>();
+    if global.last_system_clipboard.as_deref() == Some(sys_text.as_str()) {
+        return;
+    }
+    global.last_system_clipboard = Some(sys_text.clone());
+    let entry = RegisterEntry::new(sys_text, false);
+    global.shared.set_register('+', entry.clone());
+    if global.shared.clipboard == ClipboardOption::System {
+        global.shared.set_register('"', entry);
+    }
+}
+
 macro_rules! apply_effects_to_state {
-    ($state:expr, $effects:expr, $window:expr, $cx:expr, $clipboard_writes:expr, $commands:expr, $last_yank:expr) => {{
+    ($state:expr, $effects:expr, $window:expr, $cx:expr, $clipboard_writes:expr, $commands:expr, $last_yank:expr, $armed_timeout:expr) => {{
         let mut i = 0;
         while i < $effects.len() {
             if matches!($effects[i], VimEffect::Edit { .. }) {
@@ -466,7 +608,10 @@ macro_rules! apply_effects_to_state {
                 VimEffect::SetBlockTextInput(block) => {
                     $state.set_block_text_input(*block);
                 }
-                VimEffect::ModeChanged(_) | VimEffect::SetRegister { .. } | VimEffect::ArmTimeout { .. } => {}
+                VimEffect::ModeChanged(_) | VimEffect::SetRegister { .. } => {}
+                VimEffect::ArmTimeout { ms } => {
+                    $armed_timeout = Some(*ms);
+                }
                 VimEffect::HighlightYank { ranges, duration_ms } => {
                     $last_yank = Some((ranges.clone(), *duration_ms));
                 }

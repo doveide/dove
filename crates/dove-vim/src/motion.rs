@@ -533,6 +533,7 @@ pub fn text_object_range(buf: &dyn EditorBuffer, cursor: usize, inner: bool, obj
     let raw = match object {
         'w' => word_text_object(buf, cursor, inner, false),
         'W' => word_text_object(buf, cursor, inner, true),
+        'p' => paragraph_text_object(buf, cursor, inner),
         '"' | '\'' | '`' => quote_text_object(buf, cursor, inner, object),
         '(' | ')' | 'b' => delimited_text_object(buf, cursor, inner, '(', ')'),
         '[' | ']' => delimited_text_object(buf, cursor, inner, '[', ']'),
@@ -708,4 +709,47 @@ fn delimited_text_object(buf: &dyn EditorBuffer, cursor: usize, inner: bool, ope
     let close_pos = close_pos?;
 
     if inner { Some(buf.next_char_boundary(open_pos)..close_pos) } else { Some(open_pos..buf.next_char_boundary(close_pos)) }
+}
+
+fn paragraph_text_object(buf: &dyn EditorBuffer, cursor: usize, inner: bool) -> Option<Range<usize>> {
+    let lines = buf.line_count();
+    if lines == 0 {
+        return None;
+    }
+    let cur_line = buf.offset_to_line(cursor).min(lines - 1);
+    let is_blank = |line: usize| buf.text_slice(buf.line_range(line)).trim().is_empty();
+    let cur_blank = is_blank(cur_line);
+
+    let mut start_line = cur_line;
+    while start_line > 0 && is_blank(start_line - 1) == cur_blank {
+        start_line -= 1;
+    }
+    let mut end_line = cur_line;
+    while end_line + 1 < lines && is_blank(end_line + 1) == cur_blank {
+        end_line += 1;
+    }
+
+    if !inner {
+        if !cur_blank {
+            let mut after = end_line;
+            while after + 1 < lines && is_blank(after + 1) {
+                after += 1;
+            }
+            if after > end_line {
+                end_line = after;
+            } else {
+                while start_line > 0 && is_blank(start_line - 1) {
+                    start_line -= 1;
+                }
+            }
+        } else {
+            while end_line + 1 < lines && !is_blank(end_line + 1) {
+                end_line += 1;
+            }
+        }
+    }
+
+    let start = buf.line_to_offset(start_line);
+    let end = buf.line_range_with_newline(end_line).end;
+    Some(start..end)
 }

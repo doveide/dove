@@ -6,13 +6,16 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::mappings::{VimConfig, VimMapping};
+
 /// Clipboard synchronization mode for yank/delete/put.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ClipboardOption {
     /// Keep yanks internal to Vim registers (`"` / `0..9` / `a..z`) unless `+`/`*` is named.
-    #[default]
     Unnamed,
     /// Mirror unnamed yanks/deletes to the OS system clipboard (`clipboard=unnamedplus`).
+    #[default]
     System,
 }
 
@@ -89,10 +92,13 @@ pub struct VimShared {
     pub last_search: Option<LastSearch>,
     pub clipboard: ClipboardOption,
     pub highlight_yank_ms: u32,
+    pub config: VimConfig,
+    pub mappings: Vec<VimMapping>,
 }
 
 impl Default for VimShared {
     fn default() -> Self {
+        let config = VimConfig::default();
         Self {
             registers: BTreeMap::new(),
             marks: BTreeMap::new(),
@@ -100,8 +106,10 @@ impl Default for VimShared {
             jump_index: 0,
             last_find: None,
             last_search: None,
-            clipboard: ClipboardOption::Unnamed,
-            highlight_yank_ms: 180,
+            clipboard: config.clipboard,
+            highlight_yank_ms: config.highlight_yank_ms,
+            config,
+            mappings: Vec::new(),
         }
     }
 }
@@ -109,6 +117,30 @@ impl Default for VimShared {
 impl VimShared {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Update active [`VimConfig`] and synchronize derived fields (`clipboard`, `highlight_yank_ms`).
+    pub fn set_config(&mut self, config: VimConfig) {
+        self.clipboard = config.clipboard;
+        self.highlight_yank_ms = config.highlight_yank_ms;
+        self.config = config;
+    }
+
+    /// Replace all compiled user [`VimMapping`]s (e.g. after `keymap.jsonc` or `settings.jsonc` hot-reload).
+    pub fn set_mappings(&mut self, mappings: Vec<VimMapping>) {
+        self.mappings = mappings;
+    }
+
+    /// Append a single [`VimMapping`] to the active mapping table (later mappings override earlier ones).
+    pub fn add_mapping(&mut self, mapping: VimMapping) {
+        if !mapping.lhs.is_empty() {
+            self.mappings.push(mapping);
+        }
+    }
+
+    /// Remove all user mappings.
+    pub fn clear_mappings(&mut self) {
+        self.mappings.clear();
     }
 
     /// Read a register (`"`, `+`, `*`, `0..=9`, `a..=z`, `_`).

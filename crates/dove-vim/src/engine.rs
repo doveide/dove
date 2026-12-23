@@ -2,10 +2,14 @@
 
 use std::ops::Range;
 
+use dove_types::KeyContext;
+
 use crate::{
-    EditorBuffer, FeedResult, FindKind, LastFind, Mark, VimEffect, VimKey, VimKeyCode, VimMode, VimShared,
+    AtomicSpan, EditorBuffer, FeedResult, FindKind, LastFind, Mark, Rhs, SyntaxObjectKind, VimEffect, VimKey, VimKeyCode, VimMode,
+    VimShared,
     effects::one_range,
     expand_for_atomic_spans,
+    mappings::{parse_send_keys, rhs_from_command},
     motion::{
         MotionKind, MotionTarget, find_char_on_line, first_non_blank, move_first_non_blank, move_half_page, move_left, move_line_end,
         move_line_start, move_matching_bracket, move_paragraph, move_right, move_to_line, move_vertical, move_viewport, move_word_backward,
@@ -18,7 +22,7 @@ const MAX_COUNT: usize = 10_000;
 const MAX_SEND_KEYS_STEPS: usize = 4_096;
 const INDENT_WIDTH: usize = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum PendingOperator {
     Delete,
     Change,
@@ -26,19 +30,42 @@ enum PendingOperator {
     Indent,
     Outdent,
     ToggleCase,
+    Custom { action: String, args: Option<serde_json::Value>, repeat_key: Option<VimKey>, display: String },
 }
 
 impl PendingOperator {
-    const fn symbol(self) -> char {
+    fn symbol(&self) -> Option<char> {
         match self {
-            Self::Delete => 'd',
-            Self::Change => 'c',
-            Self::Yank => 'y',
-            Self::Indent => '>',
-            Self::Outdent => '<',
-            Self::ToggleCase => '~',
+            Self::Delete => Some('d'),
+            Self::Change => Some('c'),
+            Self::Yank => Some('y'),
+            Self::Indent => Some('>'),
+            Self::Outdent => Some('<'),
+            Self::ToggleCase => Some('~'),
+            Self::Custom { .. } => None,
         }
     }
+
+    fn display_str(&self) -> String {
+        match self {
+            Self::Delete => "d".to_owned(),
+            Self::Change => "c".to_owned(),
+            Self::Yank => "y".to_owned(),
+            Self::Indent => ">".to_owned(),
+            Self::Outdent => "<".to_owned(),
+            Self::ToggleCase => "~".to_owned(),
+            Self::Custom { display, .. } => display.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LastVisualSelection {
+    mode: VimMode,
+    anchor_line: usize,
+    anchor_col: usize,
+    head_line: usize,
+    head_col: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,12 +99,15 @@ pub struct VimEngine {
     selected_register: Option<char>,
     visual_anchor: Option<usize>,
     visual_block: Option<VisualBlockState>,
+    last_visual: Option<LastVisualSelection>,
     preferred_column: Option<usize>,
     insert_undo_open: bool,
     recording_change: Option<Vec<VimKey>>,
     pending_op_keys: Vec<VimKey>,
     last_change: Option<Vec<VimKey>>,
     replaying_dot: bool,
+    pending_map_keys: Vec<VimKey>,
+    suppress_user_maps: bool,
 }
 
 impl Default for VimEngine {
@@ -98,12 +128,15 @@ impl VimEngine {
             selected_register: None,
             visual_anchor: None,
             visual_block: None,
+            last_visual: None,
             preferred_column: None,
             insert_undo_open: false,
             recording_change: None,
             pending_op_keys: Vec::new(),
             last_change: None,
             replaying_dot: false,
+            pending_map_keys: Vec::new(),
+            suppress_user_maps: false,
         }
     }
 
@@ -112,16 +145,22 @@ impl VimEngine {
         self.mode
     }
 
-    /// True if any count, operator, register, or multi-key prefix is currently pending.
-    pub const fn has_pending(&self) -> bool {
+    /// True if any count, operator, register, or multi-key prefix/mapping is currently pending.
+    pub fn has_pending(&self) -> bool {
         self.count.is_some()
             || self.op_count.is_some()
             || self.pending_op.is_some()
             || self.pending_prefix.is_some()
             || self.selected_register.is_some()
+            || !self.pending_map_keys.is_empty()
     }
 
-    /// Human-readable representation of pending command keys (e.g. `"2d"`, `"g"`, `"\"a"`).
+    /// Buffered prefix keys awaiting completion or `timeout_ms` expiry for a user mapping.
+    pub fn pending_map_keys(&self) -> &[VimKey] {
+        &self.pending_map_keys
+    }
+
+    /// Human-readable representation of pending command keys (e.g. `"2d"`, `"g"`, `"\"a"`, `"<Space>f"`).
     pub fn pending_display(&self) -> String {
         let mut s = String::new();
         if let Some(reg) = self.selected_register {
@@ -131,8 +170,8 @@ impl VimEngine {
         if let Some(c) = self.op_count {
             s.push_str(&c.to_string());
         }
-        if let Some(op) = self.pending_op {
-            s.push(op.symbol());
+        if let Some(op) = &self.pending_op {
+            s.push_str(&op.display_str());
         }
         if let Some(c) = self.count {
             s.push_str(&c.to_string());
@@ -152,6 +191,9 @@ impl VimEngine {
                 PendingPrefix::TextObject { inner: true } => s.push('i'),
                 PendingPrefix::TextObject { inner: false } => s.push('a'),
             }
+        }
+        for key in &self.pending_map_keys {
+            s.push_str(&key.to_string());
         }
         s
     }
@@ -179,6 +221,9 @@ impl VimEngine {
         if matches!(self.mode, VimMode::Insert | VimMode::Replace) {
             self.leave_insert_like(buf, &mut effects);
         } else {
+            if self.mode.is_visual() {
+                self.record_last_visual(buf);
+            }
             self.clear_pending();
             self.visual_anchor = None;
             self.visual_block = None;
@@ -209,8 +254,9 @@ impl VimEngine {
         effects
     }
 
-    /// Execute a programmatic key sequence non-recursively, invoking `apply` after each key
-    /// so subsequent keys observe the updated buffer and cursor state.
+    /// Execute a programmatic key sequence non-recursively (built-in Vim meanings only,
+    /// never triggering user mappings), invoking `apply` after each key so subsequent keys
+    /// observe the updated buffer and cursor state.
     pub fn send_keys<B, A>(&mut self, seq: &[VimKey], buf: &mut B, shared: &mut VimShared, mut apply: A) -> Vec<VimEffect>
     where
         B: EditorBuffer,
@@ -218,8 +264,10 @@ impl VimEngine {
     {
         let mut all_effects = Vec::new();
         let prev_replaying = self.replaying_dot;
+        let prev_suppress = self.suppress_user_maps;
+        self.suppress_user_maps = true;
         for &key in seq.iter().take(MAX_SEND_KEYS_STEPS) {
-            let (res, mut effects) = self.feed_key(key, buf, shared);
+            let (res, mut effects) = self.feed_builtin(key, buf, shared);
             // During programmatic send_keys/dot-replay in Insert mode, synthesize literal edits
             // for unhandled character/Enter/Backspace keys so sequences like `f(lcwfoo<Esc>` work headlessly.
             if res == FeedResult::Unhandled && self.mode == VimMode::Insert {
@@ -230,13 +278,167 @@ impl VimEngine {
                 all_effects.extend(effects);
             }
         }
+        self.suppress_user_maps = prev_suppress;
         self.replaying_dot = prev_replaying;
         all_effects
     }
 
-    /// Feed a single keystroke into the Vim engine.
+    /// Feed a single keystroke into the Vim engine using a default `Editor` focus context.
+    ///
+    /// Resolution order: **User mapping -> Built-in Vim -> [`FeedResult::Unhandled`]**.
     pub fn feed_key(&mut self, key: VimKey, buf: &dyn EditorBuffer, shared: &mut VimShared) -> (FeedResult, Vec<VimEffect>) {
-        // Never steal Cmd/Win or Alt app chords.
+        let default_ctx = self.default_context_for_mode();
+        self.feed_key_in_context(key, buf, shared, &default_ctx)
+    }
+
+    /// Feed a single keystroke into the Vim engine against an explicit focus context `stack`
+    /// (outermost to innermost, e.g. `[Workspace, Editor + VimControl + vim_mode=normal]`).
+    ///
+    /// Resolution order: **User mapping -> Built-in Vim -> [`FeedResult::Unhandled`]**.
+    pub fn feed_key_in_context(
+        &mut self,
+        key: VimKey,
+        buf: &dyn EditorBuffer,
+        shared: &mut VimShared,
+        context: &[KeyContext],
+    ) -> (FeedResult, Vec<VimEffect>) {
+        if self.suppress_user_maps {
+            return self.feed_builtin(key, buf, shared);
+        }
+
+        // Escape cancels pending mapping keys cleanly (in Insert mode, flushes buffered keys first).
+        if !self.pending_map_keys.is_empty() && key.is_escape() {
+            let buffered = std::mem::take(&mut self.pending_map_keys);
+            if self.mode == VimMode::Insert {
+                return self.flush_insert_and_escape(&buffered, buf);
+            }
+            return (FeedResult::Handled, Vec::new());
+        }
+
+        // 1. Check user mappings first (when not awaiting a built-in prefix char like `f`/`m`/`"`/`r`).
+        if self.pending_prefix.is_none() && !matches!(self.mode, VimMode::Replace) && !shared.mappings.is_empty() {
+            let mut candidate = std::mem::take(&mut self.pending_map_keys);
+            candidate.push(key);
+
+            let (exact, has_longer) = self.lookup_user_mapping(&candidate, shared, context);
+            if has_longer {
+                self.pending_map_keys = candidate;
+                return (FeedResult::Handled, vec![VimEffect::ArmTimeout { ms: shared.config.timeout_ms }]);
+            }
+            if let Some(mapping) = exact {
+                let effects = self.execute_rhs(&mapping.lhs, &mapping.rhs, buf, shared, context);
+                return (FeedResult::Handled, effects);
+            }
+            if candidate.len() > 1 {
+                let buffered = &candidate[..candidate.len() - 1];
+                return self.flush_mismatched_map_prefix(buffered, key, buf, shared, context);
+            }
+        }
+
+        // 2. Built-in Vim handling -> FeedResult::Unhandled fallback.
+        self.feed_builtin(key, buf, shared)
+    }
+
+    /// Flush buffered ambiguous mapping keys when the armed `timeout_ms` timer expires.
+    ///
+    /// In Insert mode this inserts any held prefix characters (e.g. a lone `j` when `jk` is
+    /// mapped) so typing feels seamless; in Normal/Visual/Operator mode this runs the longest
+    /// matching user mapping or falls back to built-in Vim meanings.
+    pub fn on_timeout(&mut self, text: &impl EditorBuffer, shared: &mut VimShared, out: &mut Vec<VimEffect>) -> FeedResult {
+        let default_ctx = self.default_context_for_mode();
+        self.on_timeout_in_context(text, shared, &default_ctx, out)
+    }
+
+    /// True if feeding `key` in `context` may read from the OS clipboard
+    /// register (`+`, `*`, or unnamed `"` when `clipboard == System`).
+    ///
+    /// Host adapters use this to avoid synchronous OS clipboard reads on every
+    /// ordinary keypress.
+    pub fn key_may_read_clipboard(&self, key: VimKey, shared: &VimShared, context: &[KeyContext]) -> bool {
+        if !matches!(self.mode, VimMode::Insert | VimMode::Replace) {
+            if key.is_unmodified_or_shift()
+                && matches!(key.code, VimKeyCode::Char('p' | 'P'))
+                && (shared.clipboard == crate::ClipboardOption::System || matches!(self.selected_register, Some('+' | '*')))
+            {
+                return true;
+            }
+            if self.pending_prefix == Some(PendingPrefix::Register) && matches!(key.code, VimKeyCode::Char('+' | '*')) {
+                return true;
+            }
+        }
+        if !self.suppress_user_maps && !shared.mappings.is_empty() {
+            let mut candidate = self.pending_map_keys.clone();
+            candidate.push(key);
+            if let (Some(mapping), _) = self.lookup_user_mapping(&candidate, shared, context)
+                && rhs_may_read_clipboard(&mapping.rhs)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if flushing the currently buffered mapping keys on timeout may
+    /// read from the OS clipboard register.
+    pub fn pending_may_read_clipboard(&self, shared: &VimShared, context: &[KeyContext]) -> bool {
+        if self.pending_map_keys.is_empty() {
+            return false;
+        }
+        for prefix_len in (1..=self.pending_map_keys.len()).rev() {
+            if let (Some(mapping), _) = self.lookup_user_mapping(&self.pending_map_keys[..prefix_len], shared, context) {
+                return rhs_may_read_clipboard(&mapping.rhs)
+                    || self.pending_map_keys[prefix_len..]
+                        .iter()
+                        .any(|k| k.is_unmodified_or_shift() && matches!(k.code, VimKeyCode::Char('p' | 'P' | '+' | '*')));
+            }
+        }
+        self.mode != VimMode::Insert
+            && self.pending_map_keys.iter().any(|k| k.is_unmodified_or_shift() && matches!(k.code, VimKeyCode::Char('p' | 'P' | '+' | '*')))
+    }
+
+    /// Context-aware variant of [`Self::on_timeout`].
+    pub fn on_timeout_in_context(
+        &mut self,
+        buf: &impl EditorBuffer,
+        shared: &mut VimShared,
+        context: &[KeyContext],
+        out: &mut Vec<VimEffect>,
+    ) -> FeedResult {
+        let buffered = std::mem::take(&mut self.pending_map_keys);
+        if buffered.is_empty() {
+            return FeedResult::Unhandled;
+        }
+        // Check if the buffered sequence (or its longest prefix) has an exact active user mapping.
+        for prefix_len in (1..=buffered.len()).rev() {
+            let prefix = &buffered[..prefix_len];
+            let (exact, _) = self.lookup_user_mapping(prefix, shared, context);
+            if let Some(mapping) = exact {
+                let effects = self.execute_rhs(&mapping.lhs, &mapping.rhs, buf, shared, context);
+                if prefix_len < buffered.len() {
+                    let mut overlay = OverlayBuffer::new(buf);
+                    overlay.apply_effects(&effects);
+                    out.extend(effects);
+                    let rest = &buffered[prefix_len..];
+                    self.replay_keys_on_readonly(rest, &overlay, shared, out, true);
+                } else {
+                    out.extend(effects);
+                }
+                return FeedResult::Handled;
+            }
+        }
+
+        if self.mode == VimMode::Insert {
+            self.flush_insert_keys_only(&buffered, buf, out);
+            return FeedResult::Handled;
+        }
+
+        // Normal / Visual / OperatorPending: execute buffered keys through built-in Vim meanings.
+        self.replay_keys_on_readonly(&buffered, buf, shared, out, true);
+        FeedResult::Handled
+    }
+
+    fn feed_builtin(&mut self, key: VimKey, buf: &dyn EditorBuffer, shared: &mut VimShared) -> (FeedResult, Vec<VimEffect>) {
+        // Never steal Cmd/Win or Alt app chords (unless explicitly mapped above).
         if key.modifiers.platform || key.modifiers.alt || key.modifiers.function {
             return (FeedResult::Unhandled, Vec::new());
         }
@@ -262,6 +464,460 @@ impl VimEngine {
         }
     }
 
+    fn default_context_for_mode(&self) -> [KeyContext; 1] {
+        let mut ctx = KeyContext::new();
+        ctx.add("Editor");
+        if self.mode.is_vim_control() {
+            ctx.add("VimControl");
+        }
+        ctx.set("vim_mode", self.mode.context_value());
+        [ctx]
+    }
+
+    fn lookup_user_mapping(&self, seq: &[VimKey], shared: &VimShared, context: &[KeyContext]) -> (Option<crate::VimMapping>, bool) {
+        let mut exact: Option<crate::VimMapping> = None;
+        let mut has_longer = false;
+        for mapping in &shared.mappings {
+            if mapping.lhs.is_empty() || !mapping.mode.matches_vim_mode(self.mode) || !mapping.matches_context(context, self.mode) {
+                continue;
+            }
+            if mapping.lhs.len() == seq.len() && mapping.lhs == seq {
+                exact = Some(mapping.clone());
+            } else if mapping.lhs.len() > seq.len() && mapping.lhs.starts_with(seq) {
+                has_longer = true;
+            }
+        }
+        (exact, has_longer)
+    }
+
+    fn flush_insert_and_escape(&mut self, buffered: &[VimKey], buf: &dyn EditorBuffer) -> (FeedResult, Vec<VimEffect>) {
+        let mut effects = Vec::new();
+        let inserted = self.collect_insert_text(buffered);
+        let cur = buf.cursor();
+        if !inserted.is_empty() {
+            effects.push(VimEffect::Edit { range: cur..cur, text: inserted.clone() });
+            if !self.replaying_dot
+                && let Some(rec) = self.recording_change.as_mut()
+            {
+                rec.extend_from_slice(buffered);
+            }
+        }
+        if let Some(mut rec) = self.recording_change.take()
+            && !self.replaying_dot
+        {
+            rec.push(VimKey::escape());
+            self.last_change = Some(rec);
+        }
+        self.clear_pending();
+        if self.insert_undo_open {
+            self.insert_undo_open = false;
+            effects.push(VimEffect::CommitUndoGroup);
+        }
+        let landed = if !inserted.is_empty() {
+            let last_len = inserted.chars().next_back().map_or(0, char::len_utf8);
+            cur + inserted.len().saturating_sub(last_len)
+        } else {
+            let line = buf.offset_to_line(cur);
+            let lr = buf.line_range(line);
+            let stepped = if cur > lr.start { buf.prev_char_boundary(cur) } else { cur };
+            buf.clamp_normal_offset(stepped)
+        };
+        let col = buf.offset_to_char_col(cur) + inserted.chars().count().saturating_sub(1);
+        self.preferred_column = Some(col);
+        self.transition_mode(VimMode::Normal, &mut effects);
+        effects.push(VimEffect::SetSelections {
+            selections: one_range(landed..landed),
+            preferred_column: Some(col),
+            preserve_zero_width: false,
+        });
+        (FeedResult::Handled, effects)
+    }
+
+    fn flush_insert_keys_only(&mut self, buffered: &[VimKey], buf: &dyn EditorBuffer, effects: &mut Vec<VimEffect>) {
+        let inserted = self.collect_insert_text(buffered);
+        if inserted.is_empty() {
+            return;
+        }
+        let cur = buf.cursor();
+        let next = cur + inserted.len();
+        if !self.replaying_dot
+            && let Some(rec) = self.recording_change.as_mut()
+        {
+            rec.extend_from_slice(buffered);
+        }
+        effects.push(VimEffect::Edit { range: cur..cur, text: inserted });
+        effects.push(VimEffect::SetSelections { selections: one_range(next..next), preferred_column: None, preserve_zero_width: false });
+    }
+
+    fn collect_insert_text(&self, keys: &[VimKey]) -> String {
+        let mut out = String::new();
+        for &k in keys {
+            if !k.is_unmodified_or_shift() {
+                continue;
+            }
+            match k.code {
+                VimKeyCode::Char(c) => out.push(c),
+                VimKeyCode::Enter => out.push('\n'),
+                VimKeyCode::Tab => out.push('\t'),
+                VimKeyCode::Backspace => {
+                    out.pop();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn flush_mismatched_map_prefix(
+        &mut self,
+        buffered: &[VimKey],
+        new_key: VimKey,
+        buf: &dyn EditorBuffer,
+        shared: &mut VimShared,
+        context: &[KeyContext],
+    ) -> (FeedResult, Vec<VimEffect>) {
+        // If a prefix of `buffered` had an exact mapping match, run that mapping first.
+        for prefix_len in (1..=buffered.len()).rev() {
+            let prefix = &buffered[..prefix_len];
+            let (exact, _) = self.lookup_user_mapping(prefix, shared, context);
+            if let Some(mapping) = exact {
+                let mut effects = self.execute_rhs(&mapping.lhs, &mapping.rhs, buf, shared, context);
+                let mut overlay = OverlayBuffer::new(buf);
+                overlay.apply_effects(&effects);
+                let mut tail = buffered[prefix_len..].to_vec();
+                tail.push(new_key);
+                self.replay_keys_on_readonly(&tail, &overlay, shared, &mut effects, false);
+                return (FeedResult::Handled, effects);
+            }
+        }
+
+        if self.mode == VimMode::Insert {
+            let mut effects = Vec::new();
+            let mut text = self.collect_insert_text(buffered);
+            let cur = buf.cursor();
+
+            // Check if `new_key` itself starts or completes an Insert mapping (e.g. `jjk` -> insert `j`, exit Insert!).
+            let (single_exact, single_prefix) = self.lookup_user_mapping(&[new_key], shared, context);
+            if single_prefix {
+                if !text.is_empty() {
+                    let next = cur + text.len();
+                    if !self.replaying_dot
+                        && let Some(rec) = self.recording_change.as_mut()
+                    {
+                        rec.extend_from_slice(buffered);
+                    }
+                    effects.push(VimEffect::Edit { range: cur..cur, text });
+                    effects.push(VimEffect::SetSelections {
+                        selections: one_range(next..next),
+                        preferred_column: None,
+                        preserve_zero_width: false,
+                    });
+                }
+                self.pending_map_keys = vec![new_key];
+                effects.push(VimEffect::ArmTimeout { ms: shared.config.timeout_ms });
+                return (FeedResult::Handled, effects);
+            }
+            if let Some(mapping) = single_exact {
+                if !text.is_empty() {
+                    let mut scratch = OverlayBuffer::new(buf);
+                    let next = cur + text.len();
+                    scratch.apply_effects(&[
+                        VimEffect::Edit { range: cur..cur, text: text.clone() },
+                        VimEffect::SetSelections { selections: one_range(next..next), preferred_column: None, preserve_zero_width: false },
+                    ]);
+                    effects.push(VimEffect::Edit { range: cur..cur, text });
+                    effects.push(VimEffect::SetSelections {
+                        selections: one_range(next..next),
+                        preferred_column: None,
+                        preserve_zero_width: false,
+                    });
+                    effects.extend(self.execute_rhs(&mapping.lhs, &mapping.rhs, &scratch, shared, context));
+                } else {
+                    effects.extend(self.execute_rhs(&mapping.lhs, &mapping.rhs, buf, shared, context));
+                }
+                return (FeedResult::Handled, effects);
+            }
+
+            // Coalesce plain typed character or Enter with the flushed prefix into ONE atomic edit.
+            if new_key.is_unmodified_or_shift() {
+                match new_key.code {
+                    VimKeyCode::Char(ch) => {
+                        text.push(ch);
+                        if !self.replaying_dot
+                            && let Some(rec) = self.recording_change.as_mut()
+                        {
+                            rec.extend_from_slice(buffered);
+                            rec.push(new_key);
+                        }
+                        let next = cur + text.len();
+                        effects.push(VimEffect::Edit { range: cur..cur, text });
+                        effects.push(VimEffect::SetSelections {
+                            selections: one_range(next..next),
+                            preferred_column: None,
+                            preserve_zero_width: false,
+                        });
+                        return (FeedResult::Handled, effects);
+                    }
+                    VimKeyCode::Enter => {
+                        text.push('\n');
+                        if !self.replaying_dot
+                            && let Some(rec) = self.recording_change.as_mut()
+                        {
+                            rec.extend_from_slice(buffered);
+                            rec.push(new_key);
+                        }
+                        let next = cur + text.len();
+                        effects.push(VimEffect::Edit { range: cur..cur, text });
+                        effects.push(VimEffect::SetSelections {
+                            selections: one_range(next..next),
+                            preferred_column: None,
+                            preserve_zero_width: false,
+                        });
+                        return (FeedResult::Handled, effects);
+                    }
+                    VimKeyCode::Backspace => {
+                        text.pop();
+                        if !text.is_empty() {
+                            let next = cur + text.len();
+                            effects.push(VimEffect::Edit { range: cur..cur, text });
+                            effects.push(VimEffect::SetSelections {
+                                selections: one_range(next..next),
+                                preferred_column: None,
+                                preserve_zero_width: false,
+                            });
+                        }
+                        return (FeedResult::Handled, effects);
+                    }
+                    _ => {}
+                }
+            }
+
+            // Any other key (e.g. Tab, arrows, Ctrl+S): flush buffered text first and let host handle `new_key`.
+            if !text.is_empty() {
+                let next = cur + text.len();
+                if !self.replaying_dot
+                    && let Some(rec) = self.recording_change.as_mut()
+                {
+                    rec.extend_from_slice(buffered);
+                }
+                effects.push(VimEffect::Edit { range: cur..cur, text });
+                effects.push(VimEffect::SetSelections {
+                    selections: one_range(next..next),
+                    preferred_column: None,
+                    preserve_zero_width: false,
+                });
+            }
+            return (FeedResult::Unhandled, effects);
+        }
+
+        // Normal / Visual / OperatorPending: replay `buffered` through built-in Vim, then `new_key`.
+        let mut effects = Vec::new();
+        let mut seq = buffered.to_vec();
+        seq.push(new_key);
+        let handled = self.replay_keys_on_readonly(&seq, buf, shared, &mut effects, true);
+        (if handled { FeedResult::Handled } else { FeedResult::Unhandled }, effects)
+    }
+
+    fn execute_rhs(
+        &mut self,
+        lhs: &[VimKey],
+        rhs: &Rhs,
+        buf: &dyn EditorBuffer,
+        shared: &mut VimShared,
+        _context: &[KeyContext],
+    ) -> Vec<VimEffect> {
+        let mut effects = Vec::new();
+        match rhs {
+            Rhs::Keys(seq) => {
+                self.replay_keys_on_readonly(seq, buf, shared, &mut effects, true);
+            }
+            Rhs::Operator { action, args } => {
+                let display: String = lhs.iter().map(ToString::to_string).collect();
+                let op = PendingOperator::Custom { action: action.clone(), args: args.clone(), repeat_key: lhs.last().copied(), display };
+                if self.mode.is_visual() {
+                    self.execute_visual_operator(op, buf, shared, &mut effects);
+                } else {
+                    self.begin_operator(op, &mut effects);
+                }
+            }
+            Rhs::Action { id, args } => match id.as_str() {
+                "vim::NormalBefore" => effects.extend(self.normal_before(buf)),
+                "vim::Indent" => effects.extend(self.indent(buf, shared)),
+                "vim::Outdent" => effects.extend(self.outdent(buf, shared)),
+                "vim::SendKeys" | "workspace::SendKeystrokes" => {
+                    if let Some(seq_str) = args.as_ref().and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("keys").and_then(serde_json::Value::as_str))
+                            .or_else(|| v.get("keystrokes").and_then(serde_json::Value::as_str))
+                    }) && let Ok(keys) = parse_send_keys(seq_str)
+                    {
+                        self.replay_keys_on_readonly(&keys, buf, shared, &mut effects, true);
+                    }
+                }
+                "vim::Operator" => {
+                    if let Ok(Rhs::Operator { action, args }) = rhs_from_command("vim::Operator", args.clone()) {
+                        let display: String = lhs.iter().map(ToString::to_string).collect();
+                        let op = PendingOperator::Custom { action, args, repeat_key: lhs.last().copied(), display };
+                        if self.mode.is_visual() {
+                            self.execute_visual_operator(op, buf, shared, &mut effects);
+                        } else {
+                            self.begin_operator(op, &mut effects);
+                        }
+                    }
+                }
+                "vim::Visual" => {
+                    self.clear_pending();
+                    self.enter_visual(buf, false, &mut effects);
+                }
+                "vim::VisualLine" => {
+                    self.clear_pending();
+                    self.enter_visual(buf, true, &mut effects);
+                }
+                "vim::VisualBlock" => {
+                    self.clear_pending();
+                    self.enter_visual_block(buf, &mut effects);
+                }
+                "vim::InsertBefore" => {
+                    self.enter_insert_at(buf.cursor(), &mut effects);
+                }
+                "vim::InsertAfter" => {
+                    let cur = buf.cursor();
+                    let lr = buf.line_range(buf.offset_to_line(cur));
+                    let pos = if cur < lr.end {
+                        let next = buf.next_char_boundary(cur);
+                        snap_offset_for_atomic_spans(next, &buf.atomic_spans(), true)
+                    } else {
+                        cur
+                    };
+                    self.enter_insert_at(pos, &mut effects);
+                }
+                "vim::Undo" => {
+                    self.clear_pending();
+                    effects.push(VimEffect::Undo);
+                }
+                "vim::Redo" => {
+                    self.clear_pending();
+                    effects.push(VimEffect::Redo);
+                }
+                "vim::Yank" => {
+                    if self.mode.is_visual() {
+                        self.execute_visual_operator(PendingOperator::Yank, buf, shared, &mut effects);
+                    } else {
+                        self.execute_linewise_operator(PendingOperator::Yank, 1, buf, shared, &mut effects);
+                    }
+                }
+                "vim::Paste" => {
+                    self.put_register(buf, shared, '"', true, 1, &mut effects);
+                }
+                _ => {
+                    effects.push(VimEffect::AppCommand { action: id.clone(), args: args.clone(), range: None });
+                }
+            },
+        }
+        effects
+    }
+
+    /// Execute a sequence of keys non-recursively (when `suppress_maps` is `true`) against a
+    /// read-only [`EditorBuffer`] by running against an in-memory overlay snapshot and collapsing
+    /// the resulting buffer edits, mode transition, selections, and side effects into `out`.
+    fn replay_keys_on_readonly(
+        &mut self,
+        seq: &[VimKey],
+        buf: &dyn EditorBuffer,
+        shared: &mut VimShared,
+        out: &mut Vec<VimEffect>,
+        suppress_maps: bool,
+    ) -> bool {
+        let mut overlay = OverlayBuffer::new(buf);
+        let before = overlay.scratch.text.clone();
+        let start_mode = self.mode;
+        let had_undo_open = self.insert_undo_open;
+        let prev_suppress = self.suppress_user_maps;
+        self.suppress_user_maps = suppress_maps;
+
+        let mut any_handled = false;
+        let mut last_yank_highlight: Option<(Vec<Range<usize>>, u32)> = None;
+        let mut side_effects: Vec<VimEffect> = Vec::new();
+        let mut selections_changed = false;
+
+        for &k in seq.iter().take(MAX_SEND_KEYS_STEPS) {
+            let (res, mut step_effects) =
+                if suppress_maps { self.feed_builtin(k, &overlay, shared) } else { self.feed_key(k, &overlay, shared) };
+            if res == FeedResult::Handled {
+                any_handled = true;
+            }
+            if res == FeedResult::Unhandled && self.mode == VimMode::Insert {
+                let synth = synthesize_insert_key(k, &overlay);
+                if !synth.is_empty() {
+                    any_handled = true;
+                    step_effects.extend(synth);
+                }
+            }
+            for eff in &step_effects {
+                match eff {
+                    VimEffect::HighlightYank { ranges, duration_ms } => {
+                        last_yank_highlight = Some((ranges.clone(), *duration_ms));
+                    }
+                    VimEffect::SetRegister { .. }
+                    | VimEffect::YankToSystemClipboard { .. }
+                    | VimEffect::Undo
+                    | VimEffect::Redo
+                    | VimEffect::AppCommand { .. }
+                    | VimEffect::ArmTimeout { .. } => {
+                        side_effects.push(eff.clone());
+                    }
+                    VimEffect::SetSelections { .. } | VimEffect::Edit { .. } => {
+                        selections_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !step_effects.is_empty() {
+                overlay.apply_effects(&step_effects);
+            }
+        }
+
+        self.suppress_user_maps = prev_suppress;
+
+        let after = overlay.scratch.text;
+        if before != after {
+            let (edit_range, replacement) = minimal_diff_edit(&before, &after);
+            if !had_undo_open && self.insert_undo_open {
+                out.push(VimEffect::BeginUndoGroup);
+            } else if !had_undo_open && !self.insert_undo_open {
+                out.push(VimEffect::BreakUndoCoalescing);
+            }
+            out.push(VimEffect::Edit { range: edit_range, text: replacement });
+            if had_undo_open && !self.insert_undo_open {
+                out.push(VimEffect::CommitUndoGroup);
+            }
+        } else if !had_undo_open && self.insert_undo_open {
+            out.push(VimEffect::BeginUndoGroup);
+        } else if had_undo_open && !self.insert_undo_open {
+            out.push(VimEffect::CommitUndoGroup);
+        }
+
+        if self.mode != start_mode {
+            out.push(VimEffect::SetCursorShape(self.mode.cursor_shape()));
+            out.push(VimEffect::SetBlockTextInput(self.mode.blocks_text_input()));
+            out.push(VimEffect::ModeChanged(self.mode));
+        }
+
+        if selections_changed || self.mode != start_mode {
+            out.push(VimEffect::SetSelections {
+                selections: overlay.scratch.selections,
+                preferred_column: self.preferred_column,
+                preserve_zero_width: overlay.scratch.preserve_zero_width_last,
+            });
+        }
+
+        if let Some((ranges, duration_ms)) = last_yank_highlight {
+            out.push(VimEffect::HighlightYank { ranges, duration_ms });
+        }
+        out.extend(side_effects);
+        any_handled
+    }
+
     fn handle_escape(&mut self, buf: &dyn EditorBuffer) -> (FeedResult, Vec<VimEffect>) {
         let mut effects = Vec::new();
         match self.mode {
@@ -276,6 +932,7 @@ impl VimEngine {
                 (FeedResult::Handled, effects)
             }
             VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock => {
+                self.record_last_visual(buf);
                 self.clear_pending();
                 self.visual_anchor = None;
                 self.visual_block = None;
@@ -447,17 +1104,20 @@ impl VimEngine {
             }
         }
 
-        // 3. Operator-pending special cases (doubled operator `dd`/`cc`/`yy`/`>>`/`<<`, text objects `i`/`a`).
-        if let Some(op) = self.pending_op
-            && let VimKeyCode::Char(ch) = key.code
-        {
-            if ch == op.symbol() {
+        // 3. Operator-pending special cases (doubled operator `dd`/`cc`/`yy`/`>>`/`<<`/`goo`, text objects `i`/`a`).
+        if let Some(op) = self.pending_op.clone() {
+            let is_doubled = match (&op, key.code) {
+                (PendingOperator::Custom { repeat_key: Some(rk), .. }, _) => *rk == key,
+                (_, VimKeyCode::Char(ch)) => op.symbol() == Some(ch),
+                _ => false,
+            };
+            if is_doubled {
                 let count = self.take_effective_count();
                 self.pending_op = None;
                 self.execute_linewise_operator(op, count, buf, shared, &mut effects);
                 return (FeedResult::Handled, effects);
             }
-            if ch == 'i' || ch == 'a' {
+            if let VimKeyCode::Char(ch @ ('i' | 'a')) = key.code {
                 self.pending_prefix = Some(PendingPrefix::TextObject { inner: ch == 'i' });
                 return (FeedResult::Handled, effects);
             }
@@ -851,6 +1511,9 @@ impl VimEngine {
                     shared.push_jump(cur);
                     let target = move_to_line(buf, line_1based);
                     self.apply_normal_motion_or_op(buf, target, shared, &mut effects);
+                } else if ch == 'v' && self.pending_op.is_none() {
+                    self.clear_pending();
+                    self.restore_last_visual(buf, &mut effects);
                 } else {
                     self.cancel_operator(&mut effects);
                 }
@@ -927,11 +1590,13 @@ impl VimEngine {
                 if let Some(op) = op
                     && let Some(range) = text_object_range(buf, cur, inner, ch)
                 {
-                    let obj_keys = [VimKey::char(op.symbol()), VimKey::char(if inner { 'i' } else { 'a' }), VimKey::char(ch)];
-                    if op == PendingOperator::Change {
-                        self.start_insert_recording(count, &obj_keys);
-                    } else if op != PendingOperator::Yank {
-                        self.record_simple_change(count, &obj_keys);
+                    if let Some(sym) = op.symbol() {
+                        let obj_keys = [VimKey::char(sym), VimKey::char(if inner { 'i' } else { 'a' }), VimKey::char(ch)];
+                        if op == PendingOperator::Change {
+                            self.start_insert_recording(count, &obj_keys);
+                        } else if op != PendingOperator::Yank {
+                            self.record_simple_change(count, &obj_keys);
+                        }
                     }
                     self.execute_operator_on_range(op, range, false, buf, shared, &mut effects);
                 } else {
@@ -1177,12 +1842,14 @@ impl VimEngine {
 
     fn begin_operator(&mut self, op: PendingOperator, effects: &mut Vec<VimEffect>) {
         self.op_count = self.count.take();
-        self.pending_op = Some(op);
         self.pending_op_keys.clear();
-        if let Some(c) = self.op_count {
-            self.pending_op_keys.extend(count_to_keys(c));
+        if let Some(sym) = op.symbol() {
+            if let Some(c) = self.op_count {
+                self.pending_op_keys.extend(count_to_keys(c));
+            }
+            self.pending_op_keys.push(VimKey::char(sym));
         }
-        self.pending_op_keys.push(VimKey::char(op.symbol()));
+        self.pending_op = Some(op);
         self.transition_mode(VimMode::OperatorPending, effects);
     }
 
@@ -1200,6 +1867,7 @@ impl VimEngine {
         self.pending_prefix = None;
         self.selected_register = None;
         self.pending_op_keys.clear();
+        self.pending_map_keys.clear();
     }
 
     fn take_effective_count(&mut self) -> usize {
@@ -1291,7 +1959,7 @@ impl VimEngine {
             if !self.replaying_dot && !recorded_keys.is_empty() {
                 if op == PendingOperator::Change {
                     self.recording_change = Some(recorded_keys);
-                } else if op != PendingOperator::Yank {
+                } else if !matches!(op, PendingOperator::Yank | PendingOperator::Custom { .. }) {
                     self.last_change = Some(recorded_keys);
                 }
             }
@@ -1327,11 +1995,13 @@ impl VimEngine {
         let r_start = buf.line_to_offset(start_line);
         let r_end = buf.line_range_with_newline(end_line).end;
         let range = expand_for_atomic_spans(r_start..r_end, &buf.atomic_spans());
-        let op_keys = [VimKey::char(op.symbol()), VimKey::char(op.symbol())];
-        if op == PendingOperator::Change {
-            self.start_insert_recording(count, &op_keys);
-        } else if op != PendingOperator::Yank {
-            self.record_simple_change(count, &op_keys);
+        if let Some(sym) = op.symbol() {
+            let op_keys = [VimKey::char(sym), VimKey::char(sym)];
+            if op == PendingOperator::Change {
+                self.start_insert_recording(count, &op_keys);
+            } else if op != PendingOperator::Yank {
+                self.record_simple_change(count, &op_keys);
+            }
         }
         self.execute_operator_on_range(op, range, true, buf, shared, effects);
     }
@@ -1353,6 +2023,18 @@ impl VimEngine {
             PendingOperator::Indent => self.apply_indent(buf, range, true, shared, effects),
             PendingOperator::Outdent => self.apply_indent(buf, range, false, shared, effects),
             PendingOperator::ToggleCase => self.apply_toggle_case_range(buf, range, effects),
+            PendingOperator::Custom { action, args, .. } => {
+                self.clear_pending();
+                self.visual_anchor = None;
+                self.visual_block = None;
+                self.transition_mode(VimMode::Normal, effects);
+                effects.push(VimEffect::SetSelections {
+                    selections: one_range(range.clone()),
+                    preferred_column: None,
+                    preserve_zero_width: false,
+                });
+                effects.push(VimEffect::AppCommand { action, args, range: Some(range) });
+            }
         }
     }
 
@@ -1825,6 +2507,7 @@ impl VimEngine {
         shared: &mut VimShared,
         effects: &mut Vec<VimEffect>,
     ) {
+        self.record_last_visual(buf);
         if self.mode == VimMode::VisualBlock
             && let Some(block) = self.visual_block
         {
@@ -1930,7 +2613,66 @@ impl VimEngine {
                     preserve_zero_width: false,
                 });
             }
+            PendingOperator::Custom { action, args, .. } => {
+                let last_end = ranges.last().map_or(first_start, |r| r.end);
+                let combined = expand_for_atomic_spans(first_start..last_end, &buf.atomic_spans());
+                self.transition_mode(VimMode::Normal, effects);
+                effects.push(VimEffect::SetSelections {
+                    selections: one_range(combined.clone()),
+                    preferred_column: None,
+                    preserve_zero_width: false,
+                });
+                effects.push(VimEffect::AppCommand { action, args, range: Some(combined) });
+            }
         }
+    }
+
+    fn record_last_visual(&mut self, buf: &dyn EditorBuffer) {
+        if !self.mode.is_visual() {
+            return;
+        }
+        if let Some(block) = self.visual_block {
+            self.last_visual = Some(LastVisualSelection {
+                mode: VimMode::VisualBlock,
+                anchor_line: block.anchor_line,
+                anchor_col: block.anchor_col,
+                head_line: block.head_line,
+                head_col: block.head_col,
+            });
+            return;
+        }
+        let anchor = self.visual_anchor.unwrap_or_else(|| buf.cursor());
+        let head = self.visual_head(buf);
+        self.last_visual = Some(LastVisualSelection {
+            mode: self.mode,
+            anchor_line: buf.offset_to_line(anchor),
+            anchor_col: buf.offset_to_char_col(anchor),
+            head_line: buf.offset_to_line(head),
+            head_col: buf.offset_to_char_col(head),
+        });
+    }
+
+    fn restore_last_visual(&mut self, buf: &dyn EditorBuffer, effects: &mut Vec<VimEffect>) {
+        let Some(last) = self.last_visual else {
+            return;
+        };
+        let max_line = buf.line_count().saturating_sub(1);
+        let anchor_line = last.anchor_line.min(max_line);
+        let head_line = last.head_line.min(max_line);
+        if last.mode == VimMode::VisualBlock {
+            let anchor_off = buf.clamp_normal_offset(buf.line_char_col_to_offset(anchor_line, last.anchor_col));
+            self.visual_anchor = Some(anchor_off);
+            self.visual_block = Some(VisualBlockState { anchor_line, anchor_col: last.anchor_col, head_line, head_col: last.head_col });
+            self.transition_mode(VimMode::VisualBlock, effects);
+            self.emit_visual_block_selections(buf, effects);
+            return;
+        }
+        let anchor_off = buf.clamp_normal_offset(buf.line_char_col_to_offset(anchor_line, last.anchor_col));
+        let head_off = buf.clamp_normal_offset(buf.line_char_col_to_offset(head_line, last.head_col));
+        self.visual_anchor = Some(anchor_off);
+        self.visual_block = None;
+        self.transition_mode(last.mode, effects);
+        self.emit_visual_selection(buf, anchor_off, head_off, effects);
     }
 
     fn active_linewise_range(&self, buf: &dyn EditorBuffer) -> Range<usize> {
@@ -2086,5 +2828,102 @@ fn synthesize_insert_key(key: VimKey, buf: &dyn EditorBuffer) -> Vec<VimEffect> 
             ]
         }
         _ => Vec::new(),
+    }
+}
+
+fn rhs_may_read_clipboard(rhs: &Rhs) -> bool {
+    match rhs {
+        Rhs::Action { id, .. } => id == "vim::Paste",
+        Rhs::Keys(seq) => seq.iter().any(|k| k.is_unmodified_or_shift() && matches!(k.code, VimKeyCode::Char('p' | 'P' | '+' | '*'))),
+        Rhs::Operator { .. } => false,
+    }
+}
+
+/// Ephemeral in-memory overlay over a read-only [`EditorBuffer`] used for non-recursive
+/// multi-key `Rhs::Keys` / `SendKeys` execution inside a single `feed_key` call.
+struct OverlayBuffer<'a> {
+    scratch: crate::StringBuffer,
+    orig: &'a dyn EditorBuffer,
+    dirty: bool,
+}
+
+impl<'a> OverlayBuffer<'a> {
+    fn new(orig: &'a dyn EditorBuffer) -> Self {
+        let mut scratch = crate::StringBuffer::new(orig.text_slice(0..orig.len()))
+            .with_cursor(orig.cursor())
+            .with_visible_lines(orig.visible_lines())
+            .with_atomic_spans(orig.atomic_spans());
+        scratch.selections = orig.selections();
+        scratch.preferred_col = orig.preferred_column();
+        Self { scratch, orig, dirty: false }
+    }
+
+    fn apply_effects(&mut self, effects: &[VimEffect]) {
+        if effects.iter().any(|e| matches!(e, VimEffect::Edit { .. })) {
+            self.dirty = true;
+        }
+        self.scratch.apply_effects(effects);
+    }
+}
+
+impl EditorBuffer for OverlayBuffer<'_> {
+    fn len(&self) -> usize {
+        self.scratch.len()
+    }
+
+    fn line_count(&self) -> usize {
+        self.scratch.line_count()
+    }
+
+    fn line_to_offset(&self, line: usize) -> usize {
+        self.scratch.line_to_offset(line)
+    }
+
+    fn offset_to_line(&self, offset: usize) -> usize {
+        self.scratch.offset_to_line(offset)
+    }
+
+    fn line_range(&self, line: usize) -> Range<usize> {
+        self.scratch.line_range(line)
+    }
+
+    fn text_slice(&self, range: Range<usize>) -> String {
+        self.scratch.text_slice(range)
+    }
+
+    fn char_at(&self, offset: usize) -> Option<char> {
+        self.scratch.char_at(offset)
+    }
+
+    fn prev_char_boundary(&self, offset: usize) -> usize {
+        self.scratch.prev_char_boundary(offset)
+    }
+
+    fn next_char_boundary(&self, offset: usize) -> usize {
+        self.scratch.next_char_boundary(offset)
+    }
+
+    fn cursor(&self) -> usize {
+        self.scratch.cursor()
+    }
+
+    fn selections(&self) -> Vec<Range<usize>> {
+        self.scratch.selections()
+    }
+
+    fn preferred_column(&self) -> Option<usize> {
+        self.scratch.preferred_column()
+    }
+
+    fn visible_lines(&self) -> Range<usize> {
+        self.scratch.visible_lines()
+    }
+
+    fn atomic_spans(&self) -> Vec<AtomicSpan> {
+        self.scratch.atomic_spans()
+    }
+
+    fn syntax_node_range(&self, offset: usize, kind: SyntaxObjectKind, inner: bool) -> Option<Range<usize>> {
+        if !self.dirty { self.orig.syntax_node_range(offset, kind, inner) } else { None }
     }
 }

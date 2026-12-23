@@ -1100,11 +1100,14 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     diagnostics); the JSON server provides live Draft 2019-09 autocomplete for all registered
     commands and focus context keys. In Settings › Keyboard shortcuts: every action with all of its
     active bindings and contexts, search by name, context, or keys, Start from (Dove, VS Code,
-    JetBrains, Vim), Only changed, and **Edit keymap.jsonc**; clicking a row or **+ Add** records
+    JetBrains, Vim), Only changed, **Import Zed keymap…**, and **Edit keymap.jsonc**; clicking a row or **+ Add** records
     single keys or multi-keystroke chords (up to 4 strokes; Enter or Confirm saves, Backspace pops
     a stroke or unbinds when empty, Esc cancels, and conflict-free chords auto-commit after a short
     pause) with an inline context predicate editor; VS Code import brings over `keybindings.json`
-    (including chords, `when` clauses, and `-command` unbinds) directly into `keymap.jsonc`.
+    (including chords, `when` clauses, and `-command` unbinds) and **Import Zed keymap…**
+    (`dove::ImportZedKeymap`, detecting `%APPDATA%\Zed\keymap.json` on Windows or
+    `~/.config/zed/keymap.json` on macOS/Linux) merges Zed `keymap.json` sections directly into
+    `keymap.jsonc`.
   - **Projects:** your projects with Open and Add a project, and what each project changes, with
     Reset and Open `.dove/settings.json`; Use ‹project›'s own flows and rules turns on or off
     whether its `.dove` flows may start on their own and its rules may let agents work without
@@ -1849,6 +1852,13 @@ Every editor, navigation, and git action is exposed as a stable `dove::*` comman
 - **Bookmarks (`dove::ToggleBookmark`, `dove::NextBookmark`, `dove::PreviousBookmark`, `dove::ListBookmarks`):** mark and unmark lines per project (persisted in `state.json`), highlighted in the gutter and scrollbar overview ruler, tracking line insertions/deletions automatically. Cycle forward/backward across files with wrap-around, or browse and fuzzy-jump to bookmarks via the Command Palette (`'` prefix or `List bookmarks…`).
 - **Spatial pane focus & tab cycling (`dove::FocusPaneLeft`, `dove::FocusPaneRight`, `dove::FocusPaneUp`, `dove::FocusPaneDown`, `dove::NextTab`, `dove::PreviousTab`):** move focus spatially to the nearest visible pane across splits and open docks from any pane (editor, terminal, explorer, git, agent), and wrap-cycle tabs inside the focused pane group.
 - **Editor & sidebar helpers (`dove::CopyFileLocation`, `dove::SelectAll`, `dove::FindInFile`, `dove::ToggleOutline`, `dove::FocusExplorer`, `dove::ToggleLeftDock`, `dove::ToggleRightDock`, `dove::AcceptInlineSuggestion`, `dove::AcceptInlineSuggestionWord`, `dove::RenameSymbol`):** copy `<relative_path>:<line>` to the clipboard, select all text, open the in-file find bar, focus the Files sidebar without closing it, toggle focus to the Outline tab, and accept full or single-word inline completions.
+
+### Vim mode, user mappings & `vim` settings
+
+- **Settings › Editor › Vim (`settings.jsonc`):** enable modal editing with `vim.enabled` (also synced when picking the Vim preset, or written as `"vim": { "enabled": true, ... }` or `"vim_mode": true`), and configure `vim.leader` (default `"<space>"`), `vim.clipboard` (`"system"` or `"unnamed"`), `vim.timeout_ms` (50–2000 ms, default 300), `vim.smartcase`, `vim.highlight_yank_ms` (0–2000 ms, default 300), `vim.use_regex_search`, `vim.relative_line_numbers`, and `vim.scrolloff`.
+- **Unified Vim mappings in `keymap.jsonc` (and optional `vim.map` in `settings.jsonc`):** sections targeting `Editor && vim_mode == normal`, `visual` (covers visual, visual-line, and visual-block), `insert`, `operator`, or `VimControl && !menu` hot-reload directly into the GPUI-free `dove-vim` engine. Both `keymap.jsonc` chord syntax (`"space f f"`, `"j k"`, `"shift-l"`, `"ctrl-h"`, `"space shift-s"`) and Vim notation (`"<leader>ff"`, `"jk"`, `"<C-h>"`, `"<S-l>"`, `"zz"`) are supported, with resolution order **User mapping → Built-in Vim → App keymap**.
+- **Ambiguous prefixes & `timeout_ms` fallback:** multi-key mappings such as `j k` → `vim::NormalBefore` in Insert mode or `c p` → `["vim::SendKeys", "f ( l c w"]` in Normal mode hold the prefix for `vim.timeout_ms`; completing the sequence runs the mapping cleanly without leaking typed characters, while diverging keys or timeout expiry fall back cleanly (inserting `j` in Insert mode, or running built-in `cw` in Normal mode).
+- **Non-recursive `vim::SendKeys` (alias `workspace::SendKeystrokes`) & custom `vim::Operator`:** `vim::SendKeys` executes space-separated (`"m z g g V G y ` z"`, `"f ( l c w"`) or compact (`"f(lcw"`, `">gv"`) sequences strictly against built-in Vim meanings without recursing into user mappings. `vim::Operator` (e.g. `["vim::Operator", "dove::AskAgentAboutSelection"]` on `g o`) waits for any Vim motion, text object (`goip`, `goaf`, `go2j`), or doubled operator (`goo`), expands across atomic inline chips, selects the range, and dispatches the command. Invalid keys or unknown actions surface one consolidated non-destructive warning while every valid mapping still applies live.
 
 
 ## Narrow windows and the keyboard

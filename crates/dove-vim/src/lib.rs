@@ -11,6 +11,7 @@ pub mod buffer;
 pub mod effects;
 pub mod engine;
 pub mod key;
+pub mod mappings;
 pub mod mode;
 pub mod motion;
 pub mod shared;
@@ -19,6 +20,10 @@ pub use buffer::{AtomicSpan, EditorBuffer, StringBuffer, SyntaxObjectKind, expan
 pub use effects::{FeedResult, VimEffect};
 pub use engine::VimEngine;
 pub use key::{VimKey, VimKeyCode};
+pub use mappings::{
+    MappingMode, Rhs, VimConfig, VimMapping, compile_vim_map_object, mapping_modes_from_context, mapping_modes_from_predicate,
+    parse_leader, parse_rhs_value, parse_send_keys, parse_vim_lhs, parse_vim_map_section, rhs_from_command,
+};
 pub use mode::VimMode;
 pub use shared::{ClipboardOption, FindKind, JumpEntry, LastFind, LastSearch, Mark, RegisterEntry, VimShared};
 
@@ -494,5 +499,73 @@ mod tests {
         assert_eq!(engine.mode(), VimMode::Insert);
         assert_eq!(buf.text, "  \r\nbar\r\n");
         assert_eq!(buf.cursor(), 2);
+    }
+
+    #[test]
+    fn shifted_punctuation_matches_user_mappings_and_prefix_overlay_and_undo_commit_work() {
+        // 1. Shifted punctuation (`>`, `<`, `?`, `:`) normalizes `shift = false` like `VimKey::char`.
+        for ch in ['>', '<', '?', ':'] {
+            let ks =
+                Keystroke { modifiers: Modifiers { shift: true, ..Modifiers::NONE }, key: ch.to_string(), key_char: Some(ch.to_string()) };
+            let vk = VimKey::from_keystroke(&ks).unwrap();
+            assert_eq!(vk, VimKey::char(ch), "shifted punctuation `{ch}` must match VimKey::char");
+            assert!(!vk.modifiers.shift);
+        }
+        // Uppercase ASCII letters keep `shift = true`.
+        let ks_upper =
+            Keystroke { modifiers: Modifiers { shift: true, ..Modifiers::NONE }, key: "a".to_string(), key_char: Some("A".to_string()) };
+        let vk_upper = VimKey::from_keystroke(&ks_upper).unwrap();
+        assert_eq!(vk_upper, VimKey::char('A'));
+        assert!(vk_upper.modifiers.shift);
+
+        // 2. Insert-mode mapping that edits text AND exits Insert mode emits CommitUndoGroup after Edit.
+        let mut engine = VimEngine::new();
+        let mut buf = StringBuffer::new("hello");
+        let mut shared = VimShared::new();
+        shared.mappings.push(VimMapping::new(
+            MappingMode::Insert,
+            VimKey::parse_sequence("jk"),
+            Rhs::Keys(VimKey::parse_sequence("!<Esc>")),
+        ));
+        let (_, enter_eff) = engine.feed_key(VimKey::char('i'), &buf, &mut shared);
+        buf.apply_effects(&enter_eff);
+        let (_, eff1) = engine.feed_key(VimKey::char('j'), &buf, &mut shared);
+        buf.apply_effects(&eff1);
+        let (_, eff2) = engine.feed_key(VimKey::char('k'), &buf, &mut shared);
+        buf.apply_effects(&eff2);
+        assert_eq!(engine.mode(), VimMode::Normal);
+        assert_eq!(buf.text, "!hello");
+        let edit_idx = eff2.iter().position(|e| matches!(e, VimEffect::Edit { .. })).expect("expected Edit");
+        let commit_idx = eff2.iter().position(|e| matches!(e, VimEffect::CommitUndoGroup)).expect("expected CommitUndoGroup");
+        assert!(commit_idx > edit_idx, "CommitUndoGroup must follow Edit: {eff2:?}");
+
+        // 3. Mismatched map prefix (`g` mapped to `x` alongside `gaa` mapped to `l`):
+        // pressing `g` then `x` flushes prefix `g` (deletes 'a') and replays `x` against the
+        // updated overlay (deletes 'b'), NOT against the stale pre-prefix buffer!
+        let mut engine = VimEngine::new();
+        let mut buf = StringBuffer::new("abcd");
+        let mut shared = VimShared::new();
+        shared.mappings.push(VimMapping::new(MappingMode::Normal, VimKey::parse_sequence("g"), Rhs::Keys(VimKey::parse_sequence("x"))));
+        shared.mappings.push(VimMapping::new(MappingMode::Normal, VimKey::parse_sequence("gaa"), Rhs::Keys(VimKey::parse_sequence("l"))));
+        let (_, eff_g) = engine.feed_key(VimKey::char('g'), &buf, &mut shared);
+        buf.apply_effects(&eff_g);
+        let (_, eff_x) = engine.feed_key(VimKey::char('x'), &buf, &mut shared);
+        buf.apply_effects(&eff_x);
+        assert_eq!(buf.text, "cd", "tail `x` must operate on post-prefix overlay, deleting 'b'");
+
+        // 4. Timeout with exact prefix + buffered rest (`g` then `a` buffered while waiting for `gaa`):
+        // on timeout, prefix `g` deletes 'a' and rest `a` enters Insert after 'b' (not stale col 1!).
+        let mut engine = VimEngine::new();
+        let mut buf = StringBuffer::new("abcd");
+        let (_, e1) = engine.feed_key(VimKey::char('g'), &buf, &mut shared);
+        buf.apply_effects(&e1);
+        let (_, e2) = engine.feed_key(VimKey::char('a'), &buf, &mut shared);
+        buf.apply_effects(&e2);
+        let mut timeout_eff = Vec::new();
+        assert_eq!(engine.on_timeout(&buf, &mut shared, &mut timeout_eff), FeedResult::Handled);
+        buf.apply_effects(&timeout_eff);
+        assert_eq!(buf.text, "bcd");
+        assert_eq!(engine.mode(), VimMode::Insert);
+        assert_eq!(buf.cursor(), 1, "rest `a` should append after 'b' (offset 1 in \"bcd\")");
     }
 }

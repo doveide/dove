@@ -77,6 +77,32 @@ pub fn build_registry() -> CommandRegistry {
         reg.register(desc);
     }
 
+    // Built-in Vim commands (used directly in `keymap.jsonc`, `vim.map`, and JSON Schema autocomplete).
+    let vim_commands: &[(&str, &str, bool)] = &[
+        ("vim::NormalBefore", "Vim: return to normal mode", false),
+        ("vim::Indent", "Vim: indent lines", false),
+        ("vim::Outdent", "Vim: outdent lines", false),
+        ("vim::SendKeys", "Vim: send keystrokes", true),
+        ("vim::Operator", "Vim: custom operator", true),
+        ("vim::Visual", "Vim: visual mode", false),
+        ("vim::VisualLine", "Vim: visual line mode", false),
+        ("vim::VisualBlock", "Vim: visual block mode", false),
+        ("vim::InsertBefore", "Vim: insert before cursor", false),
+        ("vim::InsertAfter", "Vim: insert after cursor", false),
+        ("vim::Undo", "Vim: undo", false),
+        ("vim::Redo", "Vim: redo", false),
+        ("vim::Yank", "Vim: yank", false),
+        ("vim::Paste", "Vim: paste", false),
+    ];
+    for &(id, title, accepts_args) in vim_commands {
+        let mut desc = CommandDescriptor::new(id, title, CoreCommandGroup::Vim).with_default_context("Editor");
+        if accepts_args {
+            desc = desc.with_args();
+        }
+        reg.register(desc);
+    }
+    reg.register_alias("workspace::SendKeystrokes", "vim::SendKeys");
+
     // Preserve backwards compatibility for keybindings referencing `dove::ToggleLineComment`.
     reg.register_alias("dove::ToggleLineComment", "dove::ToggleComments");
 

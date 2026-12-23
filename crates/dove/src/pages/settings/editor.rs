@@ -32,6 +32,15 @@ const WHITESPACE: &[Choice] = &[
     Choice::new(Def::Str("all"), "Always").desc("Every space and tab is marked."),
 ];
 
+const VIM_CLIPBOARD: &[Choice] = &[
+    Choice::new(Def::Str("system"), "System").desc("Mirror yanks and puts with the OS system clipboard."),
+    Choice::new(Def::Str("unnamed"), "Unnamed").desc("Keep yanks in internal Vim registers unless + or * is named."),
+];
+
+fn never(_: &gpui_kit::App) -> bool {
+    false
+}
+
 pub const LANGUAGE_SERVERS_ID: &str = "editor.language_servers";
 
 pub const SETTINGS: &[Setting] = &[
@@ -140,4 +149,101 @@ pub const SETTINGS: &[Setting] = &[
     .desc("A failed build, check or test opens the problems at the first error. Focus stays where it was.")
     .words("build errors problems")
     .legacy("/open_problems_on_failure"),
+    Setting::new(crate::vim::settings::VIM_ENABLED, Page::Editor, "Vim", "Enable Vim mode", Def::Bool(false), Control::Toggle)
+        .desc("Modal editing with Normal, Insert, Visual, and Operator-pending modes. Customize mappings in keymap.jsonc.")
+        .words("vim modal keymap normal visual insert neovim")
+        .legacy("/vim/enabled")
+        .on_change(crate::vim::settings::sync),
+    Setting::new(
+        crate::vim::settings::VIM_LEADER,
+        Page::Editor,
+        "Vim",
+        "Leader key",
+        Def::Str("<space>"),
+        Control::Text { placeholder: "<space>" },
+    )
+    .desc("Key expanded for <leader> in Vim mappings (for example <space>, comma, or \\).")
+    .words("vim leader space keymap")
+    .legacy("/vim/leader")
+    .on_change(crate::vim::settings::sync),
+    Setting::new(
+        crate::vim::settings::VIM_CLIPBOARD,
+        Page::Editor,
+        "Vim",
+        "Clipboard",
+        Def::Str("system"),
+        Control::Segmented(VIM_CLIPBOARD),
+    )
+    .words("vim clipboard yank paste system unnamed unnamedplus")
+    .legacy("/vim/clipboard")
+    .on_change(crate::vim::settings::sync),
+    Setting::new(
+        crate::vim::settings::VIM_TIMEOUT_MS,
+        Page::Editor,
+        "Vim",
+        "Mapping timeout",
+        Def::Int(300),
+        Control::Number { min: 50., max: 2_000., step: 50., unit: "ms" },
+    )
+    .desc("How long to wait for the next key in an ambiguous mapping (such as j k in Insert mode) before falling back.")
+    .words("vim timeoutlen mapping chord delay")
+    .legacy("/vim/timeout_ms")
+    .on_change(crate::vim::settings::sync),
+    Setting::new(crate::vim::settings::VIM_SMARTCASE, Page::Editor, "Vim", "Smart case search", Def::Bool(false), Control::Toggle)
+        .desc("Match case-insensitively unless the search pattern contains an uppercase letter.")
+        .words("vim search smartcase ignorecase")
+        .legacy("/vim/smartcase")
+        .on_change(crate::vim::settings::sync),
+    Setting::new(
+        crate::vim::settings::VIM_HIGHLIGHT_YANK_MS,
+        Page::Editor,
+        "Vim",
+        "Highlight yanked text",
+        Def::Int(300),
+        Control::Number { min: 0., max: 2_000., step: 50., unit: "ms" },
+    )
+    .desc("Briefly flash yanked ranges in the editor (0 turns the flash off).")
+    .words("vim yank highlight flash")
+    .legacy("/vim/highlight_yank_ms")
+    .on_change(crate::vim::settings::sync),
+    Setting::new(
+        crate::vim::settings::VIM_USE_REGEX_SEARCH,
+        Page::Editor,
+        "Vim",
+        "Use regular expressions in search",
+        Def::Bool(true),
+        Control::Toggle,
+    )
+    .words("vim search regex regexp")
+    .legacy("/vim/use_regex_search")
+    .on_change(crate::vim::settings::sync),
+    Setting::new(
+        crate::vim::settings::VIM_RELATIVE_LINE_NUMBERS,
+        Page::Editor,
+        "Vim",
+        "Relative line numbers in Vim mode",
+        Def::Bool(false),
+        Control::Toggle,
+    )
+    .desc("Show line distances relative to the cursor while Vim mode is enabled.")
+    .words("vim relative line numbers gutter")
+    .legacy("/vim/relative_line_numbers")
+    .on_change(crate::vim::settings::sync),
+    Setting::new(
+        crate::vim::settings::VIM_SCROLLOFF,
+        Page::Editor,
+        "Vim",
+        "Scroll offset",
+        Def::Int(0),
+        Control::Number { min: 0., max: 50., step: 1., unit: "lines" },
+    )
+    .desc("Minimum lines kept visible above and below the cursor when moving.")
+    .words("vim scrolloff margin lines")
+    .legacy("/vim/scrolloff")
+    .on_change(crate::vim::settings::sync),
+    // Structured `vim.map` object (also read from nested `"vim": { "map": { ... } }`), hidden from flat UI rows.
+    Setting::new(crate::vim::settings::VIM_MAP, Page::Editor, "Vim", "Vim mappings", Def::Null, Control::Note(""))
+        .when(never)
+        .legacy("/vim/map")
+        .on_change(crate::vim::settings::sync),
 ];

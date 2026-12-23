@@ -120,6 +120,8 @@ actions!(
         OpenProvidersSettings,
         /// Settings › Keyboard shortcuts (Ctrl K Ctrl S).
         OpenKeyboardShortcuts,
+        /// Import a Zed `keymap.json` into `<config>/dove/keymap.jsonc`.
+        ImportZedKeymap,
         /// Sign `gh` in to GitHub, in a terminal (Settings › Git and GitHub).
         SignInToGitHub,
         /// On the Agents board's selected card: open its task (Enter).
@@ -757,6 +759,7 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<OpenMcpSettings>(),
         TypeId::of::<OpenProvidersSettings>(),
         TypeId::of::<OpenKeyboardShortcuts>(),
+        TypeId::of::<ImportZedKeymap>(),
         TypeId::of::<SignInToGitHub>(),
         TypeId::of::<OpenDocs>(),
         TypeId::of::<SendFeedback>(),
@@ -920,6 +923,7 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
         spec(View, "Toggle outline", Some("open and focus the sidebar's Outline tab"), IconName::ListChecks, ToggleOutline),
         spec(View, "Toggle left dock", Some("show or hide the left dock"), IconName::PanelLeft, ToggleLeftDock),
         spec(View, "Toggle right dock", Some("show or hide the right dock"), IconName::PanelRight, ToggleRightDock),
+        spec(View, "Import Zed keymap\u{2026}", Some("merge a Zed keymap.json into keymap.jsonc"), IconName::Keyboard, ImportZedKeymap),
         spec(Blocks, "Focus pane left", Some("move focus to the nearest pane to the left"), IconName::ArrowLeft, FocusPaneLeft),
         spec(Blocks, "Focus pane right", Some("move focus to the nearest pane to the right"), IconName::ArrowRight, FocusPaneRight),
         spec(Blocks, "Focus pane up", Some("move focus to the nearest pane above"), IconName::ArrowUp, FocusPaneUp),
