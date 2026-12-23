@@ -5,10 +5,12 @@
 
 use dove_llm::{Content, Message, Model};
 
-/// Characters of a tool result kept in a transcript: about 60 lines of
-/// code or a test run's failures, enough to tell what the call found; the
-/// summarizer needs the outcome, not the whole output.
+/// Characters of a tool result kept in a transcript (head + tail, so both
+/// command/file headers and trailing compiler/test errors survive).
 const RESULT_CHARS: usize = 3_000;
+/// Share of a truncated tool result kept from its start (the rest comes
+/// from its end).
+const RESULT_HEAD_PERCENT: usize = 60;
 /// Share of the summarizer's window, in percent, the transcript may fill
 /// besides its output: the rest is the system prompt, the instruction and
 /// the previous notes.
@@ -55,12 +57,19 @@ fn call_line(name: &str, arguments: &dove_llm::Json) -> String {
     format!("{name}({arguments})")
 }
 
-/// The first `max` characters of `text`, and how many were left out.
-fn head_chars(text: &str, max: usize) -> (&str, usize) {
-    match text.char_indices().nth(max) {
-        Some((cut, _)) => (&text[..cut], text[cut..].chars().count()),
-        None => (text, 0),
+/// Keep the start and end of `text` totaling at most `max` characters,
+/// returning `(head, tail, dropped)`. When `text` fits, `tail` is empty and
+/// `dropped` is 0.
+fn head_tail_chars(text: &str, max: usize) -> (&str, &str, usize) {
+    let total = text.chars().count();
+    if total <= max {
+        return (text, "", 0);
     }
+    let head = max * RESULT_HEAD_PERCENT / 100;
+    let tail = max - head;
+    let head_end = text.char_indices().nth(head).map_or(text.len(), |(at, _)| at);
+    let tail_start = text.char_indices().nth(total - tail).map_or(text.len(), |(at, _)| at);
+    (&text[..head_end], &text[tail_start..], total - max)
 }
 
 /// The transcript of `messages`.
@@ -93,12 +102,12 @@ pub(super) fn render(messages: &[Message]) -> String {
                 if text.is_empty() {
                     continue;
                 }
-                let (kept, dropped) = head_chars(&text, RESULT_CHARS);
+                let (head, tail, dropped) = head_tail_chars(&text, RESULT_CHARS);
                 let label = format!("{RESULT} ({}{}):", result.tool_name, if result.is_error { ", error" } else { "" });
                 if dropped > 0 {
-                    parts.push(format!("{label} {kept}\n{}", left_out(dropped)));
+                    parts.push(format!("{label} {}\n{}\n{}", head.trim_end(), left_out(dropped), tail.trim_start()));
                 } else {
-                    parts.push(format!("{label} {kept}"));
+                    parts.push(format!("{label} {head}"));
                 }
             }
         }

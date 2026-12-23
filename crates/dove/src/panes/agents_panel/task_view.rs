@@ -158,6 +158,8 @@ pub struct TaskView {
     pub(super) thought_texts: HashMap<(From, usize), Entity<TextViewState>>,
     /// Whether inherited parent rows above the `/btw` fork divider are expanded.
     pub(super) show_inherited: bool,
+    /// Compaction dividers whose handoff notes are expanded (index into `compactions()`).
+    pub(super) open_compactions: HashSet<usize>,
     /// What the box says while empty, as last set ([`Self::placeholder`]).
     placeholder: SharedString,
     /// Mermaid blocks showing their source instead of the diagram, by reply
@@ -276,6 +278,7 @@ impl TaskView {
             all_steps: HashSet::new(),
             thought_texts: HashMap::new(),
             show_inherited: false,
+            open_compactions: HashSet::new(),
             placeholder: "Ask AI, or describe a task".into(),
             diagram_source: HashSet::new(),
             collapse_user_messages: chat::collapse_long_messages_setting(),
@@ -328,6 +331,7 @@ impl TaskView {
             self.agent_session = None;
             self.rewind = None;
             self.editing = None;
+            self.open_compactions.clear();
             self.attach(session, window, cx);
         }
     }
@@ -364,8 +368,12 @@ impl TaskView {
         self.session_subscriptions = vec![
             cx.subscribe_in(&session, window, Self::on_session_event),
             cx.observe(&session, |this, session, cx| {
-                // A rewind done or undone in another view of the task.
-                if this.agent.is_none() && session.read(cx).pending_rewind().is_some() != this.rows.contains(&Row::Rewound) {
+                // A rewind done or undone in another view of the task, or a
+                // compaction starting/finishing.
+                let rewind_changed =
+                    this.agent.is_none() && session.read(cx).pending_rewind().is_some() != this.rows.contains(&Row::Rewound);
+                let compacting_changed = this.shown().read(cx).compacting().is_some() != this.rows.contains(&Row::Compacting);
+                if rewind_changed || compacting_changed {
                     this.rebuild(cx);
                 }
                 this.sync_composer(cx);
@@ -440,6 +448,11 @@ impl TaskView {
         self.worker_subscriptions.clear();
         if let Some(worker) = self.agent_session.clone() {
             self.worker_subscriptions.push(cx.subscribe_in(&worker, window, Self::on_worker_event));
+            self.worker_subscriptions.push(cx.observe(&worker, |_, worker, cx| {
+                if worker.read(cx).compacting().is_some() {
+                    cx.notify();
+                }
+            }));
         }
         self.replies.clear();
         self.reply_use.clear();
@@ -450,6 +463,7 @@ impl TaskView {
         self.diagram_source.clear();
         self.user_expanded.clear();
         self.said_expanded.clear();
+        self.open_compactions.clear();
         self.feedback.clear();
         self.hovered = None;
         self.rebuild(cx);
@@ -518,6 +532,8 @@ impl TaskView {
             }
             AgentSessionEvent::ItemsRemoved(range) => {
                 self.forget_from(range.start);
+                let compactions = self.shown().read(cx).compactions().len();
+                self.open_compactions.retain(|&ix| ix < compactions);
                 self.rebuild(cx);
             }
             AgentSessionEvent::GuardsChanged
@@ -561,6 +577,8 @@ impl TaskView {
             }
             AgentSessionEvent::ItemsRemoved(range) => {
                 self.forget_from(range.start);
+                let compactions = self.shown().read(cx).compactions().len();
+                self.open_compactions.retain(|&ix| ix < compactions);
                 self.rebuild(cx);
                 // A rewind landed: what waited for it goes (as Tasks at
                 // once allows).
@@ -658,7 +676,14 @@ impl TaskView {
                 .and_then(|agent| self.said.get(&(self.session.entity_id(), Arc::from(agent.name.as_str()))))
                 .map_or(&[][..], Vec::as_slice);
             let forked = task.then(|| session.side_thread().map(|side| (side.forked_items, side.forked_messages))).flatten();
-            chat::build_with_fork(
+            let compactions: Vec<(usize, bool)> = shown_session
+                .compactions()
+                .iter()
+                .enumerate()
+                .map(|(ix, compaction)| (compaction.at, self.open_compactions.contains(&ix)))
+                .collect();
+            let compacting = shown_session.compacting().is_some();
+            chat::build_chat(
                 &Inputs {
                     items: shown_session.items(),
                     times: shown_session.times(),
@@ -673,6 +698,8 @@ impl TaskView {
                     said,
                     now: SystemTime::now(),
                 },
+                &compactions,
+                compacting,
                 forked,
                 self.show_inherited,
             )
@@ -930,7 +957,7 @@ impl TaskView {
         let external_cli = active_model.and_then(dove_agents::acp::parse_model_selector).is_some();
         let model = model_label(active_model, cx);
         let permission = tasks::permission(&self.session, cx);
-        let compacting = session.compacting().is_some();
+        let compacting = self.shown().read(cx).compacting().is_some();
         let allow_btw = self.agent.is_none() && !external_cli;
         let side_thread = self.agent.is_none() && session.is_unpromoted_side_thread();
         self.composer.update(cx, |composer, cx| {

@@ -3216,7 +3216,7 @@ fn show_image_emits_an_image_item() {
 
 /// Whether `ctx` asks the conversation for its notes in place.
 fn asked_for_notes(ctx: &Context) -> bool {
-    user_texts(ctx).last().is_some_and(|last| last == crate::session::COMPACTION_IN_PLACE_PROMPT.trim())
+    user_texts(ctx).last().is_some_and(|last| last.starts_with(crate::session::COMPACTION_IN_PLACE_PROMPT.trim()))
 }
 
 #[test]

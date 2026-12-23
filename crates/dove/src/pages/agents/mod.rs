@@ -5,7 +5,7 @@
 //! opens its task in a column on the right (the agents panel's task view);
 //! the composer at the bottom starts a new one.
 
-mod board;
+pub(crate) mod board;
 mod card;
 mod history;
 mod notice;

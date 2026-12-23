@@ -63,9 +63,9 @@ use crate::{
     session::{
         Entry, EntryBody, SessionContext, SessionId, SessionInfo, SessionStore,
         compaction::{
-            COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, NOTES_TOKENS, abandoned_edits, assemble_summary, carry_cost,
-            compaction_trigger, condensed_tokens, estimate_tokens, in_place_notes, needs_compaction, pays_to_compact, plan_compaction,
-            summary_max_tokens, summary_requests,
+            CompactionPlan, CompactionSettings, NOTES_TOKENS, abandoned_edits, assemble_summary, carry_cost, compaction_trigger,
+            condensed_tokens, estimate_tokens, in_place_notes, in_place_prompt, needs_compaction, notes_max_tokens, pays_to_compact,
+            plan_compaction, summary_requests,
         },
         context::{TURN_END, TURN_START, build_context, interrupted_turn, sent_from},
         owner,
@@ -4002,10 +4002,15 @@ impl Agent {
             Ok(auth) => auth,
             Err(error) => return failed(self, error),
         };
-        let in_place = if fits { self.notes_in_place(model, &auth, &settings, messages) } else { Ok(None) };
+        let in_place = if fits { self.notes_in_place(&plan, model, &auth, &settings, messages) } else { Ok(None) };
         let summary = match in_place {
             Ok(Some(notes)) => Ok(assemble_summary(&plan, Some(&notes), None)),
-            Ok(None) => self.notes_retold(&plan, model, &auth, &settings, messages),
+            Ok(None) => {
+                if fits {
+                    log::debug!("compaction in-place notes unavailable; falling back to retold summary");
+                }
+                self.notes_retold(&plan, model, &auth, &settings, messages)
+            }
             Err(stopped) => Err(stopped),
         };
         let summary = match summary {
@@ -4047,6 +4052,7 @@ impl Agent {
     /// or went on with the work instead of writing notes.
     fn notes_in_place(
         &mut self,
+        plan: &CompactionPlan,
         model: &Model,
         auth: &ResolvedAuth,
         settings: &CompactionSettings,
@@ -4056,12 +4062,12 @@ impl Agent {
         let Ok(context) = self.log.context() else { return Ok(None) };
         let mut messages = context.messages;
         messages.push(Message::User(UserMessage {
-            content: vec![Content::Text { text: COMPACTION_IN_PLACE_PROMPT.trim().to_owned(), text_signature: None }],
+            content: vec![Content::Text { text: in_place_prompt(plan).into_owned(), text_signature: None }],
             timestamp: now_ms(),
         }));
         let context = Context { system: self.system.clone(), messages, tools: self.tools.iter().map(|tool| tool.spec()).collect() };
         // The conversation's own options: another effort would miss the cache.
-        let options = self.request_options(Some(summary_max_tokens(settings)));
+        let options = self.request_options(Some(notes_max_tokens(model, settings)));
         let Some(replies) = self.complete_all(model, vec![(context, options)], auth, Some(condensing)) else {
             return Err(NoNotes::Aborted);
         };

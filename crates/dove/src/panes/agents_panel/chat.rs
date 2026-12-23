@@ -127,6 +127,15 @@ pub(super) enum Row {
         messages: usize,
         expanded: bool,
     },
+    /// A finished compaction boundary: turns before item `at` were condensed
+    /// into handoff notes (`index` into `AgentSession::compactions`).
+    Compacted {
+        index: usize,
+        at: usize,
+        expanded: bool,
+    },
+    /// Live progress banner while the session is compacting its context.
+    Compacting,
 }
 
 /// What the rows are built from, read off the sessions.
@@ -381,14 +390,9 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     rows
 }
 
-/// [`build`], partitioning inherited parent items behind a collapsible
-/// [`Row::ForkDivider`] when showing a `/btw` side thread.
-pub(super) fn build_with_fork(inputs: &Inputs, forked: Option<(usize, usize)>, show_inherited: bool) -> Vec<Row> {
-    let rows = build(inputs);
-    let Some((forked_items, forked_messages)) = forked.filter(|(items, _)| *items > 0) else {
-        return rows;
-    };
-    let row_item = |row: &Row| match row {
+/// First shown-session item index a row corresponds to, if any.
+fn row_item(row: &Row) -> Option<usize> {
+    match row {
         Row::User { item, .. }
         | Row::Said { item, .. }
         | Row::Reply { item }
@@ -398,13 +402,47 @@ pub(super) fn build_with_fork(inputs: &Inputs, forked: Option<(usize, usize)>, s
         | Row::Result { item } => Some(*item),
         Row::Log { from: From::Shown, range, .. } => Some(range.start),
         Row::Outcome { from: From::Shown, item } | Row::Card { from: From::Shown, item } => Some(*item),
+        Row::Compacted { at, .. } => Some(*at),
         _ => None,
+    }
+}
+
+/// Insert finished compaction dividers at each compaction's `at` item and
+/// append a live [`Row::Compacting`] banner when a compaction is in flight.
+pub(super) fn with_compactions(mut rows: Vec<Row>, item_limit: usize, compactions: &[(usize, bool)], compacting: bool) -> Vec<Row> {
+    let trailing_start =
+        |rows: &[Row]| rows.iter().position(|row| matches!(row, Row::Compacting | Row::Rewound | Row::Context)).unwrap_or(rows.len());
+    let mut search_from = 0usize;
+    for (index, &(at, expanded)) in compactions.iter().enumerate() {
+        if at > item_limit {
+            continue;
+        }
+        let limit = trailing_start(&rows);
+        let insert_at = rows[search_from..limit]
+            .iter()
+            .position(|row| row_item(row).is_some_and(|ix| ix >= at))
+            .map_or(limit, |offset| search_from + offset);
+        rows.insert(insert_at, Row::Compacted { index, at, expanded });
+        search_from = insert_at + 1;
+    }
+    if compacting {
+        let insert_at = trailing_start(&rows);
+        rows.insert(insert_at, Row::Compacting);
+    }
+    rows
+}
+
+/// Partition inherited parent items behind a collapsible [`Row::ForkDivider`]
+/// when showing a `/btw` side thread.
+fn partition_fork(rows: Vec<Row>, forked: Option<(usize, usize)>, show_inherited: bool) -> Vec<Row> {
+    let Some((forked_items, forked_messages)) = forked.filter(|(items, _)| *items > 0) else {
+        return rows;
     };
     let mut inherited = Vec::new();
     let mut after = Vec::new();
     let mut passed_fork = false;
     for row in rows {
-        if matches!(row, Row::Context | Row::Rewound) {
+        if matches!(row, Row::Compacting | Row::Context | Row::Rewound) {
             after.push(row);
             continue;
         }
@@ -424,6 +462,27 @@ pub(super) fn build_with_fork(inputs: &Inputs, forked: Option<(usize, usize)>, s
     out.push(Row::ForkDivider { messages: forked_messages, expanded: show_inherited });
     out.extend(after);
     out
+}
+
+/// [`build`], partitioning inherited parent items behind a collapsible
+/// [`Row::ForkDivider`] when showing a `/btw` side thread.
+#[cfg(test)]
+pub(super) fn build_with_fork(inputs: &Inputs, forked: Option<(usize, usize)>, show_inherited: bool) -> Vec<Row> {
+    partition_fork(build(inputs), forked, show_inherited)
+}
+
+/// Full chat row list: [`build`], compaction dividers/banner, and optional
+/// `/btw` fork partitioning.
+pub(super) fn build_chat(
+    inputs: &Inputs,
+    compactions: &[(usize, bool)],
+    compacting: bool,
+    forked: Option<(usize, usize)>,
+    show_inherited: bool,
+) -> Vec<Row> {
+    let item_limit = inputs.rewound_from.unwrap_or(inputs.items.len()).min(inputs.items.len());
+    let rows = with_compactions(build(inputs), item_limit, compactions, compacting);
+    partition_fork(rows, forked, show_inherited)
 }
 
 /// A turn's parts with each tool card joined to the work around it: a
@@ -1446,6 +1505,8 @@ impl TaskView {
                     Row::Result { item } => self.render_result(item, &t, cx),
                     Row::Card { from, item } => self.render_card(from, item, &t, cx),
                     Row::ForkDivider { messages, expanded } => self.render_fork_divider(messages, expanded, &t, cx),
+                    Row::Compacted { index, expanded, .. } => self.render_compacted(index, expanded, &t, cx),
+                    Row::Compacting => self.render_compacting(&t, cx),
                 }
             }
         };
@@ -2175,7 +2236,7 @@ impl TaskView {
                     ),
             )
             .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(
-                "When it fills up I'll compact it automatically. The plan, your decisions and the changed files stay; old tool output gets summarized.",
+                "When context nears the auto-compact limit I'll compact it automatically. The plan, touched files and latest messages stay verbatim; older turns are condensed into handoff notes.",
             ))
             .child(
                 h_flex()
@@ -2415,6 +2476,178 @@ impl TaskView {
                     })),
             )
             .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)))
+            .into_any_element()
+    }
+
+    /// Live compaction banner at the end of the chat while handoff notes are
+    /// being written.
+    fn render_compacting(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let shown = self.shown();
+        let Some(compacting) = shown.read(cx).compacting() else {
+            return div().into_any_element();
+        };
+        let detail = match compacting.messages {
+            0 if compacting.turns > 0 => {
+                format!("{} earlier {}", compacting.turns, if compacting.turns == 1 { "turn" } else { "turns" })
+            }
+            0 => "preparing handoff notes".to_owned(),
+            n => format!("{n} {}", if n == 1 { "message" } else { "messages" }),
+        };
+        let done = (compacting.written > 0).then(|| crate::pages::agents::board::notes_done(compacting.written, compacting.expected));
+        let left = crate::pages::agents::board::notes_left(
+            compacting.written,
+            compacting.expected,
+            compacting.writing_since.map(|(at, written)| (at.elapsed(), written)),
+        );
+        let track = div().relative().w_full().h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).overflow_hidden();
+        let bar = if let Some(done) = done {
+            track.child(div().absolute().top_0().bottom_0().left_0().w(relative(done)).rounded(px(2.)).bg(t.purple)).into_any_element()
+        } else {
+            let fill = div().absolute().top_0().bottom_0().w(relative(0.4)).rounded(px(2.)).bg(t.purple);
+            let pulse = crate::motion::duration(Duration::from_millis(1600), cx);
+            let fill = if pulse.is_zero() {
+                fill.left_0().into_any_element()
+            } else {
+                fill.with_animation(("chat-compacting", shown.entity_id().as_u64()), Animation::new(pulse).repeat(), |fill, delta| {
+                    fill.left(relative(delta * 0.6))
+                })
+                .into_any_element()
+            };
+            track.child(fill).into_any_element()
+        };
+        v_flex()
+            .id("chat-compacting-banner")
+            .w_full()
+            .gap(px(6.))
+            .py(px(8.))
+            .px(px(11.))
+            .rounded(px(9.))
+            .bg(with_alpha(t.purple, 0x12))
+            .border_1()
+            .border_color(with_alpha(t.purple, 0x40))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(crate::kit::spinner(13., t.purple))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child("Compacting context…"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(SharedString::from(format!("· {detail}"))),
+                    )
+                    .when_some(left, |this, left| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_size(px(11.))
+                                .text_color(t.text_muted)
+                                .child(SharedString::from(crate::pages::agents::board::about(left))),
+                        )
+                    }),
+            )
+            .child(bar)
+            .into_any_element()
+    }
+
+    /// Finished compaction divider between two rules, with an expandable view
+    /// of the stored handoff notes.
+    fn render_compacted(&self, index: usize, expanded: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(compaction) = self.shown().read(cx).compactions().get(index).cloned() else {
+            return div().into_any_element();
+        };
+        let label = if compaction.before > 0 && compaction.after > 0 {
+            format!("Compacted · {} → {}", format_tokens(compaction.before), format_tokens(compaction.after))
+        } else if compaction.before > 0 {
+            format!("Compacted · {} tokens", format_tokens(compaction.before))
+        } else {
+            "Compacted".to_owned()
+        };
+        let summary = compaction.summary.trim().to_owned();
+        let has_notes = !summary.is_empty();
+        let action = if expanded { "Hide notes" } else { "Show notes" };
+        let hover = t.veil(0x12);
+        let pill = h_flex()
+            .id(SharedString::from(format!("chat-compacted-{index}")))
+            .flex_shrink(1.)
+            .min_w_0()
+            .max_w_full()
+            .gap(px(5.))
+            .py(px(3.))
+            .px(px(8.))
+            .rounded(px(20.))
+            .bg(t.veil(0x0d))
+            .border_1()
+            .border_color(t.veil(0x14))
+            .items_center()
+            .child(Icon::new(IconName::Minimize2).size(px(11.)).text_color(t.purple))
+            .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_secondary).child(SharedString::from(label)))
+            .when(has_notes, |this| {
+                this.control(gpui_kit::accesskit::Role::Button, format!("{action} for compaction"), t)
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.blue)
+                            .child(action),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.open_compactions.remove(&index) {
+                            this.open_compactions.insert(index);
+                        }
+                        this.rebuild(cx);
+                        cx.notify();
+                    }))
+            });
+        let divider = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .items_center()
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)))
+            .child(pill)
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)));
+        if !expanded || !has_notes {
+            return divider.into_any_element();
+        }
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .child(divider)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(t.veil(0x0a))
+                    .border_1()
+                    .border_color(t.veil(0x14))
+                    .text_size(px(11.5))
+                    .line_height(px(16.5))
+                    .text_color(t.text_secondary)
+                    .child(SharedString::from(summary)),
+            )
             .into_any_element()
     }
 }
@@ -3587,6 +3820,52 @@ mod tests {
                 Row::User { item: 2, user: 1 },
                 Row::Reply { item: 3 },
             ]
+        );
+    }
+
+    #[test]
+    fn compaction_dividers_and_live_banner_place_at_cut_points_and_stay_visible_below_warning() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let items = [
+            Item::User { id: "u0".into(), text: "first".into(), attachments: Vec::new() },
+            Item::Assistant { id: "a0".into(), text: "reply 0".into() },
+            Item::User { id: "u1".into(), text: "second".into(), attachments: Vec::new() },
+            Item::Assistant { id: "a1".into(), text: "reply 1".into() },
+        ];
+        let times = [at(0), at(1), at(10), at(12)];
+        let inputs = Inputs {
+            items: &items,
+            times: &times,
+            working: false,
+            task: true,
+            agents: Vec::new(),
+            // Well below the 80% warning threshold: compaction banner & dividers still render.
+            context: 0.25,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        };
+        let rows = super::build_chat(&inputs, &[(2, false)], true, None, false);
+        assert_eq!(
+            rows,
+            [
+                Row::User { item: 0, user: 0 },
+                Row::Reply { item: 1 },
+                Row::Compacted { index: 0, at: 2, expanded: false },
+                Row::User { item: 2, user: 1 },
+                Row::Reply { item: 3 },
+                Row::Compacting,
+            ]
+        );
+        // When all turns were summarized (`at == items.len()`), the divider sits at the end.
+        let all_compacted = super::build_chat(&inputs, &[(4, true)], false, None, false);
+        assert_eq!(all_compacted.last(), Some(&Row::Compacted { index: 0, at: 4, expanded: true }));
+        // On a forked side thread, the live compacting banner stays after the fork divider.
+        let forked = super::build_chat(&inputs, &[(0, false)], true, Some((2, 2)), false);
+        assert_eq!(
+            forked,
+            [Row::ForkDivider { messages: 2, expanded: false }, Row::User { item: 2, user: 1 }, Row::Reply { item: 3 }, Row::Compacting,]
         );
     }
 

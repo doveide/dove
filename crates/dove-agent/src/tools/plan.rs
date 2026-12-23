@@ -108,7 +108,7 @@ pub struct PlanItem {
 
 impl PlanItem {
     /// `[x] 3 Write the parser`, then ` — note`.
-    fn row(&self) -> String {
+    pub(crate) fn row(&self) -> String {
         let mut row = format!("{} {} {}", self.status.mark(), self.id, self.text);
         if let Some(note) = &self.note {
             row.push_str(" — ");
