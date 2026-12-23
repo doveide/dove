@@ -149,6 +149,22 @@ pub(in crate::panes::agents_panel) struct CachedLog {
     pub chips: Vec<Chip>,
 }
 
+impl CachedLog {
+    /// Whether this log is a single finished thought: opening its header
+    /// ("› Thought 4s") shows the thoughts box directly without a redundant
+    /// second "Thought" dropdown row underneath.
+    pub(in crate::panes::agents_panel) fn is_single_thought(&self) -> bool {
+        self.steps.len() == 1 && self.steps[0].kind == thought::ID && self.steps[0].end != End::Running
+    }
+
+    /// Whether rows in this log reserve a chevron column: always true when
+    /// grouped, failed-filtered, or when any step can open, so clicking a step
+    /// never shifts rows horizontally.
+    pub(in crate::panes::agents_panel) fn has_chevrons(&self) -> bool {
+        self.groups.is_some() || self.failed_only || self.steps.iter().any(|step| step.opens)
+    }
+}
+
 /// Expand one [`CachedLog`] at logical row `row_ix` into the virtualized
 /// [`ViewRow`]s fed to `TaskView`'s `ListState`.
 pub(in crate::panes::agents_panel) fn expand_log_rows(
@@ -303,10 +319,8 @@ impl TaskView {
         let (title, rest) =
             if paused_since.is_some() { paused_header(&steps, items, open, took) } else { header(&steps, items, live, open, took) };
         let folded = (open && steps.len() >= LONG && !all && !failed_only).then(|| {
-            // By kind, thoughts stay out (frame cell 33): "Show all" has them.
             groups(&steps, items)
                 .into_iter()
-                .filter(|group| &*group.key != thought::ID)
                 .map(|group| {
                     let line = group_line(&group, &steps, items);
                     (group.key, group.steps, line)
@@ -572,7 +586,7 @@ impl TaskView {
     /// One step row inside an open virtualized work log ([`ViewRow::LogStep`]).
     #[allow(clippy::too_many_arguments)] // Renders one virtualized rail step with its position flags and GPUI context.
     pub(in crate::panes::agents_panel) fn render_log_step_row(
-        &self,
+        &mut self,
         from: From,
         start: usize,
         step_ix: usize,
@@ -582,44 +596,46 @@ impl TaskView {
         t: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(cached) = self.log_cache.get(&(from, start)) else {
+        let Some((live, chevrons, single_thought, mut step)) = self.log_cache.get(&(from, start)).and_then(|cached| {
+            let step = cached.steps.get(step_ix)?.clone();
+            Some((cached.live, cached.has_chevrons(), cached.is_single_thought() && !indented, step))
+        }) else {
             return div().into_any_element();
         };
-        let Some(step) = cached.steps.get(step_ix) else {
-            return div().into_any_element();
-        };
-        if cached.live && self.log_paused_since(from, cached.live, cx).is_none() {
+        if live && self.log_paused_since(from, live, cx).is_none() {
             self.redraw_in(Duration::from_secs(1), cx);
         }
-        let chevrons = cached.groups.is_some()
-            || cached.failed_only
-            || cached
-                .steps
-                .iter()
-                .any(|step| step.opens && (self.open_steps.contains(&(from, step.item)) || matches!(step.end, End::Failed(_))));
-        let open = step.opens && self.open_steps.contains(&(from, step.item));
+        let open = single_thought || (step.opens && self.open_steps.contains(&(from, step.item)));
         let body_item = (open || step.shows_body)
             .then(|| self.source(from, cx).and_then(|source| source.read(cx).items().get(step.item).cloned()))
             .flatten();
+        if let Some(Item::Thinking { text, .. }) = &body_item
+            && step.end != End::Running
+        {
+            self.ensure_thought_text(from, step.item, text, cx);
+        }
+        if single_thought && let Some(Item::Thinking { id, text }) = &body_item {
+            let at = At { from, item: step.item };
+            let body = Body { at, indent: 0., view: self, t };
+            let state = self.thought_texts.get(&(from, step.item)).map(|(_, state)| state);
+            let inner = div().w_full().py(px(4.)).child(thought::body(id, text, &step, &body, state, cx)).into_any_element();
+            return rail_wrap(inner, false, first_in_rail, last_in_rail, t);
+        }
         // Refresh elapsed time for a currently running timed step without
         // recomputing the rest of the log.
-        let mut live_step;
-        let step_ref = if step.end == End::Running && kind(step.kind).timed() {
-            live_step = step.clone();
-            if let Some(source) = self.source(from, cx) {
-                let session = source.read(cx);
-                if let Some(Item::Tool(call)) = session.items().get(step.item) {
-                    live_step.time = session
-                        .ran_from(&call.id)
-                        .or_else(|| session.times().get(step.item).copied())
-                        .and_then(|started| SystemTime::now().duration_since(started).ok());
-                }
+        if step.end == End::Running
+            && kind(step.kind).timed()
+            && let Some(source) = self.source(from, cx)
+        {
+            let session = source.read(cx);
+            if let Some(Item::Tool(call)) = session.items().get(step.item) {
+                step.time = session
+                    .ran_from(&call.id)
+                    .or_else(|| session.times().get(step.item).copied())
+                    .and_then(|started| SystemTime::now().duration_since(started).ok());
             }
-            &live_step
-        } else {
-            step
-        };
-        let inner = self.render_log_step(step_ref, from, chevrons, body_item.as_ref(), t, cx);
+        }
+        let inner = self.render_log_step(&step, from, chevrons, body_item.as_ref(), t, cx);
         rail_wrap(inner, indented, first_in_rail, last_in_rail, t)
     }
 
@@ -785,7 +801,10 @@ impl TaskView {
         let body = body_item.filter(|_| open || step.shows_body).and_then(|item| {
             let body = Body { at, indent, view: self, t };
             let inner = match item {
-                Item::Thinking { text, .. } => Some(thought::body(text, step, &body, self.thought_texts.get(&(from, step.item)), cx)),
+                Item::Thinking { id, text } => {
+                    let state = self.thought_texts.get(&(from, step.item)).map(|(_, state)| state);
+                    Some(thought::body(id, text, step, &body, state, cx))
+                }
                 Item::Tool(call) => kind(step.kind)
                     .body(call, step, &body, cx)
                     .or_else(|| matches!(step.end, End::Failed(_)).then(|| render_failed_body(call, &body, cx)).flatten()),
@@ -899,6 +918,22 @@ impl TaskView {
         cx.notify();
     }
 
+    /// Ensure the cached Markdown [`TextViewState`] for opened thought
+    /// `(from, item)` exists and matches its current inline preview.
+    fn ensure_thought_text(&mut self, from: From, item: usize, text: &str, cx: &mut Context<Self>) {
+        let preview = thought::inline_preview(text).text;
+        if let Some((cached, state)) = self.thought_texts.get_mut(&(from, item)) {
+            if cached.as_str() != preview.as_str() {
+                let display = thought::markdown_for_display(&preview);
+                state.update(cx, |state, cx| state.set_text(&display, cx));
+                *cached = preview;
+            }
+            return;
+        }
+        let state = thought::text_state(&preview, cx);
+        self.thought_texts.insert((from, item), (preview, state));
+    }
+
     /// Open step `item` of `from`'s transcript, or fold it.
     pub(in crate::panes::agents_panel) fn toggle_step(&mut self, from: From, item: usize, cx: &mut Context<Self>) {
         if !self.open_steps.remove(&(from, item)) {
@@ -909,8 +944,7 @@ impl TaskView {
                 _ => None,
             });
             if let Some(text) = text {
-                let state = thought::text_state(&text, cx);
-                self.thought_texts.insert((from, item), state);
+                self.ensure_thought_text(from, item, &text, cx);
             }
         }
         self.remeasure_step(from, item);
@@ -993,32 +1027,19 @@ impl TaskView {
     }
 
     /// Step `item` of `from`'s transcript opened or folded: remeasure just its
-    /// virtualized list row (and any sibling rail rows if its log has no
-    /// groups, since toggling the first/last open step toggles chevron column
-    /// width).
+    /// virtualized list row (chevron column width stays fixed across toggles).
     fn remeasure_step(&mut self, from: From, item: usize) {
         let log_key = self.rows.iter().find_map(|row| match row {
             Row::Log { from: at, range, .. } if *at == from && (range.contains(&item) || range.start == item) => Some((*at, range.start)),
             _ => None,
         });
         let Some(log_key) = log_key else { return };
-        let grouped = self.log_cache.get(&log_key).is_some_and(|cached| cached.groups.is_some());
-        if grouped {
-            if let Some(step_ix) = self.log_cache.get(&log_key).and_then(|cached| cached.steps.iter().position(|step| step.item == item))
-                && let Some(list_ix) = self.view_rows.iter().position(|row| {
-                    matches!(row, ViewRow::LogStep { from: at, start, step_ix: at_step, .. } if (*at, *start) == log_key && *at_step == step_ix)
-                })
-            {
-                self.list.remeasure_items(list_ix..list_ix + 1);
-            }
-            return;
-        }
-        if let Some(first) =
-            self.view_rows.iter().position(|row| matches!(row, ViewRow::LogStep { from: at, start, .. } if (*at, *start) == log_key))
-            && let Some(last) =
-                self.view_rows.iter().rposition(|row| matches!(row, ViewRow::LogStep { from: at, start, .. } if (*at, *start) == log_key))
+        if let Some(step_ix) = self.log_cache.get(&log_key).and_then(|cached| cached.steps.iter().position(|step| step.item == item))
+            && let Some(list_ix) = self.view_rows.iter().position(|row| {
+                matches!(row, ViewRow::LogStep { from: at, start, step_ix: at_step, .. } if (*at, *start) == log_key && *at_step == step_ix)
+            })
         {
-            self.list.remeasure_items(first..last + 1);
+            self.list.remeasure_items(list_ix..list_ix + 1);
         }
     }
 
@@ -1909,5 +1930,39 @@ mod tests {
         let mut single_rows = Vec::new();
         expand_log_rows(0, From::Shown, 0, &all_failed, &HashSet::new(), &mut single_rows);
         assert!(!matches!(single_rows.last(), Some(ViewRow::LogFooter { .. })));
+    }
+
+    #[test]
+    fn single_thought_log_is_detected_only_for_one_finished_thought() {
+        let mut log = dummy_cached_log(1, true, false);
+        log.steps[0].kind = super::thought::ID;
+        log.steps[0].end = End::Took(Some(std::time::Duration::from_secs(4)));
+        assert!(log.is_single_thought());
+
+        log.steps[0].end = End::Running;
+        assert!(!log.is_single_thought(), "streaming thought still shows its Thinking line");
+
+        let mut two = dummy_cached_log(2, true, false);
+        two.steps[0].kind = super::thought::ID;
+        two.steps[1].kind = super::thought::ID;
+        assert!(!two.is_single_thought());
+    }
+
+    #[test]
+    fn chevrons_stay_stable_whenever_any_step_can_open() {
+        let mut log = dummy_cached_log(2, true, false);
+        assert!(log.has_chevrons(), "expandable steps always reserve a chevron column");
+
+        for step in &mut log.steps {
+            step.opens = false;
+        }
+        assert!(!log.has_chevrons());
+
+        log.failed_only = true;
+        assert!(log.has_chevrons(), "failed-filtered logs also keep the chevron column");
+        log.failed_only = false;
+
+        log.steps[1].opens = true;
+        assert!(log.has_chevrons());
     }
 }

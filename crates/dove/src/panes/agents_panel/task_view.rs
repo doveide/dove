@@ -156,8 +156,9 @@ pub struct TaskView {
     pub(super) all_steps: HashSet<(From, usize)>,
     /// The work logs currently filtered to show only failed steps.
     pub(super) failed_only: HashSet<(From, usize)>,
-    /// The text of the thoughts opened, selectable.
-    pub(super) thought_texts: HashMap<(From, usize), Entity<TextViewState>>,
+    /// The inline preview text and Markdown state of opened thoughts,
+    /// selectable.
+    pub(super) thought_texts: HashMap<(From, usize), (String, Entity<TextViewState>)>,
     /// Whether inherited parent rows above the `/btw` fork divider are expanded.
     pub(super) show_inherited: bool,
     /// Compaction dividers whose handoff notes are expanded (index into `compactions()`).
@@ -2813,12 +2814,14 @@ fn diff_cached_log(
     {
         out.footer = true;
     }
+    let single_thought_changed = prev.is_single_thought() != next.is_single_thought();
+    let chevrons_changed = prev.has_chevrons() != next.has_chevrons();
     for (step_ix, step) in next.steps.iter().enumerate() {
         let running = step.end == super::steps::End::Running;
         let step_changed = prev.steps.get(step_ix) != Some(step);
         let item_updated = changed_item.is_some_and(|ix| from == From::Shown && step.item == ix);
-        let dirty_body = prev.dirty && (step.shows_body || open_steps.contains(&(from, step.item)));
-        if running || step_changed || item_updated || dirty_body {
+        let dirty_body = prev.dirty && (step.shows_body || next.is_single_thought() || open_steps.contains(&(from, step.item)));
+        if running || step_changed || item_updated || dirty_body || single_thought_changed || chevrons_changed {
             out.steps.insert(step_ix);
         }
     }

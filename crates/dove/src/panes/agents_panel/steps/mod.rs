@@ -62,7 +62,7 @@ pub(super) mod read;
 pub(super) mod search;
 mod servers;
 mod testing;
-mod thought;
+pub(crate) mod thought;
 mod web;
 
 use std::{
