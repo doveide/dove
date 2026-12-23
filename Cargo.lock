@@ -2240,6 +2240,7 @@ dependencies = [
  "dove-tests",
  "dove-theme",
  "dove-types",
+ "dove-vim",
  "dove-voice",
  "flate2",
  "globset",
@@ -2671,6 +2672,15 @@ dependencies = [
 name = "dove-types"
 version = "0.1.4"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "dove-vim"
+version = "0.1.4"
+dependencies = [
+ "dove-types",
  "serde",
  "serde_json",
 ]

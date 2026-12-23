@@ -88,6 +88,30 @@ pub trait InputHighlighter {
     fn revision(&self) -> Option<u64> {
         None
     }
+
+    /// dove patch (vim hooks): byte range of the innermost syntax text object
+    /// of `kind` enclosing `offset`, either the full construct (`inner == false`)
+    /// or its interior body/contents (`inner == true`).
+    fn syntax_node_range(
+        &self,
+        text: &Rope,
+        offset: usize,
+        kind: SyntaxObjectKind,
+        inner: bool,
+    ) -> Option<Range<usize>> {
+        let _ = (text, offset, kind, inner);
+        None
+    }
+}
+
+/// dove patch (vim hooks): parser-agnostic syntax text object kind for modal
+/// editing (`af`/`if`, `ac`/`ic`, `aa`/`ia`, `as`/`is`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyntaxObjectKind {
+    Function,
+    Class,
+    Argument,
+    Scope,
 }
 
 pub type InputHighlighterFactory = Rc<dyn Fn(&str) -> Option<Box<dyn InputHighlighter>>>;

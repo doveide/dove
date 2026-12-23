@@ -333,6 +333,9 @@ pub struct FilePanel {
     /// Who changed each line: the blame column, the current line's note,
     /// the commit card and the histories.
     blame: blame::BlameView,
+    /// Per-pane GPUI-free Vim modal engine adapter (#494).
+    vim: crate::vim::GpuiEditorAdapter,
+    vim_synced_enabled: bool,
     /// Deferred restore state: while `true`, the file has not been read from
     /// disk, highlighted, or attached to an LSP server yet; it hydrates on
     /// first display or explicit navigation.
@@ -444,6 +447,8 @@ impl FilePanel {
             prefs: None,
             minimap: minimap::Minimap::default(),
             blame: blame::BlameView::default(),
+            vim: crate::vim::GpuiEditorAdapter::new(),
+            vim_synced_enabled: false,
             dormant: true,
             _subscriptions: Vec::new(),
         }
@@ -451,6 +456,22 @@ impl FilePanel {
 
     pub(crate) fn is_dormant(&self) -> bool {
         self.dormant
+    }
+
+    fn vim_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::vim::is_vim_enabled(cx) || self.rendered || self.view_only || self.load_error.is_some() {
+            return;
+        }
+        // Only intercept keys while the code editor itself has focus (never steal keys from
+        // the find bar, rename popover, quick-fix menu, or peek view).
+        if !self.editor.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if self.vim.handle_key_down_editor(event, &self.editor, window, cx) {
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+        }
     }
 
     /// Hydrate a dormant restored tab: read the file, enable syntax
@@ -576,6 +597,12 @@ impl FilePanel {
                     this.on_edit(cx);
                     this.sync_views(window, cx);
                     this.schedule_auto_save(window, cx);
+                }
+            }),
+            cx.subscribe(&self.editor, |this, _, event: &input::InputEditsEvent, cx| {
+                for (edit, _) in event.edits() {
+                    let new_len = edit.new_end_byte.saturating_sub(edit.start_byte);
+                    this.vim.on_text_changed(edit.start_byte..edit.old_end_byte, new_len, cx);
                 }
             }),
             cx.observe(&self.editor, |this, _, cx| {
@@ -1759,6 +1786,32 @@ impl FilePanel {
             }))
             .when_some(symbol, |this, symbol| this.child(chevron()).child(div().min_w_0().truncate().text_color(t.text).child(symbol)))
             .child(div().flex_1())
+            .when(crate::vim::is_vim_enabled(cx) && !self.rendered && self.load_error.is_none() && !self.view_only, |this| {
+                let label = self.vim.mode_pill();
+                let accent = match self.vim.mode() {
+                    dove_vim::VimMode::Insert => t.status_done,
+                    dove_vim::VimMode::Visual | dove_vim::VimMode::VisualLine | dove_vim::VimMode::VisualBlock => t.purple,
+                    dove_vim::VimMode::Replace => t.git_modified,
+                    dove_vim::VimMode::Normal | dove_vim::VimMode::OperatorPending => t.accent,
+                };
+                this.child(
+                    h_flex()
+                        .id("breadcrumb-vim-mode")
+                        .flex_none()
+                        .mr(px(8.))
+                        .px(px(7.))
+                        .py(px(1.5))
+                        .rounded(px(5.))
+                        .bg(crate::theme::with_alpha(accent, 0x22))
+                        .border_1()
+                        .border_color(crate::theme::with_alpha(accent, 0x4d))
+                        .text_size(px(10.5))
+                        .text_color(accent)
+                        .font_family(t.mono_font.clone())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+            })
             .when(self.load_error.is_none(), |this| {
                 this.child(
                     h_flex()
@@ -1898,11 +1951,32 @@ impl Panel for FilePanel {
         )
         .into();
         let lsp_status = self.lsp_status.clone().filter(|_| !rendered && self.load_error.is_none());
+        let vim_pill = (crate::vim::is_vim_enabled(cx) && !rendered && self.load_error.is_none()).then(|| {
+            let label = self.vim.mode_pill();
+            let accent = match self.vim.mode() {
+                dove_vim::VimMode::Insert => t.status_done,
+                dove_vim::VimMode::Visual | dove_vim::VimMode::VisualLine | dove_vim::VimMode::VisualBlock => t.purple,
+                dove_vim::VimMode::Replace => t.git_modified,
+                dove_vim::VimMode::Normal | dove_vim::VimMode::OperatorPending => t.accent,
+            };
+            h_flex()
+                .id("file-vim-mode")
+                .flex_none()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(20.))
+                .bg(accent.opacity(0.14))
+                .text_color(accent)
+                .font_family(t.mono_font.clone())
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label)
+        });
         Some(
             h_flex()
                 .gap(px(8.))
                 .text_size(t.status_size)
                 .text_color(t.text_muted)
+                .children(vim_pill)
                 .children(segments)
                 .when_some(lsp_status, |row, status| {
                     row.child(
@@ -2112,8 +2186,14 @@ impl Render for FilePanel {
         self.rendered_toolbar_bounds.set(None);
         let toolbar = self.render_selection_toolbar(window, cx);
         let peek = self.render_peek(cx);
+        let vim_enabled = crate::vim::is_vim_enabled(cx);
+        if self.vim_synced_enabled != vim_enabled {
+            self.vim_synced_enabled = vim_enabled;
+            self.vim.sync_editor(vim_enabled, &self.editor, cx);
+        }
+        let vim_active = vim_enabled && !self.rendered && self.load_error.is_none() && !self.view_only;
         v_flex()
-            .key_context("DoveFile Editor")
+            .key_context(self.vim.key_context("DoveFile Editor", vim_active))
             .size_full()
             .relative()
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -2139,6 +2219,7 @@ impl Render for FilePanel {
                     cx.notify();
                 }
             }))
+            .when(vim_active, |this| this.capture_key_down(cx.listener(Self::vim_key_down)))
             .child(canvas(move |pane, _, _| bounds.set(pane), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             // Keeps the gutter's square fill off the pane's rounded bottom
             // corner.
