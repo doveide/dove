@@ -223,7 +223,7 @@ impl TaskView {
 
     /// The whole output of call `item` of `from`'s transcript, read-only,
     /// in a pane of the code view.
-    fn open_call_output(&mut self, from: From, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_call_output(&mut self, from: From, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(source) = self.source(from, cx) else { return };
         let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
         window.defer(cx, move |window, cx| {

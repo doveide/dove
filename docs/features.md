@@ -772,6 +772,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   output →" (when it printed more than the lines shown) opens everything it printed as a
   read-only pane in the centre, and Run in terminal types the command into a new terminal
   without running it. The pane follows the call while it runs.
+- **Inspecting failed work-log steps** — any failed tool step in a work log (`Searched`,
+  `Read`, `Edited`, or other tool calls) with non-empty output shows an expand chevron and
+  opens inline to a tinted error box with **Copy error** and **Show full output →** (when the
+  output is truncated). Logs that contain failures also show a clickable `N failed` pill on
+  their header (and a footer toggle) that filters the rail to only failed steps—auto-expanding
+  them, including failures inside folded kind groups—with a **Show all** button to return.
 - **Clickable Markdown links** — Markdown links in agent replies, user messages, thinking
   blocks, orchestration lead answers, rendered Markdown previews, and hover cards open local
   files (relative paths, absolute paths, and `file://` URLs, with optional `#L42`, `#L42-L50`,

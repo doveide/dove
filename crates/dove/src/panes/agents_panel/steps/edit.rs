@@ -62,6 +62,9 @@ impl Kind for Edit {
     }
 
     fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+        if matches!(step.end, End::Failed(_)) && !call.output.trim().is_empty() {
+            return None;
+        }
         let t = body.t;
         let preview = cached_preview(call);
         if preview.rows.is_empty() {

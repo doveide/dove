@@ -154,6 +154,8 @@ pub struct TaskView {
     pub(super) open_groups: HashSet<(From, usize, SharedString)>,
     /// The long logs showing every step rather than their kinds.
     pub(super) all_steps: HashSet<(From, usize)>,
+    /// The work logs currently filtered to show only failed steps.
+    pub(super) failed_only: HashSet<(From, usize)>,
     /// The text of the thoughts opened, selectable.
     pub(super) thought_texts: HashMap<(From, usize), Entity<TextViewState>>,
     /// Whether inherited parent rows above the `/btw` fork divider are expanded.
@@ -274,6 +276,7 @@ impl TaskView {
             open_steps: HashSet::new(),
             open_groups: HashSet::new(),
             all_steps: HashSet::new(),
+            failed_only: HashSet::new(),
             thought_texts: HashMap::new(),
             show_inherited: false,
             placeholder: "Ask AI, or describe a task".into(),
@@ -755,6 +758,7 @@ impl TaskView {
             let key = (from, range.start);
             active.insert(key);
             let all = self.all_steps.contains(&key);
+            let failed_only = self.failed_only.contains(&key);
             let toggled = self.logs_toggled.get(&key).copied();
             let reuse = !live
                 && self.log_cache.get(&key).is_some_and(|cached| {
@@ -762,7 +766,7 @@ impl TaskView {
                         let session = source.read(cx);
                         let is_last_of_turn = super::steps::last_of_turn(session.items(), range.end);
                         let was_stopped = from == From::Shown && self.agent.is_none() && crate::tasks::was_stopped(session);
-                        can_reuse_cached_log(cached, &range, live, all, toggled, is_last_of_turn, was_stopped)
+                        can_reuse_cached_log(cached, &range, live, all, failed_only, toggled, is_last_of_turn, was_stopped)
                     })
                 });
             if !reuse {
@@ -1087,6 +1091,7 @@ impl TaskView {
         self.open_steps.clear();
         self.open_groups.clear();
         self.all_steps.clear();
+        self.failed_only.clear();
         self.thought_texts.clear();
         self.log_cache.clear();
     }
@@ -1105,6 +1110,7 @@ impl TaskView {
         self.open_steps.retain(|(from, item)| kept(from, *item));
         self.open_groups.retain(|(from, item, _)| kept(from, *item));
         self.all_steps.retain(|(from, item)| kept(from, *item));
+        self.failed_only.retain(|(from, item)| kept(from, *item));
         self.thought_texts.retain(|(from, item), _| kept(from, *item));
         self.log_cache.retain(|(from, item), _| kept(from, *item));
         self.diagram_source.retain(|(item, _)| *item < start);
@@ -2699,11 +2705,13 @@ fn row_references_item(row: &Row, item_ix: usize) -> bool {
 
 /// Whether `cached` can be reused directly without rebuilding steps, edit line
 /// hashes, or folded chips.
+#[allow(clippy::too_many_arguments)] // Cache key fields mirror CachedLog's reuse invariants.
 fn can_reuse_cached_log(
     cached: &CachedLog,
     range: &std::ops::Range<usize>,
     live: bool,
     all: bool,
+    failed_only: bool,
     toggled: Option<bool>,
     is_last_of_turn: bool,
     was_stopped: bool,
@@ -2716,6 +2724,7 @@ fn can_reuse_cached_log(
         && !cached.has_running
         && cached.range == *range
         && cached.all == all
+        && cached.failed_only == (cached.open && failed_only && cached.failed_count > 0)
         && toggled.is_none_or(|want| want == cached.open)
         && cached.last_of_turn == is_last_of_turn
         && (!is_last_of_turn || !was_stopped)
@@ -2741,6 +2750,8 @@ fn diff_cached_log(
             || prev.stopped != next.stopped
             || prev.run_stopped != next.run_stopped
             || prev.waiting != next.waiting
+            || prev.failed_count != next.failed_count
+            || prev.failed_only != next.failed_only
             || prev.title != next.title
             || prev.rest != next.rest
             || prev.chips != next.chips
@@ -2757,6 +2768,8 @@ fn diff_cached_log(
         || prev.live != next.live
         || prev.waiting != next.waiting
         || prev.stopped != next.stopped
+        || prev.failed_count != next.failed_count
+        || prev.failed_only != next.failed_only
         || prev.title != next.title
         || prev.rest != next.rest
     {
@@ -2767,6 +2780,8 @@ fn diff_cached_log(
         || prev.stopped != next.stopped
         || prev.run_stopped != next.run_stopped
         || prev.all != next.all
+        || prev.failed_count != next.failed_count
+        || prev.failed_only != next.failed_only
         || (prev.steps.len() >= super::steps::LONG) != (next.steps.len() >= super::steps::LONG)
     {
         out.footer = true;
@@ -3092,11 +3107,14 @@ mod tests {
 
     fn test_cached_log(steps: Vec<super::super::steps::Step>, live: bool, open: bool) -> super::CachedLog {
         let has_running = steps.iter().any(|step| step.end == super::super::steps::End::Running);
+        let failed_count = steps.iter().filter(|step| matches!(step.end, super::super::steps::End::Failed(_))).count();
         super::CachedLog {
             range: 0..steps.len(),
             live,
             open,
             all: true,
+            failed_only: false,
+            failed_count,
             stopped: false,
             run_stopped: false,
             waiting: false,
@@ -3210,33 +3228,41 @@ mod tests {
         use super::can_reuse_cached_log;
 
         let base = test_cached_log(vec![test_step(0, End::Took(None), false)], false, false);
-        assert!(can_reuse_cached_log(&base, &(0..1), false, true, None, false, false));
+        assert!(can_reuse_cached_log(&base, &(0..1), false, true, false, None, false, false));
 
         // Dirty from session event -> must rebuild.
         let mut dirty = test_cached_log(vec![test_step(0, End::Took(None), false)], false, false);
         dirty.dirty = true;
-        assert!(!can_reuse_cached_log(&dirty, &(0..1), false, true, None, false, false));
+        assert!(!can_reuse_cached_log(&dirty, &(0..1), false, true, false, None, false, false));
 
         // Waiting on approval/guard -> must rebuild.
         let mut waiting = test_cached_log(vec![test_step(0, End::NeedsYou, false)], false, true);
         waiting.waiting = true;
-        assert!(!can_reuse_cached_log(&waiting, &(0..1), false, true, None, false, false));
+        assert!(!can_reuse_cached_log(&waiting, &(0..1), false, true, false, None, false, false));
 
         // Stopped log (continuing after stop) -> must rebuild.
         let mut stopped = test_cached_log(vec![test_step(0, End::Stopped, false)], false, true);
         stopped.stopped = true;
-        assert!(!can_reuse_cached_log(&stopped, &(0..1), false, true, None, false, false));
+        assert!(!can_reuse_cached_log(&stopped, &(0..1), false, true, false, None, false, false));
 
         // Non-live log with a running step (e.g. waits_on_agents) -> must rebuild.
         let running = test_cached_log(vec![test_step(0, End::Running, false)], false, true);
-        assert!(!can_reuse_cached_log(&running, &(0..1), false, true, None, false, false));
+        assert!(!can_reuse_cached_log(&running, &(0..1), false, true, false, None, false, false));
 
         // Turn-tail status changed or session became stopped at turn tail -> must rebuild.
         let mut tail = test_cached_log(vec![test_step(0, End::Took(None), false)], false, false);
         tail.last_of_turn = true;
-        assert!(can_reuse_cached_log(&tail, &(0..1), false, true, None, true, false));
-        assert!(!can_reuse_cached_log(&tail, &(0..1), false, true, None, false, false));
-        assert!(!can_reuse_cached_log(&tail, &(0..1), false, true, None, true, true));
+        assert!(can_reuse_cached_log(&tail, &(0..1), false, true, false, None, true, false));
+        assert!(!can_reuse_cached_log(&tail, &(0..1), false, true, false, None, false, false));
+        assert!(!can_reuse_cached_log(&tail, &(0..1), false, true, false, None, true, true));
+
+        // Failure filter toggle changed on an open log with failures -> must rebuild;
+        // folded logs never activate the failure filter.
+        let failed = test_cached_log(vec![test_step(0, End::Failed(None), false)], false, true);
+        assert!(can_reuse_cached_log(&failed, &(0..1), false, true, false, None, false, false));
+        assert!(!can_reuse_cached_log(&failed, &(0..1), false, true, true, None, false, false));
+        let folded_failed = test_cached_log(vec![test_step(0, End::Failed(None), false)], false, false);
+        assert!(can_reuse_cached_log(&folded_failed, &(0..1), false, true, true, None, false, false));
     }
 
     #[test]
