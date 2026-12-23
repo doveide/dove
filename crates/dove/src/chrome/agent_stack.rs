@@ -409,7 +409,6 @@ impl Render for AgentStack {
         let lit = t.hover_bg;
         chip.p(px(PILL_PAD))
             .rounded(px(PILL_RADIUS))
-            .shadow(vec![t.agent_stack_shadow.clone()])
             .child(stack)
             .child(needs_dot)
             .with_spring("agent-stack-pill-hover", SpringAnimation::new(motion::spring_move()).to(self.hovered), move |chip, phase| {

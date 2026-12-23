@@ -62,9 +62,29 @@ fn never_shown(_: &gpui_kit::App) -> bool {
 
 pub const SETTINGS: &[Setting] = &[
     Setting::new("appearance.theme", Page::Appearance, "Theme", "Theme", Def::Str("dark"), Control::Block(controls::themes))
-        .words("dark light system auto match windows mode")
+        .words("dark light system auto match windows mode gruvbox ayu nord catppuccin custom")
         .legacy("/theme")
         .on_change(crate::theme::apply_preference),
+    Setting::new("appearance.theme.mode", Page::Appearance, "Theme", "Theme mode", Def::Null, Control::Note(""))
+        .desc("Optional flat override for appearance.theme mode (system, dark, or light).")
+        .words("theme mode dark light system auto")
+        .on_change(crate::theme::apply_preference)
+        .when(never_shown),
+    Setting::new("appearance.theme.dark", Page::Appearance, "Theme", "Dark theme slot", Def::Null, Control::Note(""))
+        .desc("Optional flat override for the theme used in dark mode.")
+        .words("theme dark slot")
+        .on_change(crate::theme::apply_preference)
+        .when(never_shown),
+    Setting::new("appearance.theme.light", Page::Appearance, "Theme", "Light theme slot", Def::Null, Control::Note(""))
+        .desc("Optional flat override for the theme used in light mode.")
+        .words("theme light slot")
+        .on_change(crate::theme::apply_preference)
+        .when(never_shown),
+    Setting::new("appearance.theme_overrides", Page::Appearance, "Theme", "Theme overrides", Def::Null, Control::Note(""))
+        .desc("Partial palette or syntax overrides layered over the active theme (global or keyed by theme ID).")
+        .words("theme override colors syntax palette custom")
+        .on_change(crate::theme::apply_preference)
+        .when(never_shown),
     Setting::new("appearance.accent", Page::Appearance, "Theme", "Accent colour", Def::Str("blue"), Control::Custom(controls::accents))
         .words("color colour highlight blue purple pink yellow green graphite")
         .on_change(crate::theme::apply_look),

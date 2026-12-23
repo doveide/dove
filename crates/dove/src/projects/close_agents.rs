@@ -621,7 +621,7 @@ mod key_tests {
         let mut dialog = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             confirm::init(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let view = cx.new(|cx| {

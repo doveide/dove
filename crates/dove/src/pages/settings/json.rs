@@ -66,12 +66,8 @@ pub fn hint(setting: &Setting) -> String {
 
 fn dynamic_enums() -> DynamicEnums {
     let languages = dove_lsp::registry::registry().languages.iter().map(|lang| lang.id.clone()).collect();
-    DynamicEnums {
-        themes: vec!["dark".into(), "light".into(), "system".into()],
-        fonts: vec!["JetBrains Mono".into(), "Inter".into()],
-        languages,
-        actions: Vec::new(),
-    }
+    let themes = crate::theme::registry_snapshot().theme_ids();
+    DynamicEnums { themes, fonts: vec!["JetBrains Mono".into(), "Inter".into()], languages, actions: Vec::new() }
 }
 
 /// Complete Draft 2019-09 JSON Schema for user `settings.jsonc` / `settings.json`.
@@ -85,8 +81,8 @@ pub fn project_schema() -> Value {
     dove_config::schema::generate_schema(&store::all_schema_entries(), SchemaTarget::Project, &dynamic_enums())
 }
 
-/// Hand both the user (`dove:settings`) and project (`dove:project-settings`)
-/// Draft 2019-09 schemas to the JSON server (before it starts).
+/// Hand the user (`dove:settings`), project (`dove:project-settings`), and
+/// custom theme (`dove:theme`) Draft 2019-09 schemas to the JSON server.
 pub fn provide_schema() {
     match serde_json::to_string_pretty(&schema()) {
         Ok(text) => dove_lsp::registry::provide_schema("settings", text),
@@ -95,6 +91,10 @@ pub fn provide_schema() {
     match serde_json::to_string_pretty(&project_schema()) {
         Ok(text) => dove_lsp::registry::provide_schema("project-settings", text),
         Err(err) => log::warn!("could not write project-settings schema: {err}"),
+    }
+    match serde_json::to_string_pretty(&dove_theme::theme_schema()) {
+        Ok(text) => dove_lsp::registry::provide_schema("theme", text),
+        Err(err) => log::warn!("could not write theme schema: {err}"),
     }
 }
 

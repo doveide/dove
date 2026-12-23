@@ -654,7 +654,7 @@ impl NestView {
             .bg(t.panel_bg)
             .border_1()
             .border_color(t.border_strong)
-            .shadow(vec![t.nest_card_shadow.clone()])
+            .shadow(vec![t.drop_shadow(6., 16., 0x66)])
             .child(render_thumb(&prepared.thumb, t))
             .child(footer);
 
@@ -964,7 +964,7 @@ fn render_hint_bar(t: &Tokens) -> Div {
         .justify_center()
         .gap(px(8.))
         .rounded(t.radius_popover)
-        .bg(t.glass_bg)
+        .bg(t.raised_bg)
         .border_1()
         .border_color(t.glass_border)
         // `0 10 30` black at 40%: the theme's shadow colour (50% in Dusk).

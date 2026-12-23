@@ -223,11 +223,12 @@ impl From<FontWeightContent> for FontWeight {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
+// dove patch (direct theme config): expose fields so hosts can construct `HighlightThemeStyle` directly in Rust without JSON round-trips.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
 pub struct ThemeStyle {
-    color: Option<Hsla>,
-    font_style: Option<FontStyle>,
-    font_weight: Option<FontWeightContent>,
+    pub color: Option<Hsla>,
+    pub font_style: Option<FontStyle>,
+    pub font_weight: Option<FontWeightContent>,
 }
 
 impl From<ThemeStyle> for HighlightStyle {
@@ -315,44 +316,45 @@ impl SyntaxColors {
     }
 }
 
+// dove patch (direct theme config): expose fields so hosts can populate `StatusColors` directly in Rust.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
 pub struct StatusColors {
     #[serde(rename = "error")]
-    error: Option<Hsla>,
+    pub error: Option<Hsla>,
     #[serde(rename = "error.background")]
-    error_background: Option<Hsla>,
+    pub error_background: Option<Hsla>,
     #[serde(rename = "error.border")]
-    error_border: Option<Hsla>,
+    pub error_border: Option<Hsla>,
     #[serde(rename = "warning")]
-    warning: Option<Hsla>,
+    pub warning: Option<Hsla>,
     #[serde(rename = "warning.background")]
-    warning_background: Option<Hsla>,
+    pub warning_background: Option<Hsla>,
     #[serde(rename = "warning.border")]
-    warning_border: Option<Hsla>,
+    pub warning_border: Option<Hsla>,
     #[serde(rename = "info")]
-    info: Option<Hsla>,
+    pub info: Option<Hsla>,
     #[serde(rename = "info.background")]
-    info_background: Option<Hsla>,
+    pub info_background: Option<Hsla>,
     #[serde(rename = "info.border")]
-    info_border: Option<Hsla>,
+    pub info_border: Option<Hsla>,
     #[serde(rename = "success")]
-    success: Option<Hsla>,
+    pub success: Option<Hsla>,
     #[serde(rename = "success.background")]
-    success_background: Option<Hsla>,
+    pub success_background: Option<Hsla>,
     #[serde(rename = "success.border")]
-    success_border: Option<Hsla>,
+    pub success_border: Option<Hsla>,
     #[serde(rename = "hint")]
-    hint: Option<Hsla>,
+    pub hint: Option<Hsla>,
     #[serde(rename = "hint.background")]
-    hint_background: Option<Hsla>,
+    pub hint_background: Option<Hsla>,
     #[serde(rename = "hint.border")]
-    hint_border: Option<Hsla>,
+    pub hint_border: Option<Hsla>,
     #[serde(rename = "created")]
-    created: Option<Hsla>,
+    pub created: Option<Hsla>,
     #[serde(rename = "modified")]
-    modified: Option<Hsla>,
+    pub modified: Option<Hsla>,
     #[serde(rename = "deleted")]
-    deleted: Option<Hsla>,
+    pub deleted: Option<Hsla>,
 }
 
 impl StatusColors {

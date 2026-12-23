@@ -717,7 +717,7 @@ mod tests {
         let captured = clicks.clone();
         let handle = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let content = cx.new(|cx| LinkTestView {
                     state: cx.new(|cx| TextViewState::markdown("The [organized codebase](recovered/layout) is ready to browse.", cx)),

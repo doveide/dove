@@ -12,7 +12,7 @@ use crate::{
     actions::CloseWindow,
     chrome::top_strip::{caption_buttons, leading_inset},
     panes::{PaneDeps, file::FilePanel, file_icon},
-    theme::{ThemeId, tokens},
+    theme::tokens,
     win_icon,
     workspace::window_options,
 };
@@ -69,7 +69,7 @@ pub(super) fn open(source: Entity<FilePanel>, size: Size<Pixels>, cx: &mut App) 
         .file_name()
         .map(|name| format!("{} · {project}", name.to_string_lossy()))
         .unwrap_or_else(|| project.to_string());
-    let light = tokens(cx).id == ThemeId::Light;
+    let light = !tokens(cx).dark;
     let options = window_options(size, cx);
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title(&title);

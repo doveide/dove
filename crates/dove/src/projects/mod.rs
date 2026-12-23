@@ -73,8 +73,7 @@ use crate::{
     panes::{PaneDeps, build, file::FilePanel, tests as test_panes},
     project::{NoticeLevel, Project, ProjectEvent},
     settings::state::{self, AppState},
-    tasks,
-    theme::{self, ThemeId},
+    tasks, theme,
     workspace::{self, Workspace, notify},
 };
 use clone_dialog::{CloneDialog, CloneDialogEvent};
@@ -541,7 +540,7 @@ pub fn open_window(
     extra: impl FnOnce(&mut Window, &Entity<Workspace>, &mut App) + 'static,
 ) -> anyhow::Result<AnyWindowHandle> {
     let options = workspace::window_options(window_size, cx);
-    let light_icon = theme::active_theme(cx) == ThemeId::Light;
+    let light_icon = theme::active_theme(cx).is_light();
     let (handle, _) = gpui_kit::open_window(options, cx, move |window, cx| {
         crate::win_icon::attach(window, light_icon);
         crate::first_run::theme_choice::follow_system(window);
@@ -2500,7 +2499,7 @@ mod close_tests {
         let cx = gpui_test::TestAppContext::single();
         let handle = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::chrome::confirm::init(cx);
             crate::agents::AgentStore::init(cx);
             crate::panes::register(cx);
@@ -2573,7 +2572,7 @@ mod close_tests {
         let cx = gpui_test::TestAppContext::single();
         let (first, _second) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::chrome::confirm::init(cx);
             crate::agents::AgentStore::init(cx);
             crate::panes::register(cx);
@@ -2699,7 +2698,7 @@ mod close_tests {
         let cx = gpui_test::TestAppContext::single();
         let (first, second) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::chrome::confirm::init(cx);
             crate::agents::AgentStore::init(cx);
             crate::panes::register(cx);

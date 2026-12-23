@@ -25,6 +25,7 @@ members = [
     "crates/dove-share",
     "crates/dove-os",
     "crates/dove-types",
+    "crates/dove-theme",
     "crates/dove-scheduler",
     "crates/xtask",
 ]
@@ -57,6 +58,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 dove-os = { path = "crates/dove-os" }
 # UI-agnostic primitive value types and async/virtual-clock scheduler (100% GPUI-free).
 dove-types = { path = "crates/dove-types" }
+# Data-driven GPUI-free theme engine: built-in & user themes, Refineable overrides, auto-slots, watcher.
+dove-theme = { path = "crates/dove-theme" }
 dove-scheduler = { path = "crates/dove-scheduler" }
 dove-terminal = { path = "crates/dove-terminal" }
 dove-git = { path = "crates/dove-git" }
@@ -139,6 +142,7 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
 log = "0.4"
+notify = "8.2.0"
 nucleo-matcher = "0.3"
 ignore = "0.4"
 proptest = "1"

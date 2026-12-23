@@ -2220,7 +2220,7 @@ mod tests {
 
     fn side_by_side(cx: &mut App) -> WindowHandle<SideBySide> {
         gpui_kit::init(cx);
-        crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+        crate::theme::init(crate::theme::ThemeKey::dark(), cx);
         cx.open_window(WindowOptions::default(), |window, cx| {
             let mut pane = |place: &str| {
                 let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
@@ -2359,7 +2359,7 @@ mod tests {
         let mut pane = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
                 editor.update(cx, |editor, _| editor.lsp_mut().hover_provider = Some(Rc::new(Server)));
@@ -2535,7 +2535,7 @@ mod tests {
         let mut pane = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
                 let request = HoverCardRequest {

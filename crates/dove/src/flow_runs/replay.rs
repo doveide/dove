@@ -1352,7 +1352,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let (handle, replay) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             let mut replay = None;
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1400.), px(900.))))),

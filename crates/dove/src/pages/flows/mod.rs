@@ -1309,7 +1309,7 @@ mod tests {
             let (probe_flows, probe_cards, probe_thumbs) = (flows.clone(), cards.clone(), thumbs.clone());
             let window = cx.update(|cx| {
                 gpui_kit::init(cx);
-                crate::theme::init(crate::theme::ThemeId::default(), cx);
+                crate::theme::init(crate::theme::ThemeKey::dark(), cx);
                 cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(width), px(720.))))),

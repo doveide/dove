@@ -1787,7 +1787,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             let project = cx.new(|cx| crate::project::Project::new(dir.clone(), cx));
             let deps = PaneDeps { project, workspace: WeakEntity::new_invalid() };
             let shell = Shell { name: "Custom".into(), program: "nonexistent-shell-bin".into(), args: vec!["--flag".into()] };

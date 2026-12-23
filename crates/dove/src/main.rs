@@ -8,8 +8,7 @@
 //! `DOVE_AUTOMATION=1`) runs apart with FOLDER alone.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-// The theme file built with `serde_json::json!` nests deeply, and with this
-// many test modules `#[test]` expansion needs more depth too.
+// With this many test modules `#[test]` expansion needs extra macro depth.
 #![recursion_limit = "1024"]
 
 #[global_allocator]
@@ -317,9 +316,9 @@ fn main() {
         motion::apply_pace(cx);
         motion::apply_motion(cx);
         automation::force_reduced_motion(cx);
-        // A stored "System" theme follows the system's light or dark.
-        let theme_id = theme::preference(cx).resolve(cx.window_appearance());
-        theme::init(theme_id, cx);
+        // Load built-in + user themes and apply the stored selection / dual auto-slots.
+        theme::init_from_settings(cx);
+        theme::start_watcher(cx);
         // Before any settings sheet: it reads the store when built.
         agents::AgentStore::init(cx);
         // The saved Flock flows (the composer's chip) and their triggers.

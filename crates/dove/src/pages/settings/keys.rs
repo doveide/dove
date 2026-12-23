@@ -191,7 +191,7 @@ fn catalogue(cx: &App) -> Vec<Entry> {
         Entry::new("Run and debug", "Stop debugging", Some("While debugging"), debug::StopDebugging),
         Entry::new("Run and debug", "Restart debugging", Some("While debugging"), debug::RestartDebugging),
     ];
-    for command in actions::commands("", active_theme(cx), true, true) {
+    for command in actions::commands("", &active_theme(cx), true, true) {
         let name = command.action.name();
         // Themes and pull requests carry data: they can't have a key. An
         // alias's keys are its twin's row.

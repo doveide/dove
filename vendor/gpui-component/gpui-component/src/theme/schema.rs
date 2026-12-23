@@ -655,40 +655,41 @@ pub struct ThemeConfigColors {
     pub window_border: Option<SharedString>,
 
     /// Base blue color.
+    // dove patch (direct theme config): expose base ANSI color fields so hosts can build `ThemeConfig` directly in Rust without JSON round-trips.
     #[serde(rename = "base.blue")]
-    blue: Option<String>,
+    pub blue: Option<String>,
     /// Base light blue color.
     #[serde(rename = "base.blue.light")]
-    blue_light: Option<String>,
+    pub blue_light: Option<String>,
     /// Base cyan color.
     #[serde(rename = "base.cyan")]
-    cyan: Option<String>,
+    pub cyan: Option<String>,
     /// Base light cyan color.
     #[serde(rename = "base.cyan.light")]
-    cyan_light: Option<String>,
+    pub cyan_light: Option<String>,
     /// Base green color.
     #[serde(rename = "base.green")]
-    green: Option<String>,
+    pub green: Option<String>,
     /// Base light green color.
     #[serde(rename = "base.green.light")]
-    green_light: Option<String>,
+    pub green_light: Option<String>,
     /// Base magenta color.
     #[serde(rename = "base.magenta")]
-    magenta: Option<String>,
+    pub magenta: Option<String>,
     #[serde(rename = "base.magenta.light")]
-    magenta_light: Option<String>,
+    pub magenta_light: Option<String>,
     /// Base red color.
     #[serde(rename = "base.red")]
-    red: Option<String>,
+    pub red: Option<String>,
     /// Base light red color.
     #[serde(rename = "base.red.light")]
-    red_light: Option<String>,
+    pub red_light: Option<String>,
     /// Base yellow color.
     #[serde(rename = "base.yellow")]
-    yellow: Option<String>,
+    pub yellow: Option<String>,
     /// Base light yellow color.
     #[serde(rename = "base.yellow.light")]
-    yellow_light: Option<String>,
+    pub yellow_light: Option<String>,
 }
 
 impl ThemeColor {

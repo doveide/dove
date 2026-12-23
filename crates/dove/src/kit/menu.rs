@@ -901,7 +901,7 @@ mod tests {
         let mut pane = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);

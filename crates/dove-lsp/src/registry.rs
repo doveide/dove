@@ -268,7 +268,7 @@ static PROVIDED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::n
 
 /// The schemas the app provides while it runs ([`provide_schema`]): their
 /// `dove:<name>` URLs are known though no file of them is built in.
-const RUNTIME_SCHEMAS: &[&str] = &["settings", "project-settings"];
+const RUNTIME_SCHEMAS: &[&str] = &["settings", "project-settings", "theme"];
 
 /// Serve `text` as the schema of `dove:<name>` URLs in servers' settings.
 pub fn provide_schema(name: &str, text: String) {

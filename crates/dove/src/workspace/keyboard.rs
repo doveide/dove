@@ -516,7 +516,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::AgentStore::init(cx);
             crate::panes::register(cx);
             cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| Workspace::new(root, window, cx)))
