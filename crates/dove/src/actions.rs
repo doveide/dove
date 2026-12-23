@@ -6,7 +6,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::*;
 use serde::Deserialize;
 
-use crate::theme::ThemeId;
+use crate::theme::{Appearance, ThemeKey};
 
 actions!(
     dove,
@@ -697,7 +697,7 @@ pub fn works_without_project(action: &dyn Action) -> bool {
 /// Every command, in palette order. `nest` lists the nest overview, which
 /// the user can turn off in settings. Without a `project` open, the
 /// commands that need one are marked [`CommandSpec::unavailable`].
-pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -> Vec<CommandSpec> {
+pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool) -> Vec<CommandSpec> {
     use CommandGroup::*;
     let mut commands = vec![
         spec(Blocks, "New terminal", Some(shell), IconName::SquareTerminal, NewTerminal),
@@ -895,17 +895,25 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         spec(View, "Show profiler", None, IconName::Flame, ShowProfiler),
         spec(Build, "Show disassembly", Some("the function at the cursor: assembly, loops, llvm-mca"), IconName::Binary, ShowDisassembly),
     ]);
-    for theme in ThemeId::ALL {
-        let (icon, description) = match theme {
-            ThemeId::Dark => (IconName::Moon, "dark grey"),
-            ThemeId::Light => (IconName::Sun, "light grey"),
+    let reg = crate::theme::registry_snapshot();
+    for theme in reg.list() {
+        let icon = match theme.key.appearance {
+            Appearance::Dark => IconName::Moon,
+            Appearance::Light => IconName::Sun,
+        };
+        let detail = if theme.key.id == active_theme.id {
+            "current".to_owned()
+        } else if let Some(desc) = &theme.description {
+            desc.clone()
+        } else {
+            format!("{} theme", theme.key.appearance.as_str())
         };
         commands.push(spec(
             View,
-            &format!("Theme: {}", theme.name()),
-            Some(if theme == active_theme { "current" } else { description }),
+            &format!("Theme: {}", theme.name),
+            Some(&detail),
             icon,
-            SelectTheme(SharedString::new_static(theme.name())),
+            SelectTheme(SharedString::from(theme.key.id.clone())),
         ));
     }
     if !project {

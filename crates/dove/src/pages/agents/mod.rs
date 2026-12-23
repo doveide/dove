@@ -1803,7 +1803,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             let ours = cx.new(|_| crate::agents::tests::session_in("/work/markdown-editor"));
             let theirs = cx.new(|_| crate::agents::tests::session_in("/work/minecraft-clone"));
             crate::agents::tests::install_store_with(vec![theirs, ours.clone()], cx);
@@ -1835,7 +1835,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let (window, at_work, waiting) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             let waiting = cx.new(|_| crate::agents::tests::session_in("/work/c-httpd"));
             let at_work = cx.new(|_| crate::agents::tests::session_in("/work/c-httpd"));
             let working = vec![dove_agents::Event::Status(dove_agents::Status::Working)];
@@ -1890,7 +1890,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let (window, session) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             let session = cx.new(|_| crate::agents::tests::session_in("/work/resize-demo"));
             crate::agents::tests::install_store_with(vec![session.clone()], cx);
             let project = cx.new(|cx| crate::project::Project::new(PathBuf::from("/work/resize-demo"), cx));

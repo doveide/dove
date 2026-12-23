@@ -290,6 +290,52 @@ fn property_schema(entry: &SchemaEntry, dynamic: &DynamicEnums) -> Value {
                 // than a restrictive `enum` so any installed font validates cleanly.
                 let examples: Vec<Value> = extras.iter().map(|item| Value::from(item.as_str())).collect();
                 prop.insert("examples".to_owned(), Value::Array(examples));
+            } else if matches!(dyn_kind, DynamicEnumKind::Theme) && matches!(entry.kind, SchemaKind::Any) {
+                // `appearance.theme` accepts either a flat theme ID/mode string
+                // or a structured `{ mode, dark, light }` auto-slot object.
+                let mut choices: Vec<Value> = Vec::new();
+                let mut slot_choices: Vec<Value> = Vec::new();
+                for item in extras {
+                    let v = Value::from(item.as_str());
+                    if !choices.contains(&v) {
+                        choices.push(v.clone());
+                    }
+                    if item != "system" && !slot_choices.contains(&v) {
+                        slot_choices.push(v);
+                    }
+                }
+                prop.insert(
+                    "oneOf".to_owned(),
+                    json!([
+                        {
+                            "type": "string",
+                            "enum": choices,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "mode": {
+                                    "type": "string",
+                                    "enum": ["system", "dark", "light"],
+                                    "default": "system",
+                                    "description": "Follow the OS appearance (`system`) or lock to `dark` / `light`."
+                                },
+                                "dark": {
+                                    "type": "string",
+                                    "enum": slot_choices,
+                                    "default": "dark",
+                                    "description": "Theme ID used when dark appearance is active."
+                                },
+                                "light": {
+                                    "type": "string",
+                                    "enum": slot_choices,
+                                    "default": "light",
+                                    "description": "Theme ID used when light appearance is active."
+                                }
+                            }
+                        }
+                    ]),
+                );
             } else {
                 let mut choices: Vec<Value> = prop.get("enum").and_then(Value::as_array).cloned().unwrap_or_default();
                 for item in extras {

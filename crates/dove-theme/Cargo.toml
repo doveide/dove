@@ -1,0 +1,19 @@
+[package]
+name = "dove-theme"
+description = "Data-driven GPUI-free theme engine for Dove"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dove-config.workspace = true
+dove-types.workspace = true
+log.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true

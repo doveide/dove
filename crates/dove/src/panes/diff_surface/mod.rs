@@ -57,7 +57,7 @@ use crate::{
     changes::{Act, ChangeFile, ChangeSet, ChangeSetEvent, FileId, FileKind, FileTexts, LoadState, SideText},
     motion,
     panes::language_for,
-    theme::{ThemeId, tokens},
+    theme::tokens,
 };
 use compute::{FileData, Highlights};
 pub use interact::Selection;
@@ -504,7 +504,7 @@ pub struct DiffSurface {
     news_at: Option<FileId>,
     opened: Instant,
     first_rows: bool,
-    theme: ThemeId,
+    theme_revision: u64,
     pub(crate) thumb_drag: Option<f32>,
     /// The row the pointer is on, and in split the half it is in, kept
     /// while a host draws in the lane.
@@ -609,7 +609,7 @@ impl DiffSurface {
             news_at: None,
             opened: Instant::now(),
             first_rows: false,
-            theme: tokens(cx).id,
+            theme_revision: tokens(cx).revision,
             thumb_drag: None,
             hovered: None,
             ruler_cache: None,
@@ -1461,9 +1461,9 @@ impl DiffSurface {
     pub(crate) fn begin_frame(&mut self, bounds: Bounds<Pixels>, advance: f32, cx: &mut Context<Self>) -> bool {
         self.frame += 1;
         self.origin = bounds.origin;
-        let theme = tokens(cx).id;
-        if theme != self.theme {
-            self.theme = theme;
+        let theme_rev = tokens(cx).revision;
+        if theme_rev != self.theme_revision {
+            self.theme_revision = theme_rev;
             self.shape_epoch += 1;
             for state in &mut self.files {
                 state.colors = None;

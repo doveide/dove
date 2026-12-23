@@ -540,7 +540,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let handle = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let content = cx.new(|cx| {
                     let code_text = SharedString::from("pub fn fibonacci(n: u32) -> u64 {\n    n as u64\n}");
@@ -674,7 +674,7 @@ mod tests {
         let slot = content_entity.clone();
         let handle = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let content = cx.new(|cx| {
                     let code_text = SharedString::from("let next = prev + curr;\nprev = curr;");
@@ -753,7 +753,7 @@ mod tests {
         let slot = view_slot.clone();
         let handle = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let content = cx.new(|cx| {
                     let host_focus = cx.focus_handle();

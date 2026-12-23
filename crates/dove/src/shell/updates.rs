@@ -1826,7 +1826,7 @@ mod tests {
         let counter = Arc::clone(&notifications);
         let (window_a, window_b, _sub) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             cx.set_global(Updates::default());
             let sub = cx.observe_global::<Updates>(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);

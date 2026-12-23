@@ -249,7 +249,7 @@ mod tests {
     /// A window on one [`Pane`] showing [`TEXT`].
     fn window_on_a_pane(cx: &mut App) -> WindowHandle<Pane> {
         gpui_kit::init(cx);
-        crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+        crate::theme::init(crate::theme::ThemeKey::dark(), cx);
         cx.open_window(WindowOptions::default(), |window, cx| {
             let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
             let request = HoverCardRequest {

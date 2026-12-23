@@ -446,9 +446,9 @@ fn card(
     let (border, border_width, shadow) = if needs.is_some() {
         (t.warning, 1.5, BoxShadow::new(px(0.), px(0.), t.warning.opacity(0.2)).blur_radius(px(20.)))
     } else if shown {
-        (t.accent.opacity(0.67), 1.5, t.nest_card_shadow.clone())
+        (t.accent.opacity(0.67), 1.5, t.drop_shadow(6., 16., 0x66))
     } else {
-        (t.border_strong, 1., t.nest_card_shadow.clone())
+        (t.border_strong, 1., t.drop_shadow(6., 16., 0x66))
     };
     let root = status.root.clone();
     let click_shell = shell.clone();

@@ -100,10 +100,12 @@ pub fn schema_entry(setting: &Setting) -> SchemaEntry {
             Control::Chips { .. } => SchemaKind::StringList,
             Control::Text { .. } => SchemaKind::String,
             _ => match setting.id {
+                "appearance.theme" => SchemaKind::Any,
                 "ai.starred_models" | "ai.disconnected" | "ai.env_connected" => SchemaKind::StringList,
                 "terminal.shell"
                 | "editor.language_servers"
                 | "appearance.code_layout"
+                | "appearance.theme_overrides"
                 | "desktop_dock.settings"
                 | "ai.provider_budgets"
                 | "ai.shown_models"
@@ -165,6 +167,7 @@ pub fn all_schema_entries() -> Vec<SchemaEntry> {
                     "terminal.shell"
                         | "editor.language_servers"
                         | "appearance.code_layout"
+                        | "appearance.theme_overrides"
                         | "desktop_dock.settings"
                         | "ai.provider_budgets"
                         | "ai.shown_models"

@@ -2236,6 +2236,7 @@ dependencies = [
  "dove-share",
  "dove-terminal",
  "dove-tests",
+ "dove-theme",
  "dove-types",
  "dove-voice",
  "flate2",
@@ -2626,6 +2627,19 @@ dependencies = [
  "serde",
  "serde_json",
  "smol",
+]
+
+[[package]]
+name = "dove-theme"
+version = "0.1.4"
+dependencies = [
+ "anyhow",
+ "dove-config",
+ "dove-types",
+ "log",
+ "notify",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,19 +1,12 @@
 //! The theme picked on the first run: Dark, Light, or whichever of them
 //! matches the system's light or dark appearance ("Match Windows").
 //!
-//! `settings.json` stores it in `theme` as `"Dark"`, `"Light"` or
-//! `"System"`. Picking Dark or Light anywhere else (the settings sheet, the
-//! palette) stores that name, which ends following the system.
+//! `settings.jsonc` stores `appearance.theme` as `"dark"`, `"light"`,
+//! `"system"`, a custom theme ID, or `{ "mode", "dark", "light" }`.
 
 use gpui_kit::*;
 
-use crate::{
-    theme::{self, ThemeId},
-    win_icon,
-};
-
-/// The stored name of "Match Windows".
-pub const SYSTEM: &str = "System";
+use crate::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
@@ -24,12 +17,12 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
-    /// The value stored in `settings.theme`.
+    /// The value stored in `appearance.theme` for the basic 3-way choice.
     pub fn setting(self) -> &'static str {
         match self {
-            ThemeChoice::Dark => ThemeId::Dark.name(),
-            ThemeChoice::Light => ThemeId::Light.name(),
-            ThemeChoice::System => SYSTEM,
+            ThemeChoice::Dark => "dark",
+            ThemeChoice::Light => "light",
+            ThemeChoice::System => "system",
         }
     }
 
@@ -47,35 +40,27 @@ impl ThemeChoice {
         }
     }
 
-    /// The theme to draw with under the system `appearance`.
-    pub fn resolve(self, appearance: WindowAppearance) -> ThemeId {
+    /// Resolve this 3-way choice to a built-in [`ThemeKey`] under `appearance`.
+    #[cfg(test)]
+    pub fn resolve(self, appearance: WindowAppearance) -> theme::ThemeKey {
         match self {
-            ThemeChoice::Dark => ThemeId::Dark,
-            ThemeChoice::Light => ThemeId::Light,
-            ThemeChoice::System => match appearance {
-                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeId::Light,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeId::Dark,
+            ThemeChoice::Dark => theme::ThemeKey::dark(),
+            ThemeChoice::Light => theme::ThemeKey::light(),
+            ThemeChoice::System => match theme::appearance_from_window(appearance) {
+                theme::Appearance::Light => theme::ThemeKey::light(),
+                theme::Appearance::Dark => theme::ThemeKey::dark(),
             },
         }
     }
 }
 
-/// Switch the window to `id`: dove's tokens and the taskbar icon.
-pub fn apply_theme(id: ThemeId, cx: &mut App) {
-    if theme::active_theme(cx) != id {
-        theme::apply(id, cx);
-    }
-    win_icon::set_light(id == ThemeId::Light);
-}
-
-/// While the stored theme is "System", follow `window`'s appearance as the
-/// system switches between light and dark.
+/// While `appearance.theme` is in `"system"` mode, follow `window`'s appearance
+/// as the OS switches between light and dark, resolving the configured dark and
+/// light theme slots automatically.
 pub fn follow_system(window: &Window) {
     window
         .observe_window_appearance(|window, cx| {
-            if theme::preference(cx) == ThemeChoice::System {
-                apply_theme(ThemeChoice::System.resolve(window.appearance()), cx);
-            }
+            theme::on_os_appearance_changed(window.appearance(), cx);
         })
         .detach();
 }
@@ -83,14 +68,12 @@ pub fn follow_system(window: &Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
-    // plain tests.
     use std::prelude::rust_2024::test;
 
     #[test]
     fn system_follows_the_appearance() {
-        assert_eq!(ThemeChoice::System.resolve(WindowAppearance::Light), ThemeId::Light);
-        assert_eq!(ThemeChoice::System.resolve(WindowAppearance::VibrantDark), ThemeId::Dark);
-        assert_eq!(ThemeChoice::Light.resolve(WindowAppearance::Dark), ThemeId::Light);
+        assert_eq!(ThemeChoice::System.resolve(WindowAppearance::Light), theme::ThemeKey::light());
+        assert_eq!(ThemeChoice::System.resolve(WindowAppearance::VibrantDark), theme::ThemeKey::dark());
+        assert_eq!(ThemeChoice::Light.resolve(WindowAppearance::Dark), theme::ThemeKey::light());
     }
 }

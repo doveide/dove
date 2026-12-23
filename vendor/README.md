@@ -589,3 +589,10 @@ dove's syntax-highlighted selectable code blocks and chat outputs (`crates/dove/
 ## gpui-base: end text selection on mouse-up capture
 
 - `gpui-component/gpui-base/src/text_selection.rs` (`paint_text_selection`): reset `mouse_down_prepared` and end non-touch-edge selections in the `MouseUpEvent` capture phase instead of bubble. Otherwise clicking any control whose `on_click` calls `cx.stop_propagation()` (such as the composer's "Replying to" dismiss button) swallowed the `MouseUpEvent`, leaving `is_selecting` and `mouse_down_prepared` stuck true so the next drag extended from that button across unrelated text. Test: `kit::selectable::tests::stop_propagating_click_does_not_stick_selection`. Marked `// dove patch (selection mouse-up capture)`.
+
+## gpui-component: direct theme config
+
+- `gpui-component/src/theme/schema.rs` (`ThemeConfigColors`): expose the six base ANSI color fields (`blue`, `cyan`, `green`, `magenta`, `red`, `yellow`, plus `*_light`) as `pub`.
+- `gpui-component/src/highlighter/registry.rs` (`ThemeStyle`, `StatusColors`): expose fields as `pub` (and derive `Default` on `ThemeStyle`).
+
+Dove constructs `Rc<ThemeConfig>` directly in Rust from `dove-theme`'s `ThemePalette` (`crates/dove/src/theme.rs`) instead of serializing a JSON theme file and re-parsing it through `ThemeRegistry::load_themes_from_str` on every theme or look change. Marked `// dove patch (direct theme config)`.

@@ -21,7 +21,7 @@ fn setup(cx: &TestAppContext) -> (Entity<AgentSession>, Commands) {
     let (session, commands) = live_session();
     let session = cx.update(|cx| {
         gpui_kit::init(cx);
-        crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+        crate::theme::init(crate::theme::ThemeKey::dark(), cx);
         cx.new(|_| session)
     });
     (session, commands)

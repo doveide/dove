@@ -998,7 +998,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     finds them), send crash reports (after a crash, offers a GitHub issue with the report filled
     in; nothing is sent by itself), and Sharing (Live Share's name, network and conflicting
     edits).
-  - **Appearance:** theme (Dark, Light, Match the system), accent colour, interface and code text
+  - **Appearance:** theme (Dark, Light, Gruvbox Dark, Ayu Light, Nord, Catppuccin Mocha, custom
+    user JSONC themes from `<config>/dove/themes/`, and Match the system with configurable dark
+    and light auto-slots plus live hover preview), accent colour, interface and code text
     size, code font, line height, ligatures, density (Compact makes rows and tab bars shorter),
     file type icons, which agent touched a file, and the motion, pace, panes overview and
     graphics settings.
@@ -1683,11 +1685,17 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   halved copies for zoomed-out views; an SVG is rasterized again for the zoom); the picture
   reloads when the file changes on disk, and a file that doesn't decode says why. An SVG
   has an Image/Source toggle. Nothing draws at rest; a GIF plays only while it is shown.
-- **Themes and motion** — Dark (neutral grey, default) and Light (white panes on a pale grey
-  window, deeper hues for text and icons, the vivid hues for tints and marks), or Match the
-  system; an accent colour; every state change animates with springs
-  and eases scaled by the Pace setting (Calm / Balanced / Fast). The taskbar icon follows the
-  Windows light/dark theme.
+- **Themes and motion** (`crates/dove-theme`) — data-driven built-in themes (Dark, Light,
+  Gruvbox Dark, Ayu Light, Nord, Catppuccin Mocha) plus custom user `.json`/`.jsonc` themes in
+  `<config>/dove/themes/` (with reusable `vars` palette aliases, partial overrides that inherit
+  cleanly from Dark or Light defaults, Draft 2019-09 JSON Schema autocomplete, and safe hot-reload
+  that keeps the previous valid theme active with a warning toast if a file has invalid JSON).
+  `appearance.theme` supports both flat names and dual dark/light auto-slots (`{ "mode": "system",
+  "dark": "gruvbox-dark", "light": "ayu-light" }`), and `appearance.theme_overrides` layers global
+  or per-theme overrides in `settings.jsonc`. Hovering theme cards in Settings › Appearance or
+  browsing `Theme:` commands in Ctrl+K previews live and reverts cleanly on leave/Esc. An accent
+  colour and motion springs/eases scaled by the Pace setting (Calm / Balanced / Fast) apply on
+  top; the taskbar icon follows the active light/dark appearance.
 - **Desktop dock** (Windows, and Linux under X11; not macOS, whose windows can't take the
   mouse in only part of themselves, nor Wayland) — when dove is minimized while agents run (or always, per
   Settings › Agents › Desktop dock), a small glass bar floats on the desktop: the dove mark (click

@@ -2335,7 +2335,7 @@ mod range_tests {
         let cx = gpui_test::TestAppContext::single();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(420.), px(320.))))),
                 ..WindowOptions::default()
@@ -2409,7 +2409,7 @@ mod range_tests {
         let cx = gpui_test::TestAppContext::single();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(420.), px(320.))))),
                 ..WindowOptions::default()
@@ -2460,7 +2460,7 @@ mod range_tests {
         let cx = gpui_test::TestAppContext::single();
         let (panel, win) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::AgentStore::init(cx);
             let project = cx.new(|cx| crate::project::Project::new(dir.clone(), cx));
             let deps = PaneDeps { project, workspace: WeakEntity::new_invalid() };

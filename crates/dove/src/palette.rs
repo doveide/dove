@@ -639,7 +639,7 @@ impl Palette {
 
     /// Open on `mode`'s list with `context`, or start over when open.
     pub fn open(&mut self, mode: PaletteMode, context: PaletteContext, window: &mut Window, cx: &mut Context<Self>) {
-        self.commands = actions::commands(&context.shell, active_theme(cx), context.nest, context.project);
+        self.commands = actions::commands(&context.shell, &active_theme(cx), context.nest, context.project);
         self.command_keys = self
             .commands
             .iter()
@@ -709,6 +709,7 @@ impl Palette {
         self.symbols_task = Task::ready(());
         self.reading_task = None;
         self.stop_contents();
+        crate::theme::cancel_preview(cx);
         match self.restore_focus.take() {
             Some(focus) => focus.focus(window, cx),
             None => window.blur(cx),
@@ -888,6 +889,31 @@ impl Palette {
             }
         }
         self.rebuild(cx);
+        self.sync_theme_preview(cx);
+    }
+
+    /// Preview a theme live while a `SelectTheme` command row is highlighted in
+    /// the palette, reverting automatically when another row is selected or the
+    /// palette is dismissed.
+    fn sync_theme_preview(&self, cx: &mut App) {
+        let preview_id = self
+            .selectable
+            .get(self.selected)
+            .and_then(|ix| self.entries.get(*ix))
+            .and_then(|entry| match entry {
+                Entry::Row(row) => match row.run {
+                    Run::Command(cmd_ix) => {
+                        self.commands.get(cmd_ix).and_then(|cmd| cmd.action.as_any().downcast_ref::<actions::SelectTheme>())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .map(|select| select.0.clone());
+        match preview_id {
+            Some(id) => crate::theme::set_preview_by_id(id.as_ref(), cx),
+            None => crate::theme::cancel_preview(cx),
+        }
     }
 
     /// While the project is still being read, list what was found so far
@@ -1545,6 +1571,7 @@ impl Palette {
         // Moving up into a group shows its header too.
         let reveal = if entry > 0 && matches!(self.entries.get(entry - 1), Some(Entry::Section(_))) { entry - 1 } else { entry };
         self.scroll.scroll_to_item(reveal);
+        self.sync_theme_preview(cx);
         cx.notify();
     }
 
@@ -1647,6 +1674,13 @@ impl Palette {
             _ => None,
         };
         let start = self.start.clone();
+        if let Run::Command(ix) = &run
+            && !change_key
+            && let Some(select) = self.commands[*ix].action.as_any().downcast_ref::<actions::SelectTheme>()
+        {
+            // Commit before closing so `close` does not flash back to the previous theme.
+            crate::theme::select_theme_by_id(select.0.as_ref(), cx);
+        }
         // Closing gives focus back to the pane first, so the row, run after
         // this update, reaches the pane it is scoped to.
         self.close(window, cx);
@@ -1745,6 +1779,7 @@ impl Palette {
                     let _ = hover.update(cx, |palette, cx| {
                         if palette.selected != slot {
                             palette.selected = slot;
+                            palette.sync_theme_preview(cx);
                             cx.notify();
                         }
                     });
@@ -1921,6 +1956,7 @@ impl Palette {
                     let _ = hover.update(cx, |palette, cx| {
                         if palette.selected != slot {
                             palette.selected = slot;
+                            palette.sync_theme_preview(cx);
                             cx.notify();
                         }
                     });
@@ -2611,7 +2647,7 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
-    use crate::theme::ThemeId;
+    use crate::theme::ThemeKey;
 
     #[test]
     fn only_ctrl_and_a_chord_key_after_ctrl_k_is_a_chord() {
@@ -2669,7 +2705,7 @@ mod tests {
 
     #[test]
     fn often_prefers_what_was_run_then_tests_and_a_new_task() {
-        let commands = actions::commands("in ~", ThemeId::Dark, true, true);
+        let commands = actions::commands("in ~", &ThemeKey::dark(), true, true);
         let name = |ix: usize| commands[ix].action.name();
         let fresh = ranked_often(&commands, &HashMap::new());
         assert_eq!(fresh.iter().map(|ix| name(*ix)).collect::<Vec<_>>(), [actions::TestProject.name(), actions::NewTask.name()]);
@@ -2693,7 +2729,7 @@ mod tests {
         assert!(!dove_tests::detect(&dir, None).is_empty(), "a cargo package is");
         let _ = std::fs::remove_dir_all(&dir);
 
-        let mut commands = actions::commands("in ~", ThemeId::Dark, true, true);
+        let mut commands = actions::commands("in ~", &ThemeKey::dark(), true, true);
         actions::no_tests(&mut commands);
         let name = |ix: usize| commands[ix].action.name();
         let fresh = ranked_often(&commands, &HashMap::new());
@@ -2704,7 +2740,7 @@ mod tests {
             typed.iter().all(|hit| commands[hit.ix].action.name() != actions::TestProject.name() || commands[hit.ix].unavailable.is_some())
         );
         // Without a project it still says to open one first.
-        let mut closed = actions::commands("in ~", ThemeId::Dark, true, false);
+        let mut closed = actions::commands("in ~", &ThemeKey::dark(), true, false);
         actions::no_tests(&mut closed);
         assert!(closed.iter().all(|command| command.unavailable.as_deref() != Some(actions::NO_TESTS)));
     }
@@ -2803,7 +2839,7 @@ mod tests {
 
     #[test]
     fn without_a_project_the_commands_list_what_works_there() {
-        let commands = actions::commands("in ~", ThemeId::Dark, true, false);
+        let commands = actions::commands("in ~", &ThemeKey::dark(), true, false);
         let keys: Vec<String> = commands.iter().map(|command| command.label.to_string()).collect();
         let listed = listed_commands(&commands, &keys, "");
         assert!(listed.iter().all(|hit| commands[hit.ix].unavailable.is_none()));
@@ -2882,7 +2918,7 @@ mod tests {
         let mut host = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(ThemeId::ALL[0], cx);
+            crate::theme::init(ThemeKey::dark(), cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let palette = cx.new(|cx| Palette::new(WeakEntity::new_invalid(), window, cx));
                 let view = cx.new(|cx| ChordHost { palette, focus: cx.focus_handle(), ran: ran.clone() });
@@ -2923,7 +2959,7 @@ mod tests {
         let mut host = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(ThemeId::ALL[0], cx);
+            crate::theme::init(ThemeKey::dark(), cx);
             crate::agents::AgentStore::init(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let palette = cx.new(|cx| Palette::new(WeakEntity::new_invalid(), window, cx));
@@ -2999,7 +3035,7 @@ mod tests {
         let mut host = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(ThemeId::ALL[0], cx);
+            crate::theme::init(ThemeKey::dark(), cx);
             crate::agents::AgentStore::init(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let palette = cx.new(|cx| Palette::new(WeakEntity::new_invalid(), window, cx));

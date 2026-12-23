@@ -252,7 +252,7 @@ impl ShellPopups {
         let preference = theme::preference(cx);
         let options = [ThemePreference::Dark, ThemePreference::Light, ThemePreference::System];
         let selected = options.iter().position(|option| *option == preference);
-        let now = ThemePreference::System.resolve(cx.window_appearance()).name().to_lowercase();
+        let now = theme::appearance_from_window(cx.window_appearance()).as_str();
         let auto_tip: SharedString = format!("Follows {} · {now} right now", system_name()).into();
         self.control_row("gear-theme", "Theme", false, t)
             .on_mouse_move(self.hover_row(None, None))

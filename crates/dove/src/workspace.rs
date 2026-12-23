@@ -65,7 +65,7 @@ use crate::{
     settings::{self, CodeLayout, NestMode},
     shell::{Popup, ShellPopups, StatusBar, StatusInfo, TopBar, TopBarInfo, ViewTab},
     tasks,
-    theme::{self, ThemeId, tokens},
+    theme::{self, tokens},
     views::{self, Emptied, ViewKind, Views},
 };
 use dove_flow::{model::FlowId, store::FlowStore};
@@ -312,11 +312,12 @@ fn older_layout(json: &str) -> Option<(u64, Vec<PathBuf>)> {
     Some((version, out))
 }
 
-/// The theme preference (`appearance.theme`) that picks `id`.
-fn theme_preference(id: ThemeId) -> theme::ThemePreference {
-    match id {
-        ThemeId::Dark => theme::ThemePreference::Dark,
-        ThemeId::Light => theme::ThemePreference::Light,
+/// The theme preference (`appearance.theme`) that picks `key`.
+#[cfg(test)]
+fn theme_preference(key: &theme::ThemeKey) -> theme::ThemePreference {
+    match key.appearance {
+        theme::Appearance::Dark => theme::ThemePreference::Dark,
+        theme::Appearance::Light => theme::ThemePreference::Light,
     }
 }
 
@@ -3039,13 +3040,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// "Theme: Dark" / "Theme: Light" set the preference Settings ›
-    /// Appearance shows (`appearance.theme`), so neither undoes the other.
+    /// "Theme: …" commits the selected theme into `appearance.theme` so
+    /// Settings › Appearance and the Command Palette stay in sync.
     fn select_theme(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(id) = ThemeId::from_name(name) else {
-            return;
-        };
-        theme::set_preference(theme_preference(id), cx);
+        theme::select_theme_by_id(name, cx);
         cx.notify();
     }
 
@@ -4128,8 +4126,8 @@ mod tests {
 
     #[test]
     fn the_palettes_theme_is_the_one_settings_shows() {
-        assert!(matches!(theme_preference(ThemeId::Dark), theme::ThemePreference::Dark));
-        assert!(matches!(theme_preference(ThemeId::Light), theme::ThemePreference::Light));
+        assert!(matches!(theme_preference(&theme::ThemeKey::dark()), theme::ThemePreference::Dark));
+        assert!(matches!(theme_preference(&theme::ThemeKey::light()), theme::ThemePreference::Light));
         // The older `theme` key counts only while `appearance.theme` is
         // absent: the palette must write the newer one to win.
         let setting = crate::settings::registry::find("appearance.theme").unwrap();

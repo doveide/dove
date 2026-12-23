@@ -1576,7 +1576,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::tests::install_store(cx);
             // Opening the window draws its first frame.
             cx.open_window(WindowOptions::default(), |window, cx| {
@@ -1626,7 +1626,7 @@ mod tests {
 
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::tests::install_store(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };
@@ -1755,7 +1755,7 @@ mod tests {
 
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::tests::install_store(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };
@@ -1842,7 +1842,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::tests::install_store(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };
@@ -1925,7 +1925,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let (task_win, steer_win) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::tests::install_store(cx);
             let task_win = cx
                 .open_window(WindowOptions::default(), |window, cx| {
@@ -2001,7 +2001,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let win = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::tests::install_store(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let deps = ComposerDeps { cwd: dir.clone(), agent_name: "AI".into() };
@@ -2037,7 +2037,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
             crate::agents::tests::install_store(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };

@@ -14,6 +14,7 @@ path = "src/main.rs"
 # Every OS primitive (spawning, process trees, ...).
 dove-os.workspace = true
 dove-types.workspace = true
+dove-theme.workspace = true
 dove-scheduler.workspace = true
 dove-terminal.workspace = true
 dove-git.workspace = true

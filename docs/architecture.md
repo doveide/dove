@@ -5,8 +5,10 @@ How the repository is laid out. The [README](../README.md) has the overview.
 ```
 crates/
   dove/            the app (binary)
-    theme.rs       every colour, radius, spacing and font token for Dark and Light; file-type
-                   icon table; derives the gpui-component theme and the terminal palette
+    theme.rs       GPUI renderer adapter over `dove-theme`: converts palettes, metrics and prefs into
+                   GPUI tokens, builds `gpui-component` `ThemeConfig` directly in Rust (no JSON
+                   round-trips), derives card previews and terminal palettes, and wires live preview
+                   plus safe hot-reload notifications
     motion.rs      the Pace setting, spring presets, staggering and FLIP helpers
     settings.rs    sparse user preferences (settings.json) and layout files
     settings/      every setting the Settings page shows (registry.rs), their layered values from
@@ -82,6 +84,12 @@ crates/
     app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
                    submenus of the dove mark's menu, after the places visited most
     history.rs     Back and Forward through the files that were in front
+  dove-theme/      GPUI-free data-driven theme engine: embedded built-in themes (Dark, Light,
+                   Gruvbox Dark, Ayu Light, Nord, Catppuccin Mocha), user JSON/JSONC theme files in
+                   `<config>/dove/themes/`, recursive `vars` palette aliases with cycle detection,
+                   `Refineable` partial overrides (`appearance.theme_overrides`), dual dark/light
+                   auto-slots (`mode: system | dark | light`), non-destructive live preview, Draft
+                   2019-09 JSON Schema generation, and debounced symlink-safe hot-reload watching
   dove-config/     GPUI-free configuration engine: JSONC parsing and tree-sitter surgical editing,
                    per-field validation diagnostics, in-memory versioned migrations, layered merge
                    (User, OS, Project, Language), Draft 2019-09 JSON Schema generation, and global
