@@ -587,6 +587,8 @@ impl AgentsPanel {
         self.btw_menu = false;
         if let Some(promoted) = promote_session(&session, window, cx) {
             self.open(promoted, window, cx);
+            self.save(cx);
+            cx.notify();
         }
     }
 

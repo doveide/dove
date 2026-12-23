@@ -10,7 +10,11 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -185,6 +189,9 @@ pub(crate) struct Shared {
     /// a new prompt when their files or settings changed
     /// ([`Self::refresh_guards`]); agents started later read the new ones.
     guards: RwLock<Arc<crate::guards::engine::GuardBook>>,
+    /// True while this session is an unpromoted `/btw` side thread: skips
+    /// idle keep-warm pings and memory consolidation until promoted in place.
+    unpromoted_side_thread: AtomicBool,
 }
 
 /// What [`Shared::reload_config`] compares and bumps.
@@ -503,6 +510,26 @@ impl Shared {
     /// A copy of the current settings.
     pub fn live_settings(&self) -> Settings {
         self.live.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether idle prompt-cache keep-warm pings are disabled right now
+    /// (by explicit override or while this session is an unpromoted `/btw`
+    /// side thread).
+    pub fn keep_warm_disabled(&self) -> bool {
+        self.settings.disable_keep_warm || self.unpromoted_side_thread.load(Ordering::Relaxed)
+    }
+
+    /// Whether background memory consolidation is skipped right now (by
+    /// explicit override or while this session is an unpromoted `/btw` side
+    /// thread).
+    pub fn skip_memory_consolidation(&self) -> bool {
+        self.settings.skip_memory_consolidation || self.unpromoted_side_thread.load(Ordering::Relaxed)
+    }
+
+    /// Clear the unpromoted side-thread flag when promoted in place so idle
+    /// keep-warm and memory consolidation resume without restarting the session.
+    pub fn promote_side_thread(&self) {
+        self.unpromoted_side_thread.store(false, Ordering::Relaxed);
     }
 
     /// The provider told one agent to come back in `wait`: hold every
@@ -858,12 +885,8 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
     // An unpromoted `/btw` side thread keeps the same tools, MCP servers, and
     // permissions as the main session, while skipping idle keep-warm pings and
     // background memory consolidation until promoted.
-    if let Some(info) = &resume
-        && deps.sessions.side_thread(&info.id).ok().flatten().is_some_and(|side| side.is_unpromoted())
-    {
-        settings.disable_keep_warm = true;
-        settings.skip_memory_consolidation = true;
-    }
+    let unpromoted_side_thread =
+        resume.as_ref().is_some_and(|info| deps.sessions.side_thread(&info.id).ok().flatten().is_some_and(|side| side.is_unpromoted()));
     let agents = discover_agents(&options.cwd, &deps.agent_dir);
     let flows = FlowInputs {
         agents: &agents,
@@ -900,6 +923,7 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
         mcp: deps.mcp,
         agent_dir: deps.agent_dir,
         guards: RwLock::new(guards),
+        unpromoted_side_thread: AtomicBool::new(unpromoted_side_thread),
         settings,
         hooks,
         host_tools: deps.overrides.host_tools.clone(),

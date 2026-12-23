@@ -678,6 +678,12 @@ pub enum Command {
     /// does the session's own turn. One command for the session and every
     /// agent under it; ignored when nothing was interrupted.
     Resume,
+    /// Graduate an unpromoted `/btw` side thread into a standalone task in
+    /// place, without stopping its running turn, services, or subagents:
+    /// detaches its root tether, re-enables idle keep-warm and memory
+    /// consolidation, and restores any parent plan card it skipped while
+    /// unpromoted.
+    PromoteSideThread,
     /// The session ends. After [`Command::Cancel`] it was ended on purpose;
     /// on its own (dropping the [`Session`] sends it too) dove is going
     /// away, and what was running reopens as [`Status::Interrupted`].
