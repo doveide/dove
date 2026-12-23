@@ -27,7 +27,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{node_hue, replay::Replay, when};
+use super::{
+    live::{LiveRun, LiveRunEvent},
+    node_hue,
+    replay::Replay,
+    when,
+};
 use crate::{
     ai::picker,
     kit::{Btn, Menu, MenuEvent, MenuItem, Segmented, menu_overlay},
@@ -65,6 +70,7 @@ pub struct RunsView {
     comparing: Option<String>,
     again: Option<Again>,
     replay: Option<Entity<Replay>>,
+    live_view: Option<Entity<LiveRun>>,
     focus: FocusHandle,
     /// Drawn since the list was last read: the tab shows.
     drawn: bool,
@@ -78,10 +84,17 @@ impl Focusable for RunsView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenMode {
+    Select,
+    Replay,
+    Live,
+}
+
 /// Runs another part of dove asked to show (Ctrl K's runs, a notification's
-/// Replay), taken by the flow's Runs tab when it opens.
+/// Replay, or Watch live ↗), taken by the flow's Runs tab when it opens.
 #[derive(Default)]
-struct OpenRequest(Option<(FlowId, String, bool)>);
+struct OpenRequest(Option<(FlowId, String, OpenMode)>);
 
 impl Global for OpenRequest {}
 
@@ -101,7 +114,15 @@ pub fn open_run(flow: FlowId, run: String, replay: bool, window: &mut Window, cx
 /// run record has not finished loading yet.
 pub fn open_run_with(flow: FlowId, run: String, replay: bool, fallback: Option<dove_flow::Flow>, window: &mut Window, cx: &mut App) {
     let ran = super::record(&run, cx).and_then(|record| record.flow()).or(fallback);
-    cx.default_global::<OpenRequest>().0 = Some((flow.clone(), run, replay));
+    let mode = if replay { OpenMode::Replay } else { OpenMode::Select };
+    cx.default_global::<OpenRequest>().0 = Some((flow.clone(), run, mode));
+    super::open_flow(flow, ran, window, cx);
+}
+
+/// Open a running flow straight into the live FigCraft flow view.
+pub fn open_live_run(flow: FlowId, run: String, fallback: Option<dove_flow::Flow>, window: &mut Window, cx: &mut App) {
+    let ran = super::record(&run, cx).and_then(|record| record.flow()).or(fallback);
+    cx.default_global::<OpenRequest>().0 = Some((flow.clone(), run, OpenMode::Live));
     super::open_flow(flow, ran, window, cx);
 }
 
@@ -160,10 +181,26 @@ impl RunsView {
             comparing: None,
             again: None,
             replay: None,
+            live_view: None,
             focus: cx.focus_handle(),
             drawn: false,
             _subscriptions: subscriptions,
             _poll: poll,
+        }
+    }
+
+    /// Consume a pending [`OpenRequest`] for a live run immediately, without
+    /// waiting for disk polling.
+    fn consume_live_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = cx.try_global::<OpenRequest>().and_then(|request| request.0.clone());
+        let Some((flow, run, OpenMode::Live)) = request else { return };
+        if flow != self.flow {
+            return;
+        }
+        if let Some(session) = Self::live(cx).remove(&run) {
+            cx.global_mut::<OpenRequest>().0 = None;
+            self.selected = Some(run.clone());
+            self.start_live(session, run, window, cx);
         }
     }
 
@@ -180,17 +217,33 @@ impl RunsView {
             cx.notify();
         }
         let request = cx.try_global::<OpenRequest>().and_then(|request| request.0.clone());
-        if let Some((flow, run, replay)) = request
+        if let Some((flow, run, mode)) = request
             && flow == self.flow
+            && mode != OpenMode::Live
             && let Some(found) = self.runs.iter().find(|found| found.head.id == run).cloned()
         {
             cx.global_mut::<OpenRequest>().0 = None;
             self.selected = Some(run);
-            if replay {
+            if mode == OpenMode::Replay {
                 self.start_replay(found, cx);
             }
             cx.notify();
         }
+    }
+
+    fn start_live(&mut self, session: Entity<crate::agents::AgentSession>, run_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let fallback = self.runs.iter().find(|r| r.head.id == run_id).and_then(|r| r.flow());
+        let live = cx.new(|cx| LiveRun::new(session, run_id, fallback, window, cx));
+        cx.subscribe(&live, |this: &mut Self, _, event: &LiveRunEvent, cx| match event {
+            LiveRunEvent::OpenReplay(record) => {
+                this.live_view = None;
+                this.start_replay(record.clone(), cx);
+            }
+        })
+        .detach();
+        self.replay = None;
+        self.live_view = Some(live);
+        cx.notify();
     }
 
     fn start_replay(&mut self, run: Arc<RunRecord>, cx: &mut Context<Self>) {
@@ -202,25 +255,33 @@ impl RunsView {
             }
         })
         .detach();
+        self.live_view = None;
         self.replay = Some(replay);
         cx.notify();
     }
 
-    /// The replay's header title ("Reverse a function › Run #21" over what
-    /// it was asked), while a run replays: the editor's back button then
-    /// says Runs and calls [`Self::leave_replay`].
+    /// The replay or live run's header title ("Reverse a function › Run #21"
+    /// over what it was asked): the editor's back button then says Runs and
+    /// calls [`Self::leave_replay`].
     pub fn header_title(&self, cx: &App) -> Option<AnyElement> {
+        if let Some(live) = &self.live_view {
+            return Some(live.read(cx).header_title(cx));
+        }
         self.replay.as_ref().map(|replay| replay.read(cx).header_title(cx))
     }
 
-    /// Back from a replay to the runs list.
+    /// Back from a replay or live view to the runs list.
     pub fn leave_replay(&mut self, cx: &mut Context<Self>) {
         self.replay = None;
+        self.live_view = None;
         cx.notify();
     }
 
-    /// The replay's status and cost ("Replay · nothing runs", "$0.71 this run").
+    /// The replay or live view's status and right-side header controls.
     pub fn header_right(&self, cx: &App) -> Option<AnyElement> {
+        if let Some(live) = &self.live_view {
+            return Some(live.read(cx).header_right(cx));
+        }
         self.replay.as_ref().map(|replay| replay.read(cx).header_right(cx))
     }
 
@@ -281,7 +342,16 @@ impl RunsView {
             })
             .collect();
         let session = run.session();
-        let items = vec![
+        let live_session = Self::live(cx).remove(&run.head.id);
+        let mut items = Vec::new();
+        if let Some(live_session) = live_session {
+            let run_id = run.head.id.clone();
+            items.push(
+                item("Watch live", Box::new(move |view, window, cx| view.start_live(live_session.clone(), run_id.clone(), window, cx)))
+                    .icon(IconName::Play),
+            );
+        }
+        items.extend([
             {
                 let run = run.clone();
                 item("Replay", Box::new(move |view, _, cx| view.start_replay(run.clone(), cx))).icon(IconName::Play).kbd("Enter")
@@ -352,7 +422,7 @@ impl RunsView {
                 .icon(IconName::Trash)
                 .danger()
             },
-        ];
+        ]);
         let menu = cx.new(|cx| Menu::new(items, at, Anchor::TopLeft, window, cx).width(240.));
         let subscription = cx.subscribe(&menu, |this: &mut Self, _, event: &MenuEvent, cx| {
             if matches!(event, MenuEvent::Dismissed) {
@@ -537,7 +607,11 @@ impl RunsView {
                 // Enter replays the picked run and Escape closes Compare: both need the tab focused.
                 this.focus.focus(window, cx);
                 if event.click_count() >= 2 {
-                    this.start_replay(open.clone(), cx);
+                    if let Some(session) = Self::live(cx).remove(&open.head.id) {
+                        this.start_live(session, open.head.id.clone(), window, cx);
+                    } else {
+                        this.start_replay(open.clone(), cx);
+                    }
                 } else {
                     this.select(&open, cx);
                 }
@@ -757,6 +831,8 @@ impl RunsView {
                 .child(div().w_full().text_size(px(12.)).line_height(px(18.)).text_color(t.text_secondary).child(story))
         });
         let replay_run = run.clone();
+        let live_session = live.then(|| Self::live(cx).remove(&run.head.id)).flatten();
+        let live_run_id = run.head.id.clone();
         let again = again_node.clone().zip(again_name.clone()).map(|(node, name)| {
             let run = run.clone();
             Btn::new("detail-run-again", format!("Run again from {name}")).on_click(cx.listener(move |this, _, _, cx| {
@@ -764,6 +840,31 @@ impl RunsView {
                 cx.notify();
             }))
         });
+        let primary_btn = if let Some(live_session) = live_session {
+            h_flex()
+                .id("detail-watch-live")
+                .gap(px(6.))
+                .py(px(3.))
+                .px(px(9.))
+                .rounded(px(6.))
+                .bg(t.accent)
+                .cursor_pointer()
+                .child(crate::kit::spinner(12., t.on_accent))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).child("Watch live"))
+                .on_click(cx.listener(move |this, _, window, cx| this.start_live(live_session.clone(), live_run_id.clone(), window, cx)))
+        } else {
+            h_flex()
+                .id("detail-replay")
+                .gap(px(5.))
+                .py(px(3.))
+                .px(px(9.))
+                .rounded(px(6.))
+                .bg(t.accent)
+                .cursor_pointer()
+                .child(Icon::new(IconName::Play).size(px(15.)).text_color(t.on_accent))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).child("Replay this run"))
+                .on_click(cx.listener(move |this, _, _, cx| this.start_replay(replay_run.clone(), cx)))
+        };
         let actions = v_flex()
             .w_full()
             .gap(px(8.))
@@ -772,21 +873,7 @@ impl RunsView {
             .pb(px(14.))
             .border_t_1()
             .border_color(t.border_subtle)
-            .child(
-                h_flex().child(
-                    h_flex()
-                        .id("detail-replay")
-                        .gap(px(5.))
-                        .py(px(3.))
-                        .px(px(9.))
-                        .rounded(px(6.))
-                        .bg(t.accent)
-                        .cursor_pointer()
-                        .child(Icon::new(IconName::Play).size(px(15.)).text_color(t.on_accent))
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).child("Replay this run"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.start_replay(replay_run.clone(), cx))),
-                ),
-            )
+            .child(h_flex().child(primary_btn))
             .child(h_flex().w_full().gap(px(8.)).children(again).child(div().flex_1()).child(
                 Btn::new("detail-open-task", "Open task").disabled(session.is_none()).on_click(move |_, window, cx| {
                     if let Some(session) = session.clone() {
@@ -1109,18 +1196,27 @@ impl RunsView {
 }
 
 impl Render for RunsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drawn = true;
+        self.consume_live_request(window, cx);
         let t = tokens(cx);
         let menu = self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx).into_any_element());
+        if let Some(live_view) = &self.live_view {
+            return div().size_full().relative().child(live_view.clone()).children(menu).into_any_element();
+        }
         if let Some(replay) = &self.replay {
             let again = self.again.clone().map(|again| self.render_again(&again, &t, cx));
             return div().size_full().relative().child(replay.clone()).children(again).children(menu).into_any_element();
         }
-        if self.loaded && self.runs.is_empty() {
+        let live = Self::live(cx);
+        let flow_live: Vec<(String, Entity<crate::agents::AgentSession>)> = live
+            .iter()
+            .filter(|(_, session)| session.read(cx).flow().is_some_and(|fv| fv.id.as_ref() == self.flow.as_str()))
+            .map(|(id, s)| (id.clone(), s.clone()))
+            .collect();
+        if self.loaded && self.runs.is_empty() && flow_live.is_empty() {
             return self.render_empty(&t);
         }
-        let live = Self::live(cx);
         let rows = self.visible(&live, cx);
         let in_range: Vec<Arc<RunRecord>> = {
             let now = chrono::Utc::now().timestamp_millis();
@@ -1129,6 +1225,57 @@ impl Render for RunsView {
         let selected = self.selected.as_ref().and_then(|id| self.runs.iter().find(|run| run.head.id == *id)).cloned();
         let more = rows.len().saturating_sub(self.shown);
         let picking = self.comparing.as_ref().and_then(|id| self.runs.iter().find(|run| run.head.id == *id)).map(|run| run.head.number);
+        let live_banners: Vec<AnyElement> = flow_live
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (run_id, session))| {
+                let s_ref = session.read(cx);
+                let prompt = s_ref.initial_prompt_preview().map(str::to_owned).unwrap_or_else(|| s_ref.title().to_string());
+                let elapsed = s_ref
+                    .flow()
+                    .and_then(|f| f.run.as_ref())
+                    .map(|r| crate::agents::clock(r.elapsed(std::time::Instant::now())))
+                    .unwrap_or_default();
+                let cost = s_ref.flow().and_then(|f| f.run.as_ref()).map(|r| r.spent_usd).unwrap_or(0.);
+                let meta = if cost > 0. { format!("{elapsed} · {}", runs::money(cost)) } else { elapsed };
+                h_flex()
+                    .id(("runs-live-banner", ix))
+                    .w_full()
+                    .gap(px(10.))
+                    .py(px(10.))
+                    .px(px(14.))
+                    .rounded(px(9.))
+                    .bg(with_alpha(t.blue, 0x16))
+                    .border_1()
+                    .border_color(with_alpha(t.blue, 0x44))
+                    .child(crate::kit::spinner(14., t.blue))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text)
+                                            .child("Running live"),
+                                    )
+                                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(meta)),
+                            )
+                            .child(div().truncate().text_size(px(12.)).text_color(t.text_secondary).child(prompt)),
+                    )
+                    .child(Btn::new(("runs-live-watch", ix), "Watch live").icon(IconName::Play).primary().small().on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.start_live(session.clone(), run_id.clone(), window, cx);
+                        },
+                    )))
+                    .into_any_element()
+            })
+            .collect();
         let list = v_flex()
             .id("runs-list")
             .flex_1()
@@ -1140,6 +1287,7 @@ impl Render for RunsView {
             .pb(px(16.))
             .bg(t.panel_bg)
             .overflow_y_scroll()
+            .children(live_banners)
             .child(self.render_stats(&in_range, &live, &t))
             .child(self.render_filters(&self.runs.clone(), &live, &t, cx))
             .when_some(picking, |this, number| {

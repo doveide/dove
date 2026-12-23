@@ -100,6 +100,12 @@ pub struct NodeRun {
     pub progress: Option<(u32, u32)>,
     /// The node's spend so far.
     pub spend: Option<f64>,
+    /// Live activity shown inside the card while running/waiting/failed
+    /// ("Editing skate.js", "Thinking…", "Needs approval").
+    pub activity: Option<String>,
+    /// Compact timing/cost metrics on the right of the card's status strip
+    /// ("18s · $0.02").
+    pub metrics: Option<String>,
     /// A replay: not reached yet at this moment (drawn faded).
     pub dim: bool,
     /// It stopped and can be fixed ("Paused: Anthropic key not valid"):
@@ -109,7 +115,17 @@ pub struct NodeRun {
 
 impl Default for NodeRun {
     fn default() -> Self {
-        Self { state: NodeState::Idle, detail: None, copies: Vec::new(), progress: None, spend: None, dim: false, fix: None }
+        Self {
+            state: NodeState::Idle,
+            detail: None,
+            copies: Vec::new(),
+            progress: None,
+            spend: None,
+            activity: None,
+            metrics: None,
+            dim: false,
+            fix: None,
+        }
     }
 }
 
@@ -151,6 +167,8 @@ pub enum CanvasEvent {
     Comment { id: String, screen: Point<Pixels> },
     /// A turned-off node's Install: set its MCP server up.
     InstallServer,
+    /// User manually panned or zoomed the canvas (live view disables Follow).
+    UserPanned,
 }
 
 /// A pin under the pointer.
@@ -417,16 +435,32 @@ pub fn node_path(scope: &[NodeId], node: &NodeId) -> String {
     path
 }
 
-/// The card line a run adds: a team's "9 of 12 done · $0.31", else its detail ("round 2 of 5").
-fn run_line(run: Option<&RunOverlay>, path: &str) -> Option<String> {
-    let state = run?.nodes.get(path)?;
-    match state.progress {
-        Some((done, total)) => Some(match state.spend {
-            Some(spend) => format!("{done} of {total} done · ${spend:.2}"),
-            None => format!("{done} of {total} done"),
-        }),
-        None => state.detail.clone(),
+/// The live status strip a run adds to a node card: `(left_text, right_metrics, tone)`.
+fn run_status_strip(run: Option<&RunOverlay>, path: &str, is_trigger: bool) -> Option<(String, Option<String>, geometry::LiveTone)> {
+    if is_trigger {
+        return None;
     }
+    let node = run?.nodes.get(path)?;
+    if node.dim || matches!(node.state, NodeState::Idle | NodeState::Queued | NodeState::Skipped) {
+        return None;
+    }
+    let tone = match &node.state {
+        NodeState::Running => geometry::LiveTone::Running,
+        NodeState::Done => geometry::LiveTone::Done,
+        NodeState::NeedsYou | NodeState::Waiting => geometry::LiveTone::NeedsYou,
+        NodeState::Failed(_) => geometry::LiveTone::Failed,
+        NodeState::Idle | NodeState::Queued | NodeState::Skipped => geometry::LiveTone::Muted,
+    };
+    let progress_line = node.progress.map(|(done, total)| format!("{done} of {total} done"));
+    let left = node.activity.clone().or(progress_line).or_else(|| node.detail.clone()).or_else(|| match &node.state {
+        NodeState::Failed(why) if !why.is_empty() => Some(why.to_string()),
+        NodeState::Done if node.metrics.is_some() => Some("Done".to_owned()),
+        NodeState::NeedsYou => Some("Needs you".to_owned()),
+        NodeState::Waiting => Some("Waiting for inputs".to_owned()),
+        _ => None,
+    })?;
+    let right = node.metrics.clone().or_else(|| node.spend.filter(|&usd| usd > 0.).map(|usd| format!("${usd:.2}")));
+    Some((left, right, tone))
 }
 
 fn ease_out(t: f32) -> f32 {
@@ -694,6 +728,34 @@ impl FlowCanvas {
         cx.notify();
     }
 
+    /// Smoothly frame a single node `id` (used by Live view's Follow active).
+    /// When the node is already comfortably inside the viewport (for example,
+    /// when the whole flow fits on screen), leaves the camera alone so the
+    /// rest of the graph stays in view.
+    pub fn focus_node(&mut self, id: &NodeId, cx: &mut Context<Self>) {
+        self.layout = self.compute_layout(cx);
+        let Some(rect) = self.layout.rect(id) else { return };
+        let [w, h] = self.view_size();
+        if w <= 1. || h <= 1. {
+            return;
+        }
+        let usable_h = (h - 110.).max(h * 0.5);
+        let top_left = self.view.to_screen([rect.x, rect.y]);
+        let bot_right = self.view.to_screen([rect.right(), rect.bottom()]);
+        let margin = 36.;
+        if top_left[0] >= margin && top_left[1] >= margin && bot_right[0] <= w - margin && bot_right[1] <= usable_h - margin {
+            return;
+        }
+        self.view_touched = true;
+        let zoom = self.view.zoom.clamp(0.75, 1.05);
+        let c = rect.center();
+        let center_y = usable_h / 2.;
+        let to = Viewport { pan: [w / 2. - c[0] * zoom, center_y - c[1] * zoom], zoom };
+        self.start_transition(self.view, to, cx);
+        self.view = to;
+        cx.notify();
+    }
+
     /// The world point at the canvas's centre.
     pub fn center_world(&self) -> Pos {
         let [w, h] = self.view_size();
@@ -868,7 +930,11 @@ impl FlowCanvas {
                 {
                     geometry::add_problem(&mut card, problem);
                 }
-                card.lines.extend(run_line(self.run.as_ref(), &node_path(doc.scope(), &node.id)).map(geometry::Line::Muted));
+                if let Some((text, right, tone)) =
+                    run_status_strip(self.run.as_ref(), &node_path(doc.scope(), &node.id), node.kind.is_trigger())
+                {
+                    geometry::add_live_status(&mut card, text, right, tone);
+                }
                 card
             };
             let card = lay(reveal);
@@ -1289,7 +1355,12 @@ impl FlowCanvas {
         match self.gesture.clone() {
             Gesture::Idle => {}
             Gesture::Panning { from, pan0 } | Gesture::RunPress { from, pan0 } => {
-                self.view.pan = [pan0[0] + f32::from(position.x - from.x), pan0[1] + f32::from(position.y - from.y)];
+                let dx = f32::from(position.x - from.x);
+                let dy = f32::from(position.y - from.y);
+                self.view.pan = [pan0[0] + dx, pan0[1] + dy];
+                if dx.abs().max(dy.abs()) >= DRAG_SLOP {
+                    cx.emit(CanvasEvent::UserPanned);
+                }
                 cx.notify();
             }
             Gesture::Pressed { node, from, .. } => {
@@ -1532,6 +1603,7 @@ impl FlowCanvas {
             let (dx, dy) = if event.modifiers.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
             self.view.pan = [self.view.pan[0] + dx, self.view.pan[1] + dy];
         }
+        cx.emit(CanvasEvent::UserPanned);
         cx.stop_propagation();
         cx.notify();
     }
@@ -1994,10 +2066,27 @@ impl Render for FlowCanvas {
         };
         let path_of = |wire: &str| node_path(&scope, &NodeId::new(wire));
         let back = self.run.as_ref().and_then(|run| run.back.clone());
-        let reached = |to: &NodeId| {
+        let lit_wires: BTreeSet<String> = self
+            .run
+            .as_ref()
+            .map(|run| {
+                let mut set: BTreeSet<String> = run.lit.iter().map(|(wire, _)| wire.to_string()).collect();
+                for pulse in run.pulses.iter().filter(|pulse| pulse.since.elapsed() < PULSE_LIFE) {
+                    set.insert(pulse.wire.to_string());
+                }
+                if let Some((wire, _)) = &run.back {
+                    set.insert(wire.to_string());
+                }
+                set
+            })
+            .unwrap_or_default();
+        let reached = |node_id: &NodeId| {
             self.run.as_ref().is_none_or(|run| {
+                if graph.node(node_id).is_some_and(|node| node.kind.is_trigger()) {
+                    return true;
+                }
                 !matches!(
-                    run.nodes.get(node_path(&scope, to).as_str()).map(|state| (&state.state, state.dim)),
+                    run.nodes.get(node_path(&scope, node_id).as_str()).map(|state| (&state.state, state.dim)),
                     None | Some((NodeState::Idle | NodeState::Queued, _)) | Some((_, true))
                 )
             })
@@ -2006,19 +2095,24 @@ impl Render for FlowCanvas {
             .layout
             .wires
             .iter()
-            .map(|(wire, path)| WireShape {
-                path: path.clone(),
-                look: geometry::wire_look(graph, &flow.swarms, wire),
-                ai: ai.as_ref().is_some_and(|ai| ai.wires.contains(&wire.id)),
-                selected: selection.wires.contains(&wire.id),
-                problem: {
-                    let problems = doc.wire_problems(&wire.id);
-                    let error = problems.iter().any(|problem| problem.severity == dove_flow::Severity::Error);
-                    (!problems.is_empty()).then_some(if error { t.red } else { t.warning })
-                },
-                faded: connecting.is_some() || !reached(&wire.to.node),
-                alarm: back.as_ref().is_some_and(|(id, _)| id.as_ref() == path_of(wire.id.as_str())),
-                dots: wire.via.clone(),
+            .map(|(wire, path)| {
+                let wire_path = path_of(wire.id.as_str());
+                let is_lit = lit_wires.contains(&wire_path);
+                let wire_reached = is_lit || (reached(&wire.from.node) && reached(&wire.to.node));
+                WireShape {
+                    path: path.clone(),
+                    look: geometry::wire_look(graph, &flow.swarms, wire),
+                    ai: ai.as_ref().is_some_and(|ai| ai.wires.contains(&wire.id)),
+                    selected: selection.wires.contains(&wire.id),
+                    problem: {
+                        let problems = doc.wire_problems(&wire.id);
+                        let error = problems.iter().any(|problem| problem.severity == dove_flow::Severity::Error);
+                        (!problems.is_empty()).then_some(if error { t.red } else { t.warning })
+                    },
+                    faded: connecting.is_some() || !wire_reached,
+                    alarm: back.as_ref().is_some_and(|(id, _)| id.as_ref() == wire_path),
+                    dots: wire.via.clone(),
+                }
             })
             .collect();
         let focused = self.focus_pin.and_then(|at| self.focusable_pins(cx).get(at).cloned());
@@ -2193,6 +2287,10 @@ impl Render for FlowCanvas {
             }
             let at = view.to_screen(path.label_at);
             if let Some(retry) = wire.retry {
+                // In run mode, loop-back wires only show a pill when they actually fire (via `lit` / `back`).
+                if self.run.is_some() {
+                    continue;
+                }
                 let port = ports::find(
                     &graph.node(&wire.from.node).map(|node| node.kind.clone()).unwrap_or(NodeKind::OnPrompt),
                     &flow.swarms,

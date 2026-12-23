@@ -18,7 +18,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::geometry::{self, Card, Line, Lod, Pin, Pos, Side, ToolChip};
+use super::geometry::{self, Card, Line, LiveTone, Lod, Pin, Pos, Side, ToolChip};
 use crate::theme::{FlowTokens, Tokens, with_alpha};
 
 /// What a run adds to a card.
@@ -355,6 +355,28 @@ fn line_element(line: &Line, inner: f32, z: f32, t: &Tokens, view: &CardView) ->
                 )
                 .into_any_element()
         }
+        Line::LiveStatus { text, right, tone } => {
+            let (bg, ink, dot_color) = match tone {
+                LiveTone::Running => (with_alpha(t.blue, 0x1a), t.text, Some(t.blue)),
+                LiveTone::Done => (with_alpha(t.green, 0x14), t.text_secondary, Some(t.green)),
+                LiveTone::NeedsYou => (with_alpha(t.yellow, 0x24), t.text, Some(t.yellow)),
+                LiveTone::Failed => (with_alpha(t.red, 0x20), t.red, Some(t.red)),
+                LiveTone::Muted => (t.surface_subtle, t.text_muted, None),
+            };
+            h_flex()
+                .w_full()
+                .h(height)
+                .px(px(6. * z))
+                .gap(px(5. * z))
+                .rounded(px(5. * z))
+                .bg(bg)
+                .children(dot_color.map(|color| div().flex_none().size(px(5. * z)).rounded_full().bg(color)))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(10.5 * z)).text_color(ink).child(text.clone()))
+                .children(right.clone().map(|right| {
+                    div().flex_none().font_family(t.mono_font.clone()).text_size(px(10. * z)).text_color(t.text_muted).child(right)
+                }))
+                .into_any_element()
+        }
     }
 }
 
@@ -399,12 +421,16 @@ pub fn render(view: CardView, t: &Tokens) -> AnyElement {
 
     let state = view.run.and_then(|run| run.state.as_ref());
     let paused = view.run.and_then(|run| run.fix.clone());
-    let (border, border_w) = if paused.is_some() || view.problem {
+    let (border, border_w) = if paused.is_some() || view.problem || matches!(state, Some(NodeState::Failed(_))) {
         (t.red, 1.5)
+    } else if matches!(state, Some(NodeState::NeedsYou)) {
+        (t.yellow, 1.5)
     } else if view.ai {
         (f.ai, 1.5)
     } else if view.selected || matches!(state, Some(NodeState::Running)) {
         (f.selection, 1.5)
+    } else if matches!(state, Some(NodeState::Done)) && !view.node.kind.is_trigger() {
+        (with_alpha(f.done, 0x70), 1.)
     } else {
         (f.node_border, 1.)
     };

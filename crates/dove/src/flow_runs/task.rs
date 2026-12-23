@@ -300,20 +300,28 @@ pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
     }
 
     let top_row = h_flex().w_full().gap(px(8.)).child(toggle).child(
-        div()
+        h_flex()
             .id("task-open-flow")
-            .control(accesskit::Role::Button, "Open flow", &t)
+            .control(accesskit::Role::Button, if live { "Watch live" } else { "Open flow" }, &t)
             .flex_none()
+            .gap(px(5.))
             .py(px(2.))
-            .px(px(4.))
+            .px(px(5.))
             .mr(px(-4.))
             .rounded(px(5.))
-            .text_size(px(11.5))
-            .text_color(t.blue)
+            .when(live, |el| el.bg(with_alpha(t.blue, 0x18)))
             .cursor_pointer()
             .hover(move |this| this.bg(hover))
-            .child("Open flow ↗")
+            .when(live, |el| el.child(dot(t.blue).size(px(6.))))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(if live { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(t.blue)
+                    .child(if live { "Watch live ↗" } else { "Open flow ↗" }),
+            )
             .on_click(move |_, window, cx| match &run_id {
+                Some(run) if live => super::runs_view::open_live_run(id.clone(), run.to_string(), Some((*ran).clone()), window, cx),
                 Some(run) => super::runs_view::open_run_with(id.clone(), run.to_string(), false, Some((*ran).clone()), window, cx),
                 None => super::open_flow(id.clone(), Some((*ran).clone()), window, cx),
             }),
@@ -612,29 +620,56 @@ fn done_so_far(record: &RunRecord, flow: &dove_flow::Flow, t: &Tokens) -> Option
     )
 }
 
-/// The board card's flow line: "⑂ Reverse a function   step 3 of 6".
+/// The board card's flow line: "⑂ Reverse a function   step 3 of 6  [Live ↗]".
 pub fn card_flow_line(session: &Entity<AgentSession>, cx: &App) -> Option<AnyElement> {
-    let flow = session.read(cx).flow()?;
+    let flow = session.read(cx).flow()?.clone();
     if flow.is_builtin() {
         return None;
     }
     let t = tokens(cx);
-    let graph = flow.flow.as_ref()?;
-    let steps = runs::steps_of(graph);
+    let graph = flow.flow.clone()?;
+    let steps = runs::steps_of(&graph);
     let at = flow.run.as_ref().and_then(|run| {
         // The furthest step that started.
         steps
             .iter()
             .rposition(|node| run.nodes.get(node.as_str()).is_some_and(|node| !matches!(node.state, NodeState::Idle | NodeState::Skipped)))
     });
+    let live_run = flow.run.as_ref().filter(|r| r.live()).map(|r| r.id.to_string());
+    let flow_id = dove_flow::FlowId::new(flow.id.to_string());
+    let hover = with_alpha(t.blue, 0x26);
     Some(
         h_flex()
             .w_full()
             .gap(px(6.))
             .child(Icon::new(IconName::GitFork).size(px(13.)).text_color(t.orange))
-            .child(div().text_size(px(12.)).text_color(t.text_secondary).child(flow.name.clone()))
+            .child(div().truncate().text_size(px(12.)).text_color(t.text_secondary).child(flow.name.clone()))
             .child(div().flex_1())
-            .children(at.map(|at| div().text_size(px(11.5)).text_color(t.text_muted).child(format!("step {} of {}", at + 1, steps.len()))))
+            .children(at.map(|at| {
+                div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("step {} of {}", at + 1, steps.len()))
+            }))
+            .when_some(live_run, |row, run_id| {
+                let ran = graph.clone();
+                row.child(
+                    h_flex()
+                        .id(("card-watch-live", session.entity_id().as_u64()))
+                        .flex_none()
+                        .gap(px(4.))
+                        .py(px(1.))
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .bg(with_alpha(t.blue, 0x18))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            super::runs_view::open_live_run(flow_id.clone(), run_id.clone(), Some((*ran).clone()), window, cx);
+                        })
+                        .child(dot(t.blue).size(px(5.)))
+                        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.blue).child("Live ↗")),
+                )
+            })
             .into_any_element(),
     )
 }

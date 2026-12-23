@@ -618,6 +618,19 @@ pub enum Line {
     /// Turned off for a missing MCP server: why, in yellow, then Install
     /// and the server to use instead ("IDA").
     TurnedOff { text: String, instead: Option<String> },
+    /// Live run status strip at the bottom of a card (what it's doing now,
+    /// plus elapsed time / spend on the right).
+    LiveStatus { text: String, right: Option<String>, tone: LiveTone },
+}
+
+/// Visual tone for [`Line::LiveStatus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveTone {
+    Running,
+    Done,
+    NeedsYou,
+    Failed,
+    Muted,
 }
 
 /// Approximate widths at 100 % (Inter); cards never measure text.
@@ -661,6 +674,7 @@ impl Line {
             Line::Problem(text) => 12. + 15. * wrap_lines(text, inner - 26., CHAR_11) as f32,
             // The yellow note, then Install and "Use X instead".
             Line::TurnedOff { text, .. } => 12. + 15. * wrap_lines(text, inner - 32., CHAR_11) as f32 + BODY_GAP + 23.,
+            Line::LiveStatus { .. } => 23.,
         }
     }
 }
@@ -1190,6 +1204,15 @@ pub fn add_problem(card: &mut Card, problem: String) {
     let line = Line::Problem(problem);
     let grow = line.height(inner) + if card.lines.is_empty() { BODY_TOP + BODY_BOTTOM } else { BODY_GAP };
     card.lines.insert(0, line);
+    grow_body(card, grow);
+}
+
+/// Append a live run status strip to `card`'s body (growing the card cleanly).
+pub fn add_live_status(card: &mut Card, text: String, right: Option<String>, tone: LiveTone) {
+    let inner = card.size[0] - 2. * BODY_X;
+    let line = Line::LiveStatus { text, right, tone };
+    let grow = line.height(inner) + if card.lines.is_empty() { BODY_TOP + BODY_BOTTOM } else { BODY_GAP };
+    card.lines.push(line);
     grow_body(card, grow);
 }
 

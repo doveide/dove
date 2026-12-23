@@ -289,6 +289,15 @@ impl FlowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open
+            && crate::flow_runs::runs_view::wants_runs(&flow.id, cx)
+            && self.session.as_ref().is_some_and(|session| session.doc.read(cx).flow().id == flow.id)
+        {
+            self.set_mode(Mode::Runs, window, cx);
+            window.dispatch_action(Box::new(crate::actions::ShowAgentsView), cx);
+            cx.notify();
+            return;
+        }
         self.leave_then(window, cx, move |this, window, cx| this.open_now(flow, place, template, cwd, window, cx));
     }
 
@@ -1026,7 +1035,7 @@ impl FlowEditor {
                 }
                 cx.emit(FlowEditorEvent::OpenProviders);
             }
-            CanvasEvent::OpenCopy { .. } | CanvasEvent::RunNode { .. } | CanvasEvent::RunWire { .. } => {}
+            CanvasEvent::OpenCopy { .. } | CanvasEvent::RunNode { .. } | CanvasEvent::RunWire { .. } | CanvasEvent::UserPanned => {}
         }
     }
 
@@ -1711,9 +1720,40 @@ impl FlowEditor {
             Mode::Versions => 2,
         };
         let weak = cx.entity().downgrade();
-        let modes = div().pl(px(12.)).child(ui::options("flow-mode", &["Edit", "Runs", "Versions"], mode_ix, t, move |ix, window, cx| {
-            let _ = weak.update(cx, |this, cx| this.set_mode([Mode::Edit, Mode::Runs, Mode::Versions][ix], window, cx));
-        }));
+        let live_for_flow: Option<(String, dove_flow::FlowId)> = (!replaying)
+            .then(|| {
+                crate::flow_runs::live_runs(cx).into_iter().find_map(|(run_id, sess)| {
+                    sess.read(cx).flow().is_some_and(|fv| fv.id.as_ref() == flow.id.as_str()).then(|| (run_id, flow.id.clone()))
+                })
+            })
+            .flatten();
+        let modes = h_flex()
+            .pl(px(12.))
+            .gap(px(8.))
+            .child(ui::options("flow-mode", &["Edit", "Runs", "Versions"], mode_ix, t, move |ix, window, cx| {
+                let _ = weak.update(cx, |this, cx| this.set_mode([Mode::Edit, Mode::Runs, Mode::Versions][ix], window, cx));
+            }))
+            .when_some(live_for_flow, |row, (run_id, flow_id)| {
+                let flow_snapshot = flow.clone();
+                row.child(
+                    h_flex()
+                        .id("flow-header-watch-live")
+                        .flex_none()
+                        .h(px(23.))
+                        .px(px(9.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .bg(with_alpha(t.blue, 0x22))
+                        .border_1()
+                        .border_color(with_alpha(t.blue, 0x55))
+                        .cursor_pointer()
+                        .child(crate::kit::spinner(11., t.blue))
+                        .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Watch live"))
+                        .on_click(move |_, window, cx| {
+                            crate::flow_runs::open_live_run(flow_id.clone(), run_id.clone(), Some(flow_snapshot.clone()), window, cx);
+                        }),
+                )
+            });
 
         // What's going on.
         let state: SharedString = if running {
@@ -1881,9 +1921,9 @@ impl FlowEditor {
                         }),
                 )
             })
-            .child(share)
+            .when(!replaying, |row| row.child(share))
             .when(!replaying && !template, |row| row.child(cost).children(starts))
-            .when(!template, |row| row.child(try_button))
+            .when(!replaying && !template, |row| row.child(try_button))
             .into_any_element()
     }
 
