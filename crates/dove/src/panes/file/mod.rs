@@ -293,6 +293,11 @@ pub struct FilePanel {
     /// The symbol a right-click menu acts on, lit while it is open (10402's
     /// `spawn`); made on the first menu.
     menu_mark: Option<input::RangeDecorationCollection>,
+    /// Active text highlight in rendered Markdown mode, driving its floating
+    /// selection toolbar.
+    rendered_selection_press: Option<Point<Pixels>>,
+    rendered_selection_popup: Option<toolbar::RenderedSelectionPopup>,
+    rendered_toolbar_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Ctrl+I: its prompt, and the change waiting for Keep or Undo.
     ai: ai_change::AiEdits,
     /// The open peek window.
@@ -410,6 +415,9 @@ impl FilePanel {
             menu: None,
             menu_line: None,
             menu_mark: None,
+            rendered_selection_press: None,
+            rendered_selection_popup: None,
+            rendered_toolbar_bounds: Rc::default(),
             peek: None,
             bounds: Rc::default(),
             diff_task: None,
@@ -462,6 +470,8 @@ impl FilePanel {
         let is_markdown = language == "markdown";
         let rendered = (self.rendered && is_markdown) || image.is_some();
         self.rendered = rendered;
+        self.rendered_selection_press = None;
+        self.rendered_selection_popup = None;
         self.saved = text.clone();
         self.line_ending = line_ending;
         self.load_error = load_error;
@@ -1184,6 +1194,8 @@ impl FilePanel {
             return;
         }
         self.rendered = rendered;
+        self.rendered_selection_press = None;
+        self.rendered_selection_popup = None;
         if rendered {
             let text = self.editor.read(cx).text().to_string();
             if self.is_markdown() {
@@ -1846,11 +1858,61 @@ impl Render for FilePanel {
             {
                 text_view = text_view.image_source(move |uri| markdown_images::resolve_image_source(&base_dir, uri));
             }
-            div().id("file-rendered").track_focus(&self.focus_handle).size_full().child(text_view).into_any_element()
+            div()
+                .id("file-rendered")
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if this.rendered_toolbar_bounds.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                        return;
+                    }
+                    match event.button {
+                        MouseButton::Left => {
+                            this.rendered_selection_press = Some(event.position);
+                            if this.rendered_selection_popup.take().is_some() {
+                                cx.notify();
+                            }
+                        }
+                        MouseButton::Right => {
+                            let _ = gpui_kit::base::TextSelection::selected_text(window, cx);
+                            let selected =
+                                this.rendered_view.as_ref().map(|rv| rv.read(cx).selected_text().trim().to_string()).unwrap_or_default();
+                            let (selected, lines) = if !selected.is_empty() {
+                                (selected, this.rendered_selected_lines(cx))
+                            } else if let Some(popup) = &this.rendered_selection_popup {
+                                (popup.text.clone(), popup.lines)
+                            } else {
+                                (String::new(), None)
+                            };
+                            if !selected.is_empty() {
+                                this.rendered_selection_popup = None;
+                                this.rendered_selection_press = None;
+                                cx.stop_propagation();
+                                this.open_rendered_selection_menu(selected, lines, event.position, window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                        this.finish_rendered_selection_gesture(event.position, window, cx);
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                        this.finish_rendered_selection_gesture(event.position, window, cx);
+                    }),
+                )
+                .child(text_view)
+                .into_any_element()
         } else {
             // The gutter, the code and the scrollbar are laid out by
             // `gutter::install` from the editor's left and right edges.
             div()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .relative()
                 // A right press on the line numbers opens their menu, ahead
@@ -1894,12 +1956,36 @@ impl Render for FilePanel {
         };
 
         let bounds = self.bounds.clone();
+        self.rendered_toolbar_bounds.set(None);
         let toolbar = self.render_selection_toolbar(window, cx);
         let peek = self.render_peek(cx);
         v_flex()
             .key_context(FILE_CONTEXT)
             .size_full()
             .relative()
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                if this.rendered_selection_popup.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if this.rendered_toolbar_bounds.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                    return;
+                }
+                if event.button == MouseButton::Left && this.rendered_selection_popup.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.modified()
+                    && (this.rendered_selection_popup.take().is_some() || (this.focus_handle.is_focused(window) && this.close_explain(cx)))
+                {
+                    gpui_kit::base::TextSelection::clear(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(canvas(move |pane, _, _| bounds.set(pane), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             // Keeps the gutter's square fill off the pane's rounded bottom
             // corner.

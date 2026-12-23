@@ -21,7 +21,7 @@ use gpui_kit::*;
 use super::{Body, End, GroupLine, Kind, Object, Step, call_counts, count, group_end, paths_of, writes};
 use crate::{
     changes::ChangeSet,
-    kit::{Btn, Control as _},
+    kit::{Btn, Control as _, SelectableStyledText},
     panes::agents_panel::task_view::TaskView,
     theme::with_alpha,
 };
@@ -69,7 +69,8 @@ impl Kind for Edit {
         }
         let first_line = preview.first_line;
         let first_range = preview.first_range;
-        let lines = preview.rows.iter().map(|row| {
+        let focus = body.view.chat_focus_handle();
+        let lines = preview.rows.iter().enumerate().map(|(ix, row)| {
             let (sign, color, text) = if row.added { ("+", t.green, t.text) } else { ("−", t.red, t.removed_text) };
             h_flex()
                 .w_full()
@@ -79,13 +80,10 @@ impl Kind for Edit {
                 .text_size(px(11.))
                 .child(div().flex_none().w(px(14.)).flex().justify_center().text_color(color).child(sign))
                 .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(text)
-                        .child(SharedString::from(row.text.clone())),
+                    div().min_w_0().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(
+                        SelectableStyledText::new(body.at.id(&format!("edit-line-{ix}")), SharedString::from(row.text.clone()))
+                            .focus_handle(focus.clone()),
+                    ),
                 )
         });
         let diff = v_flex().w_full().rounded(px(6.)).bg(t.shade(0x47)).overflow_hidden().children(lines);

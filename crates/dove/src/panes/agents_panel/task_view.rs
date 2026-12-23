@@ -27,6 +27,7 @@ use std::{
 
 use dove_agents::{Attachment, Item, NoticeLevel, Status};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
     Icon, h_flex,
     input::{InputEvent, TextareaState},
@@ -39,7 +40,7 @@ use gpui_kit::*;
 
 use super::{
     CodeRef,
-    chat::{self, From, Inputs, Reply, Row},
+    chat::{self, From, Inputs, Reply, Row, Segment},
     model_menu::{ContextCard, chat_picker},
     steps::{CachedLog, ViewRow, expand_log_rows},
     symbol_picker::{SymbolPicker, SymbolPickerEvent},
@@ -48,7 +49,10 @@ use crate::{
     agents::{AgentSession, AgentSessionEvent, PendingRewind, put_back},
     changes::edits::{FileChanges, UndoPlan, apply_undo, count_from_now, turn_changes, undo_plan},
     chrome::confirm::Confirm,
-    kit::{Btn, Control as _, Menu, MenuEvent, MenuItem, menu_overlay, ring},
+    kit::{
+        Btn, Control as _, Menu, MenuEvent, MenuItem, SelectionToolbarAction, markdown_fenced_code, menu_overlay, ring, selection_summary,
+        selection_toolbar, selection_toolbar_origin,
+    },
     panes::{
         PaneDeps,
         agent::{
@@ -105,6 +109,18 @@ pub(super) struct RewindDraft {
     /// Undo the files the dropped work changed.
     pub undo_files: bool,
     pub files: Vec<FileChanges>,
+}
+
+/// Active highlight in the chat, driving the floating selection toolbar.
+pub(super) struct ChatSelectionPopup {
+    pub text: String,
+    /// Fence language when the selection came wholly from a single code block.
+    pub language: Option<String>,
+    pub start: Point<Pixels>,
+    pub end: Point<Pixels>,
+    /// List vertical scroll offset at capture time so the toolbar moves with
+    /// scroll and hides once scrolled off-screen.
+    pub scroll_y: Pixels,
 }
 
 /// Maximum number of parsed markdown [`Reply`] entities kept resident per
@@ -187,6 +203,14 @@ pub struct TaskView {
     pub(super) step_more_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Where the plan card was painted this frame (`None`: it wasn't).
     pub(super) plan_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Window bounds of the chat viewport, for positioning the selection toolbar.
+    chat_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Where a left-press began inside the chat, waiting for release to check selection.
+    selection_press: Option<Point<Pixels>>,
+    /// Floating toolbar shown over highlighted chat prose or code.
+    selection_popup: Option<ChatSelectionPopup>,
+    /// Window bounds of the painted floating selection toolbar.
+    selection_toolbar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Whether the plan card was out of the chat's view when last painted:
     /// the pinned plan shows.
     plan_away: Rc<Cell<bool>>,
@@ -293,6 +317,10 @@ impl TaskView {
             step_menu: None,
             step_more_bounds: Rc::default(),
             plan_bounds: Rc::default(),
+            chat_bounds: Rc::default(),
+            selection_press: None,
+            selection_popup: None,
+            selection_toolbar_bounds: Rc::default(),
             plan_away: Rc::default(),
             reveal_row: Rc::default(),
             bar_height: Rc::default(),
@@ -358,6 +386,13 @@ impl TaskView {
         self.composer.update(cx, |composer, cx| composer.focus(window, cx));
     }
 
+    /// Focus handle for the chat area itself (outside the composer input), so
+    /// selecting code or output moves focus off the composer and `Ctrl+C`
+    /// copies the window text selection instead of the empty composer.
+    pub(super) fn chat_focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
     fn attach(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         self.session = session.clone();
         self.worker_subscriptions.clear();
@@ -410,6 +445,8 @@ impl TaskView {
         self.said_expanded.clear();
         self.feedback.clear();
         self.show_inherited = false;
+        self.selection_press = None;
+        self.selection_popup = None;
         self.rebuild(cx);
         self.list.scroll_to(ListOffset { item_ix: self.view_rows.len(), offset_in_item: px(0.) });
         // The box holds what this task's held when it last showed.
@@ -452,6 +489,8 @@ impl TaskView {
         self.said_expanded.clear();
         self.feedback.clear();
         self.hovered = None;
+        self.selection_press = None;
+        self.selection_popup = None;
         self.rebuild(cx);
         self.sync_composer(cx);
         let placeholder = self.placeholder(cx);
@@ -1167,6 +1206,7 @@ impl TaskView {
 
     /// Edit message `item` in place.
     pub(super) fn start_editing(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_popup = None;
         let Some(text) = self.shown().read(cx).items().get(item).and_then(draft_of).map(|message| message.text) else {
             return;
         };
@@ -1223,6 +1263,7 @@ impl TaskView {
 
     /// Ask before rewinding to before message `item`.
     pub(super) fn ask_rewind(&mut self, item: usize, user: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_popup = None;
         let Some(row) = self.rows.iter().position(|row| matches!(row, Row::User { item: at, .. } if *at == item)) else { return };
         let session = self.session.read(cx);
         let mut files = turn_changes(session.items(), item..session.items().len(), session.worker_edits(), session.cwd());
@@ -1516,6 +1557,7 @@ impl TaskView {
     /// The reply's ⋯: Copy as Markdown, Quote in reply, Branch into a new
     /// task, Good answer, Report a problem.
     pub(super) fn open_reply_menu(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_popup = None;
         let text = self.shown().read(cx).items().get(item).and_then(chat::item_text).unwrap_or_default().to_string();
         let weak = cx.weak_entity();
         let (copy, quote, branch) = (text.clone(), text.clone(), weak.clone());
@@ -1545,6 +1587,255 @@ impl TaskView {
             cx.new(|cx| Menu::new(items, point(anchor.right(), anchor.bottom() + px(10.)), Anchor::TopRight, window, cx).width(270.));
         self.open_menu(menu, window, cx);
         self.reply_menu = Some(item);
+    }
+
+    /// Whether `/btw` side-thread actions apply to this chat.
+    fn can_btw(&self, cx: &App) -> bool {
+        if self.agent.is_some() {
+            return false;
+        }
+        let session = self.session.read(cx);
+        if session.session_id().is_none() {
+            return false;
+        }
+        let default_model = tasks::default_model(cx);
+        let active_model = session.models().0.as_deref().or(default_model.as_deref());
+        active_model.and_then(dove_agents::acp::parse_model_selector).is_none()
+    }
+
+    /// If the current window text selection lies wholly inside a single fenced
+    /// code block of a reply, return that block's language (for context menu
+    /// detail and "Copy as Markdown").
+    fn selected_code_language(&self, selected: &str, cx: &App) -> Option<String> {
+        let mut found: Option<(&str, Option<String>)> = None;
+        for reply in self.replies.values() {
+            for segment in &reply.segments {
+                match segment {
+                    Segment::Text { state, .. } => {
+                        if !state.read(cx).selected_text().trim().is_empty() {
+                            return None;
+                        }
+                    }
+                    Segment::Code(block) => {
+                        if block.selection.snapshot(cx).is_some() {
+                            if found.is_some() {
+                                return None;
+                            }
+                            found = Some((block.flat_code.as_ref(), block.language.as_ref().map(|lang| lang.to_string())));
+                        }
+                    }
+                }
+            }
+        }
+        // Reject selections that also spilled into non-reply chat elements
+        // (command output, notices, diff previews, thoughts) outside `self.replies`.
+        found.filter(|(code, _)| code.contains(selected)).and_then(|(_, lang)| lang)
+    }
+
+    /// Quote highlighted text above the composer so the user can type a
+    /// follow-up question about it.
+    fn ask_about_selection(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_popup = None;
+        TextSelection::clear(window, cx);
+        self.reply_to(&text, window, cx);
+        cx.notify();
+    }
+
+    /// Ask the AI immediately to explain the highlighted passage in context.
+    fn explain_selection(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_popup = None;
+        TextSelection::clear(window, cx);
+        let prompt = replying(Some(&text), "Explain this.".to_string());
+        if let Some(agent) = self.agent.clone() {
+            self.message_agent(agent, prompt, window, cx);
+        } else {
+            self.send(prompt, Vec::new(), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Quote highlighted text in the composer prefixed with `/btw ` so the
+    /// user can ask a side question without derailing the current task.
+    fn ask_selection_aside(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_popup = None;
+        TextSelection::clear(window, cx);
+        self.reply_to(&text, window, cx);
+        self.composer.update(cx, |composer, cx| {
+            let existing = composer.text(cx);
+            if !existing.trim_start().starts_with("/btw") {
+                let prefixed = if existing.trim().is_empty() { "/btw ".to_string() } else { format!("/btw {existing}") };
+                composer.set_text(prefixed, window, cx);
+            }
+            composer.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Immediately fork a `/btw` side thread asking the AI to explain the
+    /// highlighted passage without cluttering the main task.
+    fn explain_selection_aside(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_popup = None;
+        TextSelection::clear(window, cx);
+        let prompt = replying(Some(&text), "Explain this.".to_string());
+        cx.emit(TaskViewEvent::Btw { text: prompt, attachments: Vec::new() });
+        cx.notify();
+    }
+
+    /// Copy highlighted text and dismiss the selection toolbar.
+    fn copy_selection(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_popup = None;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        TextSelection::clear(window, cx);
+        cx.notify();
+    }
+
+    /// Right-click context menu on a chat selection.
+    fn open_selection_menu(
+        &mut self,
+        text: String,
+        language: Option<String>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        let summary = selection_summary(&text, language.as_deref());
+        let allow_btw = self.can_btw(cx);
+        let copy_kbd = crate::palette::keys_in(&gpui_kit::component::input::Copy, &["TextView", "Root"], cx).unwrap_or_default();
+        let (ask_text, explain_text, copy_text) = (text.clone(), text.clone(), text.clone());
+        let (ask_view, explain_view, copy_view) = (weak.clone(), weak.clone(), weak.clone());
+        let mut items = vec![
+            MenuItem::header("Selection", Some(SharedString::from(summary))),
+            MenuItem::new("Ask about this").ai().on_select(move |window, cx| {
+                ask_view.update(cx, |this, cx| this.ask_about_selection(ask_text.clone(), window, cx)).ok();
+            }),
+            MenuItem::new("Explain").ai().on_select(move |window, cx| {
+                explain_view.update(cx, |this, cx| this.explain_selection(explain_text.clone(), window, cx)).ok();
+            }),
+        ];
+        if allow_btw {
+            let (aside_text, aside_explain_text) = (text.clone(), text.clone());
+            let (aside_view, aside_explain_view) = (weak.clone(), weak.clone());
+            items.push(MenuItem::new("Ask in side thread").ai().detail("/btw").on_select(move |window, cx| {
+                aside_view.update(cx, |this, cx| this.ask_selection_aside(aside_text.clone(), window, cx)).ok();
+            }));
+            items.push(MenuItem::new("Explain in side thread").ai().detail("/btw").on_select(move |window, cx| {
+                aside_explain_view.update(cx, |this, cx| this.explain_selection_aside(aside_explain_text.clone(), window, cx)).ok();
+            }));
+        }
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new("Copy").icon(IconName::Copy).kbd(copy_kbd).on_select(move |window, cx| {
+            copy_view.update(cx, |this, cx| this.copy_selection(copy_text.clone(), window, cx)).ok();
+        }));
+        if let Some(lang) = language {
+            let md = markdown_fenced_code(&text, Some(&lang));
+            let md_view = weak.clone();
+            items.push(MenuItem::new("Copy as Markdown").icon(IconName::Code).on_select(move |window, cx| {
+                md_view.update(cx, |this, cx| this.copy_selection(md.clone(), window, cx)).ok();
+            }));
+        }
+        let menu = cx.new(|cx| Menu::new(items, position + point(px(2.), px(2.)), Anchor::TopLeft, window, cx).width(248.));
+        self.open_menu(menu, window, cx);
+    }
+
+    /// After a left-button drag or multi-click settles inside the chat, read
+    /// the window selection and show the floating selection toolbar if non-empty.
+    fn finish_selection_gesture(&mut self, end: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.selection_press.take() else { return };
+        let view = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let selected = TextSelection::selected_text(window, cx).trim().to_string();
+            let _ = view.update(cx, |this, cx| {
+                if selected.is_empty() || this.menu.is_some() || this.editing.is_some() {
+                    if this.selection_popup.take().is_some() {
+                        cx.notify();
+                    }
+                    return;
+                }
+                let language = this.selected_code_language(&selected, cx);
+                let scroll_y = this.list.scroll_px_offset_for_scrollbar().y;
+                this.selection_popup = Some(ChatSelectionPopup { text: selected, language, start, end, scroll_y });
+                cx.notify();
+            });
+        });
+    }
+
+    /// Floating selection toolbar positioned over the highlighted text/code in
+    /// the chat viewport.
+    fn render_selection_toolbar(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let popup = self.selection_popup.as_ref()?;
+        if self.menu.is_some() || self.editing.is_some() || self.rewind.is_some() {
+            return None;
+        }
+        let chat = self.chat_bounds.get();
+        let scroll_delta = self.list.scroll_px_offset_for_scrollbar().y - popup.scroll_y;
+        let sel_top = f32::from(popup.start.y.min(popup.end.y) - chat.top() + scroll_delta) - 14.;
+        let sel_bottom = f32::from(popup.start.y.max(popup.end.y) - chat.top() + scroll_delta) + 12.;
+        let center_x = f32::from((popup.start.x + popup.end.x) * 0.5 - chat.left());
+        let allow_btw = self.can_btw(cx);
+        let toolbar_width = if allow_btw { 236. } else { 166. };
+        let (left, top) = selection_toolbar_origin(
+            center_x,
+            sel_top,
+            sel_bottom,
+            toolbar_width,
+            f32::from(chat.size.width),
+            f32::from(chat.size.height),
+        )?;
+        let weak = cx.weak_entity();
+        let (ask_text, explain_text, copy_text) = (popup.text.clone(), popup.text.clone(), popup.text.clone());
+        let (ask_view, explain_view, copy_view) = (weak.clone(), weak.clone(), weak.clone());
+        let mut actions = vec![
+            SelectionToolbarAction {
+                id: "chat-selection-ask".into(),
+                label: "Ask".into(),
+                aria_label: "Ask about selection".into(),
+                icon: Some(IconName::Sparkles),
+                tooltip: Some("Quote and ask a question about this".into()),
+                primary: true,
+                on_click: Box::new(move |window, cx| {
+                    ask_view.update(cx, |this, cx| this.ask_about_selection(ask_text.clone(), window, cx)).ok();
+                }),
+            },
+            SelectionToolbarAction {
+                id: "chat-selection-explain".into(),
+                label: "Explain".into(),
+                aria_label: "Explain selection".into(),
+                icon: None,
+                tooltip: Some("Ask AI to explain this".into()),
+                primary: false,
+                on_click: Box::new(move |window, cx| {
+                    explain_view.update(cx, |this, cx| this.explain_selection(explain_text.clone(), window, cx)).ok();
+                }),
+            },
+        ];
+        if allow_btw {
+            let aside_text = popup.text.clone();
+            let aside_view = weak.clone();
+            actions.push(SelectionToolbarAction {
+                id: "chat-selection-aside".into(),
+                label: "Aside".into(),
+                aria_label: "Ask in side thread".into(),
+                icon: Some(IconName::GitFork),
+                tooltip: Some("Ask in a /btw side thread without changing this task".into()),
+                primary: false,
+                on_click: Box::new(move |window, cx| {
+                    aside_view.update(cx, |this, cx| this.ask_selection_aside(aside_text.clone(), window, cx)).ok();
+                }),
+            });
+        }
+        actions.push(SelectionToolbarAction {
+            id: "chat-selection-copy".into(),
+            label: SharedString::default(),
+            aria_label: "Copy selection".into(),
+            icon: Some(IconName::Copy),
+            tooltip: Some("Copy".into()),
+            primary: false,
+            on_click: Box::new(move |window, cx| {
+                copy_view.update(cx, |this, cx| this.copy_selection(copy_text.clone(), window, cx)).ok();
+            }),
+        });
+        Some(selection_toolbar("chat-selection-toolbar", left, top, actions, self.selection_toolbar_bounds.clone(), t, cx))
     }
 
     /// A new task that goes on from here: it gets the chat shown up to
@@ -2398,17 +2689,43 @@ impl Render for TaskView {
             self.placeholder = placeholder.clone();
             self.composer.update(cx, |composer, cx| composer.set_placeholder(placeholder, window, cx));
         }
+        self.selection_toolbar_bounds.set(None);
+        let selection_bar = self.render_selection_toolbar(&t, cx);
+        let chat_bounds = self.chat_bounds.clone();
         v_flex()
             .id("task-view")
             .relative()
             .track_focus(&self.focus_handle)
-            // Esc closes the context card over the box before the box
-            // takes it as Stop.
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && this.context_card {
-                    this.context_card = false;
-                    cx.stop_propagation();
+            // Dismiss the floating selection toolbar when clicking outside the chat pane.
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                if this.selection_popup.take().is_some() {
                     cx.notify();
+                }
+            }))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if this.selection_toolbar_bounds.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                    return;
+                }
+                if event.button == MouseButton::Left
+                    && !this.chat_bounds.get().contains(&event.position)
+                    && this.selection_popup.take().is_some()
+                {
+                    cx.notify();
+                }
+            }))
+            // Esc closes the selection toolbar or context card over the box
+            // before the box takes it as Stop.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    if this.selection_popup.take().is_some() {
+                        TextSelection::clear(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.context_card {
+                        this.context_card = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }))
             .size_full()
@@ -2430,14 +2747,70 @@ impl Render for TaskView {
             .children(branch)
             .child(
                 div()
+                    .id("task-chat-viewport")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        if this.selection_toolbar_bounds.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                            return;
+                        }
+                        match event.button {
+                            MouseButton::Left => {
+                                if !event.modifiers.shift
+                                    || this.selection_popup.is_some()
+                                    || this.focus_handle.contains_focused(window, cx)
+                                {
+                                    this.selection_press = Some(event.position);
+                                }
+                                if this.selection_popup.take().is_some() {
+                                    cx.notify();
+                                }
+                            }
+                            MouseButton::Right => {
+                                let has_chat_selection = this.selection_popup.is_some() || this.focus_handle.contains_focused(window, cx);
+                                let selected = if has_chat_selection {
+                                    let live = TextSelection::selected_text(window, cx).trim().to_string();
+                                    if live.is_empty() {
+                                        this.selection_popup.as_ref().map(|popup| popup.text.clone()).unwrap_or_default()
+                                    } else {
+                                        live
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                if !selected.is_empty() {
+                                    let language = this
+                                        .selected_code_language(&selected, cx)
+                                        .or_else(|| this.selection_popup.as_ref().and_then(|popup| popup.language.clone()));
+                                    this.selection_popup = None;
+                                    this.selection_press = None;
+                                    cx.stop_propagation();
+                                    this.open_selection_menu(selected, language, event.position, window, cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                            this.finish_selection_gesture(event.position, window, cx);
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                            this.finish_selection_gesture(event.position, window, cx);
+                        }),
+                    )
                     .child(chat)
                     .child(watch)
+                    .child(canvas(move |bounds, _, _| chat_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                     .child(chat_scrollbar(&self.list, &t))
-                    .children(latest),
+                    .children(latest)
+                    .children(selection_bar),
             )
             .children(held_follow_up)
             .children(loose)

@@ -306,9 +306,12 @@ impl TextSelectionRegistration {
         self
     }
 
+    // dove patch (paint-order text selection): expose `in_paint_order` so host
+    // selectable elements (chat code blocks, tool output) interleave in exact
+    // document order with neighboring `TextView`s during cross-element drags.
     /// Uses the order of the TextViews in a complete painted frame. A cached
     /// view keeps that order while only some of its siblings paint again.
-    pub(crate) fn in_paint_order(mut self) -> Self {
+    pub fn in_paint_order(mut self) -> Self {
         self.paint_order = true;
         self
     }
@@ -3442,14 +3445,19 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
         }
     });
 
+    // dove patch (selection mouse-up capture): end selection on capture so
+    // `on_click` controls calling `cx.stop_propagation()` don't leave
+    // `is_selecting` / `mouse_down_prepared` stuck true for the next drag.
     let mouse_up_state = state.downgrade();
     window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-        if phase.bubble()
+        if phase.capture()
             && let Some(state) = mouse_up_state.upgrade()
         {
             state.update(cx, |state, cx| {
                 state.mouse_down_prepared = false;
-                state.end(cx)
+                if state.touch.drag.is_none() {
+                    state.end(cx);
+                }
             });
         }
     });

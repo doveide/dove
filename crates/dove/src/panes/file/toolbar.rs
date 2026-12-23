@@ -3,18 +3,30 @@
 //! which line a press on the line numbers is on.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
     Icon,
-    input::{OverviewRulerDecoration, OverviewRulerLane, RopeExt as _},
+    input::{self, OverviewRulerDecoration, OverviewRulerLane, RopeExt as _},
 };
 
 use gpui_kit::*;
 
 use super::{Ask, FilePanel};
 use crate::{
-    kit,
+    kit::{self, Menu, MenuEvent, MenuItem, SelectionToolbarAction, selection_summary, selection_toolbar, selection_toolbar_origin},
+    panes::agents_panel::{self, CodeRef},
     theme::{Tokens, tokens, with_alpha},
 };
+
+/// Active selection in rendered Markdown mode, driving the floating selection
+/// toolbar above the highlighted passage.
+pub(super) struct RenderedSelectionPopup {
+    pub text: String,
+    pub lines: Option<(u32, u32)>,
+    pub start: Point<Pixels>,
+    pub end: Point<Pixels>,
+    pub scroll_y: Pixels,
+}
 
 /// The toolbar's height, and how far left of the selection's end it
 /// starts.
@@ -84,16 +96,13 @@ impl FilePanel {
     }
 
     /// The toolbar over a selection made in the focused editor, while no
-    /// menu or popover covers it.
+    /// menu or popover covers it — or over a selection in rendered Markdown.
     pub(super) fn render_selection_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.menu.is_some()
-            || self.peek.is_some()
-            || self.quick_fix.is_some()
-            || self.rename.is_some()
-            || self.load_error.is_some()
-            || self.rendered
-        {
+        if self.menu.is_some() || self.peek.is_some() || self.quick_fix.is_some() || self.rename.is_some() || self.load_error.is_some() {
             return None;
+        }
+        if self.rendered {
+            return self.render_rendered_selection_toolbar(cx);
         }
         let editor = self.editor.read(cx);
         let range = editor.selected_range();
@@ -203,6 +212,188 @@ impl FilePanel {
                 .child(kit::kbd("Ctrl I", &t))
                 .into_any_element(),
         )
+    }
+
+    /// Map the active rendered Markdown selection's source byte range to 1-based
+    /// inclusive line numbers in the underlying Markdown file.
+    pub(super) fn rendered_selected_lines(&self, cx: &App) -> Option<(u32, u32)> {
+        let range = self.rendered_view.as_ref()?.read(cx).selected_source_range()?;
+        if range.is_empty() {
+            return None;
+        }
+        let rope = self.editor.read(cx).text();
+        let len = rope.len();
+        let start = rope.offset_to_point(range.start.min(len));
+        let end = rope.offset_to_point(range.end.min(len));
+        Some(super::ask::lines_of(start.row, end.row, end.column))
+    }
+
+    /// Build a [`CodeRef`] for a rendered Markdown selection.
+    pub(super) fn rendered_code_ref(&self, text: String, lines: Option<(u32, u32)>) -> CodeRef {
+        let line_count = text.lines().count().max(1) as u32;
+        CodeRef { path: self.path.clone(), lines: lines.or(Some((1, line_count))), text: Some(text) }
+    }
+
+    /// Settle a left-button drag or multi-click inside rendered Markdown and
+    /// open the floating selection toolbar when text is highlighted.
+    pub(super) fn finish_rendered_selection_gesture(&mut self, end: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.rendered_selection_press.take() else { return };
+        let view = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = TextSelection::selected_text(window, cx);
+            let _ = view.update(cx, |this, cx| {
+                let selected = this.rendered_view.as_ref().map(|rv| rv.read(cx).selected_text().trim().to_string()).unwrap_or_default();
+                if selected.is_empty() || !this.rendered || this.menu.is_some() {
+                    if this.rendered_selection_popup.take().is_some() {
+                        cx.notify();
+                    }
+                    return;
+                }
+                let lines = this.rendered_selected_lines(cx);
+                let scroll_y = this.rendered_view.as_ref().map_or(px(0.), |rv| rv.read(cx).list_state().scroll_px_offset_for_scrollbar().y);
+                this.rendered_selection_popup = Some(RenderedSelectionPopup { text: selected, lines, start, end, scroll_y });
+                cx.notify();
+            });
+        });
+    }
+
+    /// Quote rendered Markdown selection in the agents panel composer.
+    fn rendered_ask_selection(&mut self, text: String, lines: Option<(u32, u32)>, window: &mut Window, cx: &mut Context<Self>) {
+        self.rendered_selection_popup = None;
+        TextSelection::clear(window, cx);
+        let code = self.rendered_code_ref(text, lines);
+        window.defer(cx, move |window, cx| agents_panel::add_context(code, window, cx));
+        cx.notify();
+    }
+
+    /// Ask AI to explain a rendered Markdown selection in the agents panel.
+    fn rendered_explain_selection(&mut self, text: String, lines: Option<(u32, u32)>, window: &mut Window, cx: &mut Context<Self>) {
+        self.rendered_selection_popup = None;
+        TextSelection::clear(window, cx);
+        let code = self.rendered_code_ref(text, lines);
+        let prompt = format!("Explain this passage from `{}`.", self.name);
+        window.defer(cx, move |window, cx| agents_panel::ask(prompt, Some(code), window, cx));
+        cx.notify();
+    }
+
+    /// Copy rendered Markdown selection and dismiss the floating toolbar.
+    fn rendered_copy_selection(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.rendered_selection_popup = None;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        TextSelection::clear(window, cx);
+        cx.notify();
+    }
+
+    /// Right-click context menu for highlighted text in rendered Markdown.
+    pub(super) fn open_rendered_selection_menu(
+        &mut self,
+        text: String,
+        lines: Option<(u32, u32)>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        let detail = match lines {
+            Some((first, last)) if first == last => format!("{} {first}", self.name),
+            Some((first, last)) => format!("{} {first}–{last}", self.name),
+            None => selection_summary(&text, None),
+        };
+        let copy_kbd = crate::palette::keys_in(&input::Copy, &["TextView", "Root"], cx).unwrap_or_default();
+        let (ask_text, explain_text, add_text, copy_text) = (text.clone(), text.clone(), text.clone(), text);
+        let (ask_view, explain_view, add_view, copy_view) = (weak.clone(), weak.clone(), weak.clone(), weak);
+        let items = vec![
+            MenuItem::header("Selection", Some(SharedString::from(detail))),
+            MenuItem::new("Ask AI about this").ai().on_select(move |window, cx| {
+                ask_view.update(cx, |this, cx| this.rendered_ask_selection(ask_text.clone(), lines, window, cx)).ok();
+            }),
+            MenuItem::new("Explain").ai().on_select(move |window, cx| {
+                explain_view.update(cx, |this, cx| this.rendered_explain_selection(explain_text.clone(), lines, window, cx)).ok();
+            }),
+            MenuItem::new("Add to chat").icon(IconName::Plus).detail("as context").on_select(move |window, cx| {
+                add_view.update(cx, |this, cx| this.rendered_ask_selection(add_text.clone(), lines, window, cx)).ok();
+            }),
+            MenuItem::separator(),
+            MenuItem::new("Copy").icon(IconName::Copy).kbd(copy_kbd).on_select(move |window, cx| {
+                copy_view.update(cx, |this, cx| this.rendered_copy_selection(copy_text.clone(), window, cx)).ok();
+            }),
+        ];
+        let menu = cx.new(|cx| Menu::new(items, position + point(px(2.), px(2.)), Anchor::TopLeft, window, cx).width(248.));
+        let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
+            if matches!(event, MenuEvent::Dismissed) {
+                this.menu = None;
+                cx.notify();
+            }
+        });
+        self.menu = Some((menu, subscription));
+        cx.notify();
+    }
+
+    /// Floating selection toolbar shown above highlighted text in rendered
+    /// Markdown mode.
+    fn render_rendered_selection_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let popup = self.rendered_selection_popup.as_ref()?;
+        let pane = self.bounds.get();
+        let current_scroll = self.rendered_view.as_ref().map_or(px(0.), |rv| rv.read(cx).list_state().scroll_px_offset_for_scrollbar().y);
+        let scroll_delta = current_scroll - popup.scroll_y;
+        let sel_top = f32::from(popup.start.y.min(popup.end.y) - pane.top() + scroll_delta) - 14.;
+        let sel_bottom = f32::from(popup.start.y.max(popup.end.y) - pane.top() + scroll_delta) + 12.;
+        let center_x = f32::from((popup.start.x + popup.end.x) * 0.5 - pane.left());
+        let (left, top) =
+            selection_toolbar_origin(center_x, sel_top, sel_bottom, 246., f32::from(pane.size.width), f32::from(pane.size.height))?;
+        let t = tokens(cx);
+        let weak = cx.weak_entity();
+        let lines = popup.lines;
+        let (ask_text, explain_text, add_text, copy_text) =
+            (popup.text.clone(), popup.text.clone(), popup.text.clone(), popup.text.clone());
+        let (ask_view, explain_view, add_view, copy_view) = (weak.clone(), weak.clone(), weak.clone(), weak);
+        let actions = vec![
+            SelectionToolbarAction {
+                id: "md-selection-ask".into(),
+                label: "Ask".into(),
+                aria_label: "Ask AI about selection".into(),
+                icon: Some(IconName::Sparkles),
+                tooltip: Some("Ask AI about this passage".into()),
+                primary: true,
+                on_click: Box::new(move |window, cx| {
+                    ask_view.update(cx, |this, cx| this.rendered_ask_selection(ask_text.clone(), lines, window, cx)).ok();
+                }),
+            },
+            SelectionToolbarAction {
+                id: "md-selection-explain".into(),
+                label: "Explain".into(),
+                aria_label: "Explain selection".into(),
+                icon: None,
+                tooltip: Some("Ask AI to explain this passage".into()),
+                primary: false,
+                on_click: Box::new(move |window, cx| {
+                    explain_view.update(cx, |this, cx| this.rendered_explain_selection(explain_text.clone(), lines, window, cx)).ok();
+                }),
+            },
+            SelectionToolbarAction {
+                id: "md-selection-add".into(),
+                label: "Add to chat".into(),
+                aria_label: "Add selection to chat".into(),
+                icon: None,
+                tooltip: Some("Attach as context in the chat box".into()),
+                primary: false,
+                on_click: Box::new(move |window, cx| {
+                    add_view.update(cx, |this, cx| this.rendered_ask_selection(add_text.clone(), lines, window, cx)).ok();
+                }),
+            },
+            SelectionToolbarAction {
+                id: "md-selection-copy".into(),
+                label: SharedString::default(),
+                aria_label: "Copy selection".into(),
+                icon: Some(IconName::Copy),
+                tooltip: Some("Copy".into()),
+                primary: false,
+                on_click: Box::new(move |window, cx| {
+                    copy_view.update(cx, |this, cx| this.rendered_copy_selection(copy_text.clone(), window, cx)).ok();
+                }),
+            },
+        ];
+        Some(selection_toolbar("md-selection-toolbar", left, top, actions, self.rendered_toolbar_bounds.clone(), &t, cx))
     }
 
     /// The 0-based line whose number is under `position`, when it is on

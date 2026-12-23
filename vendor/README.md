@@ -579,3 +579,13 @@ dove uses it for a file shown twice (a split): what you type in one view goes in
 
 - `gpui-base/src/text/inline.rs`: register the `MouseUpEvent` link listener whenever `self.links` is non-empty rather than gating registration on `!is_selection`, so clicking a link right after a prior selection isn't dropped if `MouseUp` arrives before a repaint.
 - `gpui-base/src/text/state.rs` (`TextViewState::suppresses_link_click`), `inline.rs`, `inline_object.rs`: suppress link activation on select-all, multi-click selections, and drags beyond 4 px, while allowing normal clicks with 1–4 px of pointer jitter (clearing the micro-selection with `TextSelection::clear`). Test: `crates/dove/src/markdown_links.rs` `selectable_text_view_link_clicks_survive_jitter_and_prior_selection`. Marked `// dove patch (selectable link clicks)`.
+
+## gpui-base: paint-order text selection
+
+- `gpui-component/gpui-base/src/text_selection.rs`: `TextSelectionRegistration::in_paint_order` is public (`pub fn` instead of `pub(crate) fn`).
+
+dove's syntax-highlighted selectable code blocks and chat outputs (`crates/dove/src/kit/selectable.rs`) use it so cross-element drag selection interleaves seamlessly in document order with neighboring `TextView` prose segments. Marked `// dove patch (paint-order text selection)`.
+
+## gpui-base: end text selection on mouse-up capture
+
+- `gpui-component/gpui-base/src/text_selection.rs` (`paint_text_selection`): reset `mouse_down_prepared` and end non-touch-edge selections in the `MouseUpEvent` capture phase instead of bubble. Otherwise clicking any control whose `on_click` calls `cx.stop_propagation()` (such as the composer's "Replying to" dismiss button) swallowed the `MouseUpEvent`, leaving `is_selecting` and `mouse_down_prepared` stuck true so the next drag extended from that button across unrelated text. Test: `kit::selectable::tests::stop_propagating_click_does_not_stick_selection`. Marked `// dove patch (selection mouse-up capture)`.

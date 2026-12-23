@@ -28,6 +28,7 @@ use std::{
 
 use dove_agents::{Item, NoticeLevel, Status, ToolCall, ToolKind, ToolStatus};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TextSelectionHandle;
 use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
     scroll::{Scrollbar, ScrollbarMode, ScrollbarThumbStyle},
@@ -46,7 +47,7 @@ use crate::{
     agents::AgentSession,
     chrome::hover_card::{CodeLine, highlight_lines},
     diagram::Diagram,
-    kit::{Btn, Control as _, Role, ring},
+    kit::{Btn, Control as _, Role, SelectableStyledText, flatten_code_lines, ring},
     panes::agent::{
         code_context::{self, Quote, Source},
         composer::quote_chip,
@@ -1057,16 +1058,24 @@ pub(super) enum Segment {
 /// language and its highlighted lines. A closed ```` ```mermaid ```` block
 /// that parses carries its diagram, drawn instead of the code.
 pub(super) struct CodeBlock {
+    pub language: Option<SharedString>,
     pub name: Option<SharedString>,
     pub lines: Option<SharedString>,
     pub code: SharedString,
     pub highlighted: Vec<CodeLine>,
+    /// All lines joined by `'\n'` with byte-offset highlights, fed directly
+    /// to [`SelectableStyledText`].
+    pub flat_code: SharedString,
+    pub flat_highlights: Vec<(Range<usize>, HighlightStyle)>,
     /// The fence is still open (the reply is streaming).
     pub open: bool,
     pub diagram: Option<Diagram>,
     /// How far its lines are scrolled sideways; kept while the block
     /// streams in.
     pub scroll: ScrollHandle,
+    /// Window-level selection participant for this block; kept across
+    /// streaming appends so dragging doesn't drop mid-stream.
+    pub selection: TextSelectionHandle,
 }
 
 /// A span of a reply: markdown, or a fence with its info string.
@@ -1264,6 +1273,13 @@ impl Reply {
                                 _ => None,
                             };
                             let scroll = prev.map_or_else(ScrollHandle::new, |old| old.scroll.clone());
+                            let selection = match prev {
+                                Some(old) => {
+                                    old.selection.set_fallback_copy_text(*code, cx);
+                                    old.selection.clone()
+                                }
+                                None => TextSelectionHandle::new(*code, cx),
+                            };
                             // While the fence is still open, reuse already-
                             // highlighted complete lines; once closed, run one
                             // full pass so multi-line syntax is exact.
@@ -1272,14 +1288,20 @@ impl Reply {
                             } else {
                                 highlight_lines(code, &language, &theme)
                             };
+                            let (flat_code, flat_highlights) = flatten_code_lines(&highlighted);
+                            let lang = (!language.is_empty()).then(|| SharedString::from(language));
                             Segment::Code(Rc::new(CodeBlock {
+                                language: lang,
                                 name: name.map(SharedString::from),
                                 lines: lines.map(SharedString::from),
                                 code: SharedString::from(code.to_string()),
                                 highlighted,
+                                flat_code,
+                                flat_highlights,
                                 open: *open,
                                 diagram: (mermaid && !*open).then(|| Diagram::parse(code)).flatten(),
                                 scroll,
+                                selection,
                             }))
                         }
                     };
@@ -1855,7 +1877,7 @@ impl TaskView {
                     .into_any_element(),
                 Segment::Code(block) => match &block.diagram {
                     Some(diagram) => self.diagram_card(ix, (item, segment_ix), block, diagram, t, cx),
-                    None => code_block(block.clone(), (item, segment_ix), t),
+                    None => code_block(block.clone(), (item, segment_ix), self.chat_focus_handle(), t),
                 },
             });
         }
@@ -1942,7 +1964,7 @@ impl TaskView {
                     .managed_tooltip(|window, cx| Tooltip::new("Copy the source").build(window, cx))
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))),
             );
-        let body = if source { code_lines(block, key, t) } else { crate::diagram::render(diagram, t, cx) };
+        let body = if source { code_lines(block, key, self.chat_focus_handle(), t) } else { crate::diagram::render(diagram, t, cx) };
         v_flex()
             .w_full()
             .py(px(8.))
@@ -2065,7 +2087,15 @@ impl TaskView {
             .rounded(px(8.))
             .bg(with_alpha(role.color(t), 0x12))
             .child(div().pt(px(1.)).child(Icon::new(IconName::ListChecks).size(px(15.)).text_color(role.color(t))))
-            .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(text))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(t.text)
+                    .child(SelectableStyledText::new("chat-brief-text", text).focus_handle(self.chat_focus_handle())),
+            )
             .into_any_element()
     }
 
@@ -2090,13 +2120,10 @@ impl TaskView {
                 ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(t.text_secondary)
-                    .child(SharedString::from(text)),
+                div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(
+                    SelectableStyledText::new(ElementId::NamedInteger("chat-notice-text".into(), item as u64), SharedString::from(text))
+                        .focus_handle(self.chat_focus_handle()),
+                ),
             )
             .into_any_element()
     }
@@ -2264,12 +2291,9 @@ impl TaskView {
             (false, true) => (IconName::Check, t.green, "Finished"),
             (false, false) => (IconName::Check, t.green, "Handed in its result"),
         };
-        let lines: Vec<SharedString> = text
-            .lines()
-            .map(str::trim_end)
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| SharedString::from(line.to_string()))
-            .collect();
+        let body_text: SharedString =
+            text.lines().map(str::trim_end).filter(|line| !line.trim().is_empty()).collect::<Vec<_>>().join("\n").into();
+        let focus = self.chat_focus_handle();
         v_flex()
             .w_full()
             .rounded(px(7.))
@@ -2287,18 +2311,20 @@ impl TaskView {
                     .child(Icon::new(icon).size(px(12.)).text_color(color))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(label)),
             )
-            .when(!lines.is_empty(), |this| {
+            .when(!body_text.is_empty(), |this| {
                 this.child(
-                    v_flex()
+                    div()
                         .w_full()
-                        .gap(px(6.))
                         .pb(px(9.))
                         .pl(px(27.))
                         .pr(px(12.))
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(t.text_secondary)
-                        .children(lines.into_iter().map(|line| div().child(line))),
+                        .child(
+                            SelectableStyledText::new(ElementId::NamedInteger("chat-result-text".into(), item as u64), body_text)
+                                .focus_handle(focus),
+                        ),
                 )
             })
             .into_any_element()
@@ -2420,7 +2446,7 @@ impl TaskView {
 }
 
 /// A code block: "gutter.rs  36–41" and Copy over the highlighted lines.
-fn code_block(block: Rc<CodeBlock>, key: (usize, usize), t: &Tokens) -> AnyElement {
+fn code_block(block: Rc<CodeBlock>, key: (usize, usize), focus: FocusHandle, t: &Tokens) -> AnyElement {
     let code = block.code.clone();
     let id = SharedString::from(format!("chat-code-copy-{}-{}", key.0, key.1));
     let copied = t.text;
@@ -2453,14 +2479,15 @@ fn code_block(block: Rc<CodeBlock>, key: (usize, usize), t: &Tokens) -> AnyEleme
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))),
                 ),
         )
-        .child(code_lines(&block, key, t))
+        .child(code_lines(&block, key, focus, t))
         .into_any_element()
 }
 
-/// A block's highlighted lines, as wide as the longest: a line wider than
-/// the card scrolls sideways (shift+wheel, a trackpad's sideways swipe, the
-/// thin bar under the lines), while an up/down wheel goes on to the chat.
-fn code_lines(block: &CodeBlock, key: (usize, usize), t: &Tokens) -> AnyElement {
+/// A block's highlighted lines, selectable and as wide as the longest: a line
+/// wider than the card scrolls sideways (shift+wheel, a trackpad's sideways
+/// swipe, the thin bar under the lines), while an up/down wheel goes on to the
+/// chat.
+fn code_lines(block: &CodeBlock, key: (usize, usize), focus: FocusHandle, t: &Tokens) -> AnyElement {
     let (thumb, hover, active) = (t.veil(0x14), t.veil(0x24), t.veil(0x33));
     let thumb_style = |bg: Hsla| move |style: ScrollbarThumbStyle| style.bg(bg).width(px(4.)).inset(px(1.)).radius(px(2.));
     let lines = div()
@@ -2471,11 +2498,23 @@ fn code_lines(block: &CodeBlock, key: (usize, usize), t: &Tokens) -> AnyElement 
         .restrict_scroll_to_axis()
         .track_scroll(&block.scroll)
         .child(
-            v_flex()
+            div()
                 .flex_none()
                 .min_w_full()
-                .gap(px(2.))
-                .children(block.highlighted.iter().map(|(text, highlights)| code_line(text, highlights, t))),
+                .whitespace_nowrap()
+                .font_family(t.mono_font.clone())
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(t.code_text)
+                .child(
+                    SelectableStyledText::with_handle(
+                        SharedString::from(format!("chat-code-select-{}-{}", key.0, key.1)),
+                        block.selection.clone(),
+                        block.flat_code.clone(),
+                    )
+                    .highlights(block.flat_highlights.clone())
+                    .focus_handle(focus),
+                ),
         );
     // The bar's 6px lane is the card's bottom padding, 2px under the last
     // line; it shows only when a line is wider than the card.
@@ -2494,17 +2533,6 @@ fn code_lines(block: &CodeBlock, key: (usize, usize), t: &Tokens) -> AnyElement 
             }),
     );
     div().relative().w_full().child(lines).child(bar).into_any_element()
-}
-
-/// One highlighted line of a code block, unwrapped.
-fn code_line(text: &SharedString, highlights: &[(Range<usize>, HighlightStyle)], t: &Tokens) -> Div {
-    div()
-        .whitespace_nowrap()
-        .font_family(t.mono_font.clone())
-        .text_size(px(11.5))
-        .line_height(px(15.))
-        .text_color(t.code_text)
-        .child(StyledText::new(text.clone()).with_highlights(highlights.to_vec()))
 }
 
 /// Your message as markdown that keeps its lines as typed: a single line
