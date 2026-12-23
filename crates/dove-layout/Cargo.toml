@@ -1,0 +1,16 @@
+[package]
+name = "dove-layout"
+description = "GPUI-free workspace layout tree, dock state, pane model, and versioned persistence for dove"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dove-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

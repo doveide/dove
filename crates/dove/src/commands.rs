@@ -1,0 +1,241 @@
+//! Bridge between GPUI-free [`dove_commands`] (`CommandRegistry`, `KeymapDispatcher`)
+//! and dove's GPUI `Action` layer.
+//!
+//! All GPUI action resolution and dispatch stay strictly inside `crates/dove`
+//! while command metadata, aliases, search, and chorded keymap resolution live
+//! in `dove-commands`.
+
+use std::sync::OnceLock;
+
+use anyhow::{Context as _, Result, anyhow};
+use dove_commands::{
+    BindingSource, CommandDescriptor, CommandGroup as CoreCommandGroup, CommandInvocation, CommandRegistry, KeyBindingEntry,
+    KeymapDispatcher,
+};
+use dove_types::{CommandId, KeyBindingContextPredicate};
+use gpui_kit::*;
+
+use crate::{actions, theme::ThemeKey, types_compat};
+
+/// GPUI global wrapper exposing the initialized [`CommandRegistry`].
+pub struct GlobalCommandRegistry {
+    pub registry: &'static CommandRegistry,
+}
+
+impl Global for GlobalCommandRegistry {}
+
+/// Initialize the global [`CommandRegistry`] on GPUI's `App`.
+pub fn init(cx: &mut App) {
+    cx.set_global(GlobalCommandRegistry { registry: registry() });
+}
+
+/// Return the process-wide static [`CommandRegistry`] populated from
+/// [`actions::commands`] and [`actions::default_bindings`].
+pub fn registry() -> &'static CommandRegistry {
+    static REGISTRY: OnceLock<CommandRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(build_registry)
+}
+
+/// Build a [`CommandRegistry`] populated from [`actions::commands`] and any
+/// additional actions bound in [`actions::default_bindings`].
+pub fn build_registry() -> CommandRegistry {
+    let mut reg = CommandRegistry::new();
+
+    let default_theme = ThemeKey::dark();
+    for spec in actions::commands("shell", &default_theme, true, true) {
+        let id = spec.action.name();
+        let accepts_args = id == actions::SelectTheme(SharedString::default()).name();
+        let works_without_project = actions::works_without_project(spec.action.as_ref());
+        let mut desc =
+            CommandDescriptor::new(id, spec.label.to_string(), map_group(spec.group)).works_without_project(works_without_project);
+        if let Some(detail) = spec.detail {
+            desc = desc.with_detail(detail.to_string());
+        }
+        if accepts_args {
+            desc = desc.with_args();
+        }
+        // Only overwrite if not already registered (e.g. `SelectTheme` appears once per theme).
+        if !reg.contains(&desc.id) {
+            reg.register(desc);
+        } else if accepts_args {
+            reg.register(CommandDescriptor::new(id, "Select theme", CoreCommandGroup::View).with_args().works_without_project(true));
+        }
+    }
+
+    let no_action_name = NoAction.name();
+    for binding in actions::default_bindings() {
+        let name = binding.action().name();
+        if name == no_action_name || reg.contains(&CommandId::from(name)) {
+            continue;
+        }
+        let title = humanize_action_name(name);
+        let group = infer_group_for_action(name);
+        let mut desc = CommandDescriptor::new(name, title, group).works_without_project(actions::works_without_project(binding.action()));
+        if let Some(pred) = binding.predicate() {
+            desc = desc.with_default_context(pred.to_string());
+        }
+        reg.register(desc);
+    }
+
+    reg
+}
+
+/// Build a GPUI-free [`KeymapDispatcher`] populated from [`actions::default_bindings`].
+pub fn default_keymap_dispatcher() -> KeymapDispatcher {
+    let mut dispatcher = KeymapDispatcher::new();
+    let no_action_name = NoAction.name();
+
+    for binding in actions::default_bindings() {
+        let keys: Vec<dove_types::Keystroke> =
+            binding.keystrokes().iter().map(|k| types_compat::keystroke_from_gpui(k.as_keystroke())).collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let action_name = binding.action().name();
+        let context = match binding.predicate() {
+            Some(pred) => {
+                let expr = pred.to_string();
+                match KeyBindingContextPredicate::parse(&expr) {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        log::warn!("skipping default binding for {action_name} with unparseable context predicate {expr:?}: {err}");
+                        continue;
+                    }
+                }
+            }
+            None => None,
+        };
+        let entry = if action_name == no_action_name {
+            KeyBindingEntry::unbind(keys, context, BindingSource::Default)
+        } else {
+            KeyBindingEntry::bind(keys, CommandInvocation::new(action_name), context, BindingSource::Default)
+        };
+        dispatcher.add_binding(entry);
+    }
+
+    dispatcher
+}
+
+/// All registered canonical command IDs (sorted), for settings JSON Schema
+/// dynamic enums (`DynamicEnums.actions`) and command completion.
+pub fn command_ids() -> Vec<String> {
+    registry().command_ids()
+}
+
+/// Resolve a [`CommandInvocation`] (including aliases and parameterized actions
+/// like `dove::SelectTheme`) into a boxed GPUI [`Action`].
+pub fn resolve_action(invocation: &CommandInvocation, cx: &App) -> Result<Box<dyn Action>> {
+    let resolved_id = registry().resolve_id(&invocation.id);
+    if resolved_id.as_str() == actions::SelectTheme(SharedString::default()).name() {
+        let theme_name = invocation
+            .args
+            .as_ref()
+            .and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("theme").and_then(serde_json::Value::as_str))
+                    .or_else(|| v.get("name").and_then(serde_json::Value::as_str))
+            })
+            .ok_or_else(|| anyhow!("dove::SelectTheme requires a theme name argument"))?;
+        return Ok(Box::new(actions::SelectTheme(SharedString::from(theme_name.to_owned()))));
+    }
+    cx.build_action(resolved_id.as_str(), invocation.args.clone()).map_err(|err| anyhow!("could not build action {}: {err}", resolved_id))
+}
+
+/// Resolve and dispatch a [`CommandInvocation`] onto `window`.
+pub fn dispatch_invocation(invocation: &CommandInvocation, window: &mut Window, cx: &mut App) -> Result<()> {
+    let action = resolve_action(invocation, cx).with_context(|| format!("dispatching command {}", invocation.id))?;
+    window.dispatch_action(action, cx);
+    Ok(())
+}
+
+fn map_group(group: actions::CommandGroup) -> CoreCommandGroup {
+    match group {
+        actions::CommandGroup::Blocks => CoreCommandGroup::Blocks,
+        actions::CommandGroup::Agents => CoreCommandGroup::Agents,
+        actions::CommandGroup::View => CoreCommandGroup::View,
+        actions::CommandGroup::Git => CoreCommandGroup::Git,
+        actions::CommandGroup::File => CoreCommandGroup::File,
+        actions::CommandGroup::Build => CoreCommandGroup::Build,
+    }
+}
+
+fn infer_group_for_action(name: &str) -> CoreCommandGroup {
+    if name.starts_with("dock::") {
+        CoreCommandGroup::Blocks
+    } else if name.starts_with("input::") || name.contains("Editor") || name.contains("Symbol") || name.contains("QuickFix") {
+        CoreCommandGroup::Editor
+    } else if name.contains("Git") || name.contains("Commit") || name.contains("Branch") {
+        CoreCommandGroup::Git
+    } else if name.contains("Build") || name.contains("Test") || name.contains("Debug") || name.contains("Problem") {
+        CoreCommandGroup::Build
+    } else if name.contains("Agent") || name.contains("Request") || name.contains("Task") || name.contains("Flow") {
+        CoreCommandGroup::Agents
+    } else if name.contains("File") || name.contains("Folder") || name.contains("Path") {
+        CoreCommandGroup::File
+    } else {
+        CoreCommandGroup::View
+    }
+}
+
+fn humanize_action_name(name: &str) -> String {
+    let leaf = name.rsplit("::").next().unwrap_or(name);
+    let mut out = String::with_capacity(leaf.len() + 4);
+    for (idx, ch) in leaf.chars().enumerate() {
+        if idx > 0 && ch.is_ascii_uppercase() {
+            out.push(' ');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::rust_2024::test;
+
+    #[test]
+    fn registry_contains_palette_and_bound_actions() {
+        let reg = registry();
+        assert!(reg.len() >= 80, "expected full dove command set, got {}", reg.len());
+        assert!(reg.contains(&CommandId::from("dove::OpenSettings")));
+        assert!(reg.contains(&CommandId::from("dove::CommandPalette")));
+        assert!(reg.contains(&CommandId::from("dove::SelectTheme")));
+        assert!(reg.contains(&CommandId::from("dock::ClosePanel")));
+
+        let theme = reg.get(&CommandId::from("dove::SelectTheme")).unwrap();
+        assert!(theme.accepts_args);
+        assert!(theme.works_without_project);
+
+        let ids = command_ids();
+        assert!(ids.binary_search(&"dove::OpenSettings".to_string()).is_ok());
+    }
+
+    #[test]
+    fn default_keymap_dispatcher_matches_core_bindings_and_terminal_unbinds() {
+        let mut dispatcher = default_keymap_dispatcher();
+        assert!(!dispatcher.is_empty());
+
+        let mut root = dove_types::KeyContext::new();
+        root.add("Root");
+        let mut ws = dove_types::KeyContext::new();
+        ws.add("DoveWorkspace");
+        let mut file = dove_types::KeyContext::new();
+        file.add(actions::FILE_CONTEXT);
+        let mut terminal = dove_types::KeyContext::new();
+        terminal.add("Terminal");
+
+        let file_stack = vec![root.clone(), ws.clone(), file];
+        let term_stack = vec![root, ws, terminal];
+
+        // Ctrl+G goes to line in a file, but is explicitly unbound in Terminal.
+        let ctrl_g = dove_types::Keystroke::parse("ctrl-g").unwrap();
+        assert_eq!(
+            dispatcher.dispatch_keystroke(ctrl_g.clone(), &file_stack),
+            dove_commands::DispatchResult::Matched(CommandInvocation::new("dove::GoToLine"))
+        );
+        assert_eq!(dispatcher.dispatch_keystroke(ctrl_g, &term_stack), dove_commands::DispatchResult::Unmatched);
+    }
+}

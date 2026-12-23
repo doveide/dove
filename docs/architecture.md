@@ -85,6 +85,8 @@ crates/
                    work (work.rs: dove-git's work state as the wire's), the health check
                    (health.rs), the join overlay (join.rs) and the Team block (panel.rs)
     actions.rs     actions, key bindings, palette command table
+    commands.rs    global `dove-commands` registry and `CommandInvocation` -> GPUI action bridge
+    layout_compat.rs bidirectional adapter between GPUI `DockAreaState` and `dove-layout::LayoutTree`
     app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
                    submenus of the dove mark's menu, after the places visited most
     history.rs     Back and Forward through the files that were in front
@@ -97,6 +99,14 @@ crates/
                    (`appearance.theme_overrides`), dual dark/light auto-slots (`mode: system |
                    dark | light`), non-destructive live preview, Draft 2019-09 JSON Schema
                    generation, and debounced symlink-safe hot-reload watching
+  dove-types/      GPUI-free primitive value types shared across core crates (colors, geometry,
+                   editor/pane IDs, keystrokes, context predicates)
+  dove-scheduler/  GPUI-free async task and virtual-clock timer scheduler
+  dove-layout/     GPUI-free workspace layout tree (`LayoutTree` / `WorkspaceModel`), typed
+                   `PaneKind`, dock state/arrangement, spatial focus navigation, and versioned
+                   JSON persistence + older-layout file extraction
+  dove-commands/   GPUI-free command registry (`CommandRegistry`), aliases, headless execution,
+                   and chorded, context-aware `KeymapDispatcher` with explicit unbind shadowing
   dove-config/     GPUI-free configuration engine: JSONC parsing and tree-sitter surgical editing,
                    per-field validation diagnostics, in-memory versioned migrations, layered merge
                    (User, OS, Project, Language), Draft 2019-09 JSON Schema generation, and global
