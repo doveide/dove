@@ -20,6 +20,7 @@ pub(crate) use command::CommandFeed;
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, PoisonError, mpsc},
@@ -152,6 +153,17 @@ enum Watch {
     Taken { paused: bool },
 }
 
+/// Metadata for a terminal pane running a declarative task (`tasks.jsonc`).
+#[derive(Clone, Debug)]
+pub(crate) struct TaskTerminalMeta {
+    pub label: SharedString,
+    pub reveal: dove_tasks::RevealPolicy,
+    pub hide: dove_tasks::HidePolicy,
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+}
+
 pub struct TerminalPanel {
     deps: PaneDeps,
     cwd: PathBuf,
@@ -168,6 +180,8 @@ pub struct TerminalPanel {
     /// The agent command the pane shows ("Open in Terminal" under a
     /// running command in the chat).
     command: Option<CommandFeed>,
+    /// Declarative task metadata (`tasks.jsonc`), when this pane runs a task.
+    task: Option<TaskTerminalMeta>,
     /// Whose service it is, once found.
     owner: RefCell<Option<Owner>>,
     watch: Watch,
@@ -233,6 +247,7 @@ impl TerminalPanel {
             focus_handle: cx.focus_handle(),
             service: None,
             command: None,
+            task: None,
             owner: RefCell::new(None),
             watch: Watch::Watching,
             request_shown: None,
@@ -334,6 +349,42 @@ impl TerminalPanel {
         panel
     }
 
+    /// A pane running a declarative task from `tasks.jsonc` / `.dove/tasks.jsonc`
+    /// with its resolved command, args, cwd, env (`DOVE_*` + task overrides),
+    /// and `reveal` / `hide` lifecycle policies.
+    pub(crate) fn for_task(deps: PaneDeps, cwd: PathBuf, meta: TaskTerminalMeta, cx: &mut Context<Self>) -> Self {
+        let group = deps.project.read(cx).root().to_path_buf();
+        let view = TerminalView::spawn_program_with_env(
+            meta.program.clone(),
+            meta.args.clone(),
+            cwd.is_dir().then(|| cwd.clone()),
+            meta.env.clone(),
+            style(cx),
+            cx,
+        )
+        .map_err(|err| SharedString::from(format!("{err:#}")));
+        let mut panel = Self::with_view(deps, cwd, group, view, None, None, cx);
+        panel.task = Some(meta);
+        panel
+    }
+
+    /// Reuse this idle task terminal pane to run a fresh invocation of `meta`.
+    pub(crate) fn rerun_task(&mut self, cwd: PathBuf, meta: TaskTerminalMeta, cx: &mut Context<Self>) {
+        self.cwd = cwd.clone();
+        let view = TerminalView::spawn_program_with_env(
+            meta.program.clone(),
+            meta.args.clone(),
+            cwd.is_dir().then(|| cwd.clone()),
+            meta.env.clone(),
+            style(cx),
+            cx,
+        )
+        .map_err(|err| SharedString::from(format!("{err:#}")));
+        self.task = Some(meta);
+        self.set_view(view, cx);
+        cx.notify();
+    }
+
     /// A pane showing one command of an agent's `bash` tool: its output so
     /// far and as it comes. It reads no input: the pane is watched, and its
     /// strip stops the command.
@@ -415,6 +466,7 @@ impl TerminalPanel {
             focus_handle: cx.focus_handle(),
             service: None,
             command: None,
+            task: None,
             owner: RefCell::new(None),
             watch: Watch::Watching,
             request_shown: None,
@@ -447,6 +499,9 @@ impl TerminalPanel {
                     this.mark_failures(cx);
                     if this.is_agent() {
                         this.close_later(cx);
+                    } else if let Some(meta) = this.task.clone() {
+                        let exit_code = this.terminal().and_then(|v| v.read(cx).exit_status()).unwrap_or(-1);
+                        this.apply_task_exit_policy(meta.reveal, meta.hide, exit_code, cx);
                     }
                     cx.notify();
                 }
@@ -566,11 +621,40 @@ impl TerminalPanel {
         }
     }
 
-    fn is_running(&self, cx: &App) -> bool {
+    pub(crate) fn is_running(&self, cx: &App) -> bool {
         match self.agent_status(cx) {
             Some(status) => matches!(status, FeedStatus::Running { .. }),
             None => !matches!(self.shell_state(cx), ShellState::Exited(_)),
         }
+    }
+
+    /// Apply a declarative task's `reveal` / `hide` exit policy when its PTY
+    /// process exits with `exit_code`.
+    fn apply_task_exit_policy(
+        &self,
+        reveal: dove_tasks::RevealPolicy,
+        hide: dove_tasks::HidePolicy,
+        exit_code: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let action = dove_tasks::evaluate_exit_ui(reveal, hide, exit_code);
+        if !action.close_terminal && !action.show_dock && !action.focus_terminal {
+            return;
+        }
+        let workspace = self.deps.workspace.clone();
+        let id = PanelId::from(cx.entity_id());
+        cx.defer(move |cx| {
+            let Some(window) = crate::projects::window_of(workspace.entity_id(), cx) else { return };
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    if action.close_terminal {
+                        workspace.close_panel(id, window, cx);
+                    } else if action.show_dock || action.focus_terminal {
+                        workspace.reveal_task_terminal(id, action.focus_terminal, window, cx);
+                    }
+                });
+            });
+        });
     }
 
     /// An agent's run that failed shows its failing lines in red and the
@@ -792,28 +876,40 @@ impl TerminalPanel {
         cx.notify();
     }
 
-    /// Start the shell again in the same folder.
+    /// Start the shell (or declarative task) again in the same folder.
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::remote::terminal::removed(self.session.take(), self.daemon.take(), &self.group, cx);
-        let view = match &self.shell {
-            Some(shell) => TerminalView::spawn_program_with_env(
-                shell.program.clone(),
-                shell.args.clone(),
-                Some(self.cwd.clone()),
-                prefs::env(),
+        let view = if let Some(meta) = &self.task {
+            TerminalView::spawn_program_with_env(
+                meta.program.clone(),
+                meta.args.clone(),
+                self.cwd.is_dir().then(|| self.cwd.clone()),
+                meta.env.clone(),
                 style(cx),
                 cx,
             )
-            .map_err(|err| SharedString::from(format!("{err:#}"))),
-            None => match crate::remote::terminal::open(&self.cwd, &self.group, None, None, None, style(cx), window, cx) {
-                Ok(opened) => {
-                    self.session = opened.session;
-                    self.daemon = opened.daemon;
-                    self.block = opened.shell;
-                    Ok(opened.view)
-                }
-                Err(err) => Err(format!("{err:#}").into()),
-            },
+            .map_err(|err| SharedString::from(format!("{err:#}")))
+        } else {
+            match &self.shell {
+                Some(shell) => TerminalView::spawn_program_with_env(
+                    shell.program.clone(),
+                    shell.args.clone(),
+                    Some(self.cwd.clone()),
+                    prefs::env(),
+                    style(cx),
+                    cx,
+                )
+                .map_err(|err| SharedString::from(format!("{err:#}"))),
+                None => match crate::remote::terminal::open(&self.cwd, &self.group, None, None, None, style(cx), window, cx) {
+                    Ok(opened) => {
+                        self.session = opened.session;
+                        self.daemon = opened.daemon;
+                        self.block = opened.shell;
+                        Ok(opened.view)
+                    }
+                    Err(err) => Err(format!("{err:#}").into()),
+                },
+            }
         };
         self.set_view(view, cx);
         if let Some(view) = self.terminal() {
@@ -1471,6 +1567,9 @@ impl Panel for TerminalPanel {
     fn tab_name(&self, cx: &App) -> Option<SharedString> {
         if self.is_agent() {
             return Some(self.service_label());
+        }
+        if let Some(meta) = &self.task {
+            return Some(meta.label.clone());
         }
         self.shell_name(cx)
     }

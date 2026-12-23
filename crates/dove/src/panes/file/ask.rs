@@ -117,8 +117,8 @@ impl FilePanel {
         }
     }
 
-    /// The identifier at the cursor ("spawn"), for "Explain spawn".
-    pub(super) fn symbol_at_cursor(&self, cx: &App) -> Option<SharedString> {
+    /// The identifier at the cursor ("spawn"), for "Explain spawn" and `DOVE_SYMBOL`.
+    pub(crate) fn symbol_at_cursor(&self, cx: &App) -> Option<SharedString> {
         let editor = self.editor.read(cx);
         let rope = editor.text();
         let row = rope.offset_to_point(editor.cursor()).row;

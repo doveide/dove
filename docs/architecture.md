@@ -86,6 +86,7 @@ crates/
                    (health.rs), the join overlay (join.rs) and the Team block (panel.rs)
     actions.rs     actions, key bindings, palette command table
     commands.rs    global `dove-commands` registry and `CommandInvocation` -> GPUI action bridge
+    task_runner.rs live `dove-tasks` hot-reload cache, workspace trust gating, `TaskContext` capture, and PTY launch specs
     layout_compat.rs bidirectional adapter between GPUI `DockAreaState` and `dove-layout::LayoutTree`
     vim/           thin `GpuiEditorAdapter` bridging GPUI-free `dove-vim` onto `EditorState`/`TextareaState` hooks
     app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
@@ -110,6 +111,11 @@ crates/
                    chorded context-aware `KeymapDispatcher`, standalone `keymap.jsonc` loader,
                    editable document, legacy migration, Draft 2019-09 schema generator, VS Code &
                    Zed importers, and symlink-safe `KeymapWatcher` hot-reload
+  dove-tasks/      GPUI-free declarative task engine: `tasks.jsonc` / `.dove/tasks.jsonc` discovery,
+                   permissive per-entry JSONC loading & diagnostics, user/project merging, `DOVE_*`
+                   editor/workspace context env vars (with UTF-8-safe 16 KiB `DOVE_SELECTED_TEXT`
+                   cap), `${DOVE_*}` interpolation, deterministic `reveal`/`hide`/reuse lifecycle
+                   state machine, Draft 2019-09 JSON Schema, and symlink-safe `TasksWatcher` hot-reload
   dove-vim/        GPUI-free modal Vim editing engine (`VimEngine`, `EditorBuffer`, `VimEffect`,
                    `VimShared`, motions, operators, text/syntax objects, marks, visual block,
                    layered Escape fallthrough, atomic inline chip protection, and `StringBuffer`)

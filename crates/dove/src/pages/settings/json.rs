@@ -85,8 +85,15 @@ pub fn keymap_schema() -> Value {
     dove_commands::generate_keymap_schema(crate::commands::registry())
 }
 
+/// Complete Draft 2019-09 JSON Schema for user `tasks.jsonc` and project
+/// `.dove/tasks.jsonc`.
+pub fn tasks_schema() -> Value {
+    dove_tasks::generate_tasks_schema()
+}
+
 /// Hand the user (`dove:settings`), project (`dove:project-settings`), custom
-/// theme (`dove:theme`), and keymap (`dove:keymap`) Draft 2019-09 schemas to
+/// theme (`dove:theme`), keymap (`dove:keymap`), and tasks (`dove:tasks`)
+/// Draft 2019-09 schemas to
 /// the JSON server (before it starts).
 pub fn provide_schema() {
     match serde_json::to_string_pretty(&schema()) {
@@ -104,6 +111,10 @@ pub fn provide_schema() {
     match serde_json::to_string_pretty(&keymap_schema()) {
         Ok(text) => dove_lsp::registry::provide_schema("keymap", text),
         Err(err) => log::warn!("could not write keymap schema: {err}"),
+    }
+    match serde_json::to_string_pretty(&tasks_schema()) {
+        Ok(text) => dove_lsp::registry::provide_schema("tasks", text),
+        Err(err) => log::warn!("could not write tasks schema: {err}"),
     }
 }
 
@@ -155,10 +166,32 @@ pub fn is_keymap_file(path: &Path) -> bool {
     path.parent() == user.parent()
 }
 
-/// The banner over `settings.jsonc` or `keymap.jsonc` in the editor.
+/// Whether `path` is a Dove declarative tasks file (`<config>/dove/tasks.jsonc`
+/// / `tasks.json` or `<project>/.dove/tasks.jsonc` / `.dove/tasks.json`).
+pub fn is_tasks_file(path: &Path) -> bool {
+    if !path.file_name().is_some_and(dove_tasks::is_tasks_filename) {
+        return false;
+    }
+    if path.parent().and_then(Path::file_name).is_some_and(|dir| dir == ".dove") {
+        return true;
+    }
+    let user = crate::task_runner::user_tasks_path();
+    if path == user {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(path), std::fs::canonicalize(&user)) {
+        return a == b;
+    }
+    path.parent() == user.parent()
+}
+
+/// The banner over `settings.jsonc`, `keymap.jsonc`, or `tasks.jsonc` in the editor.
 pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
     if is_keymap_file(path) {
         return Some(keymap_banner(cx));
+    }
+    if is_tasks_file(path) {
+        return Some(tasks_banner(path, cx));
     }
     if !is_settings_file(path) {
         return None;
@@ -257,6 +290,53 @@ fn keymap_banner(cx: &App) -> AnyElement {
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenKeyboardShortcuts), cx))
                 .child("Open Keyboard shortcuts"),
         )
+        .into_any_element()
+}
+
+/// The banner shown over `tasks.jsonc` / `.dove/tasks.jsonc` in a file pane.
+fn tasks_banner(path: &Path, cx: &App) -> AnyElement {
+    let t = tokens(cx);
+    let project = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == ".dove");
+    let error = if project {
+        path.parent().and_then(Path::parent).and_then(crate::task_runner::project_error)
+    } else {
+        crate::task_runner::user_error()
+    };
+    let diags = if project {
+        path.parent().and_then(Path::parent).map(crate::task_runner::project_diagnostics).unwrap_or_default()
+    } else {
+        crate::task_runner::user_diagnostics()
+    };
+    let has_warning = error.is_some() || !diags.is_empty();
+    let text: SharedString = match (&error, diags.as_slice(), project) {
+        (Some(why), _, _) => {
+            format!("dove can't read this tasks file ({why}). Until it's fixed, dove keeps the tasks it had.").into()
+        }
+        (None, [first, rest @ ..], _) => {
+            let suffix = if rest.is_empty() { String::new() } else { format!(" (+{} more)", rest.len()) };
+            format!("Ignoring invalid task: {}{suffix}. Other tasks still apply.", first.summary()).into()
+        }
+        (None, [], true) => {
+            "Project tasks (.dove/tasks.jsonc) — comments & trailing commas supported. Changes apply automatically; untrusted projects prompt before running.".into()
+        }
+        (None, [], false) => {
+            "Declarative tasks (comments & trailing commas supported). Changes apply automatically — run from Ctrl+K (#) or bind task::Spawn in keymap.jsonc.".into()
+        }
+    };
+    let hue = if has_warning { t.warning } else { t.blue };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .w_full()
+        .px(px(14.))
+        .py(px(8.))
+        .bg(with_alpha(hue, 0x14))
+        .border_b_1()
+        .border_color(t.border_subtle)
+        .child(Icon::new(if has_warning { IconName::TriangleAlert } else { IconName::SquareTerminal }).size(px(19.)).text_color(hue))
+        .child(div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(text))
         .into_any_element()
 }
 
@@ -365,5 +445,26 @@ mod tests {
         assert!(is_keymap_file(&user_km.with_file_name("keymap.json")));
         assert!(!is_keymap_file(Path::new("/tmp/other/keymap.jsonc")));
         assert!(!is_keymap_file(&user_km.with_file_name("settings.jsonc")));
+    }
+
+    #[test]
+    fn tasks_schema_and_banner_detection_work() {
+        let ts = tasks_schema();
+        assert_eq!(ts["$schema"], "https://json-schema.org/draft/2019-09/schema");
+        let props = ts["$defs"]["task"]["properties"].as_object().unwrap();
+        assert!(props.contains_key("label"));
+        assert!(props.contains_key("command"));
+        assert!(props.contains_key("reveal"));
+        assert!(props.contains_key("hide"));
+
+        provide_schema();
+
+        let user_tasks = crate::task_runner::user_tasks_path();
+        assert!(is_tasks_file(&user_tasks));
+        assert!(is_tasks_file(&user_tasks.with_file_name("tasks.json")));
+        assert!(is_tasks_file(Path::new("/tmp/repo/.dove/tasks.jsonc")));
+        assert!(is_tasks_file(Path::new("/tmp/repo/.dove/tasks.json")));
+        assert!(!is_tasks_file(Path::new("/tmp/other/tasks.jsonc")));
+        assert!(!is_tasks_file(&user_tasks.with_file_name("settings.jsonc")));
     }
 }
