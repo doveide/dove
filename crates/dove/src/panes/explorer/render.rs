@@ -15,9 +15,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    CONTEXT, CancelTree, CollapseOrParent, CopyEntries, CopyPath, CutEntries, DeleteEntry, DraggedEntries, EditTarget, ExpandOrChild,
-    ExtendNext, ExtendPrevious, FileTree, INDENT, NewFile, NewFolder, OpenSelected, OpenToSide, PasteEntries, ROW_GAP, ROW_PAD,
-    RenameEntry, RowKind, SearchInFolder, SelectNext, SelectPrevious, TreeEvent, card::DragGhost, git_letter,
+    CancelTree, CollapseOrParent, CopyEntries, CopyPath, CutEntries, DeleteEntry, DraggedEntries, EditTarget, ExpandOrChild, ExtendNext,
+    ExtendPrevious, FileTree, INDENT, NewFile, NewFolder, OpenSelected, OpenToSide, PasteEntries, ROW_GAP, ROW_PAD, RenameEntry, RowKind,
+    SearchInFolder, SelectNext, SelectPrevious, TreeEvent, card::DragGhost, git_letter,
 };
 use crate::{
     kit::{Role, role_icon, spinner},
@@ -670,7 +670,7 @@ impl Render for FileTree {
             .id("dove-file-tree")
             .role(accesskit::Role::Tree)
             .aria_label("Files")
-            .key_context(CONTEXT)
+            .key_context(if self.edit.is_none() { "DoveExplorer ProjectPanel not_editing" } else { "DoveExplorer ProjectPanel" })
             .track_focus(&self.focus_handle)
             .size_full()
             .on_action(cx.listener(|this, _: &NewFile, window, cx| this.new_at_selection(false, window, cx)))

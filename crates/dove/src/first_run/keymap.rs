@@ -1,34 +1,34 @@
 //! Keyboard presets: dove's own shortcuts ([`actions::default_bindings`]),
 //! or those of VS Code, JetBrains IDEs or Vim on top of them; and the
-//! user's own shortcuts on top of that (Settings › Keyboard shortcuts).
+//! user's own shortcuts in standalone `<config>/dove/keymap.jsonc` (edited
+//! directly or via Settings › Keyboard shortcuts).
 //!
-//! A preset is a list of bindings over dove's. GPUI keeps every binding and
-//! lets the later one win at the same context depth, so a preset is bound
-//! after dove's at startup ([`install`]); switching live ([`switch`]) binds
-//! the new preset again, after giving each key the old preset took either
-//! back to dove's binding for it or (when dove has none) to nothing.
-//!
-//! The user's shortcuts ([`Overrides`], `keyboard.bindings` in settings)
-//! give an action other keys, or none. They are bound the same way, after
-//! everything else: each changed action's current bindings are switched off
-//! one by one (GPUI's `Unbind`), then its new keys bound, or its own again
-//! on Reset. What dove binds this way carries [`USER_META`], so the
-//! action's own bindings can always be told apart from the user's.
-//!
-//! Vim here means Vim's window keys (`Ctrl+W` then `v`, `s`, `q`, `o`) in
-//! file panes; dove's editor itself is not modal.
+//! A preset is a list of bindings over dove's. User shortcuts from
+//! `keymap.jsonc` layer on top of defaults + preset in both the GPUI-free
+//! [`dove_commands::KeymapDispatcher`] and GPUI's keymap (tagged with
+//! [`USER_META`]), with automatic migration from legacy `settings.json`
+//! `"keyboard.bindings"` and live hot-reload via [`dove_commands::KeymapWatcher`].
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+};
 
+use anyhow::Result;
+use dove_commands::{
+    BindingSource, KeymapChanged, KeymapDiagnostic, KeymapDispatcher, KeymapDocument, KeymapLoadResult, KeymapSection, KeymapWatcher,
+    ensure_keymap_file, load_keymap_file, migrate_legacy_bindings, resolve_keymap_file,
+};
 use gpui_kit::component::dock::ToggleZoom;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{
-    self, BuildProject, CloseFile, CommandList, CommitStaged, FILE_CONTEXT, FileFinder, NewTerminal, NextProblem, OpenSettings,
-    PreviousProblem, QuickFix, RenameSymbol, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild, TestProject, ToggleBottomPanel,
-    ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
+    self, BuildProject, CloseFile, CommandList, CommitStaged, DispatchParameterizedCommand, FILE_CONTEXT, FileFinder, NewTerminal,
+    NextProblem, OpenSettings, PreviousProblem, QuickFix, RenameSymbol, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild,
+    TestProject, ToggleBottomPanel, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
 };
 
 /// Which shortcuts dove starts from.
@@ -116,11 +116,12 @@ fn preset(keymap: Keymap) -> Vec<Bound> {
 pub const PRESET_ID: &str = "keyboard.preset";
 pub const BINDINGS_ID: &str = "keyboard.bindings";
 
-/// The user's own shortcuts: an action's name ("dove::NewTask") → its keys
-/// in GPUI's syntax ("ctrl-shift-n"), or `None` for no shortcut.
+/// Legacy user shortcuts format (`settings.json` `"keyboard.bindings"`):
+/// an action's name ("dove::NewTask") → its keys in GPUI's syntax
+/// ("ctrl-shift-n"), or `None` for no shortcut.
 pub type Overrides = BTreeMap<String, Option<String>>;
 
-/// Marks the bindings dove adds for the user's shortcuts.
+/// Marks the bindings dove adds for the user's shortcuts (`keymap.jsonc`).
 pub const USER_META: KeyBindingMetaIndex = KeyBindingMetaIndex(0xd0e);
 
 /// Twins bound to the same keys that do the same thing (Ctrl B: the
@@ -138,21 +139,82 @@ fn twins(a: &str, b: &str) -> bool {
     a == b || ALIASES.iter().any(|(first, second)| (*first == a && *second == b) || (*first == b && *second == a))
 }
 
-/// What is bound now: the preset and the user's shortcuts.
+/// Process-wide snapshot of the latest `keymap.jsonc` load result, readable by
+/// UI surfaces such as the editor banner and Settings › Keyboard shortcuts.
+#[derive(Default)]
+struct KeymapCache {
+    result: KeymapLoadResult,
+    watcher: Option<Arc<KeymapWatcher>>,
+}
+
+static KEYMAP_CACHE: LazyLock<Mutex<KeymapCache>> = LazyLock::new(Mutex::default);
+
+/// Global GPUI state holding the active preset and the layered GPUI-free
+/// [`KeymapDispatcher`] (defaults -> preset -> user `keymap.jsonc`).
 #[derive(Default)]
 struct Applied {
     preset: Keymap,
-    overrides: Overrides,
+    dispatcher: KeymapDispatcher,
+    _watcher: Option<Arc<KeymapWatcher>>,
 }
 
 impl Global for Applied {}
+
+/// Path to the user's standalone keymap file (`<config>/dove/keymap.jsonc`,
+/// falling back to `keymap.json` if only that file exists).
+pub fn user_keymap_path() -> PathBuf {
+    resolve_keymap_file(&crate::settings::config_dir())
+}
+
+/// Ensure the user's `keymap.jsonc` exists on disk (writing the starter
+/// template if missing) and return its path.
+pub fn ensure_user_keymap_file() -> Result<PathBuf> {
+    let path = user_keymap_path();
+    ensure_keymap_file(&path)?;
+    Ok(path)
+}
+
+/// Current JSONC syntax error in `keymap.jsonc`, if any.
+pub fn user_keymap_error() -> Option<String> {
+    let cache = KEYMAP_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.result.parse_error.as_ref().map(ToString::to_string)
+}
+
+/// Current per-entry validation diagnostics from `keymap.jsonc`.
+pub fn user_keymap_diagnostics() -> Vec<KeymapDiagnostic> {
+    let cache = KEYMAP_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.result.diagnostics.clone()
+}
+
+/// Current editable [`KeymapDocument`] backed by the latest valid sections of
+/// `keymap.jsonc`.
+pub fn user_keymap_document() -> KeymapDocument {
+    let cache = KEYMAP_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    KeymapDocument::from_sections(cache.result.sections.clone())
+}
+
+/// Load the user's `keymap.jsonc` directly from disk for editing.
+/// Returns `Err` if the file has a syntax error or cannot be read so UI edits
+/// never clobber a broken file with cached sections.
+pub fn load_user_keymap_document() -> Result<KeymapDocument> {
+    let path = user_keymap_path();
+    KeymapDocument::load(&path)
+}
+
+/// Current layered [`KeymapDispatcher`] (defaults -> preset -> user `keymap.jsonc`).
+// Exposed for command dispatch and future Vim/task chord resolution (#494/#567).
+#[allow(dead_code)]
+pub fn dispatcher(cx: &App) -> KeymapDispatcher {
+    cx.try_global::<Applied>().map(|a| a.dispatcher.clone()).unwrap_or_else(crate::commands::default_keymap_dispatcher)
+}
 
 /// The preset the settings pick.
 pub fn chosen_preset() -> Keymap {
     crate::settings::store::get(PRESET_ID, None)
 }
 
-/// The user's shortcuts as the settings hold them.
+/// Legacy `keyboard.bindings` overrides from `settings.jsonc` (used for
+/// one-time automatic migration into `keymap.jsonc`).
 pub fn overrides() -> Overrides {
     crate::settings::store::get(BINDINGS_ID, None)
 }
@@ -161,56 +223,246 @@ pub fn overrides() -> Overrides {
 /// after [`actions::bind_keys`].
 pub fn install(cx: &mut App) {
     let keymap = chosen_preset();
-    let bindings: Vec<KeyBinding> = preset(keymap).into_iter().map(|bound| bound.binding).collect();
-    if !bindings.is_empty() {
-        cx.bind_keys(bindings);
+    let preset_bindings: Vec<KeyBinding> = preset(keymap).into_iter().map(|bound| bound.binding).collect();
+    if !preset_bindings.is_empty() {
+        cx.bind_keys(preset_bindings.clone());
     }
-    cx.set_global(Applied { preset: keymap, overrides: Overrides::new() });
+    let dispatcher = crate::commands::build_keymap_dispatcher(&preset_bindings, &[]);
+    cx.set_global(Applied { preset: keymap, dispatcher, _watcher: None });
 }
 
-/// Bind the user's own shortcuts. Call once at startup, after every pane
-/// bound its keys (a shortcut replaces those).
+/// Migrate legacy `settings.json` `"keyboard.bindings"` into `keymap.jsonc`
+/// when no keymap file exists yet, load `keymap.jsonc`, bind user shortcuts on
+/// top of every built-in and preset binding, and start the live `KeymapWatcher`.
 pub fn install_user_keys(cx: &mut App) {
-    apply_overrides(false, cx);
+    migrate_legacy_if_needed(cx);
+    reload_from_disk(cx);
+    start_watcher(cx);
 }
 
-/// Bind what the settings say now: the chosen preset and the user's
-/// shortcuts (run after either changes).
+/// If `<config>/dove/keymap.jsonc` (or `keymap.json`) does not exist yet and
+/// legacy `settings.jsonc` `"keyboard.bindings"` has entries, migrate them
+/// automatically into `keymap.jsonc` without losing any user overrides.
+fn migrate_legacy_if_needed(cx: &App) {
+    let path = user_keymap_path();
+    if path.exists() {
+        return;
+    }
+    let legacy = overrides();
+    if legacy.is_empty() {
+        return;
+    }
+    let keymap_rc = cx.key_bindings();
+    let keymap_ref = keymap_rc.borrow();
+    let sections = migrate_legacy_bindings(&legacy, |action| {
+        own_bindings(action, &keymap_ref)
+            .into_iter()
+            .map(|binding| (keys_of(&binding, cx), binding.predicate().map(|p| p.to_string())))
+            .collect()
+    });
+    if sections.is_empty() {
+        return;
+    }
+    let doc = KeymapDocument::from_sections(sections);
+    match doc.save_atomic(&path) {
+        Ok(()) => log::info!("migrated legacy keyboard.bindings to {}", path.display()),
+        Err(err) => log::warn!("could not migrate legacy keyboard.bindings to {}: {err:#}", path.display()),
+    }
+}
+
+/// Re-read `keymap.jsonc` from disk and apply its valid sections to GPUI and
+/// the global [`KeymapDispatcher`].
+pub fn reload_from_disk(cx: &mut App) {
+    let path = user_keymap_path();
+    let loaded = load_keymap_file(&path, BindingSource::User, Some(crate::commands::registry()));
+    apply_load_result(loaded, false, cx);
+}
+
+/// Save `doc` atomically to `keymap.jsonc`, suppress redundant watcher echo,
+/// and immediately apply the updated shortcuts live.
+pub fn save_user_keymap_document(doc: &KeymapDocument, cx: &mut App) -> Result<()> {
+    let path = user_keymap_path();
+    doc.save_atomic(&path)?;
+    if let Some(watcher) = KEYMAP_CACHE.lock().unwrap_or_else(PoisonError::into_inner).watcher.clone() {
+        watcher.record_internal_write(&path);
+    }
+    let loaded = load_keymap_file(&path, BindingSource::User, Some(crate::commands::registry()));
+    apply_load_result(loaded, false, cx);
+    cx.refresh_windows();
+    Ok(())
+}
+
+/// Merge imported [`KeymapSection`]s (e.g. from VS Code `keybindings.json`)
+/// into the user's `keymap.jsonc` and apply them live.
+pub fn merge_imported_sections(sections: Vec<KeymapSection>, cx: &mut App) -> Result<()> {
+    if sections.is_empty() {
+        return Ok(());
+    }
+    let mut doc = load_user_keymap_document()?;
+    doc.merge_sections(sections);
+    save_user_keymap_document(&doc, cx)
+}
+
+/// Start the OS file watcher on `<config>/dove/` so edits to `keymap.jsonc` or
+/// `keymap.json` hot-reload automatically.
+pub fn start_watcher(cx: &mut App) {
+    if cx.default_global::<Applied>()._watcher.is_some() {
+        return;
+    }
+    let (tx, rx) = smol::channel::unbounded::<KeymapChanged>();
+    let config_dir = crate::settings::config_dir();
+    let registry = Arc::new(crate::commands::build_registry());
+    let watcher = match KeymapWatcher::start(config_dir, Some(registry), move |event| {
+        let _ = tx.try_send(event);
+    }) {
+        Ok(w) => Arc::new(w),
+        Err(err) => {
+            log::warn!("could not start keymap.jsonc watcher: {err:#}");
+            return;
+        }
+    };
+    KEYMAP_CACHE.lock().unwrap_or_else(PoisonError::into_inner).watcher = Some(watcher.clone());
+    cx.default_global::<Applied>()._watcher = Some(watcher);
+
+    cx.spawn(async move |cx| {
+        while let Ok(event) = rx.recv().await {
+            cx.update(|cx| {
+                apply_load_result(event.result, event.kept_previous, cx);
+                cx.refresh_windows();
+            });
+        }
+    })
+    .detach();
+}
+
+/// Bind what the settings say now: the chosen preset and `keymap.jsonc` on top
+/// (run after `keyboard.preset` or legacy `keyboard.bindings` changes).
 pub fn sync(cx: &mut App) {
     let to = chosen_preset();
     let from = cx.default_global::<Applied>().preset;
     if from != to {
+        // Strip USER_META before applying preset switch so preset bindings stay in the base layer.
+        let base: Vec<KeyBinding> = {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            keymap.bindings().filter(|b| b.meta() != Some(USER_META)).cloned().collect()
+        };
+        cx.clear_key_bindings();
+        cx.bind_keys(base);
         cx.bind_keys(switch_bindings(from, to, &actions::default_bindings()));
         cx.default_global::<Applied>().preset = to;
-        apply_overrides(true, cx);
-    } else {
-        apply_overrides(false, cx);
     }
+    migrate_legacy_if_needed(cx);
+    reload_from_disk(cx);
+    cx.refresh_windows();
 }
 
-/// The actions whose shortcut differs between `old` and `new`.
-fn changed_actions<'a>(old: &'a Overrides, new: &'a Overrides) -> BTreeSet<&'a str> {
-    old.keys().chain(new.keys()).filter(|name| old.get(*name) != new.get(*name)).map(String::as_str).collect()
-}
-
-/// Bind the user's shortcuts that changed since last time; `all`: every one
-/// of them (a preset was just bound over them).
-fn apply_overrides(all: bool, cx: &mut App) {
-    let new = overrides();
-    let old = std::mem::take(&mut cx.default_global::<Applied>().overrides);
-    let names: Vec<String> = if all {
-        old.keys().chain(new.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect()
-    } else {
-        changed_actions(&old, &new).into_iter().map(str::to_owned).collect()
+/// Apply a [`KeymapLoadResult`] to the cache, GPUI keymap, and global
+/// [`KeymapDispatcher`]. When `kept_previous` is `true` (broken JSONC syntax),
+/// previous valid GPUI bindings remain active while the parse error is exposed
+/// to the editor banner.
+fn apply_load_result(loaded: KeymapLoadResult, kept_previous: bool, cx: &mut App) {
+    let effective = {
+        let mut cache = KEYMAP_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept_previous {
+            // Preserve previously loaded entries/sections while surfacing the new parse error.
+            let prev_entries = cache.result.entries.clone();
+            let prev_sections = cache.result.sections.clone();
+            cache.result = KeymapLoadResult {
+                entries: if loaded.entries.is_empty() { prev_entries } else { loaded.entries },
+                sections: if loaded.sections.is_empty() { prev_sections } else { loaded.sections },
+                diagnostics: loaded.diagnostics,
+                parse_error: loaded.parse_error,
+            };
+            return;
+        }
+        if loaded.parse_error.is_some() {
+            // Initial load encountered a broken file: keep existing default/preset bindings.
+            cache.result.parse_error = loaded.parse_error;
+            cache.result.diagnostics = loaded.diagnostics;
+            return;
+        }
+        cache.result = loaded.clone();
+        loaded
     };
-    let mut bindings = Vec::new();
-    for name in names {
-        bindings.extend(rebind(&name, new.get(&name).map(Option::as_deref), cx));
+
+    let user_gpui_bindings = project_sections_to_gpui(&effective.sections, cx);
+    replace_user_gpui_bindings(user_gpui_bindings, cx);
+
+    let preset_kind = cx.default_global::<Applied>().preset;
+    let preset_bindings: Vec<KeyBinding> = preset(preset_kind).into_iter().map(|b| b.binding).collect();
+    cx.default_global::<Applied>().dispatcher = crate::commands::build_keymap_dispatcher(&preset_bindings, &effective.entries);
+}
+
+/// Replace all [`USER_META`] bindings in GPUI cleanly without disturbing any
+/// built-in, pane, terminal, or preset bindings.
+fn replace_user_gpui_bindings(user_bindings: Vec<KeyBinding>, cx: &mut App) {
+    let base: Vec<KeyBinding> = {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        keymap.bindings().filter(|b| b.meta() != Some(USER_META)).cloned().collect()
+    };
+    cx.clear_key_bindings();
+    cx.bind_keys(base);
+    if !user_bindings.is_empty() {
+        cx.bind_keys(user_bindings);
     }
-    if !bindings.is_empty() {
-        cx.bind_keys(bindings);
+}
+
+/// Project user `keymap.jsonc` sections into GPUI [`KeyBinding`]s tagged with
+/// [`USER_META`], including multi-keystroke chords, context predicates,
+/// explicit unbinds, and parameterized commands.
+fn project_sections_to_gpui(sections: &[KeymapSection], cx: &App) -> Vec<KeyBinding> {
+    let mut out = Vec::new();
+
+    for section in sections {
+        let predicate = match section.context.as_deref() {
+            None => None,
+            Some(expr) => match gpui_kit::KeyBindingContextPredicate::parse(expr) {
+                Ok(pred) => Some(Rc::new(pred)),
+                Err(err) => {
+                    log::debug!("skipping GPUI projection for context `{expr}`: {err}");
+                    continue;
+                }
+            },
+        };
+
+        // Project `unbind` entries first so later `bindings` in the same section win.
+        for (keys, action_opt) in &section.unbind {
+            let action: Box<dyn Action> = match action_opt {
+                Some(name) => Box::new(Unbind(name.clone().into())),
+                None => Box::new(NoAction),
+            };
+            if let Ok(binding) = KeyBinding::load(keys, action, predicate.clone(), false, None, cx) {
+                out.push(binding.with_meta(USER_META));
+            }
+            if let Some(name) = action_opt {
+                for (_, alias) in ALIASES.iter().filter(|(first, _)| first == name) {
+                    if let Ok(binding) =
+                        KeyBinding::load(keys, Box::new(Unbind((*alias).to_owned().into())), predicate.clone(), false, None, cx)
+                    {
+                        out.push(binding.with_meta(USER_META));
+                    }
+                }
+            }
+        }
+
+        // Project `bindings` entries (`null` -> `NoAction`, string / `[action, args]` -> action).
+        for (keys, rhs) in &section.bindings {
+            let action: Box<dyn Action> = match rhs {
+                None => Box::new(NoAction),
+                Some(inv) => match crate::commands::resolve_action(inv, cx) {
+                    Ok(resolved) => resolved,
+                    Err(_) => Box::new(DispatchParameterizedCommand::from_invocation(inv)),
+                },
+            };
+            if let Ok(binding) = KeyBinding::load(keys, action, predicate.clone(), false, None, cx) {
+                out.push(binding.with_meta(USER_META));
+            }
+        }
     }
-    cx.default_global::<Applied>().overrides = new;
+
+    out
 }
 
 /// The keys of `binding` in GPUI's syntax ("ctrl-k ctrl-s").
@@ -237,43 +489,6 @@ pub fn own_bindings(name: &str, keymap: &gpui_kit::Keymap) -> Vec<KeyBinding> {
         }
     }
     out
-}
-
-/// The context a new shortcut for an action holds in: the widest of its own
-/// bindings' (no context at all, else the shortest).
-fn widest(own: &[KeyBinding]) -> Option<Rc<KeyBindingContextPredicate>> {
-    if own.iter().any(|binding| binding.predicate().is_none()) {
-        return None;
-    }
-    own.iter().filter_map(KeyBinding::predicate).min_by_key(|predicate| predicate.to_string().len())
-}
-
-/// What to bind so that action `name` has `keys`: `None` its own keys
-/// back, `Some(None)` no shortcut, `Some(Some(keys))` those keys.
-fn rebind(name: &str, keys: Option<Option<&str>>, cx: &App) -> Vec<KeyBinding> {
-    let Ok(action) = cx.build_action(name, None) else { return Vec::new() };
-    let keymap = cx.key_bindings();
-    let keymap = keymap.borrow();
-    let own = own_bindings(name, &keymap);
-    let unbind = |name: &str, binding: &KeyBinding| {
-        KeyBinding::load(&keys_of(binding, cx), Box::new(Unbind(name.to_owned().into())), binding.predicate(), false, None, cx).ok()
-    };
-    // Everything that runs it now goes off first.
-    let mut out: Vec<KeyBinding> = keymap.bindings_for_action(&*action).filter_map(|binding| unbind(name, binding)).collect();
-    match keys {
-        None => out.extend(own.iter().cloned()),
-        Some(None) => {}
-        Some(Some(keys)) => out.extend(KeyBinding::load(keys, action.boxed_clone(), widest(&own), false, None, cx).ok()),
-    }
-    // A twin's same keys go with it: back after it (as dove binds them), or off.
-    for (_, alias) in ALIASES.iter().filter(|(first, _)| *first == name) {
-        let shared = own_bindings(alias, &keymap).into_iter().filter(|binding| own.iter().any(|mine| same_trigger(mine, binding)));
-        match keys {
-            None => out.extend(shared),
-            Some(_) => out.extend(shared.filter_map(|binding| unbind(alias, &binding))),
-        }
-    }
-    out.into_iter().map(|binding| binding.with_meta(USER_META)).collect()
 }
 
 /// Whether two bindings' contexts can hold at once, so the same keys in
@@ -309,6 +524,12 @@ fn switch_bindings(from: Keymap, to: Keymap, defaults: &[KeyBinding]) -> Vec<Key
     }
     out.extend(new.into_iter().map(|bound| bound.binding));
     out
+}
+
+/// The actions whose shortcut differs between two legacy override maps.
+#[cfg(test)]
+fn changed_actions<'a>(old: &'a Overrides, new: &'a Overrides) -> std::collections::BTreeSet<&'a str> {
+    old.keys().chain(new.keys()).filter(|name| old.get(*name) != new.get(*name)).map(String::as_str).collect()
 }
 
 #[cfg(test)]
@@ -365,8 +586,6 @@ mod tests {
 
     #[test]
     fn switching_to_a_preset_that_keeps_a_key_leaves_it_bound() {
-        // Both bind Ctrl+Shift+A (JetBrains) / nothing else in common: the
-        // shared trigger is bound by the new preset, not reset.
         let bindings = switch_bindings(Keymap::JetBrains, Keymap::JetBrains, &actions::default_bindings());
         assert_eq!(bindings.len(), preset(Keymap::JetBrains).len());
         assert!(switch_bindings(Keymap::Dove, Keymap::Dove, &actions::default_bindings()).is_empty());
@@ -381,8 +600,6 @@ mod tests {
             assert_eq!(winner(&bindings, "alt-shift-f", file), Some("dove::FormatDocument"), "{name}");
             assert_eq!(winner(&bindings, secondary!("shift-o"), None), Some("dove::GoToSymbol"), "{name}");
             assert_eq!(winner(&bindings, secondary!("t"), None), Some("dove::GoToProjectSymbol"), "{name}");
-            // JetBrains has F2 for the next problem, in files too, and
-            // renames with Shift+F6.
             let (f2, shift_f6) = match keymap {
                 Keymap::JetBrains => ("dove::NextProblem", Some("dove::RenameSymbol")),
                 _ => ("dove::RenameSymbol", None),
@@ -390,7 +607,6 @@ mod tests {
             assert_eq!(winner(&bindings, "f2", file), Some(f2), "{name}");
             assert_eq!(winner(&bindings, "shift-f6", file), shift_f6, "{name}");
         }
-        // Leaving JetBrains gives F2 in a file back to rename.
         let back = keymap_after(Keymap::JetBrains, &[Keymap::VsCode]);
         assert_eq!(winner(&back, "f2", file), Some("dove::RenameSymbol"));
         assert_eq!(winner(&back, "shift-f6", file), Some("zed::NoAction"));

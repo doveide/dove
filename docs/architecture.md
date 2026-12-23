@@ -106,7 +106,9 @@ crates/
                    `PaneKind`, dock state/arrangement, spatial focus navigation, and versioned
                    JSON persistence + older-layout file extraction
   dove-commands/   GPUI-free command registry (`CommandRegistry`), aliases, headless execution,
-                   and chorded, context-aware `KeymapDispatcher` with explicit unbind shadowing
+                   chorded context-aware `KeymapDispatcher`, standalone `keymap.jsonc` loader,
+                   editable document, legacy migration, Draft 2019-09 schema generator, VS Code &
+                   Zed importers, and symlink-safe `KeymapWatcher` hot-reload
   dove-config/     GPUI-free configuration engine: JSONC parsing and tree-sitter surgical editing,
                    per-field validation diagnostics, in-memory versioned migrations, layered merge
                    (User, OS, Project, Language), Draft 2019-09 JSON Schema generation, and global

@@ -79,8 +79,15 @@ pub fn project_schema() -> Value {
     dove_config::schema::generate_schema(&store::all_schema_entries(), SchemaTarget::Project, &dynamic_enums())
 }
 
-/// Hand the user (`dove:settings`), project (`dove:project-settings`), and
-/// custom theme (`dove:theme`) Draft 2019-09 schemas to the JSON server.
+/// Complete Draft 2019-09 JSON Schema for user `keymap.jsonc` / `keymap.json`,
+/// including live autocomplete for all registered Dove commands and focus contexts.
+pub fn keymap_schema() -> Value {
+    dove_commands::generate_keymap_schema(crate::commands::registry())
+}
+
+/// Hand the user (`dove:settings`), project (`dove:project-settings`), custom
+/// theme (`dove:theme`), and keymap (`dove:keymap`) Draft 2019-09 schemas to
+/// the JSON server (before it starts).
 pub fn provide_schema() {
     match serde_json::to_string_pretty(&schema()) {
         Ok(text) => dove_lsp::registry::provide_schema("settings", text),
@@ -94,6 +101,10 @@ pub fn provide_schema() {
         Ok(text) => dove_lsp::registry::provide_schema("theme", text),
         Err(err) => log::warn!("could not write theme schema: {err}"),
     }
+    match serde_json::to_string_pretty(&keymap_schema()) {
+        Ok(text) => dove_lsp::registry::provide_schema("keymap", text),
+        Err(err) => log::warn!("could not write keymap schema: {err}"),
+    }
 }
 
 /// Open the user's `settings.jsonc` (or existing `settings.json`) in the
@@ -106,6 +117,20 @@ pub fn open(workspace: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App
     let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
 }
 
+/// Open the user's standalone `keymap.jsonc` (or existing `keymap.json`) in
+/// the editor, creating the starter template when missing.
+pub fn open_keymap(workspace: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    let path = match crate::first_run::keymap::ensure_user_keymap_file() {
+        Ok(path) => path,
+        Err(err) => {
+            let fallback = crate::first_run::keymap::user_keymap_path();
+            log::warn!("could not make {}: {err:#}", fallback.display());
+            fallback
+        }
+    };
+    let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
+}
+
 /// Whether `path` is a settings file the Settings page reads (`settings.jsonc`
 /// or `settings.json`, user or `.dove/`).
 pub fn is_settings_file(path: &Path) -> bool {
@@ -114,8 +139,27 @@ pub fn is_settings_file(path: &Path) -> bool {
             || std::fs::canonicalize(path).ok() == std::fs::canonicalize(store::user_file()).ok())
 }
 
-/// The banner over a settings file in the editor.
+/// Whether `path` is the user's standalone keymap file (`keymap.jsonc` or
+/// `keymap.json` in `<config>/dove`).
+pub fn is_keymap_file(path: &Path) -> bool {
+    if !path.file_name().is_some_and(dove_commands::is_keymap_filename) {
+        return false;
+    }
+    let user = crate::first_run::keymap::user_keymap_path();
+    if path == user {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(path), std::fs::canonicalize(&user)) {
+        return a == b;
+    }
+    path.parent() == user.parent()
+}
+
+/// The banner over `settings.jsonc` or `keymap.jsonc` in the editor.
 pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
+    if is_keymap_file(path) {
+        return Some(keymap_banner(cx));
+    }
     if !is_settings_file(path) {
         return None;
     }
@@ -170,6 +214,50 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
             )
             .into_any_element(),
     )
+}
+
+/// The banner shown over `keymap.jsonc` / `keymap.json` in a file pane.
+fn keymap_banner(cx: &App) -> AnyElement {
+    let t = tokens(cx);
+    let error = crate::first_run::keymap::user_keymap_error();
+    let diags = crate::first_run::keymap::user_keymap_diagnostics();
+    let has_warning = error.is_some() || !diags.is_empty();
+    let text: SharedString = match (&error, diags.as_slice()) {
+        (Some(why), _) => format!("dove can't read this keymap ({why}). Until it's fixed, dove keeps the shortcuts it had.").into(),
+        (None, [first, rest @ ..]) => {
+            let suffix = if rest.is_empty() { String::new() } else { format!(" (+{} more)", rest.len()) };
+            format!("Ignoring invalid binding: {}{suffix}. Other shortcuts still apply.", first.summary()).into()
+        }
+        (None, []) => {
+            "Same shortcuts as Settings › Keyboard shortcuts (comments & trailing commas supported). Changes apply automatically.".into()
+        }
+    };
+    let hue = if has_warning { t.warning } else { t.blue };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .w_full()
+        .px(px(14.))
+        .py(px(8.))
+        .bg(with_alpha(hue, 0x14))
+        .border_b_1()
+        .border_color(t.border_subtle)
+        .child(Icon::new(if has_warning { IconName::TriangleAlert } else { IconName::Keyboard }).size(px(19.)).text_color(hue))
+        .child(div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(text))
+        .child(
+            div()
+                .id("open-keyboard-shortcuts")
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .text_color(t.blue)
+                .cursor_pointer()
+                .hover(|this| this.underline())
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenKeyboardShortcuts), cx))
+                .child("Open Keyboard shortcuts"),
+        )
+        .into_any_element()
 }
 
 /// dove started with a settings file it can't read (`why`): it says so in
@@ -249,5 +337,23 @@ mod tests {
         assert_eq!(hint(&select), "ask \u{b7} allow \u{b7} never");
         let number = Setting::new("a.c", Page::Agents, "", "", Def::Int(80), Control::Number { min: 0., max: 100., step: 5., unit: "%" });
         assert_eq!(hint(&number), "number \u{b7} default 80");
+    }
+
+    #[test]
+    fn keymap_schema_and_banner_detection_work() {
+        let km = keymap_schema();
+        assert_eq!(km["$schema"], "https://json-schema.org/draft/2019-09/schema");
+        assert_eq!(km["type"], "array");
+        let cmds = km["$defs"]["commandId"]["enum"].as_array().unwrap();
+        assert!(cmds.iter().any(|v| v == "dove::OpenSettings"));
+        assert!(cmds.iter().any(|v| v == "dove::FileFinder"));
+
+        provide_schema();
+
+        let user_km = crate::first_run::keymap::user_keymap_path();
+        assert!(is_keymap_file(&user_km));
+        assert!(is_keymap_file(&user_km.with_file_name("keymap.json")));
+        assert!(!is_keymap_file(Path::new("/tmp/other/keymap.jsonc")));
+        assert!(!is_keymap_file(&user_km.with_file_name("settings.jsonc")));
     }
 }

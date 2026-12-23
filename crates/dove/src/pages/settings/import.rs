@@ -196,6 +196,11 @@ pub struct Found {
     pub custom_keys: usize,
     /// The custom ones dove can take: its action and the keys.
     pub keys: Vec<(String, String)>,
+    /// Standalone `keymap.jsonc` sections parsed from VS Code's `keybindings.json`
+    /// (preserving chords, `when` contexts, `args`, and `-command` unbinds).
+    pub keymap_sections: Vec<dove_commands::KeymapSection>,
+    /// Number of bindings + unbinds imported into `keymap.jsonc`.
+    pub keymap_imported: usize,
     /// Every installed extension's id, and those dove has built in.
     pub extensions: Vec<String>,
     pub built_in: Vec<(&'static str, Option<&'static str>)>,
@@ -221,6 +226,9 @@ pub fn find(source: Source) -> Found {
     if let Some(text) = user.as_ref().and_then(|dir| std::fs::read_to_string(dir.join("keybindings.json")).ok()) {
         found.present = true;
         (found.keys, found.custom_keys) = vscode::custom_keys(&text);
+        let report = vscode::import_keybindings(&text);
+        found.keymap_imported = report.imported_bindings + report.imported_unbinds;
+        found.keymap_sections = report.sections;
     }
     if let Some(dir) = source.extensions_dir() {
         found.extensions = installed_extensions(&dir);
@@ -346,14 +354,19 @@ pub fn apply(found: &Found, source: Source, picks: Picks, cx: &mut App) -> Strin
             store::set(PRESET_ID, &Scope::User, Some(value), cx);
             parts.push(format!("{} keys", keymap.label()));
         }
-        if !found.keys.is_empty() {
-            let mut own = keymap::overrides();
-            for (action, keys) in &found.keys {
-                own.insert(action.clone(), Some(keys.clone()));
+        if !found.keymap_sections.is_empty() {
+            match keymap::merge_imported_sections(found.keymap_sections.clone(), cx) {
+                Ok(()) => parts.push(format!("{} of your shortcuts", found.keymap_imported.max(found.keys.len()))),
+                Err(err) => log::warn!("could not write imported keybindings to keymap.jsonc: {err:#}"),
             }
-            if let Ok(value) = serde_json::to_value(own) {
-                store::set(keymap::BINDINGS_ID, &Scope::User, Some(value), cx);
-                parts.push(format!("{} of your shortcuts", found.keys.len()));
+        } else if !found.keys.is_empty() {
+            let mut section = dove_commands::KeymapSection::new(None);
+            for (action, keys) in &found.keys {
+                section.bindings.insert(keys.clone(), Some(dove_commands::CommandInvocation::new(action.clone())));
+            }
+            match keymap::merge_imported_sections(vec![section], cx) {
+                Ok(()) => parts.push(format!("{} of your shortcuts", found.keys.len())),
+                Err(err) => log::warn!("could not write imported keybindings to keymap.jsonc: {err:#}"),
             }
         }
     }
@@ -402,14 +415,21 @@ pub fn skipped_line(skipped: &[String]) -> Option<String> {
     (!first.is_empty()).then(|| format!("Not brought over, no match in Dove: {}{more}.", first.join(", ")))
 }
 
-/// Copy settings.json beside itself before an import changes it.
+/// Copy settings.json and keymap.jsonc beside themselves before an import changes them.
 fn backup() {
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
     let path = store::user_file();
     if path.exists() {
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
         let copy = path.with_file_name(format!("settings.backup-{stamp}.json"));
         if let Err(err) = std::fs::copy(&path, &copy) {
             log::warn!("could not back up {}: {err}", path.display());
+        }
+    }
+    let keymap_path = keymap::user_keymap_path();
+    if keymap_path.exists() {
+        let copy = keymap_path.with_file_name(format!("keymap.backup-{stamp}.jsonc"));
+        if let Err(err) = std::fs::copy(&keymap_path, &copy) {
+            log::warn!("could not back up {}: {err}", keymap_path.display());
         }
     }
 }

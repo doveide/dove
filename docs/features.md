@@ -1089,11 +1089,22 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     branch for new projects, the GitHub account (Sign in / Sign out through gh), pull requests in
     Changes, pulling by merge or rebase, checking for new commits every N minutes, pushing after
     committing, and the style of messages AI writes.
-  - **Keyboard shortcuts:** every action with its keys and where it works, search by name or by
-    pressing keys, Start from (Dove, VS Code, JetBrains, Vim), Only changed; click a row and
-    press keys to record (Esc cancels, Backspace clears); keys already in use offer to move them,
-    and a key that types (no Ctrl, Alt or Cmd, not a function key) asks first for an action that
-    works everywhere.
+  - **Keyboard shortcuts:** standalone `<config>/dove/keymap.jsonc` (falling back to `keymap.json`,
+    with comments and trailing commas) organized as an array of context-scoped sections (`context`
+    predicates with `&&`, `||`, `!`, `==`, `!=`, and `>`, `bindings` supporting multi-keystroke
+    chords like `"ctrl-k ctrl-s"` and `"space f f"`, parameterized `["command::Id", args]` actions,
+    multiple bindings per action, and explicit unbinds via `null` or `"unbind"`). Legacy
+    `settings.json` `"keyboard.bindings"` overrides migrate automatically to `keymap.jsonc` on
+    startup. Edits apply live via a symlink-safe hot-reload watcher (retaining previous valid
+    shortcuts with a banner warning on syntax errors, and loading permissively with per-entry
+    diagnostics); the JSON server provides live Draft 2019-09 autocomplete for all registered
+    commands and focus context keys. In Settings › Keyboard shortcuts: every action with all of its
+    active bindings and contexts, search by name, context, or keys, Start from (Dove, VS Code,
+    JetBrains, Vim), Only changed, and **Edit keymap.jsonc**; clicking a row or **+ Add** records
+    single keys or multi-keystroke chords (up to 4 strokes; Enter or Confirm saves, Backspace pops
+    a stroke or unbinds when empty, Esc cancels, and conflict-free chords auto-commit after a short
+    pause) with an inline context predicate editor; VS Code import brings over `keybindings.json`
+    (including chords, `when` clauses, and `-command` unbinds) directly into `keymap.jsonc`.
   - **Projects:** your projects with Open and Add a project, and what each project changes, with
     Reset and Open `.dove/settings.json`; Use ‹project›'s own flows and rules turns on or off
     whether its `.dove` flows may start on their own and its rules may let agents work without

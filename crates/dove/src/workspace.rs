@@ -3442,7 +3442,7 @@ impl Render for Workspace {
 
         div()
             .id("dove-workspace")
-            .key_context("DoveWorkspace")
+            .key_context("DoveWorkspace Workspace")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
@@ -3515,6 +3515,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PreviousArea, window, cx| this.move_area(false, window, cx)))
             .on_action(cx.listener(|this, action: &SelectTheme, _, cx| this.select_theme(&action.0, cx)))
             .on_action(|_: &ImportTheme, window, cx| theme::prompt_import_theme(window, cx))
+            .on_action(|action: &crate::actions::DispatchParameterizedCommand, window, cx| {
+                let invocation = action.to_invocation();
+                if let Err(err) = crate::commands::dispatch_invocation(&invocation, window, cx) {
+                    log::debug!("parameterized keymap command `{}` could not run: {err:#}", invocation.id);
+                }
+            })
             // Everything else works in a project: with none open these
             // aren't handled (the palette lists them disabled).
             .when(!self.blank, |el| {

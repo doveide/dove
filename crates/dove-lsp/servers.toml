@@ -310,6 +310,7 @@ schemas = [
     { fileMatch = ["dove/settings.jsonc", "dove/settings.json", "dove/profiles/*/settings.jsonc", "dove/profiles/*/settings.json"], url = "dove:settings" },
     { fileMatch = [".dove/settings.jsonc", ".dove/settings.json"], url = "dove:project-settings" },
     { fileMatch = ["dove/themes/*.json", "dove/themes/*.jsonc", "dove/profiles/*/themes/*.json", "dove/profiles/*/themes/*.jsonc"], url = "dove:theme" },
+    { fileMatch = ["dove/keymap.jsonc", "dove/keymap.json", "dove/profiles/*/keymap.jsonc", "dove/profiles/*/keymap.json"], url = "dove:keymap" },
     { fileMatch = ["package.json"], url = "https://json.schemastore.org/package.json" },
     { fileMatch = ["tsconfig.json", "tsconfig.*.json"], url = "https://json.schemastore.org/tsconfig.json" },
     { fileMatch = ["jsconfig.json", "jsconfig.*.json"], url = "https://json.schemastore.org/jsconfig.json" },
