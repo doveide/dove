@@ -439,8 +439,14 @@ try {
     while (-not (Test-Path $crashes) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
     if (-not $dove.Process.WaitForExit(15000)) { $dove.Process.Kill() }
     Assert (Test-Path $crashes) 'a panic leaves a crash log'
+    $crash = (Get-Content $crashes -Raw) -join "`n"
     # Any of dove's own frames with a file and a line: the symbols resolve.
-    $frame = [regex]::Match((Get-Content $crashes -Raw), '(?m)^\s*\d+: (dove::\S+)\s*\r?\n\s+at (\S.*:\d+)')
+    $frame = [regex]::Match($crash, '(?m)^\s*\d+: (dove::\S+)\s*\r?\n\s+at (\S.*:\d+)')
+    if (-not $frame.Success) {
+        Write-Host '--- crash log ---'
+        Write-Host $crash
+        Write-Host '--- end crash log ---'
+    }
     Assert $frame.Success "with dove.pdb beside the exe its backtrace names dove's functions and lines: $($frame.Groups[1].Value) at $($frame.Groups[2].Value)"
 
     Write-Host "`n== install"
