@@ -172,6 +172,49 @@ fn month_and_day(date: &str) -> Option<String> {
     Some(format!("{} {day}", MONTHS.get(month.checked_sub(1)?).filter(|_| valid)?))
 }
 
+/// Link Apple Clang's static runtime (`libclang_rt.osx.a`) on macOS.
+///
+/// Objective-C `@available(...)` checks in `transcribe-cpp-sys` (`ggml-metal`)
+/// compile to calls to `___isPlatformVersionAtLeast` when
+/// `MACOSX_DEPLOYMENT_TARGET` is lower than the checked OS version (e.g. `11.0`
+/// in release builds). Because `rustc` links with `-nodefaultlibs`, thin LTO
+/// release builds fail with an undefined symbol unless `clang_rt.osx` is
+/// linked explicitly.
+fn link_macos_clang_rt() {
+    println!("cargo:rerun-if-env-changed=CC");
+    let env_cc = std::env::var("CC").ok().filter(|value| !value.trim().is_empty());
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(cc) = env_cc.as_deref() {
+        candidates.push(cc);
+    }
+    for fallback in ["clang", "cc"] {
+        if !candidates.contains(&fallback) {
+            candidates.push(fallback);
+        }
+    }
+    for compiler in candidates {
+        let Ok(output) = Command::new(compiler).arg("--print-resource-dir").output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let resource_dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if resource_dir.is_empty() {
+            continue;
+        }
+        let darwin_dir = PathBuf::from(resource_dir).join("lib").join("darwin");
+        if darwin_dir.join("libclang_rt.osx.a").is_file() {
+            println!("cargo:rustc-link-search=native={}", darwin_dir.display());
+            println!("cargo:rustc-link-lib=static=clang_rt.osx");
+            return;
+        }
+    }
+    println!(
+        "cargo:warning=could not locate libclang_rt.osx.a via clang --print-resource-dir; macOS release links with thin LTO may miss ___isPlatformVersionAtLeast"
+    );
+}
+
 fn main() {
     write_licenses();
     println!("cargo:rerun-if-changed=../../assets/brand/dove-dark.ico");
@@ -205,6 +248,9 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(frame_tap)");
     if target_os == "windows" {
         println!("cargo:rustc-cfg=frame_tap");
+    }
+    if target_os == "macos" {
+        link_macos_clang_rt();
     }
     let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
     if target_os == "windows" {

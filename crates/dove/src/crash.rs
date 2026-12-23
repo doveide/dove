@@ -54,6 +54,9 @@ pub fn install(marks_crash: bool) {
     }));
 }
 
+// Keep a dedicated `dove::crash::log_panic` frame in release backtraces so
+// thin LTO does not inline it into the boxed panic-hook closure.
+#[inline(never)]
 fn log_panic(info: &PanicHookInfo<'_>, marks_crash: bool) {
     // This process's log: named after its first panic.
     static FILE: LazyLock<String> = LazyLock::new(|| format!("{}.txt", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S%.3f")));
@@ -410,6 +413,7 @@ mod tests {
         assert!(text.contains("\nthread: main\n"), "{text}");
         assert!(text.contains("\nmessage: a forced test panic\n"), "{text}");
         assert!(text.contains("crash.rs:"), "{text}");
+        assert!(text.contains("log_panic"), "{text}");
         let _ = fs::remove_dir_all(&root);
     }
 
