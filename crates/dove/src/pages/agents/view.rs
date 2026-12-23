@@ -743,6 +743,7 @@ impl AgentsPage {
                 link("show-earlier", format!("Show {earlier} earlier {}", if earlier == 1 { "task" } else { "tasks" }), &t).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.show_earlier = true;
+                        this.enrich_past(cx);
                         cx.notify();
                     }),
                 ),
@@ -799,6 +800,7 @@ impl AgentsPage {
         let t = tokens(cx);
         let title = tasks::title(open.session.read(cx));
         let session = open.session.clone();
+        let session_graph = open.session.clone();
         let width = self.effective_task_width(window);
         let lit = self.task_edge_hovered || self.resizing_task;
         let dragging = self.resizing_task;
@@ -833,6 +835,11 @@ impl AgentsPage {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text)
                             .child(title),
+                    )
+                    .child(
+                        Btn::new("open-task-graph", "Graph")
+                            .icon(IconName::Workflow)
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_graph(session_graph.clone(), window, cx))),
                     )
                     .child(
                         Btn::new("open-in-code", "Open in Code")

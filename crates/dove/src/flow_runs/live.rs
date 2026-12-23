@@ -362,6 +362,8 @@ pub struct LiveRun {
     run_number: Option<u32>,
     asked: Option<String>,
     fed: Option<u64>,
+    /// Optional Auto-Organized Live Agent Graph view toggled inside LiveRun.
+    organized: Option<(Entity<super::graph_view::AgentGraphView>, Subscription)>,
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -435,6 +437,7 @@ impl LiveRun {
             run_number: None,
             asked: None,
             fed: None,
+            organized: None,
             _ticker: None,
             _subscriptions: subscriptions,
         };
@@ -615,7 +618,13 @@ impl LiveRun {
         if text.is_empty() {
             return;
         }
-        self.session.update(cx, |session, cx| session.prompt(text, Vec::new(), cx));
+        self.session.update(cx, |session, cx| {
+            if session.is_busy() {
+                session.steer(text, Vec::new(), cx);
+            } else {
+                session.prompt(text, Vec::new(), cx);
+            }
+        });
         if let Some(window) = cx.active_window() {
             let steer = self.steer.clone();
             let _ = window.update(cx, |_, window, cx| {
@@ -1139,6 +1148,26 @@ impl LiveRun {
     }
 
     /// Floating bottom bar over the canvas: growing Gantt timeline + steer / budget / replay controls.
+    fn open_organized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.organized.is_some() {
+            return;
+        }
+        let session = self.session.clone();
+        let deps = cx.try_global::<crate::panes::PaneDeps>().cloned();
+        let view = cx.new(|cx| super::graph_view::AgentGraphView::new(session.clone(), "Flow canvas", deps, window, cx));
+        let sub = cx.subscribe_in(&view, window, move |this, _, event: &super::graph_view::AgentGraphEvent, window, cx| match event {
+            super::graph_view::AgentGraphEvent::Back => {
+                this.organized = None;
+                cx.notify();
+            }
+            super::graph_view::AgentGraphEvent::OpenChat => {
+                super::open_task(session.clone(), window, cx);
+            }
+        });
+        self.organized = Some((view, sub));
+        cx.notify();
+    }
+
     fn render_bottom_bar(&self, record: Option<&RunRecord>, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let session = self.session.read(cx);
         let run = session.flow().and_then(|f| f.run.as_ref());
@@ -1234,6 +1263,12 @@ impl LiveRun {
                         .child(div().flex_1().min_w_0().child(Input::new(&self.steer).appearance(false).px_0().py_0().text_size(px(12.)))),
                 )
                 .child(Btn::new("live-steer-send", "Steer").small().on_click(cx.listener(|this, _, _, cx| this.send_steer(cx))))
+                .child(
+                    Btn::new("live-organized", "Organized")
+                        .icon(IconName::LayoutGrid)
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.open_organized(window, cx))),
+                )
                 .child(Btn::new("live-fit", "Fit").small().on_click(move |_, _, cx| {
                     canvas_fit.update(cx, |canvas, cx| canvas.fit(cx));
                 }))
@@ -1246,6 +1281,12 @@ impl LiveRun {
                 .w_full()
                 .gap(px(8.))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(summary))
+                .child(
+                    Btn::new("live-done-organized", "Organized")
+                        .icon(IconName::LayoutGrid)
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.open_organized(window, cx))),
+                )
                 .child(Btn::new("live-done-fit", "Fit").small().on_click(move |_, _, cx| {
                     canvas_fit.update(cx, |canvas, cx| canvas.fit(cx));
                 }))
@@ -1959,6 +2000,9 @@ impl LiveRun {
 
 impl Render for LiveRun {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((organized, _)) = &self.organized {
+            return div().id("flow-live-organized").size_full().child(organized.clone()).into_any_element();
+        }
         let t = tokens(cx);
         let record = super::record(&self.run_id, cx);
         let left = self.render_left(record.as_deref(), &t, cx);
@@ -1975,7 +2019,16 @@ impl Render for LiveRun {
             .child(self.canvas.clone())
             .child(div().absolute().left(px(14.)).right(px(14.)).bottom(px(16.)).child(bar));
 
-        h_flex().id("flow-live-run").size_full().gap(px(1.)).bg(t.hairline).child(left).child(centre).child(right).children(popover)
+        h_flex()
+            .id("flow-live-run")
+            .size_full()
+            .gap(px(1.))
+            .bg(t.hairline)
+            .child(left)
+            .child(centre)
+            .child(right)
+            .children(popover)
+            .into_any_element()
     }
 }
 
