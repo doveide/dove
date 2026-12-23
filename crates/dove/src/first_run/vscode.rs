@@ -1,11 +1,13 @@
-//! Read VS Code's settings: its light or dark theme (or following the
-//! system) and its keys (Vim's when the Vim extension is configured), for
-//! Settings' import and the first launch's "Bring my settings".
+//! Read VS Code's settings (`settings.json`) and custom keybindings
+//! (`keybindings.json`), delegating keymap translation to
+//! [`dove_commands::import_vscode_keybindings`] for Settings › Import and the
+//! first launch's "Bring my settings".
 //!
-//! VS Code's `settings.json` is JSON with comments and trailing commas.
+//! VS Code's files are JSON with comments and trailing commas (JSONC).
 
 use std::path::{Path, PathBuf};
 
+use dove_commands::{KeymapImportReport, convert_vscode_keys, import_vscode_keybindings, map_vscode_command};
 use serde_json::Value;
 
 use super::{keymap::Keymap, theme_choice::ThemeChoice};
@@ -93,78 +95,15 @@ pub fn import_extension_theme_to_dir(extensions_dir: &Path, theme_name: &str, th
     dove_theme::import_theme_file_to_dir(&src, themes_dir).ok()
 }
 
-/// VS Code's commands with an action of dove's that does the same.
-const COMMANDS: &[(&str, &str)] = &[
-    ("workbench.action.showCommands", "dove::CommandList"),
-    ("workbench.action.quickOpen", "dove::FileFinder"),
-    ("workbench.action.openSettings", "dove::OpenSettings"),
-    ("workbench.action.zoomIn", "dove::IncreaseTextSize"),
-    ("editor.action.fontZoomIn", "dove::IncreaseTextSize"),
-    ("workbench.action.zoomOut", "dove::DecreaseTextSize"),
-    ("editor.action.fontZoomOut", "dove::DecreaseTextSize"),
-    ("workbench.action.zoomReset", "dove::ResetTextSize"),
-    ("workbench.action.findInFiles", "dove::FindInFiles"),
-    ("workbench.view.search", "dove::FindInFiles"),
-    ("workbench.action.terminal.new", "dove::NewTerminal"),
-    ("workbench.action.terminal.toggleTerminal", "dove::ToggleTerminalDock"),
-    ("workbench.action.splitEditor", "dove::SplitRight"),
-    ("workbench.action.splitEditorRight", "dove::SplitRight"),
-    ("workbench.action.splitEditorDown", "dove::SplitDown"),
-    ("workbench.action.toggleSidebarVisibility", "dove::ToggleSidebar"),
-    ("workbench.view.explorer", "dove::ToggleExplorer"),
-    ("workbench.action.togglePanel", "dove::ToggleBottomPanel"),
-    ("workbench.action.toggleMaximizedPanel", "dove::MaximizeBottomPanel"),
-    ("workbench.action.navigateBack", "dove::GoBack"),
-    ("workbench.action.navigateForward", "dove::GoForward"),
-    ("workbench.view.scm", "dove::ToggleGitPanel"),
-    ("workbench.action.files.openFolder", "dove::OpenFolder"),
-    ("workbench.action.files.save", "dove::SaveFile"),
-    ("markdown.showPreview", "dove::OpenMarkdownPreview"),
-    ("copyRelativeFilePath", "dove::CopyRelativePath"),
-    ("editor.action.quickFix", "dove::QuickFix"),
-    ("editor.action.rename", "dove::RenameSymbol"),
-    ("editor.action.goToReferences", "dove::FindReferences"),
-    ("editor.action.marker.nextInFiles", "dove::NextProblem"),
-    ("editor.action.marker.prevInFiles", "dove::PreviousProblem"),
-    ("workbench.action.gotoSymbol", "dove::GoToSymbol"),
-    ("workbench.action.showAllSymbols", "dove::GoToProjectSymbol"),
-    ("workbench.action.gotoLine", "dove::GoToLine"),
-    ("workbench.actions.view.problems", "dove::ShowProblems"),
-    ("workbench.action.tasks.build", "dove::BuildProject"),
-    ("workbench.action.debug.run", "dove::RunProject"),
-    ("testing.runAll", "dove::TestProject"),
-    ("git.commit", "dove::CommitStaged"),
-    ("git.branch", "dove::NewBranch"),
-    ("workbench.action.newWindow", "dove::NewWindow"),
-    ("workbench.action.closeWindow", "dove::CloseWindow"),
-    ("workbench.action.closeActiveEditor", "dock::ClosePanel"),
-];
-
-/// VS Code's keys ("ctrl+k ctrl+s") as dove writes them ("ctrl-k
-/// ctrl-s"); `None` for keys named by scan code or on the number pad,
-/// which dove's keys don't name.
-fn keys_of(keys: &str) -> Option<String> {
-    let strokes: Option<Vec<String>> = keys
-        .split_whitespace()
-        .map(|stroke| {
-            let parts: Option<Vec<&str>> = stroke
-                .split('+')
-                .map(|part| match part.to_lowercase().as_str() {
-                    "meta" | "cmd" => Some("cmd"),
-                    "win" => Some("win"),
-                    _ if part.len() > 1 && (part.starts_with('[') || part.starts_with("oem") || part.starts_with("numpad")) => None,
-                    _ => Some(part),
-                })
-                .collect();
-            Some(parts?.join("-").to_lowercase())
-        })
-        .collect();
-    strokes.filter(|strokes| !strokes.is_empty()).map(|strokes| strokes.join(" "))
+/// Import VS Code's `keybindings.json` into Dove `keymap.jsonc` sections
+/// (including `-command` unbinds, `when` contexts, multi-keystroke chords, and
+/// `args`).
+pub fn import_keybindings(text: &str) -> KeymapImportReport {
+    import_vscode_keybindings(text)
 }
 
 /// VS Code's own shortcuts (`keybindings.json`): those dove can take (its
-/// action, the keys), and how many there are in all. Entries that only
-/// take a VS Code key away ("-command") aren't counted.
+/// action, the keys), and how many non-unbind entries there are in all.
 pub fn custom_keys(text: &str) -> (Vec<(String, String)>, usize) {
     let Some(Value::Array(entries)) = parse_value(text) else { return (Vec::new(), 0) };
     let mut total = 0;
@@ -177,8 +116,8 @@ pub fn custom_keys(text: &str) -> (Vec<(String, String)>, usize) {
             continue;
         }
         total += 1;
-        let Some(action) = COMMANDS.iter().find(|(known, _)| *known == command).map(|(_, action)| *action) else { continue };
-        let Some(keys) = keys_of(keys) else { continue };
+        let Some(action) = map_vscode_command(command) else { continue };
+        let Some(keys) = convert_vscode_keys(keys) else { continue };
         // The last binding of an action wins, as in VS Code.
         taken.retain(|(known, _)| known != action);
         taken.push((action.to_string(), keys));
@@ -218,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_keys_with_a_match_come_over() {
+    fn custom_keys_and_keymap_sections_come_over() {
         let text = r#"[
             // mine
             { "key": "ctrl+shift+p", "command": "workbench.action.quickOpen" },
@@ -235,6 +174,12 @@ mod tests {
             vec![("dove::NewTerminal".to_string(), "ctrl-k ctrl-t".to_string()), ("dove::FileFinder".to_string(), "alt-p".to_string())]
         );
         assert_eq!(custom_keys("{}"), (Vec::new(), 0));
+
+        let report = import_keybindings(text);
+        assert_eq!(report.imported_unbinds, 1);
+        assert_eq!(report.imported_bindings, 3);
+        assert!(report.sections.iter().any(|s| s.context.as_deref() == Some("Editor")));
+        assert!(report.sections.iter().any(|s| s.unbind.contains_key("ctrl-p")));
     }
 
     #[test]

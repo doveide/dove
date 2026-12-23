@@ -76,6 +76,13 @@ impl Keystroke {
                     "alt" | "opt" | "option" => modifiers.alt = true,
                     "shift" => modifiers.shift = true,
                     "cmd" | "super" | "win" | "platform" | "meta" => modifiers.platform = true,
+                    "secondary" => {
+                        if cfg!(target_os = "macos") {
+                            modifiers.platform = true;
+                        } else {
+                            modifiers.control = true;
+                        }
+                    }
                     "fn" | "function" => modifiers.function = true,
                     _ => return Err(KeystrokeParseError(input.to_string())),
                 }
@@ -426,6 +433,13 @@ mod tests {
         assert!(upper.modifiers.shift);
         assert_eq!(upper.key, "a");
         assert_eq!(upper.key_char.as_deref(), Some("A"));
+
+        // `secondary` maps to platform (Cmd) on macOS and control elsewhere.
+        let sec = Keystroke::parse("secondary-shift-p").unwrap();
+        assert_eq!(sec.key, "p");
+        assert!(sec.modifiers.shift);
+        assert_eq!(sec.modifiers.platform, cfg!(target_os = "macos"));
+        assert_eq!(sec.modifiers.control, !cfg!(target_os = "macos"));
     }
 
     #[test]

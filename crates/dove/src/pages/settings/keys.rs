@@ -3,18 +3,22 @@
 //! "Settings page · interactions").
 //!
 //! Every action of the menus and the command list, grouped by where it
-//! works, with the keys that run it now. Clicking one records new keys (Esc
-//! cancels, Backspace removes the shortcut); keys another action has say so
-//! and let you take them ("New file would then have no shortcut") or pick
-//! others. "Start from" picks the preset under it all
-//! (`first_run::keymap`), "Only changed" shows the actions you changed, and
-//! the search finds actions by name or by pressing their keys.
+//! works, with every binding that runs it now. Clicking a row records a
+//! single-key shortcut or a multi-keystroke chord (up to 4 strokes; Enter or
+//! Confirm saves, Backspace pops the last stroke or removes the shortcut when
+//! empty, Esc cancels, and a short settle timer auto-commits conflict-free
+//! chords). Each recording lets you view and edit the focus context predicate
+//! (`Workspace`, `DoveFile`, `Editor && vim_mode == normal`, `Terminal`, …),
+//! and `+ Add` adds extra bindings per action.
 //!
-//! What is changed is kept in `keyboard.bindings` (action name → keys or
-//! none) and bound live by `first_run::keymap::sync`.
+//! User edits persist atomically to `<config>/dove/keymap.jsonc` and apply
+//! live via `first_run::keymap`. "Edit keymap.jsonc" opens the file directly
+//! in the editor.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
+use dove_commands::{CommandInvocation, KeymapDocument};
+use dove_types::KeyBindingContextPredicate as CorePredicate;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon,
@@ -26,11 +30,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::rows;
+use super::{json as settings_json, rows};
 use crate::kit;
 use crate::{
     actions::{self, CommandGroup, secondary_name},
-    first_run::keymap::{self, BINDINGS_ID, Overrides, PRESET_ID},
+    first_run::keymap::{self, BINDINGS_ID, PRESET_ID, USER_META},
+    panes::PaneDeps,
     settings::{
         registry::{Choice, Control, Def, Page, PageDef, Setting},
         store::{self, RowCx, Scope},
@@ -41,7 +46,7 @@ use crate::{
 pub const PAGE: PageDef = PageDef {
     id: Page::Keys,
     title: "Keyboard shortcuts",
-    subtitle: "Click a shortcut to change it. Every action in menus is listed here.",
+    subtitle: "Click a shortcut to record keys or chords. Stored in keymap.jsonc.",
     icon: IconName::Keyboard,
     settings: SETTINGS,
 };
@@ -66,6 +71,23 @@ const PRESETS: &[Choice] = &[
     Choice::new(Def::Str("Vim"), "Vim").desc("Ctrl+W then v / s / q / o to split, close and zoom in files."),
 ];
 
+/// Quick-pick context predicates offered while recording a shortcut.
+const CONTEXT_PRESETS: &[(&str, &str)] = &[
+    ("Everywhere", ""),
+    ("Workspace", "Workspace"),
+    ("DoveFile", "DoveFile"),
+    ("Editor (normal)", "Editor && vim_mode == normal"),
+    ("Terminal", "Terminal"),
+    ("ProjectPanel", "ProjectPanel"),
+];
+
+/// Maximum number of keystrokes accumulated in one recorded chord.
+const MAX_CHORD_STROKES: usize = 4;
+
+/// Idle duration after the last keystroke before a conflict-free chord
+/// automatically saves (pressing Enter or clicking Confirm saves immediately).
+const CHORD_SETTLE_MS: u64 = 1200;
+
 fn never(_: &App) -> bool {
     false
 }
@@ -74,9 +96,9 @@ pub const SETTINGS: &[Setting] = &[
     // The whole page draws in place of this section's title.
     Setting::new(PRESET_ID, Page::Keys, "", "Start from", Def::Str("Dove"), Control::Header(render))
         .legacy("/keymap")
-        .words("keyboard shortcuts keys keybindings hotkeys bindings preset vs code jetbrains vim record")
+        .words("keyboard shortcuts keys keybindings hotkeys bindings preset vs code jetbrains vim record chord keymap")
         .on_change(keymap::sync),
-    // Drawn by the page above; here for the store.
+    // Legacy key kept in the store for transparent migration into keymap.jsonc.
     Setting::new(BINDINGS_ID, Page::Keys, "", "Shortcuts", Def::Null, Control::Note("")).when(never).on_change(keymap::sync),
 ];
 
@@ -143,7 +165,7 @@ fn group_for(action: &dyn Action, group: CommandGroup) -> &'static str {
 fn context_words(context: &str) -> Option<&'static str> {
     let outer = context.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).find(|part| !part.is_empty())?;
     Some(match outer {
-        "DoveFile" => "In a file",
+        "DoveFile" | "Editor" => "In a file",
         "DoveCommit" => "In the commit message",
         "DoveImage" => "On an image",
         "DoveFlowCanvas" => "On the flow canvas",
@@ -151,6 +173,8 @@ fn context_words(context: &str) -> Option<&'static str> {
         "DoveEmptyEditor" => "With no file open",
         "DoveChanges" => "In a diff",
         "AgentsPage" => "On a card",
+        "ProjectPanel" | "DoveExplorer" => "In the file tree",
+        "Workspace" | "DoveWorkspace" => "In the workspace",
         _ => return None,
     })
 }
@@ -194,8 +218,6 @@ fn catalogue(cx: &App) -> Vec<Entry> {
     ];
     for command in actions::commands("", &active_theme(cx), true, true) {
         let name = command.action.name();
-        // Themes and pull requests carry data: they can't have a key. An
-        // alias's keys are its twin's row.
         if entries.iter().any(|entry| entry.name() == name) || keymap::is_alias(name) || cx.build_action(name, None).is_err() {
             continue;
         }
@@ -209,53 +231,76 @@ fn catalogue(cx: &App) -> Vec<Entry> {
     entries
 }
 
-/// An action's binding that runs it now, as the page shows it: one that
-/// holds everywhere, else the last one bound.
-fn current(action: &dyn Action, keymap: &gpui_kit::Keymap) -> Option<KeyBinding> {
-    let everywhere = keymap.bindings_for_action(action).rfind(|binding| binding.predicate().is_none()).cloned();
-    everywhere.or_else(|| keymap.bindings_for_action(action).next_back().cloned())
+/// One active binding for an action as shown on the Keyboard shortcuts page.
+#[derive(Clone)]
+struct ShownBinding {
+    /// GPUI syntax ("ctrl-k ctrl-s"), for comparing and persistence.
+    keys: String,
+    /// Individual strokes, each broken into key chips (`[["Ctrl", "K"], ["Ctrl", "S"]]`).
+    strokes: Vec<Vec<SharedString>>,
+    /// Focus context predicate string, if scoped.
+    context: Option<String>,
+    /// True when this binding comes from user `keymap.jsonc` (`USER_META`).
+    from_user: bool,
 }
 
-/// An entry with its keys as bound now.
+impl ShownBinding {
+    fn all_chips(&self) -> Vec<SharedString> {
+        self.strokes.iter().flat_map(|s| s.iter().cloned()).collect()
+    }
+}
+
+/// Collect every active binding currently targeting `action`, deduplicated by
+/// `(keys, context)` with user bindings taking precedence.
+fn active_bindings(action: &dyn Action, keymap: &gpui_kit::Keymap, cx: &App) -> Vec<ShownBinding> {
+    let mut out: Vec<ShownBinding> = Vec::new();
+    for binding in keymap.bindings_for_action(action) {
+        let keys = keymap::keys_of(binding, cx);
+        let context = binding.predicate().map(|p| p.to_string());
+        let strokes = binding.keystrokes().iter().map(|ks| Kbd::parts(ks.inner()).into_vec()).collect();
+        let from_user = binding.meta() == Some(USER_META);
+        if let Some(existing) = out.iter_mut().find(|b| b.keys == keys && b.context == context) {
+            existing.from_user |= from_user;
+        } else {
+            out.push(ShownBinding { keys, strokes, context, from_user });
+        }
+    }
+    out
+}
+
+/// An entry with all of its active bindings.
 struct Shown<'a> {
     entry: &'a Entry,
-    /// GPUI syntax ("ctrl-n"), for comparing.
-    keys: Option<String>,
-    /// As chips ("Ctrl", "N").
+    bindings: Vec<ShownBinding>,
+    /// Flat list of chips for search matching.
     chips: Vec<SharedString>,
+    /// Primary context shown when not recording.
     context: Option<String>,
     /// Where it works, in words.
     detail: Option<SharedString>,
     changed: bool,
 }
 
-fn shown<'a>(entries: &'a [Entry], overrides: &Overrides, cx: &App) -> Vec<Shown<'a>> {
+fn shown<'a>(entries: &'a [Entry], doc: &KeymapDocument, cx: &App) -> Vec<Shown<'a>> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     entries
         .iter()
         .map(|entry| {
-            let binding = current(&*entry.action, &keymap);
-            let chips = match &binding {
-                Some(binding) => binding.keystrokes().iter().flat_map(|keystroke| Kbd::parts(keystroke.inner())).collect(),
-                // A Ctrl K chord (Format selection) has no binding.
-                None => crate::palette::keys_for(&*entry.action, cx)
+            let bindings = active_bindings(&*entry.action, &keymap, cx);
+            let chips: Vec<SharedString> = if !bindings.is_empty() {
+                bindings.iter().flat_map(ShownBinding::all_chips).collect()
+            } else {
+                crate::palette::keys_for(&*entry.action, cx)
                     .map(|keys| keys.split(' ').map(|part| SharedString::from(part.to_string())).collect())
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
             };
-            let context = binding.as_ref().and_then(|binding| binding.predicate()).map(|predicate| predicate.to_string());
+            let primary_context = bindings.iter().find(|b| b.context.is_none()).or_else(|| bindings.last()).and_then(|b| b.context.clone());
             let detail = match &entry.detail {
                 Detail::Fixed(detail) => detail.clone(),
-                Detail::FromKeys => context.as_deref().and_then(context_words).map(SharedString::from),
+                Detail::FromKeys => primary_context.as_deref().and_then(context_words).map(SharedString::from),
             };
-            Shown {
-                entry,
-                keys: binding.as_ref().map(|binding| keymap::keys_of(binding, cx)),
-                chips,
-                context,
-                detail,
-                changed: overrides.contains_key(entry.name()),
-            }
+            Shown { entry, bindings, chips, context: primary_context, detail, changed: doc.touches_action(entry.name()) }
         })
         .collect()
 }
@@ -263,12 +308,13 @@ fn shown<'a>(entries: &'a [Entry], overrides: &Overrides, cx: &App) -> Vec<Shown
 /// The other entry with `keys` where `context` holds too, if any.
 fn holder<'a>(shown: &'a [Shown<'a>], name: &str, keys: &str, context: Option<&str>) -> Option<&'a Shown<'a>> {
     shown.iter().find(|other| {
-        other.entry.name() != name && other.keys.as_deref() == Some(keys) && keymap::contexts_overlap(context, other.context.as_deref())
+        other.entry.name() != name
+            && other.bindings.iter().any(|b| b.keys == keys && keymap::contexts_overlap(context, b.context.as_deref()))
     })
 }
 
 /// Whether `shown` matches `query`: keys in a row of its shortcut ("ctrl
-/// n"), or every word in its name, where it works or its group.
+/// n"), or every word in its name, where it works, its context, or its group.
 fn matches(shown: &Shown, query: &str) -> bool {
     let query = query.to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -279,17 +325,93 @@ fn matches(shown: &Shown, query: &str) -> bool {
     if keys.windows(words.len()).any(|run| run.iter().zip(&words).all(|(key, word)| key == word)) {
         return true;
     }
-    let text = format!("{} {} {}", shown.entry.label, shown.detail.as_deref().unwrap_or_default(), shown.entry.group).to_lowercase();
+    let contexts: String = shown.bindings.iter().filter_map(|b| b.context.as_deref()).collect::<Vec<_>>().join(" ");
+    let text =
+        format!("{} {} {} {}", shown.entry.label, shown.detail.as_deref().unwrap_or_default(), shown.entry.group, contexts).to_lowercase();
     words.iter().all(|word| text.contains(word))
 }
 
-/// Keys pressed while recording that another action has, or that type
-/// text while the action works everywhere.
+/// Whether a recording session replaces an action's bindings or adds an extra one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RecordMode {
+    #[default]
+    Replace,
+    Add,
+}
+
+/// Pure, unit-tested state machine for multi-keystroke chord recording.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct ChordRecorder {
+    strokes: Vec<Keystroke>,
+    generation: u64,
+}
+
+/// Outcome of feeding one keystroke into [`ChordRecorder`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RecorderStep {
+    Ignored,
+    Buffered { generation: u64 },
+    Cancel,
+    Unbind,
+    Confirm,
+}
+
+const MODIFIER_KEYS: [&str; 6] = ["control", "shift", "alt", "platform", "function", "fn"];
+
+impl ChordRecorder {
+    fn clear(&mut self) {
+        self.strokes.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.strokes.is_empty()
+    }
+
+    fn push(&mut self, keystroke: &Keystroke) -> RecorderStep {
+        if MODIFIER_KEYS.contains(&keystroke.key.as_str()) {
+            return RecorderStep::Ignored;
+        }
+        let plain = !keystroke.modifiers.modified();
+        if plain && keystroke.key == "escape" {
+            self.clear();
+            return RecorderStep::Cancel;
+        }
+        if plain && keystroke.key == "backspace" {
+            if self.strokes.pop().is_some() {
+                self.generation = self.generation.wrapping_add(1);
+                return RecorderStep::Buffered { generation: self.generation };
+            }
+            return RecorderStep::Unbind;
+        }
+        if plain && keystroke.key == "enter" && !self.strokes.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+            return RecorderStep::Confirm;
+        }
+        if self.strokes.len() >= MAX_CHORD_STROKES {
+            return RecorderStep::Ignored;
+        }
+        self.strokes.push(keystroke.clone());
+        self.generation = self.generation.wrapping_add(1);
+        RecorderStep::Buffered { generation: self.generation }
+    }
+
+    fn format_keys(&self, os: OperatingSystem) -> String {
+        self.strokes.iter().map(|ks| ks.unparse(os)).collect::<Vec<_>>().join(" ")
+    }
+
+    fn stroke_chips(&self) -> Vec<Vec<SharedString>> {
+        self.strokes.iter().map(|ks| Kbd::parts(ks).into_vec()).collect()
+    }
+}
+
+/// Conflict or plain-text warning for the currently buffered chord.
 #[derive(Clone)]
-struct Pending {
-    keystroke: Keystroke,
+struct PendingWarning {
     keys: String,
-    /// The action that has them, with its name; `None`: they type text.
+    strokes: Vec<Vec<SharedString>>,
+    /// The action that already owns these keys, or `None` when the chord would
+    /// swallow typed text in an unscoped context.
     other: Option<(&'static str, SharedString)>,
 }
 
@@ -299,61 +421,167 @@ struct KeysUi {
     only_changed: bool,
     /// The action whose keys are being recorded.
     recording: Option<&'static str>,
-    pending: Option<Pending>,
+    record_mode: RecordMode,
+    recorder: ChordRecorder,
+    pending: Option<PendingWarning>,
+    save_error: Option<SharedString>,
     search: Option<Entity<InputState>>,
+    context_input: Option<Entity<InputState>>,
     rec_focus: Option<FocusHandle>,
     entries: Option<Rc<Vec<Entry>>>,
     _intercept: Option<Subscription>,
     _search_events: Option<Subscription>,
+    _context_events: Option<Subscription>,
 }
 
 impl Global for KeysUi {}
 
-/// Write `overrides` (none left: the setting goes back to its default).
-fn save(overrides: Overrides, cx: &mut App) {
-    let value = (!overrides.is_empty()).then(|| serde_json::to_value(&overrides).ok()).flatten();
-    store::set(BINDINGS_ID, &Scope::User, value, cx);
+fn current_context_text(cx: &App) -> Option<String> {
+    let input = cx.try_global::<KeysUi>()?.context_input.as_ref()?;
+    let trimmed = input.read(cx).value().trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// Give `name` `keys` (`None`: no shortcut). Keys that are its own again
-/// drop the change.
-fn set_keys(name: &'static str, keys: Option<String>, cx: &mut App) {
-    let mut overrides = keymap::overrides();
-    let own: Vec<String> = {
-        let keymap_rc = cx.key_bindings();
-        let keymap_ref = keymap_rc.borrow();
-        keymap::own_bindings(name, &keymap_ref).iter().map(|binding| keymap::keys_of(binding, cx)).collect()
-    };
-    match &keys {
-        Some(keys) if own.len() == 1 && own[0] == *keys => {
-            overrides.remove(name);
+fn validate_context_text(ctx: Option<&str>) -> Option<String> {
+    let raw = ctx?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    CorePredicate::parse(raw).err().map(|e| e.to_string())
+}
+
+fn load_doc_for_edit(cx: &mut App) -> Option<KeymapDocument> {
+    match keymap::load_user_keymap_document() {
+        Ok(doc) => {
+            cx.default_global::<KeysUi>().save_error = None;
+            Some(doc)
         }
-        _ => {
-            overrides.insert(name.to_string(), keys);
+        Err(err) => {
+            log::warn!("refusing to overwrite keymap.jsonc while it has errors: {err:#}");
+            cx.default_global::<KeysUi>().save_error =
+                Some(format!("Could not save shortcut — fix syntax errors in keymap.jsonc first: {err}").into());
+            cx.refresh_windows();
+            None
         }
     }
-    save(overrides, cx);
+}
+
+fn save_edited_doc(doc: &KeymapDocument, cx: &mut App) {
+    match keymap::save_user_keymap_document(doc, cx) {
+        Ok(()) => {
+            cx.default_global::<KeysUi>().save_error = None;
+        }
+        Err(err) => {
+            log::warn!("could not save keymap.jsonc: {err:#}");
+            cx.default_global::<KeysUi>().save_error = Some(format!("Could not save keymap.jsonc: {err}").into());
+            cx.refresh_windows();
+        }
+    }
+}
+
+/// Save a new chord for `name` into `<config>/dove/keymap.jsonc`.
+fn commit_binding(
+    name: &'static str,
+    keys: String,
+    context: Option<String>,
+    mode: RecordMode,
+    take_other: Option<&'static str>,
+    cx: &mut App,
+) {
+    let Some(mut doc) = load_doc_for_edit(cx) else {
+        return;
+    };
+    let own: Vec<(String, Option<String>)> = {
+        let keymap_rc = cx.key_bindings();
+        let keymap_ref = keymap_rc.borrow();
+        keymap::own_bindings(name, &keymap_ref).iter().map(|b| (keymap::keys_of(b, cx), b.predicate().map(|p| p.to_string()))).collect()
+    };
+
+    if let Some(other) = take_other {
+        unbind_action_in_doc(&mut doc, other, cx);
+    }
+
+    if mode == RecordMode::Replace {
+        doc.remove_action_bindings(name);
+        // Unbind default triggers unless they exactly match the new `(keys, context)`.
+        for (def_keys, def_ctx) in &own {
+            if *def_keys != keys || *def_ctx != context {
+                doc.unbind_key(def_ctx.as_deref(), def_keys, Some(name));
+            }
+        }
+        // If replacing back to the single default binding unchanged, no entry needed.
+        if own.len() == 1 && own[0].0 == keys && own[0].1 == context {
+            doc.remove_action_bindings(name);
+        } else {
+            doc.upsert_binding(context.as_deref(), &keys, CommandInvocation::new(name));
+        }
+    } else {
+        doc.upsert_binding(context.as_deref(), &keys, CommandInvocation::new(name));
+    }
+
+    save_edited_doc(&doc, cx);
+}
+
+/// Unbind every default and user trigger for `name` in `doc`.
+fn unbind_action_in_doc(doc: &mut KeymapDocument, name: &str, cx: &App) {
+    doc.remove_action_bindings(name);
+    let keymap_rc = cx.key_bindings();
+    let keymap_ref = keymap_rc.borrow();
+    for binding in keymap::own_bindings(name, &keymap_ref) {
+        let def_keys = keymap::keys_of(&binding, cx);
+        let def_ctx = binding.predicate().map(|p| p.to_string());
+        doc.unbind_key(def_ctx.as_deref(), &def_keys, Some(name));
+    }
+}
+
+fn unbind_action(name: &'static str, cx: &mut App) {
+    let Some(mut doc) = load_doc_for_edit(cx) else {
+        return;
+    };
+    unbind_action_in_doc(&mut doc, name, cx);
+    save_edited_doc(&doc, cx);
+}
+
+fn remove_single_user_binding(context: Option<String>, keys: String, cx: &mut App) {
+    let Some(mut doc) = load_doc_for_edit(cx) else {
+        return;
+    };
+    if doc.remove_binding(context.as_deref(), &keys) {
+        save_edited_doc(&doc, cx);
+    }
 }
 
 fn reset(name: &'static str, cx: &mut App) {
-    let mut overrides = keymap::overrides();
-    if overrides.remove(name).is_some() {
-        save(overrides, cx);
+    let Some(mut doc) = load_doc_for_edit(cx) else {
+        return;
+    };
+    if doc.remove_action_bindings(name) {
+        save_edited_doc(&doc, cx);
     }
 }
 
 fn stop_recording(cx: &mut App) {
     let ui = cx.default_global::<KeysUi>();
     ui.recording = None;
+    ui.recorder.clear();
     ui.pending = None;
     cx.refresh_windows();
 }
 
-fn start_recording(name: &'static str, window: &mut Window, cx: &mut App) {
-    let ui = cx.default_global::<KeysUi>();
-    ui.recording = Some(name);
-    ui.pending = None;
-    if let Some(focus) = ui.rec_focus.clone() {
+fn start_recording(name: &'static str, mode: RecordMode, initial_context: Option<String>, window: &mut Window, cx: &mut App) {
+    let default_ctx = initial_context.or_else(|| own_context(name, cx)).unwrap_or_default();
+    let (ctx_input, focus) = {
+        let ui = cx.default_global::<KeysUi>();
+        ui.recording = Some(name);
+        ui.record_mode = mode;
+        ui.recorder.clear();
+        ui.pending = None;
+        (ui.context_input.clone(), ui.rec_focus.clone())
+    };
+    if let Some(ctx_input) = ctx_input {
+        ctx_input.update(cx, |input, cx| input.set_value(default_ctx, window, cx));
+    }
+    if let Some(focus) = focus {
         focus.focus(window, cx);
     }
     cx.refresh_windows();
@@ -371,7 +599,7 @@ pub fn change_key(name: &str, label: &str, window: &mut Window, cx: &mut App) {
         search.update(cx, |search, cx| search.set_value(label.to_string(), window, cx));
     }
     match listed {
-        Some(name) => start_recording(name, window, cx),
+        Some(name) => start_recording(name, RecordMode::Replace, None, window, cx),
         None => cx.refresh_windows(),
     }
 }
@@ -387,41 +615,99 @@ fn own_context(name: &str, cx: &App) -> Option<String> {
     own.iter().filter_map(KeyBinding::predicate).map(|predicate| predicate.to_string()).min_by_key(String::len)
 }
 
-const MODIFIER_KEYS: [&str; 6] = ["control", "shift", "alt", "platform", "function", "fn"];
+/// Evaluate whether the current buffered chord has a conflict or plain-text
+/// warning in `context`.
+fn check_chord_warning(name: &'static str, recorder: &ChordRecorder, context: Option<&str>, cx: &App) -> Option<PendingWarning> {
+    if recorder.is_empty() {
+        return None;
+    }
+    let keys = recorder.format_keys(cx.platform_info().os);
+    let strokes = recorder.stroke_chips();
+    let entries = cx.try_global::<KeysUi>()?.entries.clone()?;
+    let doc = keymap::user_keymap_document();
+    let all = shown(&entries, &doc, cx);
+    if let Some(other) = holder(&all, name, &keys, context) {
+        return Some(PendingWarning { keys, strokes, other: Some((other.entry.name(), other.entry.label.clone())) });
+    }
+    // Single unmodified text key in an unscoped context would block typing.
+    if context.is_none() && recorder.strokes.len() == 1 && types_text(&recorder.strokes[0]) {
+        return Some(PendingWarning { keys, strokes, other: None });
+    }
+    None
+}
+
+/// Confirm and save the currently buffered chord (via Enter, Confirm button, or
+/// settle timer).
+fn confirm_buffered(force: bool, cx: &mut App) {
+    let (recording, mode, recorder) = {
+        let ui = cx.default_global::<KeysUi>();
+        (ui.recording, ui.record_mode, ui.recorder.clone())
+    };
+    let Some(name) = recording else {
+        return;
+    };
+    if recorder.is_empty() {
+        return;
+    }
+    let context = current_context_text(cx);
+    if validate_context_text(context.as_deref()).is_some() {
+        cx.refresh_windows();
+        return;
+    }
+    if !force && let Some(warning) = check_chord_warning(name, &recorder, context.as_deref(), cx) {
+        cx.default_global::<KeysUi>().pending = Some(warning);
+        cx.refresh_windows();
+        return;
+    }
+    let keys = recorder.format_keys(cx.platform_info().os);
+    stop_recording(cx);
+    commit_binding(name, keys, context, mode, None, cx);
+}
+
+/// Arm the automatic settle timer for `generation`.
+fn schedule_settle(generation: u64, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        smol::Timer::after(Duration::from_millis(CHORD_SETTLE_MS)).await;
+        cx.update(|cx| {
+            let should_commit = {
+                let ui = cx.default_global::<KeysUi>();
+                ui.recording.is_some()
+                    && ui.recorder.generation == generation
+                    && !ui.recorder.is_empty()
+                    && ui.pending.is_none()
+                    && validate_context_text(current_context_text(cx).as_deref()).is_none()
+            };
+            if should_commit {
+                confirm_buffered(false, cx);
+            }
+        });
+    })
+    .detach();
+}
 
 /// A key pressed while recording.
 fn recorded(name: &'static str, keystroke: &Keystroke, cx: &mut App) {
-    let plain = !keystroke.modifiers.modified();
-    if plain && keystroke.key == "escape" {
-        stop_recording(cx);
-        return;
-    }
-    if plain && keystroke.key == "backspace" {
-        stop_recording(cx);
-        set_keys(name, None, cx);
-        return;
-    }
-    let keys = keystroke.unparse(cx.platform_info().os);
-    let Some(entries) = cx.default_global::<KeysUi>().entries.clone() else { return };
-    let overrides = keymap::overrides();
-    let context = own_context(name, cx);
-    let conflict = {
-        let shown = shown(&entries, &overrides, cx);
-        holder(&shown, name, &keys, context.as_deref()).map(|other| (other.entry.name(), other.entry.label.clone()))
-    };
-    match conflict {
-        Some(other) => {
-            cx.default_global::<KeysUi>().pending = Some(Pending { keystroke: keystroke.clone(), keys, other: Some(other) });
-            cx.refresh_windows();
-        }
-        // Bound everywhere, a key that types would stop typing it.
-        None if context.is_none() && types_text(keystroke) => {
-            cx.default_global::<KeysUi>().pending = Some(Pending { keystroke: keystroke.clone(), keys, other: None });
-            cx.refresh_windows();
-        }
-        None => {
+    let step = cx.default_global::<KeysUi>().recorder.push(keystroke);
+    match step {
+        RecorderStep::Ignored => {}
+        RecorderStep::Cancel => stop_recording(cx),
+        RecorderStep::Unbind => {
             stop_recording(cx);
-            set_keys(name, Some(keys), cx);
+            unbind_action(name, cx);
+        }
+        RecorderStep::Confirm => {
+            confirm_buffered(false, cx);
+        }
+        RecorderStep::Buffered { generation } => {
+            let recorder = cx.default_global::<KeysUi>().recorder.clone();
+            let context = current_context_text(cx);
+            let warning = check_chord_warning(name, &recorder, context.as_deref(), cx);
+            let has_warning = warning.is_some();
+            cx.default_global::<KeysUi>().pending = warning;
+            if !recorder.is_empty() && !has_warning {
+                schedule_settle(generation, cx);
+            }
+            cx.refresh_windows();
         }
     }
 }
@@ -454,7 +740,7 @@ fn is_shortcut(keystroke: &Keystroke) -> bool {
     function_key || ((modifiers.control || modifiers.alt || modifiers.platform) && !editing)
 }
 
-/// Keys pressed anywhere: while recording they are the new shortcut (no
+/// Keys pressed anywhere: while recording they accumulate into a chord (no
 /// action runs); in the search they look the shortcut up.
 fn intercept(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     let Some(ui) = cx.try_global::<KeysUi>() else { return };
@@ -502,59 +788,173 @@ fn chip(text: SharedString, conflict: bool, t: &Tokens) -> Div {
         .child(text)
 }
 
-fn chips(chips: &[SharedString], conflict: bool, t: &Tokens) -> Div {
-    div().flex().flex_none().items_center().gap(px(4.)).children(chips.iter().map(|text| chip(text.clone(), conflict, t)))
+/// Render a single-stroke or multi-stroke chord (`Ctrl` `K`  `Ctrl` `S`) with
+/// subtle separation between strokes.
+fn chord_pills(strokes: &[Vec<SharedString>], conflict: bool, t: &Tokens) -> Div {
+    let mut row = div().flex().flex_none().items_center().gap(px(6.));
+    for (idx, stroke) in strokes.iter().enumerate() {
+        if idx > 0 {
+            row = row.child(div().text_size(px(10.5)).text_color(t.text_faint).child("›"));
+        }
+        row = row
+            .child(div().flex().flex_none().items_center().gap(px(3.)).children(stroke.iter().map(|text| chip(text.clone(), conflict, t))));
+    }
+    row
 }
 
-/// The box keys are pressed into: the red dot and "Press keys" with the
-/// modifiers held, or the keys pressed that are taken.
-fn record_box(pending: Option<&Pending>, window: &Window, cx: &App) -> Div {
+/// Format a chord's strokes as human-readable text ("Ctrl K › Ctrl S").
+fn chord_words(strokes: &[Vec<SharedString>]) -> String {
+    strokes.iter().map(|s| s.iter().map(SharedString::as_ref).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" › ")
+}
+
+/// The box keys are pressed into: shows buffered chord pills (up to 4 strokes)
+/// alongside live held modifiers and an explicit Confirm button.
+fn record_box(recorder: &ChordRecorder, pending: Option<&PendingWarning>, window: &Window, cx: &App) -> Div {
     let t = tokens(cx);
     let focus = cx.try_global::<KeysUi>().and_then(|ui| ui.rec_focus.clone());
-    let base = div()
+    let has_strokes = !recorder.is_empty();
+    let is_conflict = pending.is_some();
+
+    let held = window.modifiers();
+    let held_names: Vec<&str> = [
+        (held.control, "Ctrl"),
+        (held.alt, "Alt"),
+        (held.shift, "Shift"),
+        (held.platform, if cfg!(target_os = "macos") { "Cmd" } else { "Win" }),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+
+    let mut box_el = div()
+        .id("keys-chord-capture")
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(5.))
+        .gap(px(6.))
         .px(px(8.))
         .py(px(3.))
-        .min_h(px(26.))
+        .min_h(px(28.))
         .rounded(px(6.))
         .bg(t.input_bg)
         .border(px(1.5))
-        .border_color(t.blue)
-        .when_some(focus, |this, focus| this.track_focus(&focus))
+        .border_color(if is_conflict { t.yellow } else { t.blue })
+        .cursor_text()
+        .when_some(focus.clone(), |this, focus| {
+            let click_focus = focus.clone();
+            this.track_focus(&focus).on_click(move |_, window, cx| click_focus.focus(window, cx))
+        })
         .on_modifiers_changed(|_, _, cx| cx.refresh_windows());
-    match pending {
-        Some(pending) => base.child(chips(&Kbd::parts(&pending.keystroke), true, &t)),
-        None => {
-            let held = window.modifiers();
-            let names: Vec<&str> = [
-                (held.control, "Ctrl"),
-                (held.alt, "Alt"),
-                (held.shift, "Shift"),
-                (held.platform, if cfg!(target_os = "macos") { "Cmd" } else { "Win" }),
-            ]
-            .into_iter()
-            .filter_map(|(on, name)| on.then_some(name))
-            .collect();
-            base.child(div().size(px(7.)).rounded_full().bg(t.red))
-                .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Press keys"))
-                .children(names.into_iter().map(|name| {
-                    div()
-                        .flex_none()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(t.surface_active)
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.5))
-                        .line_height(px(15.))
-                        .text_color(t.text)
-                        .child(name)
-                }))
+    if has_strokes {
+        let strokes = recorder.stroke_chips();
+        box_el = box_el.child(chord_pills(&strokes, is_conflict, &t));
+        if recorder.strokes.len() < MAX_CHORD_STROKES && !is_conflict {
+            box_el = box_el.child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(t.text_faint)
+                    .child(format!("({}/{MAX_CHORD_STROKES})", recorder.strokes.len())),
+            );
         }
+    } else {
+        box_el = box_el
+            .child(div().size(px(7.)).rounded_full().bg(t.red))
+            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Press keys or chord"));
     }
+
+    if !held_names.is_empty() {
+        box_el = box_el.children(held_names.into_iter().map(|name| {
+            div()
+                .flex_none()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(t.surface_active)
+                .font_family(t.mono_font.clone())
+                .text_size(px(11.5))
+                .line_height(px(15.))
+                .text_color(t.text)
+                .child(name)
+        }));
+    }
+
+    let mut wrapper = div().flex().flex_none().items_center().gap(px(6.)).child(box_el);
+    if has_strokes && !is_conflict {
+        wrapper = wrapper.child(kit::primary_button("keys-confirm-chord", "Confirm", &t, |_, cx| {
+            confirm_buffered(false, cx);
+        }));
+    }
+    wrapper
+}
+
+/// Inline context predicate editor shown inside the active recording row.
+fn context_editor(ctx_input: &Entity<InputState>, t: &Tokens, cx: &App) -> Div {
+    let current = ctx_input.read(cx).value().trim().to_string();
+    let ctx_error = validate_context_text((!current.is_empty()).then_some(current.as_str()));
+
+    let preset_chips = div().flex().flex_wrap().items_center().gap(px(4.)).children(CONTEXT_PRESETS.iter().map(|(label, expr)| {
+        let active = current == *expr;
+        let expr_owned = (*expr).to_owned();
+        let input_clone = ctx_input.clone();
+        div()
+            .id(ElementId::Name(format!("keys-ctx-preset-{label}").into()))
+            .cursor_pointer()
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(4.))
+            .bg(if active { with_alpha(t.blue, 0x26) } else { t.surface_subtle })
+            .border_1()
+            .border_color(if active { with_alpha(t.blue, 0x80) } else { t.border_subtle })
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .text_color(if active { t.blue } else { t.text_muted })
+            .hover(|this| this.bg(t.surface_hover))
+            .on_click(move |_, window, cx| {
+                input_clone.update(cx, |input, cx| input.set_value(expr_owned.clone(), window, cx));
+                if let Some(focus) = cx.default_global::<KeysUi>().rec_focus.clone() {
+                    focus.focus(window, cx);
+                }
+                if let Some(name) = cx.default_global::<KeysUi>().recording {
+                    let recorder = cx.default_global::<KeysUi>().recorder.clone();
+                    let ctx = (!expr_owned.is_empty()).then_some(expr_owned.as_str());
+                    cx.default_global::<KeysUi>().pending = check_chord_warning(name, &recorder, ctx, cx);
+                }
+                cx.refresh_windows();
+            })
+            .child(*label)
+    }));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .pt(px(4.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("Context"))
+                .child(
+                    div()
+                        .w(px(240.))
+                        .h(px(24.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .bg(t.input_bg)
+                        .border_1()
+                        .border_color(if ctx_error.is_some() { t.red } else { t.border_default })
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(Input::new(ctx_input).appearance(false).px_0().py_0().text_size(px(11.5)))),
+                )
+                .child(preset_chips),
+        )
+        .when_some(ctx_error, |this, err| {
+            this.child(div().text_size(px(11.)).line_height(px(14.)).text_color(t.red).child(format!("Invalid context predicate: {err}")))
+        })
 }
 
 /// One action's row.
@@ -562,7 +962,9 @@ fn entry_row(
     shown: &Shown,
     all: &[Shown],
     recording: Option<&'static str>,
-    pending: Option<&Pending>,
+    recorder: &ChordRecorder,
+    pending: Option<&PendingWarning>,
+    ctx_input: Option<&Entity<InputState>>,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
@@ -570,11 +972,13 @@ fn entry_row(
     let name = shown.entry.name();
     let label: SharedString = shown.entry.label.clone();
     if recording == Some(name) {
+        let mode = cx.try_global::<KeysUi>().map(|ui| ui.record_mode).unwrap_or_default();
         let under: AnyElement = match pending {
             Some(pending) => {
-                let keys_words: String = Kbd::parts(&pending.keystroke).join(" ");
+                let keys_words = chord_words(&pending.strokes);
                 let use_label = format!("Use it for {label}");
-                let take = pending.clone();
+                let take_keys = pending.keys.clone();
+                let take_other = pending.other.as_ref().map(|(other_name, _)| *other_name);
                 let (warning, after, take_label) = match &pending.other {
                     Some((_, other_label)) => (
                         format!("{keys_words} is already {other_label}."),
@@ -583,14 +987,17 @@ fn entry_row(
                     ),
                     None => (
                         format!("{keys_words} alone would run {label} everywhere, even while you type."),
-                        format!("Add Ctrl, Alt or {}, or pick a function key.", if cfg!(target_os = "macos") { "Cmd" } else { "Win" }),
+                        format!(
+                            "Keep pressing keys for a chord, add Ctrl/Alt/{}, or pick a context below.",
+                            if cfg!(target_os = "macos") { "Cmd" } else { "Win" }
+                        ),
                         "Use it anyway".to_owned(),
                     ),
                 };
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .pt(px(4.))
                     .child(
                         div()
@@ -607,17 +1014,18 @@ fn entry_row(
                             .h(px(23.))
                             .gap(px(6.))
                             .child(kit::primary_button("keys-take", take_label, &t, move |_, cx| {
-                                let mut overrides = keymap::overrides();
-                                overrides.insert(name.to_string(), Some(take.keys.clone()));
-                                if let Some((other, _)) = take.other.clone() {
-                                    overrides.insert(other.to_string(), None);
+                                let context = current_context_text(cx);
+                                if validate_context_text(context.as_deref()).is_some() {
+                                    return;
                                 }
                                 stop_recording(cx);
-                                save(overrides, cx);
+                                commit_binding(name, take_keys.clone(), context, mode, take_other, cx);
                             }))
-                            .child(kit::outline_button("keys-pick-another", "Pick another", &t, |window, cx| {
-                                cx.default_global::<KeysUi>().pending = None;
-                                if let Some(focus) = cx.default_global::<KeysUi>().rec_focus.clone() {
+                            .child(kit::outline_button("keys-pick-another", "Clear chord", &t, |window, cx| {
+                                let ui = cx.default_global::<KeysUi>();
+                                ui.recorder.clear();
+                                ui.pending = None;
+                                if let Some(focus) = ui.rec_focus.clone() {
                                     focus.focus(window, cx);
                                 }
                                 cx.refresh_windows();
@@ -626,26 +1034,46 @@ fn entry_row(
                     .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(after))
                     .into_any_element()
             }
-            None => div()
-                .text_size(px(12.))
-                .line_height(px(15.))
-                .text_color(t.text_muted)
-                .child("Esc cancels · Backspace removes the shortcut")
-                .into_any_element(),
+            None => {
+                let hint = if recorder.is_empty() {
+                    "Press 1–4 keystrokes for a chord · Backspace unbinds · Esc cancels"
+                } else {
+                    "Press another key to extend chord · Enter saves now · Backspace pops last key · Esc cancels"
+                };
+                div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(hint).into_any_element()
+            }
         };
+
+        let left = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .child(div().flex().items_center().gap(px(6.)).child(kit::label(label, &t)).when(mode == RecordMode::Add, |this| {
+                this.child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(with_alpha(t.blue, 0x1f))
+                        .text_size(px(10.5))
+                        .text_color(t.blue)
+                        .child("Adding binding"),
+                )
+            }))
+            .child(under)
+            .when_some(ctx_input, |this, input| this.child(context_editor(input, &t, cx)));
+
         return div()
             .id(ElementId::Name(format!("keys-rec-{name}").into()))
             .bg(with_alpha(t.blue, 0x0f))
             .on_mouse_down_out(|_, _, cx| stop_recording(cx))
-            .child(kit::row(
-                div().flex().flex_col().gap(px(3.)).child(kit::label(label, &t)).child(under),
-                Some(record_box(pending, window, cx).into_any_element()),
-            ))
+            .child(kit::row(left, Some(record_box(recorder, pending, window, cx).into_any_element())))
             .into_any_element();
     }
+
     let conflict = shown
         .changed
-        .then(|| shown.keys.as_deref().and_then(|keys| holder(all, name, keys, shown.context.as_deref())))
+        .then(|| shown.bindings.iter().find_map(|b| holder(all, name, &b.keys, b.context.as_deref())))
         .flatten()
         .map(|other| other.entry.label.clone());
     let group: SharedString = format!("keys-row-{name}").into();
@@ -665,6 +1093,13 @@ fn entry_row(
                     .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.yellow).child(format!("Also used by {other}"))),
             )
         })
+        .child(
+            kit::link(ElementId::Name(format!("keys-add-{name}").into()), "+ Add", 11.5, &t, move |window, cx| {
+                start_recording(name, RecordMode::Add, None, window, cx);
+            })
+            .invisible()
+            .group_hover(group.clone(), |this| this.visible()),
+        )
         .when(shown.changed, |this| {
             this.child(
                 kit::link(ElementId::Name(format!("keys-reset-{name}").into()), "Reset", 11.5, &t, move |_, cx| reset(name, cx))
@@ -672,18 +1107,65 @@ fn entry_row(
                     .group_hover(group.clone(), |this| this.visible()),
             )
         });
+
     let detail = shown.detail.clone();
-    let keys: AnyElement = if shown.chips.is_empty() {
+    let show_context_badges = shown.bindings.len() > 1 || shown.bindings.iter().any(|b| b.from_user && b.context.is_some());
+
+    let keys: AnyElement = if shown.bindings.is_empty() && shown.chips.is_empty() {
         div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_faint).child("No shortcut").into_any_element()
+    } else if shown.bindings.is_empty() {
+        chord_pills(std::slice::from_ref(&shown.chips), conflict.is_some(), &t).into_any_element()
     } else {
-        chips(&shown.chips, conflict.is_some(), &t).into_any_element()
+        let mut stack = div().flex().flex_col().items_end().gap(px(4.));
+        for (idx, binding) in shown.bindings.iter().enumerate() {
+            let row_conflict = shown.changed && holder(all, name, &binding.keys, binding.context.as_deref()).is_some();
+            let rm_ctx = binding.context.clone();
+            let rm_keys = binding.keys.clone();
+            let mut item = div().flex().items_center().gap(px(6.));
+            if show_context_badges && let Some(ctx) = &binding.context {
+                item = item.child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(t.surface_subtle)
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(10.5))
+                        .line_height(px(13.))
+                        .text_color(t.text_muted)
+                        .child(ctx.clone()),
+                );
+            }
+            item = item.child(chord_pills(&binding.strokes, row_conflict, &t));
+            if binding.from_user && shown.bindings.len() > 1 {
+                item = item.child(
+                    div()
+                        .id(ElementId::Name(format!("keys-rm-{name}-{idx}").into()))
+                        .cursor_pointer()
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .hover(|this| this.text_color(t.red).bg(t.surface_hover))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            remove_single_user_binding(rm_ctx.clone(), rm_keys.clone(), cx);
+                        })
+                        .child("×"),
+                );
+            }
+            stack = stack.child(item);
+        }
+        stack.into_any_element()
     };
+
+    let row_ctx = shown.context.clone();
     div()
         .id(ElementId::Name(format!("keys-{name}").into()))
         .group(group)
         .cursor_pointer()
         .hover(|this| this.bg(t.surface_subtle))
-        .on_click(move |_, window, cx| start_recording(name, window, cx))
+        .on_click(move |_, window, cx| start_recording(name, RecordMode::Replace, row_ctx.clone(), window, cx))
         .child(kit::row(
             div()
                 .flex()
@@ -696,7 +1178,7 @@ fn entry_row(
         .into_any_element()
 }
 
-/// The search, "Start from" and "Only changed".
+/// The search, "Start from", "Only changed", and "Edit keymap.jsonc".
 fn tools(search: &Entity<InputState>, only_changed: bool, t: &Tokens, cx: &App) -> Div {
     let preset = store::value(PRESET_ID, None);
     let on_pick: kit::OnPick =
@@ -712,7 +1194,7 @@ fn tools(search: &Entity<InputState>, only_changed: bool, t: &Tokens, cx: &App) 
                 .flex()
                 .flex_1()
                 .min_w(px(180.))
-                .max_w(px(300.))
+                .max_w(px(280.))
                 .items_center()
                 .gap(px(7.))
                 .h(px(30.))
@@ -739,10 +1221,15 @@ fn tools(search: &Entity<InputState>, only_changed: bool, t: &Tokens, cx: &App) 
                 }))
                 .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child("Only changed")),
         )
+        .child(kit::outline_button("keys-edit-keymap-jsonc", "Edit keymap.jsonc", t, |window, cx| {
+            if let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) {
+                window.defer(cx, move |window, cx| settings_json::open_keymap(&workspace, window, cx));
+            }
+        }))
 }
 
 /// Make the page's state the first time it shows: the search field, the
-/// recording focus, the list and the key interceptor.
+/// context predicate field, the recording focus, the list and the key interceptor.
 fn ensure_ui(window: &mut Window, cx: &mut App) {
     if cx.default_global::<KeysUi>().search.is_some() {
         return;
@@ -753,23 +1240,34 @@ fn ensure_ui(window: &mut Window, cx: &mut App) {
             cx.refresh_windows();
         }
     });
+    let context_input = cx.new(|cx| InputState::new(window, cx).placeholder("Everywhere (optional context predicate)"));
+    let context_events = cx.subscribe(&context_input, |_, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            if let Some(name) = cx.default_global::<KeysUi>().recording {
+                let recorder = cx.default_global::<KeysUi>().recorder.clone();
+                let ctx = current_context_text(cx);
+                cx.default_global::<KeysUi>().pending = check_chord_warning(name, &recorder, ctx.as_deref(), cx);
+            }
+            cx.refresh_windows();
+        }
+    });
     let focus = cx.focus_handle();
     let intercept = cx.intercept_keystrokes(intercept);
     let entries = Rc::new(catalogue(cx));
     let ui = cx.default_global::<KeysUi>();
     ui.search = Some(search);
+    ui.context_input = Some(context_input);
     ui.rec_focus = Some(focus);
     ui.entries = Some(entries);
     ui._intercept = Some(intercept);
     ui._search_events = Some(events);
+    ui._context_events = Some(context_events);
 }
 
 /// The page under its header: the tools, then each group's actions.
 fn render(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     if row.in_search {
-        // Found by the search: the preset as a row (the kit gives it the
-        // row's padding), with its list.
         let preset = store::value(PRESET_ID, None);
         let on_pick: kit::OnPick =
             Rc::new(|value: Value, _: bool, _: &mut Window, cx: &mut App| store::set(PRESET_ID, &Scope::User, Some(value), cx));
@@ -786,7 +1284,7 @@ fn render(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
                     .flex_col()
                     .gap(px(3.))
                     .child(kit::label("Start from", &t))
-                    .child(kit::description("The shortcuts every action starts with. Yours stay on top.", &t)),
+                    .child(kit::description("The shortcuts every action starts with. Yours in keymap.jsonc stay on top.", &t)),
             )
             .child(kit::select("keys-preset-found", PRESETS, &preset, None, &t, cx, on_pick))
             .into_any_element();
@@ -798,10 +1296,15 @@ fn render(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
     };
     let only_changed = ui.only_changed;
     let recording = ui.recording;
+    let recorder = ui.recorder.clone();
     let pending = ui.pending.clone();
+    let save_error = ui.save_error.clone();
+    let ctx_input = ui.context_input.clone();
+    let keymap_error =
+        save_error.or_else(|| keymap::user_keymap_error().map(|err| format!("keymap.jsonc has a syntax error: {err}").into()));
     let query = search.read(cx).value().trim().to_string();
-    let overrides = keymap::overrides();
-    let all = shown(&entries, &overrides, cx);
+    let doc = keymap::user_keymap_document();
+    let all = shown(&entries, &doc, cx);
     let mut sections: Vec<AnyElement> = Vec::new();
     for group in GROUPS {
         let rows: Vec<AnyElement> = all
@@ -809,7 +1312,7 @@ fn render(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             .filter(|shown| shown.entry.group == group)
             .filter(|shown| !only_changed || shown.changed || recording == Some(shown.entry.name()))
             .filter(|shown| query.is_empty() || matches(shown, &query) || recording == Some(shown.entry.name()))
-            .map(|shown| entry_row(shown, &all, recording, pending.as_ref(), window, cx))
+            .map(|shown| entry_row(shown, &all, recording, &recorder, pending.as_ref(), ctx_input.as_ref(), window, cx))
             .collect();
         if !rows.is_empty() {
             sections.push(kit::section(group, kit::card(rows, &t), &t).into_any_element());
@@ -823,12 +1326,27 @@ fn render(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
         };
         div().px(px(4.)).text_size(px(13.)).line_height(px(19.)).text_color(t.text_muted).child(words)
     });
+    let error_banner = keymap_error.map(|msg| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(7.))
+            .bg(with_alpha(t.red, 0x18))
+            .border_1()
+            .border_color(with_alpha(t.red, 0x55))
+            .child(Icon::new(IconName::TriangleAlert).size(px(14.)).text_color(t.red))
+            .child(div().flex_1().text_size(px(12.)).line_height(px(16.)).text_color(t.red).child(msg))
+    });
     div()
         .flex()
         .flex_col()
         .gap(px(22.))
         .w_full()
         .child(tools(&search, only_changed, &t, cx))
+        .children(error_banner)
         .children(sections)
         .children(empty)
         .into_any_element()
@@ -856,6 +1374,8 @@ mod tests {
     #[test]
     fn contexts_read_as_where_an_action_works() {
         assert_eq!(context_words("DoveFile > Input"), Some("In a file"));
+        assert_eq!(context_words("Editor && vim_mode == normal"), Some("In a file"));
+        assert_eq!(context_words("ProjectPanel && not_editing"), Some("In the file tree"));
         assert_eq!(context_words("AgentsPage"), Some("On a card"));
         assert_eq!(context_words("Unknown"), None);
     }
@@ -871,7 +1391,7 @@ mod tests {
     fn shown_with<'a>(entry: &'a Entry, chips: [&str; 2]) -> Shown<'a> {
         Shown {
             entry,
-            keys: None,
+            bindings: Vec::new(),
             chips: chips.iter().map(|chip| SharedString::from(chip.to_string())).collect(),
             context: None,
             detail: None,
@@ -902,5 +1422,52 @@ mod tests {
         assert!(!types_text(&keystroke(true, false, "e")));
         assert!(!types_text(&keystroke(false, true, "e")));
         assert!(!types_text(&keystroke(false, false, "f5")));
+    }
+
+    #[test]
+    fn chord_recorder_accumulates_pops_confirms_unbinds_and_cancels() {
+        let mut rec = ChordRecorder::default();
+
+        // Bare modifier ignored.
+        assert_eq!(rec.push(&keystroke(true, false, "control")), RecorderStep::Ignored);
+        assert!(rec.is_empty());
+
+        // Backspace on empty buffer unbinds.
+        assert_eq!(rec.push(&keystroke(false, false, "backspace")), RecorderStep::Unbind);
+
+        // Multi-keystroke chord: Ctrl+K Ctrl+S.
+        let s1 = rec.push(&keystroke(true, false, "k"));
+        assert!(matches!(s1, RecorderStep::Buffered { generation: 1 }));
+        let s2 = rec.push(&keystroke(true, false, "s"));
+        assert!(matches!(s2, RecorderStep::Buffered { generation: 2 }));
+        assert_eq!(rec.format_keys(OperatingSystem::Windows), "ctrl-k ctrl-s");
+
+        // Backspace pops last stroke instead of unbinding.
+        let s3 = rec.push(&keystroke(false, false, "backspace"));
+        assert!(matches!(s3, RecorderStep::Buffered { generation: 3 }));
+        assert_eq!(rec.format_keys(OperatingSystem::Windows), "ctrl-k");
+
+        // Accumulate up to MAX_CHORD_STROKES (4), then ignore 5th.
+        rec.push(&keystroke(false, false, "f"));
+        rec.push(&keystroke(false, false, "g"));
+        rec.push(&keystroke(false, false, "h"));
+        assert_eq!(rec.strokes.len(), MAX_CHORD_STROKES);
+        assert_eq!(rec.push(&keystroke(false, false, "z")), RecorderStep::Ignored);
+
+        // Enter confirms when non-empty.
+        assert_eq!(rec.push(&keystroke(false, false, "enter")), RecorderStep::Confirm);
+
+        // Esc cancels and clears buffer.
+        assert_eq!(rec.push(&keystroke(false, false, "escape")), RecorderStep::Cancel);
+        assert!(rec.is_empty());
+    }
+
+    #[test]
+    fn context_validator_accepts_predicates_and_rejects_broken_ones() {
+        assert!(validate_context_text(None).is_none());
+        assert!(validate_context_text(Some("")).is_none());
+        assert!(validate_context_text(Some("Editor && vim_mode == normal && !menu")).is_none());
+        assert!(validate_context_text(Some("DoveFile > Input")).is_none());
+        assert!(validate_context_text(Some("Editor &&")).is_some());
     }
 }

@@ -313,6 +313,30 @@ actions!(
 #[action(namespace = dove, no_json)]
 pub struct SelectTheme(pub SharedString);
 
+/// Dispatch a parameterized command invocation from `keymap.jsonc`
+/// (e.g. `["dove::SelectTheme", "dark"]`, `["vim::SendKeys", ...]`, or
+/// `["task::Spawn", { "name": "test" }]`).
+#[derive(Action, Clone, PartialEq, Eq, Deserialize)]
+#[action(namespace = dove, no_json)]
+pub struct DispatchParameterizedCommand {
+    pub id: SharedString,
+    pub args_json: Option<SharedString>,
+}
+
+impl DispatchParameterizedCommand {
+    pub fn from_invocation(inv: &dove_commands::CommandInvocation) -> Self {
+        Self {
+            id: SharedString::from(inv.id.0.clone()),
+            args_json: inv.args.as_ref().and_then(|v| serde_json::to_string(v).ok()).map(SharedString::from),
+        }
+    }
+
+    pub fn to_invocation(&self) -> dove_commands::CommandInvocation {
+        let args = self.args_json.as_deref().and_then(|raw| serde_json::from_str(raw).ok());
+        dove_commands::CommandInvocation { id: dove_types::CommandId::new(self.id.as_ref()), args }
+    }
+}
+
 /// Key context of a file pane.
 pub const FILE_CONTEXT: &str = "DoveFile";
 /// Key context of the commit message box.

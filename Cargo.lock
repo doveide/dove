@@ -2370,7 +2370,11 @@ dependencies = [
 name = "dove-commands"
 version = "0.1.4"
 dependencies = [
+ "anyhow",
+ "dove-config",
  "dove-types",
+ "log",
+ "notify",
  "serde",
  "serde_json",
 ]

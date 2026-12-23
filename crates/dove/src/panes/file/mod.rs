@@ -1960,7 +1960,7 @@ impl Render for FilePanel {
         let toolbar = self.render_selection_toolbar(window, cx);
         let peek = self.render_peek(cx);
         v_flex()
-            .key_context(FILE_CONTEXT)
+            .key_context("DoveFile Editor")
             .size_full()
             .relative()
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {

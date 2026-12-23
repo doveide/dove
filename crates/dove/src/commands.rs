@@ -80,40 +80,51 @@ pub fn build_registry() -> CommandRegistry {
     reg
 }
 
-/// Build a GPUI-free [`KeymapDispatcher`] populated from [`actions::default_bindings`].
-pub fn default_keymap_dispatcher() -> KeymapDispatcher {
+/// Build a GPUI-free [`KeymapDispatcher`] populated from [`actions::default_bindings`],
+/// plus optional preset bindings and user `keymap.jsonc` entries.
+pub fn build_keymap_dispatcher(preset_bindings: &[KeyBinding], user_entries: &[KeyBindingEntry]) -> KeymapDispatcher {
     let mut dispatcher = KeymapDispatcher::new();
     let no_action_name = NoAction.name();
 
-    for binding in actions::default_bindings() {
-        let keys: Vec<dove_types::Keystroke> =
-            binding.keystrokes().iter().map(|k| types_compat::keystroke_from_gpui(k.as_keystroke())).collect();
-        if keys.is_empty() {
-            continue;
-        }
-        let action_name = binding.action().name();
-        let context = match binding.predicate() {
-            Some(pred) => {
-                let expr = pred.to_string();
-                match KeyBindingContextPredicate::parse(&expr) {
-                    Ok(parsed) => Some(parsed),
-                    Err(err) => {
-                        log::warn!("skipping default binding for {action_name} with unparseable context predicate {expr:?}: {err}");
-                        continue;
+    let push_gpui = |dispatcher: &mut KeymapDispatcher, bindings: &[KeyBinding], source: BindingSource| {
+        for binding in bindings {
+            let keys: Vec<dove_types::Keystroke> =
+                binding.keystrokes().iter().map(|k| types_compat::keystroke_from_gpui(k.as_keystroke())).collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let action_name = binding.action().name();
+            let context = match binding.predicate() {
+                Some(pred) => {
+                    let expr = pred.to_string();
+                    match KeyBindingContextPredicate::parse(&expr) {
+                        Ok(parsed) => Some(parsed),
+                        Err(err) => {
+                            log::warn!("skipping binding for {action_name} with unparseable context predicate {expr:?}: {err}");
+                            continue;
+                        }
                     }
                 }
-            }
-            None => None,
-        };
-        let entry = if action_name == no_action_name {
-            KeyBindingEntry::unbind(keys, context, BindingSource::Default)
-        } else {
-            KeyBindingEntry::bind(keys, CommandInvocation::new(action_name), context, BindingSource::Default)
-        };
-        dispatcher.add_binding(entry);
-    }
+                None => None,
+            };
+            let entry = if action_name == no_action_name {
+                KeyBindingEntry::unbind(keys, context, source)
+            } else {
+                KeyBindingEntry::bind(keys, CommandInvocation::new(action_name), context, source)
+            };
+            dispatcher.add_binding(entry);
+        }
+    };
 
+    push_gpui(&mut dispatcher, &actions::default_bindings(), BindingSource::Default);
+    push_gpui(&mut dispatcher, preset_bindings, BindingSource::Preset);
+    dispatcher.extend_bindings(user_entries.iter().cloned());
     dispatcher
+}
+
+/// Build a GPUI-free [`KeymapDispatcher`] populated from [`actions::default_bindings`].
+pub fn default_keymap_dispatcher() -> KeymapDispatcher {
+    build_keymap_dispatcher(&[], &[])
 }
 
 /// All registered canonical command IDs (sorted), for settings JSON Schema
@@ -141,11 +152,19 @@ pub fn resolve_action(invocation: &CommandInvocation, cx: &App) -> Result<Box<dy
     cx.build_action(resolved_id.as_str(), invocation.args.clone()).map_err(|err| anyhow!("could not build action {}: {err}", resolved_id))
 }
 
-/// Resolve and dispatch a [`CommandInvocation`] onto `window`.
+/// Resolve and dispatch a [`CommandInvocation`] onto `window`, falling back
+/// to headless execution in [`CommandRegistry`] when no GPUI action exists.
 pub fn dispatch_invocation(invocation: &CommandInvocation, window: &mut Window, cx: &mut App) -> Result<()> {
-    let action = resolve_action(invocation, cx).with_context(|| format!("dispatching command {}", invocation.id))?;
-    window.dispatch_action(action, cx);
-    Ok(())
+    match resolve_action(invocation, cx) {
+        Ok(action) => {
+            window.dispatch_action(action, cx);
+            Ok(())
+        }
+        Err(gpui_err) => match registry().execute(invocation) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(gpui_err).with_context(|| format!("dispatching command {}", invocation.id)),
+        },
+    }
 }
 
 fn map_group(group: actions::CommandGroup) -> CoreCommandGroup {
