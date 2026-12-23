@@ -382,6 +382,8 @@ enum Run {
     AskAi,
     /// Put this name in the box ("Did you mean").
     Suggest(String),
+    /// Spawn a declarative task from `tasks.jsonc` / `.dove/tasks.jsonc` by label.
+    DeclarativeTask(String),
 }
 
 /// A row's mark.
@@ -1410,9 +1412,14 @@ impl Palette {
             entries.push(Entry::Section("Symbols".into()));
             entries.extend((0..self.symbols.len()).take(PER_GROUP).map(|ix| Entry::Row(self.symbol_row(ix))));
         }
+        let project_root = self.context.as_ref().map(|context| context.root.as_path()).filter(|root| !root.as_os_str().is_empty());
+        let declarative_tasks = more::declarative_task_rows(project_root, query, PER_GROUP);
         let tasks: Vec<TaskSummary> = tasks::tasks(cx).into_iter().filter(|task| tasks::matches(task, query, cx)).take(PER_GROUP).collect();
-        if !tasks.is_empty() {
+        if !declarative_tasks.is_empty() || !tasks.is_empty() {
             entries.push(Entry::Section("Tasks".into()));
+            for row in declarative_tasks {
+                entries.push(Entry::Row(row));
+            }
             for task in &tasks {
                 entries.push(Entry::Row(Self::task_row(task, task_state(task))));
             }
@@ -1819,6 +1826,9 @@ impl Palette {
                 agents_panel::ask(prompt, None, window, cx);
             }
             Run::Start => start_task(query, start, secondary, window, cx),
+            Run::DeclarativeTask(label) => {
+                window.dispatch_action(Box::new(actions::Spawn(label.into())), cx);
+            }
         });
     }
 

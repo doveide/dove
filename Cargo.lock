@@ -2236,6 +2236,7 @@ dependencies = [
  "dove-review",
  "dove-scheduler",
  "dove-share",
+ "dove-tasks",
  "dove-terminal",
  "dove-tests",
  "dove-theme",
@@ -2625,6 +2626,19 @@ dependencies = [
  "serde_json",
  "smol",
  "tokio",
+]
+
+[[package]]
+name = "dove-tasks"
+version = "0.1.4"
+dependencies = [
+ "anyhow",
+ "dove-config",
+ "dove-types",
+ "log",
+ "notify",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -103,6 +103,19 @@ pub fn build_registry() -> CommandRegistry {
     }
     reg.register_alias("workspace::SendKeystrokes", "vim::SendKeys");
 
+    // Declarative tasks (`tasks.jsonc` / `.dove/tasks.jsonc`) commands.
+    reg.register(
+        CommandDescriptor::new("task::Spawn", "Task: spawn", CoreCommandGroup::Task)
+            .with_detail("run a declarative task by label from tasks.jsonc")
+            .with_args()
+            .works_without_project(true),
+    );
+    reg.register(
+        CommandDescriptor::new("task::Rerun", "Task: rerun last task", CoreCommandGroup::Task)
+            .with_detail("rerun the last spawned declarative task")
+            .works_without_project(true),
+    );
+
     // Preserve backwards compatibility for keybindings referencing `dove::ToggleLineComment`.
     reg.register_alias("dove::ToggleLineComment", "dove::ToggleComments");
 
@@ -178,7 +191,25 @@ pub fn resolve_action(invocation: &CommandInvocation, cx: &App) -> Result<Box<dy
             .ok_or_else(|| anyhow!("dove::SelectTheme requires a theme name argument"))?;
         return Ok(Box::new(actions::SelectTheme(SharedString::from(theme_name.to_owned()))));
     }
+    if resolved_id.as_str() == actions::Spawn(SharedString::default()).name() {
+        let task_name = invocation
+            .args
+            .as_ref()
+            .and_then(extract_task_spawn_name)
+            .ok_or_else(|| anyhow!("task::Spawn requires a task name (`\"label\"` or `{{\"name\": \"label\"}}`)"))?;
+        return Ok(Box::new(actions::Spawn(SharedString::from(task_name.to_owned()))));
+    }
     cx.build_action(resolved_id.as_str(), invocation.args.clone()).map_err(|err| anyhow!("could not build action {}: {err}", resolved_id))
+}
+
+/// Extract the task name from a `task::Spawn` JSON argument (`"test"`,
+/// `{ "name": "test" }`, or `{ "label": "test" }`).
+pub fn extract_task_spawn_name(args: &serde_json::Value) -> Option<&str> {
+    args.as_str()
+        .or_else(|| args.get("name").and_then(serde_json::Value::as_str))
+        .or_else(|| args.get("label").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Resolve and dispatch a [`CommandInvocation`] onto `window`, falling back
@@ -332,5 +363,64 @@ mod tests {
             dove_commands::DispatchResult::Matched(CommandInvocation::new("dove::GoToLine"))
         );
         assert_eq!(dispatcher.dispatch_keystroke(ctrl_g, &term_stack), dove_commands::DispatchResult::Unmatched);
+    }
+
+    #[test]
+    fn task_commands_are_in_registry_keymap_schema_and_dispatch_both_arg_forms() {
+        let reg = registry();
+        let schema = crate::pages::settings::json::keymap_schema();
+        let schema_cmds = schema["$defs"]["commandId"]["enum"].as_array().unwrap();
+
+        for id in ["task::Spawn", "task::Rerun", "dove::EditTasks", "dove::EditProjectTasks"] {
+            assert!(reg.contains(&CommandId::from(id)), "{id} missing from CommandRegistry");
+            assert!(schema_cmds.iter().any(|v| v == id), "{id} missing from keymap.jsonc JSON Schema");
+        }
+        assert!(reg.get(&CommandId::from("task::Spawn")).unwrap().accepts_args);
+        assert!(reg.get(&CommandId::from("task::Rerun")).unwrap().works_without_project);
+
+        // Parse both `["task::Spawn", { "name": "lazygit" }]` and `["task::Spawn", "test"]` + `"task::Rerun"`
+        // through `keymap.jsonc` and dispatch via `KeymapDispatcher`!
+        let keymap_src = r#"[
+          {
+            "context": "Workspace",
+            "bindings": {
+              "space g": ["task::Spawn", { "name": "lazygit" }],
+              "space t": ["task::Spawn", "test"],
+              "space r": "task::Rerun"
+            }
+          }
+        ]"#;
+        let parsed = dove_commands::parse_keymap_jsonc(keymap_src, BindingSource::User, Some(reg));
+        assert!(parsed.parse_error.is_none());
+        assert!(parsed.diagnostics.is_empty(), "diags: {:?}", parsed.diagnostics);
+
+        let mut dispatcher = build_keymap_dispatcher(&[], &parsed.entries);
+        let mut ws = dove_types::KeyContext::new();
+        ws.add("Workspace");
+        let stack = vec![ws];
+
+        let space = dove_types::Keystroke::parse("space").unwrap();
+        let g = dove_types::Keystroke::parse("g").unwrap();
+        let t = dove_types::Keystroke::parse("t").unwrap();
+        let r = dove_types::Keystroke::parse("r").unwrap();
+
+        assert!(matches!(dispatcher.dispatch_keystroke(space.clone(), &stack), dove_commands::DispatchResult::Pending(_)));
+        let hit_g = dispatcher.dispatch_keystroke(g, &stack);
+        let dove_commands::DispatchResult::Matched(inv_g) = hit_g else {
+            panic!("expected Matched for space g, got {hit_g:?}");
+        };
+        assert_eq!(inv_g.id.as_str(), "task::Spawn");
+        assert_eq!(extract_task_spawn_name(inv_g.args.as_ref().unwrap()), Some("lazygit"));
+
+        assert!(matches!(dispatcher.dispatch_keystroke(space.clone(), &stack), dove_commands::DispatchResult::Pending(_)));
+        let hit_t = dispatcher.dispatch_keystroke(t, &stack);
+        let dove_commands::DispatchResult::Matched(inv_t) = hit_t else {
+            panic!("expected Matched for space t, got {hit_t:?}");
+        };
+        assert_eq!(inv_t.id.as_str(), "task::Spawn");
+        assert_eq!(extract_task_spawn_name(inv_t.args.as_ref().unwrap()), Some("test"));
+
+        assert!(matches!(dispatcher.dispatch_keystroke(space, &stack), dove_commands::DispatchResult::Pending(_)));
+        assert_eq!(dispatcher.dispatch_keystroke(r, &stack), dove_commands::DispatchResult::Matched(CommandInvocation::new("task::Rerun")));
     }
 }

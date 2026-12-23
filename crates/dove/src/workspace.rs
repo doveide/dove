@@ -488,6 +488,10 @@ pub struct Workspace {
     field_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     active_file: Option<WeakEntity<FilePanel>>,
     active_terminal: Option<WeakEntity<TerminalPanel>>,
+    /// Declarative task terminals keyed by task `label` for reuse & concurrency checks.
+    task_terminals: HashMap<String, WeakEntity<TerminalPanel>>,
+    /// Label of the last spawned declarative task (for `task::Rerun`).
+    last_task: Option<String>,
     last_saved: Option<DockAreaState>,
     save_task: Option<Task<()>>,
     /// No project open (crate::projects): the window's empty state. No
@@ -633,6 +637,8 @@ impl Workspace {
             }),
             // Re-render top-bar update badge, corner banner, and What's new modal immediately.
             cx.observe_global::<crate::shell::updates::Updates>(|_, cx| cx.notify()),
+            // Re-render `tasks.jsonc` banners immediately on hot-reload.
+            cx.observe_global::<crate::task_runner::Changed>(|_, cx| cx.notify()),
         ];
 
         let bookmarks = if blank {
@@ -669,6 +675,8 @@ impl Workspace {
             field_bounds: Rc::default(),
             active_file: None,
             active_terminal: None,
+            task_terminals: HashMap::new(),
+            last_task: None,
             last_saved: None,
             save_task: None,
             blank,
@@ -683,7 +691,9 @@ impl Workspace {
             this.restore_layout(window, cx);
         }
         if !blank {
-            build::load_targets(this.root(cx), cx);
+            let root = this.root(cx);
+            crate::task_runner::watch_project(&root);
+            build::load_targets(root, cx);
         }
         this
     }
@@ -2657,6 +2667,187 @@ impl Workspace {
         self.focus_panel(PanelId::from(terminal.entity_id()), window, cx);
     }
 
+    /// Spawn a declarative task by `name` from user `<config>/dove/tasks.jsonc`
+    /// or project `<project>/.dove/tasks.jsonc`.
+    ///
+    /// Tasks originating from a project repository (`TaskSource::Project`) are
+    /// workspace-trust gated: untrusted workspaces prompt with an explicit
+    /// confirmation modal showing the exact command, arguments, and file path
+    /// before executing anything.
+    pub(crate) fn spawn_declarative_task(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let project_root = (!self.blank).then(|| self.root(cx));
+        let Some(def) = crate::task_runner::find_task(name, project_root.as_deref()) else {
+            notify(window, cx, NoticeLevel::Error, format!("Task \"{name}\" was not found in tasks.jsonc."));
+            return;
+        };
+
+        let agent_dir = dove_agents::native::agent_dir();
+        match crate::task_runner::evaluate_task_trust(&def.source, project_root.as_deref(), agent_dir.as_deref()) {
+            crate::task_runner::TrustDecision::Allow => self.run_trusted_declarative_task(def, window, cx),
+            crate::task_runner::TrustDecision::NeedsConfirmation => {
+                let Some(root) = project_root else {
+                    notify(window, cx, NoticeLevel::Error, format!("Cannot run project task \"{}\" without an open project.", def.label));
+                    return;
+                };
+                let project_name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let cmd_preview = if def.args.is_empty() { def.command.clone() } else { format!("{} {}", def.command, def.args.join(" ")) };
+                let detail = format!(
+                    "Command: {cmd_preview}\nSource: {}\n\nTrusting {project_name} lets its .dove/tasks.jsonc tasks run without asking again. You can change this later in Settings \u{203a} Projects.",
+                    def.source.path().display()
+                );
+                let answer = crate::chrome::confirm::Confirm::new(format!("Trust {project_name} and run \"{}\"?", def.label))
+                    .detail(detail)
+                    .choice("Trust project & run")
+                    .cancel("Cancel")
+                    .ask(window, cx);
+                let workspace = self.weak.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        if answer.await == Some(0) {
+                            let _ = cx.update(|window, cx| {
+                                crate::pages::flows::project_trust::answer(&root, true, cx);
+                                let _ = workspace.update(cx, |workspace, cx| workspace.run_trusted_declarative_task(def, window, cx));
+                            });
+                        }
+                    })
+                    .detach();
+            }
+        }
+    }
+
+    /// Execute a declarative task that has already passed trust gating.
+    fn run_trusted_declarative_task(&mut self, def: dove_tasks::TaskDefinition, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_task = Some(def.label.clone());
+        let ctx = crate::task_runner::capture_context(self, cx);
+        let resolved = dove_tasks::resolve_task(&def, &ctx);
+        let fallback_cwd = if self.blank { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")) } else { self.root(cx) };
+        let (program, args, cwd, env) = crate::task_runner::build_spawn_spec(&resolved, &fallback_cwd);
+        let meta = crate::panes::terminal::TaskTerminalMeta {
+            label: resolved.label.clone().into(),
+            reveal: resolved.reveal,
+            hide: resolved.hide,
+            program,
+            args,
+            env,
+        };
+
+        // Check whether a terminal tab for this task label is still alive in the dock.
+        let existing = self.task_terminals.get(&resolved.label).and_then(WeakEntity::upgrade).filter(|panel| {
+            let id = PanelId::from(panel.entity_id());
+            self.views.code().dock.read(cx).panel(id).is_some()
+        });
+        let existing_state = existing.as_ref().map(|panel| {
+            if panel.read(cx).is_running(cx) { dove_tasks::ExistingTerminalState::Running } else { dove_tasks::ExistingTerminalState::Idle }
+        });
+
+        let spawn_ui = dove_tasks::evaluate_spawn_ui(resolved.reveal);
+        match dove_tasks::evaluate_terminal_reuse(resolved.use_new_terminal, resolved.allow_concurrent_runs, existing_state) {
+            dove_tasks::ReuseOrNewAction::SkipAlreadyRunning => {
+                notify(window, cx, NoticeLevel::Info, format!("Task \"{}\" is already running.", resolved.label));
+                if let Some(panel) = existing
+                    && (spawn_ui.show_dock || spawn_ui.focus_terminal)
+                {
+                    self.reveal_task_terminal(PanelId::from(panel.entity_id()), spawn_ui.focus_terminal, window, cx);
+                }
+            }
+            dove_tasks::ReuseOrNewAction::ReuseExisting => {
+                let Some(panel) = existing else { return };
+                panel.update(cx, |panel, cx| panel.rerun_task(cwd, meta, cx));
+                if spawn_ui.show_dock || spawn_ui.focus_terminal {
+                    self.reveal_task_terminal(PanelId::from(panel.entity_id()), spawn_ui.focus_terminal, window, cx);
+                }
+            }
+            dove_tasks::ReuseOrNewAction::SpawnNew => {
+                let terminal = cx.new(|cx| TerminalPanel::for_task(self.deps(), cwd, meta, cx));
+                self.task_terminals.insert(resolved.label.clone(), terminal.downgrade());
+                self.active_terminal = Some(terminal.downgrade());
+                self.add_task_terminal_to_bottom(panel_handle(terminal), spawn_ui.show_dock, spawn_ui.focus_terminal, window, cx);
+            }
+        }
+    }
+
+    /// Rerun the most recently spawned declarative task (`task::Rerun`).
+    pub(crate) fn rerun_last_declarative_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(label) = self.last_task.clone() else {
+            notify(window, cx, NoticeLevel::Info, "No declarative task has been run yet.");
+            return;
+        };
+        self.spawn_declarative_task(&label, window, cx);
+    }
+
+    /// Place a newly spawned task terminal into the Code view's bottom dock,
+    /// honouring `show_dock` and `focus_terminal` from `RevealPolicy`.
+    fn add_task_terminal_to_bottom(
+        &mut self,
+        panel: Arc<dyn BasePanelView>,
+        show_dock: bool,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_focus = window.focused(cx);
+        let id = panel.panel_id(cx);
+        if show_dock {
+            self.enter_code(window, cx);
+        }
+        let dock = self.views.code().dock.clone();
+        let was_open = dock.read(cx).is_dock_open(DockPlacement::Bottom);
+        let terminal = self.active_terminal.as_ref().and_then(WeakEntity::upgrade).map(|t| PanelId::from(t.entity_id()));
+        let target = dock
+            .read(cx)
+            .layout(DockPlacement::Bottom)
+            .and_then(|tree| {
+                let anchor = terminal.filter(|t| *t != id && tree.find_panel_node(*t).is_some()).or_else(|| tree.panels().next())?;
+                tree.find_panel_node(anchor)
+            })
+            .map(|node| InsertTarget::Tabs { node, ix: None, activate: show_dock });
+        dock.update(cx, |dock, cx| {
+            dock.add_panel_view(panel, DockPlacement::Bottom, Some(px(260.)), window, cx);
+            if let Some(target) = target {
+                dock.move_panel(id, target, window, cx);
+            }
+            dock.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            if show_dock {
+                if !dock.is_dock_open(DockPlacement::Bottom) {
+                    dock.toggle_dock(DockPlacement::Bottom, window, cx);
+                }
+                dock.select_panel(id, window, cx);
+            } else if !was_open && dock.is_dock_open(DockPlacement::Bottom) {
+                dock.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+        });
+        if show_dock {
+            self.code_layout.bottom_panel = true;
+        }
+        self.layout_changed(window, cx);
+        if focus {
+            self.focus_panel(id, window, cx);
+        } else if let Some(prev) = prev_focus {
+            prev.focus(window, cx);
+        }
+    }
+
+    /// Reveal an existing task terminal tab in the bottom dock (e.g. on
+    /// `reveal: on_error` failure or reused task), optionally focusing it.
+    pub(crate) fn reveal_task_terminal(&mut self, id: PanelId, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_focus = window.focused(cx);
+        self.enter_code(window, cx);
+        let dock = self.views.code().dock.clone();
+        dock.update(cx, |dock, cx| {
+            if !dock.is_dock_open(DockPlacement::Bottom) {
+                dock.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            dock.select_panel(id, window, cx);
+        });
+        self.code_layout.bottom_panel = true;
+        self.layout_changed(window, cx);
+        if focus {
+            self.focus_panel(id, window, cx);
+        } else if let Some(prev) = prev_focus {
+            prev.focus(window, cx);
+        }
+    }
+
     /// Split the focused pane: a file opens again beside its group, another
     /// editor tab splits off its group; anything else gets a new terminal
     /// beside it. The side panels (Files, Agents) are never split: from
@@ -3310,10 +3501,13 @@ impl Workspace {
         }
         self.save_layout_now(cx);
         self.project.update(cx, |project, cx| project.set_root(root.clone(), cx));
+        crate::task_runner::watch_project(&root);
         settings::state::update(|stored| stored.last_folder = Some(root));
         self.active_file = None;
         self.history = History::default();
         self.active_terminal = None;
+        self.task_terminals.clear();
+        self.last_task = None;
         self.focused_block = None;
         self.recent.clear();
         self.last_saved = None;
@@ -3795,6 +3989,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PreviousArea, window, cx| this.move_area(false, window, cx)))
             .on_action(cx.listener(|this, action: &SelectTheme, _, cx| this.select_theme(&action.0, cx)))
             .on_action(|_: &ImportTheme, window, cx| theme::prompt_import_theme(window, cx))
+            .on_action(cx.listener(|this, action: &crate::actions::Spawn, window, cx| {
+                this.spawn_declarative_task(action.0.as_ref(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::Rerun, window, cx| {
+                this.rerun_last_declarative_task(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::EditTasks, window, cx| {
+                let path = crate::task_runner::ensure_user_tasks_file().unwrap_or_else(|err| {
+                    let fallback = crate::task_runner::user_tasks_path();
+                    log::warn!("could not make {}: {err:#}", fallback.display());
+                    fallback
+                });
+                this.open_file(path, window, cx);
+            }))
             .on_action(|action: &crate::actions::DispatchParameterizedCommand, window, cx| {
                 let invocation = action.to_invocation();
                 if let Err(err) = crate::commands::dispatch_invocation(&invocation, window, cx) {
@@ -3815,6 +4023,15 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &FocusBlock8, window, cx| this.focus_block(7, window, cx)))
                     .on_action(cx.listener(|this, _: &FocusBlock9, window, cx| this.focus_block(8, window, cx)))
                     .on_action(cx.listener(|this, _: &NewTerminal, window, cx| this.new_terminal(window, cx)))
+                    .on_action(cx.listener(|this, _: &crate::actions::EditProjectTasks, window, cx| {
+                        let root = this.root(cx);
+                        let path = crate::task_runner::ensure_project_tasks_file(&root).unwrap_or_else(|err| {
+                            let fallback = dove_tasks::project_tasks_file(&root);
+                            log::warn!("could not make {}: {err:#}", fallback.display());
+                            fallback
+                        });
+                        this.open_file(path, window, cx);
+                    }))
                     .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split(Placement::Right, window, cx)))
                     .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split(Placement::Bottom, window, cx)))
                     .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| this.toggle_explorer(window, cx)))

@@ -122,6 +122,10 @@ actions!(
         OpenKeyboardShortcuts,
         /// Import a Zed `keymap.json` into `<config>/dove/keymap.jsonc`.
         ImportZedKeymap,
+        /// Open user-global `<config>/dove/tasks.jsonc` (creating the starter template if missing).
+        EditTasks,
+        /// Open project-local `<project>/.dove/tasks.jsonc` (creating the starter template if missing).
+        EditProjectTasks,
         /// Sign `gh` in to GitHub, in a terminal (Settings › Git and GitHub).
         SignInToGitHub,
         /// On the Agents board's selected card: open its task (Enter).
@@ -361,6 +365,20 @@ actions!(
 #[derive(Action, Clone, PartialEq, Eq, Deserialize)]
 #[action(namespace = dove, no_json)]
 pub struct SelectTheme(pub SharedString);
+
+actions!(
+    task,
+    [
+        /// Rerun the last spawned declarative task from `tasks.jsonc`.
+        Rerun,
+    ]
+);
+
+/// Spawn a declarative task by label (`["task::Spawn", { "name": "..." }]` or
+/// `["task::Spawn", "..."]`).
+#[derive(Action, Clone, PartialEq, Eq, Deserialize)]
+#[action(namespace = task, no_json)]
+pub struct Spawn(pub SharedString);
 
 /// Dispatch a parameterized command invocation from `keymap.jsonc`
 /// (e.g. `["dove::SelectTheme", "dark"]`, `["vim::SendKeys", ...]`, or
@@ -760,6 +778,9 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<OpenProvidersSettings>(),
         TypeId::of::<OpenKeyboardShortcuts>(),
         TypeId::of::<ImportZedKeymap>(),
+        TypeId::of::<EditTasks>(),
+        TypeId::of::<Spawn>(),
+        TypeId::of::<Rerun>(),
         TypeId::of::<SignInToGitHub>(),
         TypeId::of::<OpenDocs>(),
         TypeId::of::<SendFeedback>(),
@@ -924,6 +945,15 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
         spec(View, "Toggle left dock", Some("show or hide the left dock"), IconName::PanelLeft, ToggleLeftDock),
         spec(View, "Toggle right dock", Some("show or hide the right dock"), IconName::PanelRight, ToggleRightDock),
         spec(View, "Import Zed keymap\u{2026}", Some("merge a Zed keymap.json into keymap.jsonc"), IconName::Keyboard, ImportZedKeymap),
+        spec(Build, "Edit tasks.jsonc", Some("user-global declarative tasks"), IconName::SquareTerminal, EditTasks),
+        spec(
+            Build,
+            "Edit project tasks (.dove/tasks.jsonc)",
+            Some("project-local declarative tasks"),
+            IconName::SquareTerminal,
+            EditProjectTasks,
+        ),
+        spec(Build, "Task: rerun last task", Some("rerun the last declarative task"), IconName::RotateCcw, Rerun),
         spec(Blocks, "Focus pane left", Some("move focus to the nearest pane to the left"), IconName::ArrowLeft, FocusPaneLeft),
         spec(Blocks, "Focus pane right", Some("move focus to the nearest pane to the right"), IconName::ArrowRight, FocusPaneRight),
         spec(Blocks, "Focus pane up", Some("move focus to the nearest pane above"), IconName::ArrowUp, FocusPaneUp),

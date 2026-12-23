@@ -71,6 +71,7 @@ mod settings;
 mod shell;
 mod spending;
 mod system_permissions;
+mod task_runner;
 mod tasks;
 mod theme;
 mod tool_watch;
@@ -341,6 +342,7 @@ fn main() {
         actions::bind_keys(cx);
         commands::init(cx);
         vim::init(cx);
+        task_runner::init(cx);
         first_run::keymap::install(cx);
         dove_terminal::init(cx);
         // Before the first window: each opens at the text size.

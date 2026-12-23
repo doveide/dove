@@ -370,6 +370,50 @@ fn says(text: &str, query: &str) -> bool {
     query.split_whitespace().all(|word| text.contains(&word.to_lowercase()))
 }
 
+/// Filter declarative tasks from `tasks.jsonc` / `.dove/tasks.jsonc` matching
+/// `query` across label, command, args, and tags.
+pub(super) fn filter_declarative_tasks<'a>(tasks: &'a [dove_tasks::TaskDefinition], query: &str) -> Vec<&'a dove_tasks::TaskDefinition> {
+    let query = query.trim();
+    if query.is_empty() {
+        return tasks.iter().collect();
+    }
+    tasks
+        .iter()
+        .filter(|task| {
+            let mut haystack = format!("{} {}", task.label, task.command);
+            for arg in &task.args {
+                haystack.push(' ');
+                haystack.push_str(arg);
+            }
+            for tag in &task.tags {
+                haystack.push(' ');
+                haystack.push_str(tag);
+            }
+            says(&haystack, query)
+        })
+        .collect()
+}
+
+/// Format a declarative task row for `Ctrl+K` / `#`.
+fn declarative_task_row(task: &dove_tasks::TaskDefinition) -> Row {
+    let mut detail = if task.args.is_empty() { task.command.clone() } else { format!("{} {}", task.command, task.args.join(" ")) };
+    if !task.tags.is_empty() {
+        detail.push_str(" \u{b7} ");
+        detail.push_str(&task.tags.join(", "));
+    }
+    let mut row =
+        Row::new(Glyph::Icon(IconName::SquareTerminal, 14., Ink::Accent), task.label.clone(), Run::DeclarativeTask(task.label.clone()));
+    row.detail = Some(detail.into());
+    row.tag = Some(if task.source.is_project() { "project" } else { "user" }.into());
+    row
+}
+
+/// Matching declarative task rows for `project_root` and `query`, capped at `limit`.
+pub(super) fn declarative_task_rows(project_root: Option<&Path>, query: &str, limit: usize) -> Vec<Row> {
+    let all = crate::task_runner::tasks_for_project(project_root);
+    filter_declarative_tasks(&all, query).into_iter().take(limit).map(declarative_task_row).collect()
+}
+
 /// A short answer from AI, kept in the box.
 pub(super) struct Answer {
     /// The box's text it answers (typing something else drops it).
@@ -506,10 +550,18 @@ impl Palette {
         vec![Entry::Row(row), Entry::Preview(shown, line, crate::panes::language_for(&path)), Entry::LineTip]
     }
 
-    /// `#`: tasks (going on, then past ones), the flows, then past runs,
-    /// matching what follows.
+    /// `#`: declarative tasks (`tasks.jsonc`), agent tasks (going on, then past ones),
+    /// the flows, then past runs, matching what follows.
     pub(super) fn tasks_list(&self, query: &str, cx: &App) -> Vec<Entry> {
         let mut entries = Vec::new();
+        let project_root = self.context.as_ref().map(|context| context.root.as_path()).filter(|root| !root.as_os_str().is_empty());
+        let declarative = declarative_task_rows(project_root, query, PREFIX_ROWS);
+        if !declarative.is_empty() {
+            entries.push(Entry::Section("Run tasks (tasks.jsonc)".into()));
+            for row in declarative {
+                entries.push(Entry::Row(row));
+            }
+        }
         let tasks: Vec<TaskSummary> =
             tasks::tasks(cx).into_iter().filter(|task| query.is_empty() || tasks::matches(task, query, cx)).take(PREFIX_ROWS).collect();
         // The past tasks no open task shows, as the board's Done column.
@@ -1179,5 +1231,45 @@ mod tests {
         assert_eq!(line_count(&Rope::from("a\nb\n")), 2);
         assert_eq!(line_count(&Rope::from("a\nb")), 2);
         assert_eq!(line_count(&Rope::from("")), 1);
+    }
+
+    #[test]
+    fn palette_hash_lists_and_filters_declarative_tasks_by_label_command_and_tags() {
+        let user_src = dove_tasks::TaskSource::User(PathBuf::from("/cfg/tasks.jsonc"));
+        let proj_src = dove_tasks::TaskSource::Project(PathBuf::from("/repo/.dove/tasks.jsonc"));
+        let tasks = dove_tasks::merge_tasks(
+            &dove_tasks::parse_tasks_jsonc(
+                r#"[
+                  { "label": "lazygit", "command": "lazygit", "tags": ["git"] },
+                  { "label": "test", "command": "cargo", "args": ["test"], "tags": ["rust"] }
+                ]"#,
+                user_src,
+            )
+            .tasks,
+            &dove_tasks::parse_tasks_jsonc(
+                r#"[
+                  { "label": "test", "command": "cargo", "args": ["nextest", "run"], "tags": ["rust", "ci"] }
+                ]"#,
+                proj_src,
+            )
+            .tasks,
+        );
+
+        let all = filter_declarative_tasks(&tasks, "");
+        assert_eq!(all.len(), 2);
+
+        let by_tag = filter_declarative_tasks(&tasks, "git");
+        assert_eq!(by_tag.len(), 1);
+        assert_eq!(by_tag[0].label, "lazygit");
+
+        let by_arg = filter_declarative_tasks(&tasks, "nextest");
+        assert_eq!(by_arg.len(), 1);
+        assert_eq!(by_arg[0].label, "test");
+        assert!(by_arg[0].source.is_project());
+
+        let row = declarative_task_row(by_arg[0]);
+        assert_eq!(row.label.as_ref(), "test");
+        assert_eq!(row.tag.as_deref(), Some("project"));
+        assert!(matches!(row.run, Run::DeclarativeTask(ref s) if s == "test"));
     }
 }
