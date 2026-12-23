@@ -745,6 +745,8 @@ pub(crate) struct Agent {
     auto: Option<auto_effort::AutoEffort>,
     /// Side-thread record when this session was forked via `/btw`.
     side_thread: Option<crate::session::SideThreadRecord>,
+    /// Number of replayed items inherited from the parent at fork time.
+    forked_items: usize,
 }
 
 impl Agent {
@@ -887,6 +889,7 @@ impl Agent {
             learner: learning::Learner::default(),
             auto: None,
             side_thread: None,
+            forked_items: 0,
             shared,
         };
         agent.apply_flow();
@@ -1076,6 +1079,7 @@ impl Agent {
             learner: learning::Learner::default(),
             auto: setup.auto,
             side_thread: None,
+            forked_items: 0,
         };
         agent.guard_problems = agent.init_guards();
         agent
@@ -1151,12 +1155,16 @@ impl Agent {
                 Log::Memory { .. } => None,
             };
             self.side_thread = side.clone();
+            if side.as_ref().is_none_or(|s| !s.is_unpromoted()) {
+                self.shared.promote_side_thread();
+            }
             // The session's own turn was cut off: the calls it left running.
             let mut cut_turn = None;
             let mut forked_items = 0usize;
             match self.log.branch() {
                 Ok(branch) => {
                     forked_items = self.replay(&branch, side.as_ref().and_then(|s| s.forked_entry_id.as_deref()));
+                    self.forked_items = forked_items;
                     if !self.shared.settings.read_only && side.as_ref().is_none_or(|s| !s.is_unpromoted()) {
                         self.restore_plan(&branch);
                     }
@@ -1189,6 +1197,12 @@ impl Agent {
                                     timestamp: now_ms(),
                                 }),
                             });
+                        }
+                        // Close the inherited parent turn so reopening this
+                        // session before it runs a turn of its own never reads
+                        // the synthetic tool results as a cut-off turn.
+                        if inherited_cut {
+                            self.persist(EntryBody::Custom { custom_type: TURN_END.into(), data: Json::Null });
                         }
                     }
                 }
@@ -2157,6 +2171,7 @@ impl Agent {
                 }
             }
             Command::Resume => self.resume(),
+            Command::PromoteSideThread => self.promote_side_thread(),
             Command::StopWorker { name, reason } => self.stop_worker(&name, reason),
             Command::StopCall { agent, item } => {
                 self.shared.stops.stop(agent.as_deref(), &item);
@@ -2205,6 +2220,7 @@ impl Agent {
             // Nothing is cut off while a turn runs; one waiting out a
             // provider error retries now ("Retry now").
             Command::Resume => self.retry_now = true,
+            Command::PromoteSideThread => self.promote_side_thread(),
             Command::Respond { approval, option } => {
                 if !self.desk.as_ref().is_some_and(|desk| desk.answer(&approval, &option)) {
                     self.answers.push_back((approval, option));
@@ -2239,6 +2255,37 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Graduate an unpromoted `/btw` side thread into a standalone task in
+    /// place, without interrupting any running turn, services, or subagents.
+    fn promote_side_thread(&mut self) {
+        self.shared.promote_side_thread();
+        if let Log::Store { store, session: Some(id), .. } = &self.log
+            && let Err(error) = store.promote_side_thread(id)
+        {
+            log::warn!("can't promote side thread {id}: {error:#}");
+        }
+        let Some(side) = &mut self.side_thread else { return };
+        if !side.is_unpromoted() {
+            return;
+        }
+        side.root_session_id = None;
+        side.promoted_at = Some(now_ms());
+        let forked_messages = side.forked_messages;
+        if !self.shared.settings.read_only
+            && self.plan.is_empty()
+            && !self.plan_shown
+            && let Ok(branch) = self.log.branch()
+        {
+            self.restore_plan(&branch);
+        }
+        (self.emit)(Event::SideThread(dove_agent_model::SideThread {
+            root_session_id: None,
+            forked_items: self.forked_items,
+            forked_messages,
+            promoted: true,
+        }));
     }
 
     /// The user stops worker `name`'s turn, `reason` being its result: this
@@ -3018,7 +3065,7 @@ impl Agent {
 
     fn schedule_memory_consolidation(&self) {
         if self.child.is_none()
-            && !self.shared.settings.skip_memory_consolidation
+            && !self.shared.skip_memory_consolidation()
             && let (Some(store), Some(id)) = (self.log.store(), self.log.session())
         {
             crate::memory::sleep::schedule_consolidation(
@@ -5349,7 +5396,7 @@ impl Agent {
     /// period after the last of those it is due once more, to be let go
     /// ([`Inbox::Lapsing`]).
     fn refresh_due(&self) -> Option<Instant> {
-        if self.shared.settings.disable_keep_warm {
+        if self.shared.keep_warm_disabled() {
             return None;
         }
         let kept = self.kept_warm.as_ref()?;

@@ -102,7 +102,12 @@ impl TaskPanel {
             }
             TaskViewEvent::PromoteSideThread => {
                 let Some(promoted) = super::promote_session(&source, window, cx) else { return };
-                this.show(promoted, window, cx);
+                if this.view.as_ref().is_some_and(|view| view.read(cx).session() == &promoted) {
+                    cx.emit(PanelEvent::LayoutChanged);
+                    cx.notify();
+                } else {
+                    this.show(promoted, window, cx);
+                }
             }
         }));
         self.view = Some(view);

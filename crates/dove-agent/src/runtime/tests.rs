@@ -6131,8 +6131,11 @@ fn side_thread_inherits_main_session_access_and_mid_turn_fork_starts_idle() {
             .unwrap();
     assert!(resume.is_some());
     assert!(!shared.settings.read_only, "side thread must have the same tool access as main session");
-    assert!(shared.settings.disable_keep_warm, "unpromoted side thread disables idle keep-warm");
-    assert!(shared.settings.skip_memory_consolidation, "unpromoted side thread skips consolidation");
+    assert!(shared.keep_warm_disabled(), "unpromoted side thread disables idle keep-warm");
+    assert!(shared.skip_memory_consolidation(), "unpromoted side thread skips consolidation");
+    shared.promote_side_thread();
+    assert!(!shared.keep_warm_disabled(), "promoting re-enables idle keep-warm in place");
+    assert!(!shared.skip_memory_consolidation(), "promoting re-enables memory consolidation in place");
     let flow = shared.flow();
     let tools = shared.agent_tools(&flow, flow.entry.as_ref(), 0);
     let names: Vec<String> = tools.iter().map(|tool| tool.spec().name).collect();
@@ -6478,6 +6481,278 @@ fn promoted_side_thread_detaches_root_anchors_own_btw_and_reports_own_interrupte
 
     let (_, task2_cut_interrupted) = collect_startup(&task2.id);
     assert!(task2_cut_interrupted, "promoted task's own cut-off turn must enter Status::Interrupted");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn promoting_running_side_thread_in_place_does_not_interrupt_its_turn() {
+    let n = DIRS.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("dove-promote-live-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agent_dir = dir.join("agent");
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let root = store.create(&cwd).unwrap().id;
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::User(dove_llm::UserMessage {
+                    content: vec![Content::Text { text: "make a plan".into(), text_signature: None }],
+                    timestamp: 1,
+                }),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![Content::ToolCall {
+                        id: "plan-1".into(),
+                        name: crate::tools::plan::NAME.into(),
+                        arguments: json!({ "set": ["Step 1", "Step 2"] }),
+                        thought_signature: None,
+                    }],
+                    api: Api::AnthropicMessages,
+                    provider: "fake".into(),
+                    model: "m1".into(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 2,
+                }),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::ToolResult(dove_llm::ToolResultMessage {
+                    tool_call_id: "plan-1".into(),
+                    tool_name: crate::tools::plan::NAME.into(),
+                    content: vec![Content::Text { text: "[ ] 1 Step 1\n[ ] 2 Step 2".into(), text_signature: None }],
+                    is_error: false,
+                    timestamp: 3,
+                }),
+            },
+        )
+        .unwrap();
+
+    let (fork, _) = store.fork_side_thread(&root).unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let waited = Arc::new(AtomicBool::new(false));
+    let mut providers = Providers::default();
+    providers.register(Arc::new(FakeProvider::new(Box::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if !waited.swap(true, Ordering::SeqCst) {
+            let _ = started_tx.send(());
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+        reply(sink, vec![text("finished without interruption")], StopReason::Stop);
+    }))));
+    let deps = RuntimeDeps {
+        providers: Arc::new(providers),
+        catalog: Arc::new(Catalog::from_models(vec![model()])),
+        creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+        sessions: store.clone(),
+        mcp: None,
+        agent_dir: agent_dir.clone(),
+        overrides: Overrides::default(),
+    };
+
+    let session =
+        start_with(deps, StartOptions { cwd: cwd.clone(), model: None, resume: Some(fork.id.clone()), flow: None }, Hooks::default())
+            .unwrap();
+    let events = session.events();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut initial_side = None;
+    let mut saw_plan_before_promote = false;
+    while Instant::now() < deadline {
+        match events.recv_blocking() {
+            Ok(Event::SideThread(side)) => initial_side = Some(side),
+            Ok(Event::ItemAdded(Item::Plan { .. })) => saw_plan_before_promote = true,
+            Ok(Event::Status(Status::Idle)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let initial_side = initial_side.expect("side thread startup emits Event::SideThread");
+    assert!(!initial_side.promoted);
+    assert!(!saw_plan_before_promote, "unpromoted side thread skips parent plan card");
+
+    // Start a turn on the side thread and wait until the model request is in flight.
+    session.send(Command::Prompt { text: "keep investigating".into(), attachments: Vec::new() }).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(5)).expect("turn started");
+
+    // Promote live while the turn is running.
+    session.send(Command::PromoteSideThread).unwrap();
+
+    // Expect live Event::SideThread(promoted: true) and restored plan card before the turn finishes.
+    let mut promoted_side = None;
+    let mut saw_plan_after_promote = false;
+    let mut saw_interrupted = false;
+    while Instant::now() < deadline {
+        match events.recv_blocking() {
+            Ok(Event::SideThread(side)) if side.promoted => {
+                promoted_side = Some(side);
+                break;
+            }
+            Ok(Event::ItemAdded(Item::Plan { .. })) => saw_plan_after_promote = true,
+            Ok(Event::Status(Status::Interrupted)) => saw_interrupted = true,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let promoted_side = promoted_side.expect("live promote must emit Event::SideThread(promoted: true)");
+    assert_eq!(promoted_side.root_session_id, None);
+    assert_eq!(promoted_side.forked_items, initial_side.forked_items);
+    assert_eq!(promoted_side.forked_messages, initial_side.forked_messages);
+    assert!(saw_plan_after_promote, "live promote restores parent plan card when side thread has none");
+    assert!(!saw_interrupted, "promoting mid-turn must never enter Status::Interrupted");
+
+    let stored = store.side_thread(&fork.id).unwrap().unwrap();
+    assert!(!stored.is_unpromoted());
+    assert_eq!(stored.root_session_id, None);
+
+    // Let the in-flight turn finish and verify it completes cleanly as Status::Done.
+    release_tx.send(()).unwrap();
+    let mut saw_done = false;
+    let mut reply_text = String::new();
+    while Instant::now() < deadline {
+        match events.recv_blocking() {
+            Ok(Event::Status(Status::Interrupted)) => saw_interrupted = true,
+            Ok(Event::Status(Status::Done)) => {
+                saw_done = true;
+                break;
+            }
+            Ok(Event::ItemAdded(Item::Assistant { text, .. })) | Ok(Event::ItemUpdated(Item::Assistant { text, .. })) => {
+                reply_text.push_str(&text);
+            }
+            Ok(Event::TextDelta { delta, .. }) => {
+                reply_text.push_str(&delta);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(saw_done, "running turn must finish cleanly after in-place promote");
+    assert!(reply_text.contains("finished without interruption"), "running turn's reply must still be delivered, got {reply_text:?}");
+    assert!(!saw_interrupted, "in-place promote must not interrupt the session");
+
+    let _ = session.send(Command::Close);
+    while Instant::now() < deadline {
+        match events.recv_blocking() {
+            Ok(Event::Exited { .. }) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reopening_mid_turn_btw_fork_before_its_first_turn_stays_idle() {
+    let n = DIRS.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("dove-reopen-btw-fork-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agent_dir = dir.join("agent");
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let root = store.create(&cwd).unwrap().id;
+    store.append(&root, EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) }).unwrap();
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::User(dove_llm::UserMessage {
+                    content: vec![Content::Text { text: "run audit".into(), text_signature: None }],
+                    timestamp: 1,
+                }),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![Content::ToolCall {
+                        id: "call-1".into(),
+                        name: "service".into(),
+                        arguments: json!({ "action": "status" }),
+                        thought_signature: None,
+                    }],
+                    api: Api::AnthropicMessages,
+                    provider: "fake".into(),
+                    model: "m1".into(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 2,
+                }),
+            },
+        )
+        .unwrap();
+
+    let (fork, _) = store.fork_side_thread(&root).unwrap();
+
+    let reopen = |id: &str| {
+        let mut providers = Providers::default();
+        providers.register(Arc::new(FakeProvider::new(Box::new(|_ctx, _opts, sink| reply(sink, vec![text("ok")], StopReason::Stop)))));
+        let deps = RuntimeDeps {
+            providers: Arc::new(providers),
+            catalog: Arc::new(Catalog::from_models(vec![model()])),
+            creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+            sessions: store.clone(),
+            mcp: None,
+            agent_dir: agent_dir.clone(),
+            overrides: Overrides::default(),
+        };
+        let session =
+            start_with(deps, StartOptions { cwd: cwd.clone(), model: None, resume: Some(id.into()), flow: None }, Hooks::default())
+                .unwrap();
+        let events = session.events();
+        let mut saw_interrupted = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_blocking() {
+                Ok(Event::Status(Status::Interrupted)) => {
+                    saw_interrupted = true;
+                    break;
+                }
+                Ok(Event::Status(Status::Idle)) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = session.send(Command::Close);
+        while Instant::now() < deadline {
+            match events.recv_blocking() {
+                Ok(Event::Exited { .. }) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        saw_interrupted
+    };
+
+    // First open closes the inherited unfinished call silently and persists TURN_END.
+    assert!(!reopen(&fork.id), "first open of mid-turn /btw fork must start Idle");
+    // Reopening again (before and after promotion, with no turns of its own) must still stay Idle.
+    assert!(!reopen(&fork.id), "reopening an idle mid-turn /btw fork must not falsely report Interrupted");
+    assert!(store.promote_side_thread(&fork.id).unwrap());
+    assert!(!reopen(&fork.id), "reopening a promoted mid-turn /btw fork before its first turn must stay Idle");
 
     let _ = std::fs::remove_dir_all(dir);
 }

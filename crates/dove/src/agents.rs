@@ -402,20 +402,24 @@ impl AgentStore {
         threads
     }
 
-    /// Graduate an open `/btw` side thread into a standalone task: marks it
-    /// promoted in SQLite and restarts it with task-list visibility, idle
-    /// keep-warm, and memory consolidation on the same session id.
+    /// Graduate an open `/btw` side thread into a standalone task in place:
+    /// marks it promoted in SQLite, detaches its parent tether, and enables
+    /// idle keep-warm and memory consolidation on the live backend without
+    /// interrupting any running turn, services, or subagents.
     pub fn promote_side_thread(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) -> anyhow::Result<Entity<AgentSession>> {
-        let (id, cwd, info) = {
+        let id = {
             let s = session.read(cx);
             let Some(id) = s.session_id().cloned() else {
                 anyhow::bail!("side thread has no saved session id yet");
             };
-            (id, s.cwd().to_path_buf(), s.info().clone())
+            id
         };
         dove_agents::native::promote_side_thread(&id)?;
-        self.close(session, cx);
-        Ok(self.start_resumed(&info, cwd, Some(id), cx))
+        session.update(cx, |session, cx| session.promote_side_thread(cx));
+        self.sort_sessions(cx);
+        cx.emit(AgentStoreEvent::Changed);
+        cx.notify();
+        Ok(session.clone())
     }
 
     fn start_session(
@@ -1859,6 +1863,20 @@ impl AgentSession {
         }
     }
 
+    /// Graduate this `/btw` side thread into a standalone task in place,
+    /// without restarting or interrupting its running backend.
+    pub(crate) fn promote_side_thread(&mut self, cx: &mut Context<Self>) {
+        if let Some(side) = &mut self.side_thread {
+            side.root_session_id = None;
+            side.promoted = true;
+        }
+        if self.is_live() {
+            self.send_core(Command::PromoteSideThread);
+        }
+        self.outbox.push(AgentSessionEvent::StatusChanged);
+        self.flush(cx);
+    }
+
     /// Close the backend and stop listening to it; a rewind not made final
     /// is undone.
     fn shut_down(&mut self, cx: &mut Context<Self>) {
@@ -2379,7 +2397,11 @@ impl AgentSession {
                 applied.flock = true;
             }
             Event::SessionId(id) => self.session_id = Some(id),
-            Event::SideThread(side) => {
+            Event::SideThread(mut side) => {
+                if self.side_thread.as_ref().is_some_and(|current| current.promoted) {
+                    side.promoted = true;
+                    side.root_session_id = None;
+                }
                 self.side_thread = Some(side);
                 if let Some((text, attachments)) = self.pending_initial_prompt.take() {
                     self.submit_core(text, attachments);
@@ -4586,6 +4608,63 @@ pub(crate) mod tests {
             let task2_sides = store.read(cx).side_threads_of("task2", cx);
             assert_eq!(task2_sides.len(), 1);
             assert_eq!(task2_sides[0], btw_of_task2);
+        });
+    }
+
+    #[test]
+    fn promote_side_thread_in_place_keeps_running_session_alive() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let (mut s, cmd_rx) = live_session();
+            s.session_id = Some("btw1".into());
+            s.status = Status::Working;
+            s.side_thread = Some(SideThread { root_session_id: Some("root".into()), forked_items: 3, forked_messages: 2, promoted: false });
+            let s = cx.new(|_| s);
+
+            s.update(cx, |s, cx| s.promote_side_thread(cx));
+
+            let read = s.read(cx);
+            assert_eq!(read.status(), &Status::Working, "in-place promote must not stop or interrupt a working session");
+            assert!(read.is_live(), "live backend handle must stay attached");
+            assert!(!read.is_unpromoted_side_thread());
+            assert_eq!(read.side_thread_root(), None);
+            assert_eq!(read.side_thread().map(|side| (side.forked_items, side.forked_messages)), Some((3, 2)));
+
+            assert!(matches!(cmd_rx.try_recv(), Ok(Command::PromoteSideThread)));
+            assert!(cmd_rx.try_recv().is_err(), "promote must not send Cancel or Close");
+
+            // A stale startup Event::SideThread(promoted: false) arriving out of
+            // order must not regress promoted back to false while still keeping
+            // refreshed fork counts.
+            feed(
+                &s,
+                vec![Event::SideThread(SideThread {
+                    root_session_id: Some("root".into()),
+                    forked_items: 5,
+                    forked_messages: 4,
+                    promoted: false,
+                })],
+                cx,
+            );
+            let read = s.read(cx);
+            assert!(!read.is_unpromoted_side_thread());
+            assert_eq!(read.side_thread_root(), None);
+            assert_eq!(read.side_thread().map(|side| (side.forked_items, side.forked_messages)), Some((5, 4)));
+
+            // Promoting an exited/non-live side thread still detaches it cleanly
+            // without injecting a spurious "agent session has ended" error notice.
+            let mut exited = session();
+            exited.session_id = Some("btw-exited".into());
+            exited.status = Status::Exited;
+            exited.side_thread =
+                Some(SideThread { root_session_id: Some("root".into()), forked_items: 2, forked_messages: 1, promoted: false });
+            let exited = cx.new(|_| exited);
+            exited.update(cx, |s, cx| s.promote_side_thread(cx));
+            let read = exited.read(cx);
+            assert!(!read.is_live());
+            assert!(!read.is_unpromoted_side_thread());
+            assert_eq!(read.side_thread_root(), None);
+            assert!(read.items().is_empty(), "promoting an exited side thread must not append a send-error notice");
         });
     }
 }
