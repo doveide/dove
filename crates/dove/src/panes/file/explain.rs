@@ -16,7 +16,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use super::{Ask, FilePanel};
-use crate::theme::{tokens, with_alpha};
+use crate::{
+    kit::SelectableStyledText,
+    theme::{tokens, with_alpha},
+};
 
 /// Ask AI's model (First launch's "Who does what › Ask AI"), else the
 /// Worker's: the same list as Ctrl+I and Fix with AI.
@@ -245,7 +248,13 @@ fn render_card(panel: &WeakEntity<FilePanel>, cx: &mut App) -> AnyElement {
                         .child(div().flex_1())
                         .child(div().text_size(px(11.)).text_color(t.text_muted).child(model)),
                 )
-                .child(div().text_size(px(12.)).line_height(px(18.)).text_color(if failed { t.red } else { t.text_secondary }).child(body))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(if failed { t.red } else { t.text_secondary })
+                        .child(SelectableStyledText::new("explain-card-body", body).focus_handle(this.read(cx).focus_handle.clone())),
+                )
                 .child(
                     h_flex()
                         .gap(px(8.))

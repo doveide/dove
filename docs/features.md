@@ -799,6 +799,16 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   clicking elsewhere on the row still toggles it. Attached file and code-quote chips in sent
   messages open their file (highlighting the quoted line range) on click, and attached folder
   chips reveal the folder in the Files sidebar.
+- **Selectable code blocks, outputs, and highlight actions in chat** — fenced code blocks,
+  Mermaid diagram source, command lines and terminal outputs, inline diff previews, briefs,
+  notices, subagent results, and inline Explain cards are all directly selectable (drag,
+  double-click word, triple-click line, cross-block drag with surrounding prose, and
+  `Ctrl+C`/`Cmd+C`). Highlighting any passage in chat floats a selection toolbar with **Ask**
+  (quotes the selection into the composer), **Explain** (sends an inline explanation request in
+  context), **Aside** (quotes into a `/btw` side thread when available), and **Copy**.
+  Right-clicking highlighted chat text opens a context menu with the same actions plus
+  **Explain in side thread** and **Copy as Markdown** (preserving the fenced code language when
+  copying from a code block).
 - **Collapsible long messages you send** — long messages sent in chat (past six visual lines) start
   collapsed to a five-line preview with a **Show more** toggle (and line count for multi-line
   pastes) to expand the full message and **Show less** to collapse it again; Copy and Edit still
@@ -1654,7 +1664,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   on this PC.
 - **Markdown block** — Rendered/Source toggle in the pane header (headings, lists, task
   checkboxes, code spans, highlighted blocks, relative/local images, and clickable local file,
-  folder, and web links).
+  folder, and web links). Highlighting text in Rendered view shows a floating selection toolbar
+  (**Ask**, **Explain**, **Add to chat**, **Copy**) and right-click menu, and maps the selection
+  back to its Markdown source line range for `Ctrl+I` and chat quotes.
 - **Image block** — PNG, JPEG, GIF (animated), WebP, BMP, ICO, TIFF and SVG files (and a
   binary file whose first bytes are a picture's) open as the picture, fitted to the pane
   (never past 100%) on a checkerboard for transparency. The bar under it shows the pixel

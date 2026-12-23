@@ -14,6 +14,7 @@ mod menu;
 mod ring;
 mod role;
 mod segmented;
+mod selectable;
 mod spinner;
 mod status_item;
 mod surface;
@@ -26,6 +27,10 @@ pub use menu::{Menu, MenuEvent, MenuItem, menu_overlay};
 pub use ring::ring;
 pub use role::{Role, role_icon};
 pub use segmented::Segmented;
+pub use selectable::{
+    SelectableStyledText, SelectionToolbarAction, flatten_code_lines, markdown_fenced_code, selection_summary, selection_toolbar,
+    selection_toolbar_origin,
+};
 pub use spinner::{icon_or_spinner, spinner};
 pub use status_item::status_item;
 pub use surface::{StepState, avatar, field, popover, section_label, skeleton, skeleton_veiled, steps, vertical_divider};

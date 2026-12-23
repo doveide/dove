@@ -66,9 +66,19 @@ impl FilePanel {
     /// The selection as the agents name it ("gutter.rs 46–48"), `None`
     /// without one. The agents panel shows it on its composer.
     pub fn selection_ref(&self, cx: &App) -> Option<CodeRef> {
+        if self.load_error.is_some() {
+            return None;
+        }
+        if self.rendered {
+            if let Some(popup) = &self.rendered_selection_popup {
+                return Some(self.rendered_code_ref(popup.text.clone(), popup.lines));
+            }
+            let text = self.rendered_view.as_ref()?.read(cx).selected_text().trim().to_string();
+            return (!text.is_empty()).then(|| self.rendered_code_ref(text, self.rendered_selected_lines(cx)));
+        }
         let editor = self.editor.read(cx);
         let range = editor.selected_range();
-        if range.is_empty() || self.load_error.is_some() {
+        if range.is_empty() {
             return None;
         }
         let rope = editor.text();

@@ -20,7 +20,7 @@ use gpui_kit::*;
 
 use super::{Badge, Body, End, GroupLine, Kind, Object, Step, count, group_end};
 use crate::{
-    kit::Btn,
+    kit::{Btn, SelectableStyledText},
     panes::agents_panel::{chat::From, task_view::TaskView},
     theme::Tokens,
 };
@@ -88,8 +88,15 @@ impl Kind for Console {
 
     fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let t = body.t;
+        let focus = body.view.chat_focus_handle();
         let kind = classify_kind(&command_line(call));
-        let mut under = v_flex().w_full().pl(px(body.indent)).gap(px(5.)).child(command_block(call, kind.badge().as_deref(), t));
+        let mut under = v_flex().w_full().pl(px(body.indent)).gap(px(5.)).child(command_block(
+            call,
+            kind.badge().as_deref(),
+            body.at.id("cmd-text"),
+            focus.clone(),
+            t,
+        ));
         match step.end {
             End::NeedsYou => {}
             End::Running => {
@@ -99,11 +106,16 @@ impl Kind for Console {
                 let lines = lines.split_off(lines.len().saturating_sub(LIVE));
                 if !lines.is_empty() {
                     let last = lines.len() - 1;
-                    under = under.child(output_block(t).children(lines.into_iter().enumerate().map(|(ix, line)| {
-                        let color = line_color(&line, &kind, t, if ix == last { t.text } else { t.text_secondary });
-                        let line = if ix == last { format!("{line}\u{258d}") } else { line };
-                        div().whitespace_nowrap().overflow_hidden().text_color(color).child(SharedString::from(line))
-                    })));
+                    let colored: Vec<(String, Hsla)> = lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, line)| {
+                            let color = line_color(&line, &kind, t, if ix == last { t.text } else { t.text_secondary });
+                            let line = if ix == last { format!("{line}\u{258d}") } else { line };
+                            (line, color)
+                        })
+                        .collect();
+                    under = under.child(output_block(t).child(selectable_colored_lines(body.at.id("live-out"), &colored, focus)));
                 }
                 under = under.child(self.actions(call, body, cx));
             }
@@ -111,11 +123,17 @@ impl Kind for Console {
                 let lines = matter(&call.output);
                 let cut = printed(&call.output) > lines.len();
                 if !lines.is_empty() {
-                    under = under.child(output_block(t).bg(crate::theme::with_alpha(t.red, 0x12)).children(lines.into_iter().map(
-                        |(line, bad)| {
+                    let colored: Vec<(String, Hsla)> = lines
+                        .into_iter()
+                        .map(|(line, bad)| {
                             let color = if bad { t.error_text } else { line_color(&line, &kind, t, t.text_secondary) };
-                            div().whitespace_nowrap().overflow_hidden().text_color(color).child(SharedString::from(line))
-                        },
+                            (line, color)
+                        })
+                        .collect();
+                    under = under.child(output_block(t).bg(crate::theme::with_alpha(t.red, 0x12)).child(selectable_colored_lines(
+                        body.at.id("fail-out"),
+                        &colored,
+                        focus,
                     )));
                 }
                 under = under.child(self.finished(call, body, cut, cx));
@@ -127,18 +145,24 @@ impl Kind for Console {
                     lines.remove(0);
                 }
                 if !lines.is_empty() {
+                    let colored: Vec<(String, Hsla)> = lines
+                        .into_iter()
+                        .map(|line| {
+                            let color = line_color(&line, &kind, t, t.text_muted);
+                            (line, color)
+                        })
+                        .collect();
                     under = under.child(
-                        v_flex()
+                        div()
                             .w_full()
                             .px(px(8.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .font_family(t.mono_font.clone())
                             .text_size(px(11.))
                             .line_height(px(15.))
                             .text_color(t.text_muted)
-                            .children(lines.into_iter().map(|line| {
-                                let color = line_color(&line, &kind, t, t.text_muted);
-                                div().whitespace_nowrap().overflow_hidden().text_color(color).child(SharedString::from(line))
-                            })),
+                            .child(selectable_colored_lines(body.at.id("done-out"), &colored, focus)),
                     );
                 }
                 under = under.child(self.finished(call, body, cut, cx));
@@ -248,9 +272,33 @@ impl TaskView {
     }
 }
 
+/// Join colored output lines with `'\n'` into a single selectable styled text
+/// element so users can drag-select across multiple lines of command output.
+fn selectable_colored_lines(id: impl Into<ElementId>, lines: &[(String, Hsla)], focus: FocusHandle) -> AnyElement {
+    let mut joined = String::new();
+    let mut highlights = Vec::with_capacity(lines.len());
+    for (ix, (line, color)) in lines.iter().enumerate() {
+        if ix > 0 {
+            joined.push('\n');
+        }
+        let start = joined.len();
+        joined.push_str(line);
+        let end = joined.len();
+        if start < end {
+            highlights.push((start..end, HighlightStyle { color: Some(*color), ..Default::default() }));
+        }
+    }
+    div()
+        .w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(SelectableStyledText::new(id, SharedString::from(joined)).highlights(highlights).focus_handle(focus))
+        .into_any_element()
+}
+
 /// `$ cargo test -p dove-git gutter::` in a dark box, with an optional
 /// fold-classified output format badge (`diff`, `json`, `tests`, `paths`, …).
-fn command_block(call: &ToolCall, badge: Option<&str>, t: &Tokens) -> Div {
+fn command_block(call: &ToolCall, badge: Option<&str>, id: impl Into<ElementId>, focus: FocusHandle, t: &Tokens) -> Div {
     let mut row = h_flex()
         .w_full()
         .gap(px(6.))
@@ -261,7 +309,15 @@ fn command_block(call: &ToolCall, badge: Option<&str>, t: &Tokens) -> Div {
         .font_family(t.mono_font.clone())
         .text_size(px(11.5))
         .child(div().flex_none().text_color(t.text_faint).child("$"))
-        .child(div().min_w_0().flex_1().truncate().text_color(t.text).child(SharedString::from(command(call))));
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(t.text)
+                .child(SelectableStyledText::new(id, SharedString::from(command(call))).focus_handle(focus)),
+        );
     if let Some(label) = badge {
         row = row.child(
             div()
