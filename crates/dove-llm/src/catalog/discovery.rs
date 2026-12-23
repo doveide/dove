@@ -27,6 +27,8 @@ pub const LM_STUDIO: &str = "lm-studio";
 const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
 const DEFAULT_MAX_TOKENS: u32 = 32_768;
 const OLLAMA_MAX_TOKENS: u32 = 8_192;
+const ANTHROPIC_BUDGET_EFFORTS: [Effort; 5] = [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High, Effort::XHigh];
+const ANTHROPIC_ADAPTIVE_EFFORTS: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Max];
 /// Loopback servers answer at once or aren't running; remote ones get longer.
 const LOOPBACK_TIMEOUT: Duration = Duration::from_millis(750);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -354,6 +356,7 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
     if models.is_empty() {
         models = super::bundled::models().into_iter().filter(|model| model.provider.as_ref() == server.provider).collect();
     }
+    let bundled_count = models.len();
     let bundled: HashSet<Arc<str>> = models.iter().map(|model| model.id.clone()).collect();
     for entry in &entries {
         let id = match server.kind {
@@ -400,33 +403,52 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
             Kind::GoogleModels => {
                 found.context_window = positive(entry.get("inputTokenLimit")).or(found.context_window);
                 found.max_tokens = positive(entry.get("outputTokenLimit")).or(found.max_tokens);
-                found.reasoning |= entry.get("thinking").and_then(Json::as_bool).unwrap_or(false);
+                if let Some(thinking) = entry.get("thinking").and_then(Json::as_bool) {
+                    found.reasoning = Some(thinking);
+                }
             }
-            Kind::LlamaCpp | Kind::ModelsList | Kind::AnthropicModels | Kind::Custom => {}
+            Kind::AnthropicModels => {
+                if let Some(caps) = entry.get("capabilities") {
+                    if let Some(supported) = cap_supported(caps, "image_input") {
+                        found.images = Some(supported);
+                    }
+                    if let Some(thinking_supported) = cap_supported(caps, "thinking") {
+                        found.reasoning = Some(thinking_supported);
+                        if thinking_supported {
+                            found.thinking = Some(anthropic_thinking_from_caps(caps));
+                        }
+                    }
+                }
+            }
+            Kind::LlamaCpp | Kind::ModelsList | Kind::Custom => {}
         }
-        let context_window = found.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let fallback = bundled_family_fallback(id, &models[..bundled_count]);
+        let context_window = found.context_window.or_else(|| fallback.map(|model| model.context_window)).unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let max_tokens =
+            found.max_tokens.or_else(|| fallback.map(|model| model.max_tokens)).unwrap_or(DEFAULT_MAX_TOKENS).min(context_window);
+        let images = found.images.or_else(|| fallback.map(|model| model.images)).unwrap_or(false);
+        let thinking = match found.reasoning {
+            Some(false) => None,
+            Some(true) => Some(found.thinking.unwrap_or_else(|| default_thinking_spec(server.kind, id, fallback))),
+            None => fallback.and_then(|model| model.thinking.clone()),
+        };
+        let name = entry
+            .get("display_name")
+            .or_else(|| entry.get("displayName"))
+            .or_else(|| entry.get("model_spec").and_then(|spec| spec.get("name")))
+            .and_then(Json::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(id);
         models.push(Model {
             provider: provider.clone(),
             id: id.into(),
-            name: entry.get("display_name").or_else(|| entry.get("displayName")).and_then(Json::as_str).unwrap_or(id).into(),
+            name: name.into(),
             api: server.api,
             base_url: base_url.clone(),
             context_window,
-            max_tokens: found.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).min(context_window),
-            images: found.images,
-            thinking: found.reasoning.then(|| {
-                let mode = match server.kind {
-                    Kind::GoogleModels => {
-                        if id.to_ascii_lowercase().starts_with("gemini-2.") {
-                            ThinkingMode::Budget
-                        } else {
-                            ThinkingMode::GoogleLevel
-                        }
-                    }
-                    _ => ThinkingMode::Effort,
-                };
-                ThinkingSpec { mode, efforts: vec![Effort::Low, Effort::Medium, Effort::High], budgets: None }
-            }),
+            max_tokens,
+            images,
+            thinking,
             pricing: found.pricing.unwrap_or_default(),
             compat: compat.clone(),
             headers: Vec::new(),
@@ -511,10 +533,199 @@ fn get_json(agent: &ureq::Agent, server: &Server, url: &str) -> anyhow::Result<J
 struct Found {
     context_window: Option<u32>,
     max_tokens: Option<u32>,
-    images: bool,
-    reasoning: bool,
+    images: Option<bool>,
+    reasoning: Option<bool>,
+    /// Explicit thinking control parsed from a provider's capability schema.
+    thinking: Option<ThinkingSpec>,
     /// The price the list gives it, if any.
     pricing: Option<Pricing>,
+}
+
+/// Read a capability flag that is either a bare boolean or `{ "supported": bool }`.
+fn cap_supported(container: &Json, key: &str) -> Option<bool> {
+    let value = container.get(key)?;
+    value.as_bool().or_else(|| value.get("supported").and_then(Json::as_bool))
+}
+
+fn has_modality(value: Option<&Json>, target: &str) -> Option<bool> {
+    let items = value?.as_array()?;
+    Some(items.iter().any(|item| item.as_str().is_some_and(|s| s.eq_ignore_ascii_case(target))))
+}
+
+fn parse_effort_array(value: Option<&Json>) -> Vec<Effort> {
+    let Some(items) = value.and_then(Json::as_array) else { return Vec::new() };
+    let mut efforts: Vec<Effort> = items.iter().filter_map(|v| v.as_str().and_then(super::bundled::parse_effort)).collect();
+    efforts.sort();
+    efforts.dedup();
+    efforts
+}
+
+fn parse_anthropic_effort_caps(effort: Option<&Json>) -> Vec<Effort> {
+    let Some(effort) = effort else { return Vec::new() };
+    if effort.get("supported").and_then(Json::as_bool) == Some(false) {
+        return Vec::new();
+    }
+    if effort.is_array() {
+        return parse_effort_array(Some(effort));
+    }
+    let mut levels: Vec<Effort> = ["minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|level| cap_supported(effort, level) == Some(true))
+        .filter_map(super::bundled::parse_effort)
+        .collect();
+    levels.sort();
+    levels.dedup();
+    levels
+}
+
+/// Map Anthropic's `capabilities.thinking` and `capabilities.effort` onto a
+/// [`ThinkingSpec`].
+fn anthropic_thinking_from_caps(caps: &Json) -> ThinkingSpec {
+    let types = caps.get("thinking").and_then(|thinking| thinking.get("types"));
+    let adaptive = types.and_then(|types| cap_supported(types, "adaptive")) == Some(true);
+    let enabled = types.and_then(|types| cap_supported(types, "enabled")) == Some(true);
+    let efforts = parse_anthropic_effort_caps(caps.get("effort"));
+    if adaptive || (!enabled && !efforts.is_empty()) {
+        let efforts = if efforts.is_empty() { ANTHROPIC_ADAPTIVE_EFFORTS.to_vec() } else { efforts };
+        ThinkingSpec { mode: ThinkingMode::AnthropicAdaptive, efforts, budgets: None }
+    } else {
+        ThinkingSpec { mode: ThinkingMode::Budget, efforts: ANTHROPIC_BUDGET_EFFORTS.to_vec(), budgets: None }
+    }
+}
+
+fn default_thinking_spec(kind: Kind, id: &str, fallback: Option<&Model>) -> ThinkingSpec {
+    match kind {
+        Kind::GoogleModels => {
+            let mode = if id.to_ascii_lowercase().starts_with("gemini-2.") { ThinkingMode::Budget } else { ThinkingMode::GoogleLevel };
+            ThinkingSpec { mode, efforts: vec![Effort::Low, Effort::Medium, Effort::High], budgets: None }
+        }
+        Kind::AnthropicModels => fallback.and_then(|model| model.thinking.clone()).unwrap_or_else(|| ThinkingSpec {
+            mode: ThinkingMode::AnthropicAdaptive,
+            efforts: ANTHROPIC_ADAPTIVE_EFFORTS.to_vec(),
+            budgets: None,
+        }),
+        _ => fallback.and_then(|model| model.thinking.clone()).unwrap_or_else(|| ThinkingSpec {
+            mode: ThinkingMode::Effort,
+            efforts: vec![Effort::Low, Effort::Medium, Effort::High],
+            budgets: None,
+        }),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FamilyKey {
+    family: &'static str,
+    line: &'static str,
+    healthcare: bool,
+    dated: bool,
+    version: Vec<u32>,
+}
+
+fn model_family(id: &str) -> Option<FamilyKey> {
+    let bare = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+    let tokens: Vec<&str> = bare.split(['-', '.', '_', ':', '@']).filter(|token| !token.is_empty()).collect();
+    let first = tokens.first().copied()?;
+    let has = |word: &str| tokens.contains(&word);
+    let dated = tokens.iter().any(|token| token.len() >= 6 && token.bytes().all(|b| b.is_ascii_digit()));
+    let healthcare = has("healthcare");
+    let version: Vec<u32> = tokens
+        .iter()
+        .filter(|token| token.len() <= 3)
+        .filter_map(|token| {
+            let digits: String = token.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect();
+    let (family, line) = match first {
+        "claude" => {
+            let line = if has("opus") {
+                "opus"
+            } else if has("sonnet") {
+                "sonnet"
+            } else if has("haiku") {
+                "haiku"
+            } else if has("fable") {
+                "fable"
+            } else if has("mythos") {
+                "mythos"
+            } else {
+                ""
+            };
+            ("claude", line)
+        }
+        "gpt" => {
+            let line = if has("astra") {
+                "astra"
+            } else if has("sol") {
+                "sol"
+            } else if has("terra") {
+                "terra"
+            } else if has("luna") {
+                "luna"
+            } else if has("pro") {
+                "pro"
+            } else if has("mini") {
+                "mini"
+            } else if has("nano") {
+                "nano"
+            } else {
+                ""
+            };
+            ("gpt", line)
+        }
+        "gemini" => {
+            let line = if has("pro") {
+                "pro"
+            } else if has("flash") && has("lite") {
+                "flash-lite"
+            } else if has("flash") {
+                "flash"
+            } else {
+                ""
+            };
+            ("gemini", line)
+        }
+        token if token.starts_with('o') && token.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => {
+            let line = if has("mini") {
+                "mini"
+            } else if has("pro") {
+                "pro"
+            } else {
+                ""
+            };
+            ("openai-o", line)
+        }
+        _ => return None,
+    };
+    Some(FamilyKey { family, line, healthcare, dated, version })
+}
+
+/// Closest bundled sibling of the same provider and model family, used to fill
+/// limits and capabilities that a minimal `/v1/models` endpoint omits (such as
+/// OpenAI's `/v1/models` or proxies without `capabilities`). Never used for
+/// pricing.
+fn bundled_family_fallback<'a>(id: &str, bundled: &'a [Model]) -> Option<&'a Model> {
+    let target = model_family(id)?;
+    let pick = |wanted_family: &str| {
+        bundled
+            .iter()
+            .filter_map(|model| {
+                let key = model_family(&model.id)?;
+                (key.family == wanted_family).then_some((model, key))
+            })
+            .max_by(|(a, ak), (b, bk)| {
+                let same_line = |k: &FamilyKey| k.line == target.line;
+                let same_healthcare = |k: &FamilyKey| k.healthcare == target.healthcare;
+                same_line(ak)
+                    .cmp(&same_line(bk))
+                    .then(same_healthcare(ak).cmp(&same_healthcare(bk)))
+                    .then(bk.dated.cmp(&ak.dated))
+                    .then(ak.version.cmp(&bk.version))
+                    .then(a.id.cmp(&b.id))
+            })
+            .map(|(model, _)| model)
+    };
+    pick(target.family).or_else(|| (target.family == "openai-o").then(|| pick("gpt")).flatten())
 }
 
 /// A model list's `pricing` in US dollars per 1M tokens, as CoralBricks
@@ -545,22 +756,47 @@ fn positive(value: Option<&Json>) -> Option<u32> {
 
 impl Found {
     /// The generic `/v1/models` rules: `max_model_len` over
-    /// `context_length`, else `limits.max_input_tokens + max_output_tokens`;
-    /// the output cap from `limits.max_output_tokens`, then the top-level
-    /// spellings.
+    /// `context_length`, `max_input_tokens`, Venice's `model_spec`, else
+    /// `limits.max_input_tokens + max_output_tokens`; the output cap from
+    /// `limits.max_output_tokens`, then the top-level and gateway spellings.
     fn from_list_entry(entry: &Json) -> Self {
         let limits = entry.get("limits");
+        let model_spec = entry.get("model_spec");
         let limit_in = positive(limits.and_then(|limits| limits.get("max_input_tokens")));
         let limit_out = positive(limits.and_then(|limits| limits.get("max_output_tokens")));
         let context_window = positive(entry.get("max_model_len"))
             .or_else(|| positive(entry.get("context_length")))
+            .or_else(|| positive(entry.get("max_input_tokens")))
+            .or_else(|| positive(model_spec.and_then(|spec| spec.get("availableContextTokens"))))
             .or_else(|| limit_in?.checked_add(limit_out?));
         let max_tokens = limit_out
             .or_else(|| positive(entry.get("max_output_tokens")))
             .or_else(|| positive(entry.get("max_completion_tokens")))
             .or_else(|| positive(entry.get("top_provider").and_then(|top| top.get("max_completion_tokens"))))
+            .or_else(|| positive(model_spec.and_then(|spec| spec.get("maxCompletionTokens"))))
             .or_else(|| positive(entry.get("max_tokens")));
-        Self { context_window, max_tokens, images: false, reasoning: false, pricing: list_pricing(entry) }
+        let caps = entry.get("capabilities");
+        let spec_caps = model_spec.and_then(|spec| spec.get("capabilities"));
+        let images = caps
+            .and_then(|caps| {
+                cap_supported(caps, "image_input").or_else(|| cap_supported(caps, "vision")).or_else(|| cap_supported(caps, "image"))
+            })
+            .or_else(|| spec_caps.and_then(|caps| caps.get("supportsVision").and_then(Json::as_bool)))
+            .or_else(|| has_modality(entry.get("architecture").and_then(|arch| arch.get("input_modalities")), "image"))
+            .or_else(|| has_modality(entry.get("input_modalities"), "image"))
+            .or_else(|| has_modality(entry.get("modalities").and_then(|m| m.get("input")), "image"));
+        let supported_params = strings(entry.get("supported_parameters"));
+        let reasoning = caps
+            .and_then(|caps| cap_supported(caps, "reasoning").or_else(|| cap_supported(caps, "thinking")))
+            .or_else(|| spec_caps.and_then(|caps| caps.get("supportsReasoning").and_then(Json::as_bool)))
+            .or_else(|| supported_params.iter().any(|param| param == "reasoning" || param == "include_reasoning").then_some(true));
+        let spec_efforts = parse_effort_array(spec_caps.and_then(|caps| caps.get("reasoningEffortOptions")));
+        let thinking = (reasoning == Some(true) && !spec_efforts.is_empty()).then_some(ThinkingSpec {
+            mode: ThinkingMode::Effort,
+            efforts: spec_efforts,
+            budgets: None,
+        });
+        Self { context_window, max_tokens, images, reasoning, thinking, pricing: list_pricing(entry) }
     }
 
     fn from_lm_studio(entry: &Json) -> Self {
@@ -570,14 +806,30 @@ impl Found {
         let capabilities = strings(entry.get("capabilities"));
         let images =
             entry.get("type").and_then(Json::as_str) == Some("vlm") || capabilities.iter().any(|cap| cap == "vision" || cap == "image");
-        Self { context_window, max_tokens: None, images, reasoning: capabilities.iter().any(|cap| cap == "reasoning"), pricing: None }
+        Self {
+            context_window,
+            max_tokens: None,
+            images: Some(images),
+            reasoning: Some(capabilities.iter().any(|cap| cap == "reasoning")),
+            thinking: None,
+            pricing: None,
+        }
     }
 
     fn merge(&mut self, other: Found) {
         self.context_window = other.context_window.or(self.context_window);
         self.max_tokens = other.max_tokens.or(self.max_tokens);
-        self.images |= other.images;
-        self.reasoning |= other.reasoning;
+        self.images = match (self.images, other.images) {
+            (Some(a), Some(b)) => Some(a || b),
+            (a, b) => b.or(a),
+        };
+        self.reasoning = match (self.reasoning, other.reasoning) {
+            (Some(a), Some(b)) => Some(a || b),
+            (a, b) => b.or(a),
+        };
+        if other.thinking.is_some() {
+            self.thinking = other.thinking;
+        }
         if other.pricing.is_some() {
             self.pricing = other.pricing;
         }
@@ -622,8 +874,9 @@ fn ollama_show(agent: &ureq::Agent, server: &Server, id: &str) -> Option<OllamaS
         found: Found {
             context_window,
             max_tokens: None,
-            images: capabilities.iter().any(|cap| cap == "vision"),
-            reasoning: capabilities.iter().any(|cap| cap == "thinking"),
+            images: Some(capabilities.iter().any(|cap| cap == "vision")),
+            reasoning: Some(capabilities.iter().any(|cap| cap == "thinking")),
+            thinking: None,
             pricing: None,
         },
     })
@@ -991,8 +1244,188 @@ pub(super) mod tests {
         let g4 = google_models.iter().find(|m| m.id.as_ref() == "gemini-4-future").unwrap();
         assert_eq!(g4.thinking.as_ref().map(|spec| spec.mode), Some(ThinkingMode::GoogleLevel));
         assert_eq!((g4.context_window, g4.max_tokens), (2_000_000, 65_536));
+        assert!(g4.images, "inherits vision support from bundled Gemini siblings");
         let g4_plain = google_models.iter().find(|m| m.id.as_ref() == "gemini-4-plain").unwrap();
         assert!(g4_plain.thinking.is_none());
         assert!(!google_models.iter().any(|m| m.id.as_ref() == "text-embedding-005"));
+    }
+
+    #[test]
+    fn anthropic_discovery_parses_limits_capabilities_and_falls_back_to_family() {
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "id": "claude-opus-5-7",
+                    "display_name": "Claude Opus 5.7",
+                    "max_input_tokens": 1_500_000,
+                    "max_tokens": 128_000,
+                    "capabilities": {
+                        "image_input": { "supported": true },
+                        "thinking": {
+                            "supported": true,
+                            "types": {
+                                "adaptive": { "supported": true },
+                                "enabled": { "supported": false },
+                                "disabled": { "supported": false }
+                            }
+                        },
+                        "effort": {
+                            "supported": true,
+                            "low": { "supported": true },
+                            "medium": { "supported": true },
+                            "high": { "supported": true },
+                            "xhigh": { "supported": true },
+                            "max": { "supported": true }
+                        }
+                    }
+                },
+                {
+                    "id": "claude-sonnet-budget-next",
+                    "display_name": "Claude Sonnet Budget",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 64_000,
+                    "capabilities": {
+                        "image_input": { "supported": true },
+                        "thinking": {
+                            "supported": true,
+                            "types": {
+                                "adaptive": { "supported": false },
+                                "enabled": { "supported": true }
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "claude-opus-plain",
+                    "display_name": "Claude Opus Plain",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 16_000,
+                    "capabilities": {
+                        "image_input": { "supported": false },
+                        "thinking": { "supported": false }
+                    }
+                },
+                {
+                    "id": "claude-opus-5-8",
+                    "display_name": "Claude Opus 5.8"
+                }
+            ],
+            "has_more": false
+        })
+        .to_string();
+        let base = serve(vec![("GET /v1/models?limit=1000", payload)]);
+        let server = Server {
+            provider: "anthropic".into(),
+            kind: Kind::AnthropicModels,
+            api_root: base,
+            api: Api::AnthropicMessages,
+            api_key: Some("k".into()),
+            timeout: Duration::from_secs(5),
+            models_url: None,
+            headers: Vec::new(),
+        };
+        let models = discover(&server, &no_env).unwrap();
+        let find = |id: &str| models.iter().find(|m| m.id.as_ref() == id).unwrap();
+
+        let opus57 = find("claude-opus-5-7");
+        assert_eq!((opus57.context_window, opus57.max_tokens, opus57.images), (1_500_000, 128_000, true));
+        assert_eq!(opus57.pricing, Pricing::default(), "unbundled discovery never invents prices");
+        let spec = opus57.thinking.as_ref().expect("adaptive thinking parsed");
+        assert_eq!(spec.mode, ThinkingMode::AnthropicAdaptive);
+        assert_eq!(spec.efforts, vec![Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max]);
+
+        let budget = find("claude-sonnet-budget-next");
+        assert_eq!((budget.context_window, budget.max_tokens, budget.images), (200_000, 64_000, true));
+        let spec = budget.thinking.as_ref().expect("budget thinking parsed");
+        assert_eq!(spec.mode, ThinkingMode::Budget);
+        assert_eq!(spec.efforts, ANTHROPIC_BUDGET_EFFORTS.to_vec());
+
+        let plain = find("claude-opus-plain");
+        assert!(!plain.images, "explicit image_input=false beats sibling fallback");
+        assert!(plain.thinking.is_none(), "explicit thinking=false beats sibling fallback");
+
+        let proxy_opus = find("claude-opus-5-8");
+        assert_eq!((proxy_opus.context_window, proxy_opus.max_tokens, proxy_opus.images), (1_000_000, 128_000, true));
+        assert_eq!(proxy_opus.thinking.as_ref().map(|s| s.mode), Some(ThinkingMode::AnthropicAdaptive));
+        assert_eq!(proxy_opus.pricing, Pricing::default());
+    }
+
+    #[test]
+    fn openai_and_gateway_discovery_preserve_capabilities_and_family_defaults() {
+        let openai_base = serve(vec![("GET /v1/models", r#"{"data":[{"id":"gpt-6.4-astra"},{"id":"o4-mini"}]}"#.to_owned())]);
+        let openai_server = Server {
+            provider: "openai".into(),
+            kind: Kind::ModelsList,
+            api_root: "https://api.openai.com/v1".into(),
+            api: Api::OpenAiResponses,
+            api_key: Some("k".into()),
+            timeout: Duration::from_secs(5),
+            models_url: Some(format!("{openai_base}/v1/models")),
+            headers: Vec::new(),
+        };
+        let openai_models = discover(&openai_server, &no_env).unwrap();
+        let astra = openai_models.iter().find(|m| m.id.as_ref() == "gpt-6.4-astra").unwrap();
+        assert_eq!((astra.context_window, astra.max_tokens, astra.images), (1_050_000, 128_000, true));
+        assert_eq!(astra.thinking.as_ref().map(|s| s.mode), Some(ThinkingMode::Effort));
+        assert_eq!(astra.pricing, Pricing::default());
+        let o4 = openai_models.iter().find(|m| m.id.as_ref() == "o4-mini").unwrap();
+        assert!(o4.context_window > DEFAULT_CONTEXT_WINDOW);
+        assert!(o4.images);
+        assert_eq!(o4.thinking.as_ref().map(|s| s.mode), Some(ThinkingMode::Effort));
+
+        let gateway_payload = serde_json::json!({
+            "data": [
+                {
+                    "id": "claude-opus-5-7",
+                    "model_spec": {
+                        "name": "Claude Opus 5.7",
+                        "availableContextTokens": 1_000_000,
+                        "maxCompletionTokens": 128_000,
+                        "capabilities": {
+                            "supportsVision": true,
+                            "supportsReasoning": true,
+                            "reasoningEffortOptions": ["low", "medium", "high"]
+                        }
+                    }
+                },
+                {
+                    "id": "gateway-plain",
+                    "model_spec": {
+                        "name": "Gateway Plain",
+                        "availableContextTokens": 64_000,
+                        "capabilities": {
+                            "supportsVision": false,
+                            "supportsReasoning": false
+                        }
+                    }
+                },
+                {
+                    "id": "router-model",
+                    "context_length": 256_000,
+                    "top_provider": { "max_completion_tokens": 32_000 },
+                    "architecture": { "input_modalities": ["text", "image"] },
+                    "supported_parameters": ["tools", "reasoning"]
+                }
+            ]
+        })
+        .to_string();
+        let gw_base = serve(vec![("GET /v1/models", gateway_payload)]);
+        let gw_server = Server::new("scratch-gateway", Kind::ModelsList, &gw_base, Api::OpenAiChat, None, Some(Duration::from_secs(5)));
+        let gw_models = discover(&gw_server, &no_env).unwrap();
+        let find = |id: &str| gw_models.iter().find(|m| m.id.as_ref() == id).unwrap();
+
+        let opus = find("claude-opus-5-7");
+        assert_eq!((opus.name.as_ref(), opus.context_window, opus.max_tokens, opus.images), ("Claude Opus 5.7", 1_000_000, 128_000, true));
+        let spec = opus.thinking.as_ref().expect("gateway reasoning parsed");
+        assert_eq!(spec.mode, ThinkingMode::Effort);
+        assert_eq!(spec.efforts, vec![Effort::Low, Effort::Medium, Effort::High]);
+
+        let plain = find("gateway-plain");
+        assert_eq!((plain.context_window, plain.images), (64_000, false));
+        assert!(plain.thinking.is_none());
+
+        let router = find("router-model");
+        assert_eq!((router.context_window, router.max_tokens, router.images), (256_000, 32_000, true));
+        assert_eq!(router.thinking.as_ref().map(|s| s.mode), Some(ThinkingMode::Effort));
     }
 }

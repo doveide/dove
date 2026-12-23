@@ -319,15 +319,17 @@ mod tests {
         let models = snapshot_models(&snapshot);
         let find =
             |provider: &str, id: &str| models.iter().find(|model| model.provider.as_ref() == provider && model.id.as_ref() == id).cloned();
-        let opus = find("anthropic", "claude-opus-5-5").expect("Opus 5.5 is bundled");
+        let opus = find("anthropic", "claude-opus-5-6").expect("Opus 5.6 is bundled");
         assert_eq!(opus.api, Api::AnthropicMessages);
         assert_eq!(opus.base_url.as_ref(), "https://api.anthropic.com");
         assert_eq!(opus.pricing.input, 4.0);
         assert!(opus.images);
         assert_eq!(opus.thinking.as_ref().map(|spec| spec.mode), Some(ThinkingMode::AnthropicAdaptive));
+        let sonnet = find("anthropic", "claude-sonnet-5-6").expect("Sonnet 5.6 is bundled");
+        assert_eq!((sonnet.context_window, sonnet.max_tokens, sonnet.pricing.input), (1_000_000, 128_000, 2.0));
         assert!(models.iter().any(|model| model.provider.as_ref() == codex::PROVIDER));
         // The API-key provider lists every Claude row at the same price.
-        let api_opus = find(API_PROVIDER, "claude-opus-5-5").expect("Opus 5.5 under anthropic-api");
+        let api_opus = find(API_PROVIDER, "claude-opus-5-6").expect("Opus 5.6 under anthropic-api");
         assert_eq!((api_opus.api, api_opus.base_url.as_ref(), api_opus.pricing.input), (opus.api, "https://api.anthropic.com", 4.0));
         let count = |provider: &str| models.iter().filter(|model| model.provider.as_ref() == provider).count();
         assert_eq!(count(API_PROVIDER), count(ANTHROPIC_PROVIDER));
@@ -396,7 +398,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         let hash: String = Sha256::digest(BUNDLED.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(
-            hash, "cd8bc1f3aeff8a8442b46bc06b6158f476747eb782537253320f76e8f4d23560",
+            hash, "0cd8537554405981192c607e8716ddf10f7b6efc1d3082ad9bcb18e9327c1376",
             "bundled.json changed: set bundled.date to the day it did, then this hash"
         );
         let date = include_str!("bundled.date").trim();
