@@ -176,6 +176,8 @@ pub enum PaletteMode {
     Symbols,
     /// Ctrl T: `@`, the whole project's symbols.
     ProjectSymbols,
+    /// `dove::ListBookmarks`: `'`, the project's bookmarks.
+    Bookmarks,
 }
 
 impl PaletteMode {
@@ -185,8 +187,19 @@ impl PaletteMode {
             PaletteMode::All | PaletteMode::Files => None,
             PaletteMode::Commands => Some('>'),
             PaletteMode::Symbols | PaletteMode::ProjectSymbols => Some('@'),
+            PaletteMode::Bookmarks => Some('\''),
         }
     }
+}
+
+/// One bookmark row handed to the Command Palette's Bookmarks mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkItem {
+    pub path: PathBuf,
+    pub display_path: String,
+    /// 0-based line number in `path`.
+    pub line: usize,
+    pub preview: Option<String>,
 }
 
 /// Emitted once each time the dropdown closes, whatever closed it.
@@ -216,6 +229,8 @@ pub struct PaletteContext {
     pub branch: Option<SharedString>,
     /// The file in front, for Run tests to name (and run) its package.
     pub active: Option<PathBuf>,
+    /// Bookmarks in this project, for `dove::ListBookmarks` and `'` prefix.
+    pub bookmarks: Vec<BookmarkItem>,
 }
 
 /// What the query is.
@@ -239,6 +254,8 @@ enum Kind {
     ProjectSymbols,
     /// `#`: tasks, flows and runs.
     Tasks,
+    /// `'`: project bookmarks.
+    Bookmarks,
 }
 
 /// What `query` is asking for (`@` as this file's symbols).
@@ -250,6 +267,7 @@ fn kind_of(query: &str) -> Kind {
         Some(':') => Kind::Line,
         Some('@') => Kind::FileSymbols,
         Some('#') => Kind::Tasks,
+        Some('\'') => Kind::Bookmarks,
         _ if query.trim().is_empty() => Kind::Home,
         _ if is_sentence(query) => Kind::Sentence,
         _ => Kind::Name,
@@ -884,7 +902,7 @@ impl Palette {
                 }
                 self.symbols_task = Task::ready(());
             }
-            Kind::Home | Kind::Help | Kind::Commands | Kind::Line => {
+            Kind::Home | Kind::Help | Kind::Commands | Kind::Line | Kind::Bookmarks => {
                 self.symbols_task = Task::ready(());
             }
         }
@@ -1200,6 +1218,7 @@ impl Palette {
                 Kind::Line => self.line_list(rest(&query), cx),
                 Kind::FileSymbols | Kind::ProjectSymbols => self.symbols_list(rest(&query)),
                 Kind::Tasks => self.tasks_list(rest(&query), cx),
+                Kind::Bookmarks => self.bookmarks_list(rest(&query)),
             }
         };
         self.selectable = entries.iter().enumerate().filter(|(_, entry)| entry.selectable()).map(|(ix, _)| ix).collect();
@@ -1508,6 +1527,53 @@ impl Palette {
             .collect()
     }
 
+    /// `'`: project bookmarks with `relative_path:line` and line text preview.
+    fn bookmarks_list(&self, query: &str) -> Vec<Entry> {
+        let Some(context) = &self.context else {
+            return Vec::new();
+        };
+        if context.bookmarks.is_empty() {
+            return Vec::new();
+        }
+        let labels: Vec<String> = context.bookmarks.iter().map(|bm| format!("{}:{}", bm.display_path, bm.line + 1)).collect();
+        let search_keys: Vec<String> = context
+            .bookmarks
+            .iter()
+            .zip(&labels)
+            .map(|(bm, label)| match &bm.preview {
+                Some(preview) => format!("{label} {preview}"),
+                None => label.clone(),
+            })
+            .collect();
+        let indices: Vec<usize> = if query.trim().is_empty() {
+            (0..context.bookmarks.len()).take(PREFIX_ROWS).collect()
+        } else {
+            fuzzy::rank_labeled(query, labels.iter().zip(&search_keys).map(|(label, key)| (label.as_str(), key.as_str())), PREFIX_ROWS)
+                .into_iter()
+                .map(|hit| hit.ix)
+                .collect()
+        };
+        indices
+            .into_iter()
+            .map(|ix| {
+                let bm = &context.bookmarks[ix];
+                Entry::Row(Row {
+                    glyph: Glyph::Icon(IconName::Bookmark, 14., Ink::Secondary),
+                    label: labels[ix].clone().into(),
+                    ai: false,
+                    detail: bm.preview.clone().map(SharedString::from),
+                    keys: None,
+                    allow: None,
+                    disabled: false,
+                    run: Run::Line(bm.path.clone(), bm.line as u32 + 1, 0),
+                    tag: None,
+                    mono: false,
+                    dot: false,
+                })
+            })
+            .collect()
+    }
+
     /// `@`: This file | Whole project, then the symbols, best match first.
     fn symbols_list(&self, query: &str) -> Vec<Entry> {
         let keys: Vec<String> = self
@@ -1728,7 +1794,12 @@ impl Palette {
             Run::Task(session) if kind == Kind::Tasks && !secondary => crate::flow_runs::open_task(session, window, cx),
             Run::Task(session) => agents_panel::open_task(session, window, cx),
             Run::Line(path, line, col) => {
-                let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(path, line, col, window, cx));
+                let _ = workspace.update(cx, |workspace, cx| {
+                    if secondary {
+                        workspace.open_file_split(path.clone(), window, cx);
+                    }
+                    workspace.open_file_at(path, line, col, window, cx)
+                });
             }
             Run::Flow(at) => crate::pages::flows::FlowsPage::edit(&at, window, cx),
             Run::Past(chat) => crate::pages::agents::open_past(chat, window, cx),
@@ -2196,6 +2267,7 @@ impl Palette {
             Kind::Line => vec![("Enter", "go"), ("Esc", "close")],
             Kind::FileSymbols | Kind::ProjectSymbols => vec![("Enter", "go"), ("Shift Enter", "open to the side"), ("Esc", "close")],
             Kind::Tasks => vec![("Enter", "open"), (secondary_enter, "open in Code"), ("Esc", "close")],
+            Kind::Bookmarks => vec![("Enter", "go"), (secondary_enter, "open beside"), ("Esc", "close")],
         };
         div().flex().flex_none().items_center().gap(px(12.)).pt(px(7.)).pb(px(8.)).px(px(12.)).bg(t.shade(0x2e)).children(
             hints.into_iter().map(|(keys, label)| {
@@ -2267,6 +2339,13 @@ impl Render for Palette {
                 Kind::FileSymbols | Kind::ProjectSymbols => self.symbols_note.clone().unwrap_or_else(|| "No symbols match".into()),
                 Kind::Tasks => "No tasks, flows or runs match".into(),
                 Kind::Commands => "No commands match".into(),
+                Kind::Bookmarks => {
+                    if self.context.as_ref().is_some_and(|ctx| ctx.bookmarks.is_empty()) {
+                        "No bookmarks yet — run Toggle bookmark to mark a line".into()
+                    } else {
+                        "No bookmarks match".into()
+                    }
+                }
                 _ => "No matches".into(),
             };
             div().py(px(14.)).px(px(10.)).text_size(px(12.5)).text_color(t.text_muted).child(text)
@@ -2681,6 +2760,7 @@ mod tests {
         assert_eq!(kind_of("#gutter"), Kind::Tasks);
         assert_eq!(kind_of("?"), Kind::Help);
         assert_eq!(kind_of(":88"), Kind::Line);
+        assert_eq!(kind_of("'main"), Kind::Bookmarks);
         assert_eq!(rest(" :88:12 "), "88:12");
         assert_eq!(rest(">"), "");
     }
@@ -3007,6 +3087,7 @@ mod tests {
             new_files: HashSet::new(),
             branch: None,
             active: None,
+            bookmarks: Vec::new(),
         };
         cx.update(|window, cx| palette.update(cx, |palette, cx| palette.open(PaletteMode::All, context, window, cx)));
         assert_eq!(

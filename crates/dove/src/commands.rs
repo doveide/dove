@@ -77,6 +77,9 @@ pub fn build_registry() -> CommandRegistry {
         reg.register(desc);
     }
 
+    // Preserve backwards compatibility for keybindings referencing `dove::ToggleLineComment`.
+    reg.register_alias("dove::ToggleLineComment", "dove::ToggleComments");
+
     reg
 }
 
@@ -230,6 +233,53 @@ mod tests {
 
         let ids = command_ids();
         assert!(ids.binary_search(&"dove::OpenSettings".to_string()).is_ok());
+    }
+
+    #[test]
+    fn issue_19_named_commands_are_in_registry_palette_and_keymap_schema() {
+        let required = [
+            "dove::ToggleComments",
+            "dove::RenameSymbol",
+            "dove::StageHunk",
+            "dove::ResetHunk",
+            "dove::PreviewHunk",
+            "dove::ToggleBlame",
+            "dove::ToggleBookmark",
+            "dove::NextBookmark",
+            "dove::PreviousBookmark",
+            "dove::ListBookmarks",
+            "dove::FocusPaneLeft",
+            "dove::FocusPaneRight",
+            "dove::FocusPaneUp",
+            "dove::FocusPaneDown",
+            "dove::NextTab",
+            "dove::PreviousTab",
+            "dove::CopyFileLocation",
+            "dove::SelectAll",
+            "dove::ToggleOutline",
+            "dove::FocusExplorer",
+            "dove::FindInFile",
+            "dove::AcceptInlineSuggestion",
+            "dove::AcceptInlineSuggestionWord",
+            "dove::ToggleLeftDock",
+            "dove::ToggleRightDock",
+        ];
+
+        let reg = registry();
+        let palette_names: Vec<&'static str> =
+            actions::commands("shell", &ThemeKey::dark(), true, true).into_iter().map(|spec| spec.action.name()).collect();
+        let schema = crate::pages::settings::json::keymap_schema();
+        let schema_cmds = schema["$defs"]["commandId"]["enum"].as_array().unwrap();
+
+        for id in required {
+            assert!(reg.contains(&CommandId::from(id)), "{id} missing from CommandRegistry");
+            assert!(palette_names.contains(&id), "{id} missing from actions::commands palette list");
+            assert!(schema_cmds.iter().any(|v| v == id), "{id} missing from keymap.jsonc JSON Schema");
+        }
+
+        // Compatibility alias for existing `dove::ToggleLineComment` bindings.
+        assert_eq!(reg.resolve_id(&CommandId::from("dove::ToggleLineComment")).as_str(), "dove::ToggleComments");
+        assert!(reg.get(&CommandId::from("dove::ToggleLineComment")).is_some());
     }
 
     #[test]

@@ -1037,8 +1037,9 @@ impl InputBaseState<EditorMode> {
 
     /// dove patch (inline hint): accept the inline completion's next word
     /// (with what leads up to it); the rest stays shown. Returns true if
-    /// there was a completion.
-    pub(crate) fn accept_inline_completion_word(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// there was a completion. Public so named `dove::AcceptInlineSuggestionWord`
+    /// can invoke it directly.
+    pub fn accept_inline_completion_word(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(mut item) = self.extras.inline_completion.item.take() else {
             return false;
         };
@@ -1057,7 +1058,9 @@ impl InputBaseState<EditorMode> {
 
     /// Accept the inline completion, inserting it at the cursor position.
     /// Returns true if a completion was accepted, false if there was none.
-    pub(crate) fn accept_inline_completion(
+    /// dove patch (inline hint): public so named `dove::AcceptInlineSuggestion`
+    /// can invoke it directly.
+    pub fn accept_inline_completion(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

@@ -298,7 +298,7 @@ dove installs it from its theme (`panes::file::install_completion_look`), drawn 
 - `input/base/element.rs`: the ghost text in the hint's colour, then each key in a small box followed by what it does ("Tab accept all  Ctrl → one word  Esc dismiss"), then the tail. `input/editor/indent.rs`: Tab takes the suggestion first and closes the completion menu beside it. `input/mod.rs` and `gpui-component/src/input/mod.rs` export the type.
 - `input/base/state.rs` `InputBaseState::enter`: Enter inserts its line break silently, so `on_text_typed` (which schedules the inline suggestion) never ran and a fresh line under code got no suggestion. With a single caret it now calls `InputModeKind::on_line_break` (`input/base/kind.rs`, default nothing), which the editor (`input/editor/mod.rs`) implements as `schedule_inline_completion`.
 
-dove's AI suggestion (`crates/dove/src/lsp/suggest.rs`) uses it. `EditorState::has_inline_completion` is public, so dove's own Tab (the next edit, `crates/dove/src/panes/file/typing.rs`) leaves Tab to a suggestion showing. Marked `// dove patch (inline hint)`.
+dove's AI suggestion (`crates/dove/src/lsp/suggest.rs`) uses it. `EditorState::has_inline_completion`, `EditorState::accept_inline_completion`, and `EditorState::accept_inline_completion_word` are public so dove's own Tab (the next edit, `crates/dove/src/panes/file/typing.rs`) and named commands (`dove::AcceptInlineSuggestion`, `dove::AcceptInlineSuggestionWord`) can check and accept active suggestions directly. Marked `// dove patch (inline hint)`.
 
 ## gpui-component: Go's `nil`
 

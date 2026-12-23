@@ -20,14 +20,15 @@ use crate::theme::with_alpha;
 use gpui_kit::component::input::{Rope, RopeExt as _};
 
 /// The first characters that narrow the list, shown as a chip in the box.
-pub(super) const PREFIXES: [char; 5] = ['?', '>', '@', ':', '#'];
+pub(super) const PREFIXES: [char; 6] = ['?', '>', '@', ':', '#', '\''];
 
 /// The `?` list: each prefix, what it narrows to, an example.
-pub(super) const HELP: [(char, &str, &str); 4] = [
+pub(super) const HELP: [(char, &str, &str); 5] = [
     ('>', "Commands", "> keep"),
     ('@', "Symbols in code", "@ spawn"),
     (':', "Go to a line", ": 88"),
     ('#', "Tasks, flows and runs", "# gutter"),
+    ('\'', "Bookmarks", "' main"),
 ];
 
 /// Runs `#` lists at most.

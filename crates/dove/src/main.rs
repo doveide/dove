@@ -21,6 +21,7 @@ mod app_menu;
 mod approvals;
 mod assets;
 mod automation;
+mod bookmarks;
 mod browser_live;
 mod capture;
 mod changes;

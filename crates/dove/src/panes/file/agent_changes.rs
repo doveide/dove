@@ -461,6 +461,8 @@ impl FilePanel {
         gaps.extend(self.ai_change_gaps(weak, cx));
         // The file's lines while comparing with a change on disk.
         gaps.extend(self.disk_gaps(cx));
+        // Inline git hunk preview (`dove::PreviewHunk`).
+        gaps.extend(self.hunk_preview_gaps(cx.weak_entity(), cx));
         self.editor.update(cx, |editor, cx| editor.set_line_gaps(gaps, cx));
     }
 

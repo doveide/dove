@@ -98,6 +98,9 @@ pub struct AppState {
     /// Desktop dock monitor placement geometry.
     #[serde(deserialize_with = "super::lenient", skip_serializing_if = "DockPlacementState::is_empty")]
     pub desktop_dock: DockPlacementState,
+    /// Per-project line bookmarks, keyed by [`super::project_key`].
+    #[serde(deserialize_with = "super::lenient", skip_serializing_if = "BTreeMap::is_empty")]
+    pub bookmarks: BTreeMap<String, Vec<crate::bookmarks::Bookmark>>,
 }
 
 impl AppState {

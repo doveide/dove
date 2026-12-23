@@ -59,11 +59,13 @@ mod ai_change;
 mod ask;
 mod blame;
 mod caret;
+mod comments;
 mod disk;
 mod editorconfig;
 mod explain;
 mod find;
 mod gutter;
+mod hunks;
 mod inline_edit;
 mod lightbulb;
 mod markdown_images;
@@ -275,6 +277,13 @@ pub struct FilePanel {
     tracked: bool,
     gutter: GutterDecorationCollection,
     ruler: OverviewRulerDecorationCollection,
+    /// Bookmark gutter & scrollbar markers for this file.
+    bookmark_gutter: GutterDecorationCollection,
+    bookmark_ruler: OverviewRulerDecorationCollection,
+    /// Inline git diff hunk preview (`dove::PreviewHunk`).
+    hunk_preview: Option<hunks::HunkPreview>,
+    /// Line count at the last edit, used to adjust bookmarks on line inserts/deletes.
+    last_line_count: usize,
     /// The selection's mark on the scrollbar, and the range it marks.
     selection_mark: (OverviewRulerDecorationCollection, std::ops::Range<usize>),
     /// The file's build problems: squiggles and scrollbar marks.
@@ -354,8 +363,10 @@ impl FilePanel {
                 .tab_size(TabSize { tab_size: 4, hard_tabs: false })
                 .soft_wrap(false)
         });
-        let (gutter, ruler, selection_mark) = editor.update(cx, |editor, cx| {
+        let (gutter, ruler, bookmark_gutter, bookmark_ruler, selection_mark) = editor.update(cx, |editor, cx| {
             (
+                editor.create_gutter_decorations_collection(Vec::new(), cx),
+                editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
                 editor.create_gutter_decorations_collection(Vec::new(), cx),
                 editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
                 editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
@@ -406,6 +417,10 @@ impl FilePanel {
             tracked: false,
             gutter,
             ruler,
+            bookmark_gutter,
+            bookmark_ruler,
+            hunk_preview: None,
+            last_line_count: 1,
             selection_mark: (selection_mark, 0..0),
             problems,
             debug,
@@ -481,6 +496,20 @@ impl FilePanel {
             editor.set_highlighter(language, cx);
             if !text.is_empty() {
                 editor.set_value(text.clone(), window, cx);
+            }
+        });
+        self.last_line_count = self.editor.read(cx).text().lines_len();
+        // Sync bookmark gutter marks on the next turn: `ensure_hydrated` runs
+        // synchronously inside `Workspace::new` / `Workspace::open_file` while
+        // `Workspace` is already mutably borrowed.
+        let workspace_weak = self.deps.workspace.clone();
+        let file_weak = cx.weak_entity();
+        let path_for_bookmarks = self.path.clone();
+        window.defer(cx, move |_window, cx| {
+            let lines =
+                workspace_weak.upgrade().map(|workspace| workspace.read(cx).bookmark_lines_for(&path_for_bookmarks)).unwrap_or_default();
+            if !lines.is_empty() {
+                let _ = file_weak.update(cx, |file, cx| file.set_bookmarks(&lines, cx));
             }
         });
         gutter::install(&self.editor, cx);
@@ -940,6 +969,21 @@ impl FilePanel {
             self.schedule_diff(Duration::from_millis(prefs.gutter_delay_ms), cx);
         }
         self.debug.edited(&self.path, &self.editor, cx);
+        let new_line_count = self.editor.read(cx).text().lines_len();
+        let line_delta = new_line_count as isize - self.last_line_count as isize;
+        self.last_line_count = new_line_count;
+        if line_delta != 0 {
+            let cursor_line = self.editor.read(cx).cursor_position().line as usize;
+            let edit_line = bookmark_edit_line(cursor_line, line_delta);
+            let path = self.path.clone();
+            let workspace = self.deps.workspace.clone();
+            cx.defer(move |cx| {
+                let _ = workspace.update(cx, |workspace, cx| workspace.adjust_bookmarks_for_edit(&path, edit_line, line_delta, cx));
+            });
+        }
+        if self.hunk_preview.take().is_some() {
+            self.set_line_gaps(cx);
+        }
         self.agent_changes.schedule(cx);
         self.check_ai_change(cx);
         self.track_next_edit(cx);
@@ -1285,6 +1329,115 @@ impl FilePanel {
             self.path.to_string_lossy().into_owned()
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// `dove::CopyFileLocation`: copy `<relative_path>:<1-based_line>` (or
+    /// `<absolute_path>:<line>` outside the project root) and show a toast.
+    pub(crate) fn copy_file_location(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.cursor_line(cx);
+        let root = self.deps.project.read(cx).root().to_path_buf();
+        let location = crate::bookmarks::format_file_location(&self.path, Some(&root), line);
+        cx.write_to_clipboard(ClipboardItem::new_string(location.clone()));
+        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, format!("Copied {location}"));
+    }
+
+    /// 0-based line number of the editor's current cursor.
+    pub(crate) fn cursor_line(&self, cx: &App) -> usize {
+        self.editor.read(cx).cursor_position().line as usize
+    }
+
+    /// Text of 0-based `line` in the live editor buffer, when hydrated and in range.
+    pub(crate) fn line_text(&self, line: usize, cx: &App) -> Option<String> {
+        if self.dormant || self.load_error.is_some() || self.is_loading() {
+            return None;
+        }
+        let rope = self.editor.read(cx).text();
+        if line >= rope.lines_len() {
+            return None;
+        }
+        let start = rope.line_start_offset(line);
+        let end = rope.line_end_offset(line);
+        Some(rope.slice(start..end).to_string())
+    }
+
+    /// Update bookmark gutter and scrollbar markers for this file.
+    pub(crate) fn set_bookmarks(&mut self, lines: &[usize], cx: &mut Context<Self>) {
+        let t = tokens(cx);
+        let rope = self.editor.read(cx).text().clone();
+        let line_count = rope.lines_len().max(1);
+        let total = rope.len();
+        let mut marks = Vec::with_capacity(lines.len());
+        let mut ruler = Vec::with_capacity(lines.len());
+        for &line in lines {
+            if line >= line_count {
+                continue;
+            }
+            let start = rope.line_start_offset(line);
+            let mut end = rope.line_end_offset(line);
+            if end == start {
+                end = (end + 1).min(total);
+            }
+            marks.push(GutterDecoration::new(start..end).with_color(t.blue));
+            ruler.push(OverviewRulerDecoration::new(start..end).with_lane(OverviewRulerLane::Center).with_color(t.blue));
+        }
+        self.bookmark_gutter.set(marks, cx);
+        self.bookmark_ruler.set(ruler, cx);
+        cx.notify();
+    }
+
+    /// `dove::SelectAll`: select all text in the active editor.
+    pub(crate) fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load_error.is_some() || self.rendered || self.is_loading() {
+            return;
+        }
+        self.editor.update(cx, |editor, cx| editor.select_all(window, cx));
+    }
+
+    /// `dove::FindInFile`: open and focus the editor's find bar.
+    pub(crate) fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(false, window, cx);
+    }
+
+    /// `dove::AcceptInlineSuggestion`: accept the full active inline suggestion.
+    pub(crate) fn accept_inline_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load_error.is_some() || self.rendered || self.is_loading() || self.view_only {
+            return;
+        }
+        if self.editor.update(cx, |editor, cx| editor.accept_inline_completion(window, cx)) {
+            self.on_edit(cx);
+        }
+    }
+
+    /// `dove::AcceptInlineSuggestionWord`: accept one word of the active inline suggestion.
+    pub(crate) fn accept_inline_suggestion_word(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load_error.is_some() || self.rendered || self.is_loading() || self.view_only {
+            return;
+        }
+        if self.editor.update(cx, |editor, cx| editor.accept_inline_completion_word(window, cx)) {
+            self.on_edit(cx);
+        }
+    }
+
+    /// `dove::ToggleComments` (and alias `dove::ToggleLineComment`): toggle
+    /// line comments, or block comments for a mid-line partial selection.
+    pub(crate) fn toggle_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load_error.is_some() || self.rendered || self.is_loading() || self.view_only {
+            return;
+        }
+        let language = crate::panes::language_for(&self.path);
+        let (text, selection) = {
+            let editor = self.editor.read(cx);
+            (editor.text().to_string(), editor.selected_range())
+        };
+        let Some(edit) = comments::toggle_comments_edit(&text, selection, language) else {
+            return;
+        };
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(edit.replace_range, cx);
+            editor.replace(edit.replacement, window, cx);
+            editor.set_selected_range(edit.new_selection, cx);
+        });
+        self.on_edit(cx);
     }
 
     /// Select the file in the files block, docking it if needed.
@@ -1999,6 +2152,18 @@ impl Render for FilePanel {
             .on_action(cx.listener(|this, _: &CloseFile, window, cx| this.close(window, cx)))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_path(false, cx)))
             .on_action(cx.listener(|this, _: &CopyRelativePath, _, cx| this.copy_path(true, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::CopyFileLocation, window, cx| this.copy_file_location(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::SelectAll, window, cx| this.select_all(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::FindInFile, window, cx| this.open_find(false, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::AcceptInlineSuggestion, window, cx| this.accept_inline_suggestion(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &crate::actions::AcceptInlineSuggestionWord, window, cx| {
+                this.accept_inline_suggestion_word(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::StageHunk, window, cx| this.stage_hunk(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ResetHunk, window, cx| this.reset_hunk(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::PreviewHunk, window, cx| this.toggle_preview_hunk(window, cx)))
             .on_action(cx.listener(|this, _: &RevealInFiles, window, cx| this.reveal_in_files(window, cx)))
             .on_action(cx.listener(|this, _: &OpenTerminalHere, window, cx| this.open_terminal_here(window, cx)))
             .on_action(cx.listener(|this, _: &AskAgentAboutSelection, window, cx| this.send_to_agents(Ask::AboutCode, window, cx)))
@@ -2021,7 +2186,12 @@ impl Render for FilePanel {
                 if let Some(help) = &this.signature_help {
                     help.update(cx, |help, cx| help.dismiss(cx));
                 }
-                if this.close_peek(cx) || this.close_blame_popovers(cx) || this.close_explain(cx) || this.dismiss_next_edit(cx) {
+                if this.close_peek(cx)
+                    || this.close_blame_popovers(cx)
+                    || this.close_explain(cx)
+                    || this.close_preview_hunk(cx)
+                    || this.dismiss_next_edit(cx)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -2047,7 +2217,8 @@ impl Render for FilePanel {
             .on_action(cx.listener(|this, _: &PeekImplementations, window, cx| this.peek(peek::Peek::Implementations, window, cx)))
             .on_action(cx.listener(|this, _: &ChangeAllOccurrences, _, cx| this.select_all_occurrences(cx)))
             .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| this.add_next_occurrence(cx)))
-            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| this.toggle_line_comments(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ToggleComments, window, cx| this.toggle_comments(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| this.toggle_comments(window, cx)))
             .on_action(cx.listener(|this, _: &FoldHere, _, cx| {
                 let line = this.editor.read(cx).cursor_position().line as usize;
                 this.editor.update(cx, |editor, cx| editor.toggle_fold_around(line, cx));
@@ -2258,6 +2429,16 @@ pub(crate) fn range_scroll_top(start_y: f32, end_y: f32, line_height: f32, viewp
     } else {
         (start_y - context).max(0.)
     }
+}
+
+/// Compute the pre-edit 0-based line index where lines were inserted or
+/// deleted, given the post-edit cursor line and `line_delta`.
+///
+/// For insertions (`line_delta > 0`), the cursor has already advanced by
+/// `line_delta` lines (e.g. pressing Enter at col 0 or pasting multiple lines),
+/// so subtracting `line_delta` recovers the pre-edit insertion line.
+fn bookmark_edit_line(cursor_line: usize, line_delta: isize) -> usize {
+    if line_delta > 0 { cursor_line.saturating_sub(line_delta as usize) } else { cursor_line }
 }
 
 #[cfg(test)]
@@ -2504,5 +2685,36 @@ mod range_tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmark_edit_line_handles_multiline_paste_and_enter_at_col_0() {
+        use crate::bookmarks::{Bookmark, BookmarkStore};
+
+        let path = PathBuf::from("/proj/lib.rs");
+
+        // Multi-line paste of 4 lines at line 2 leaves post-edit cursor on line 6;
+        // a bookmark at line 5 must shift to line 9.
+        let mut store = BookmarkStore::from_bookmarks(vec![Bookmark { path: path.clone(), line: 5, label: None }]);
+        let edit_line = bookmark_edit_line(6, 4);
+        assert_eq!(edit_line, 2);
+        assert!(store.adjust_for_edit(&path, edit_line, 4));
+        assert_eq!(store.lines_for_file(&path), vec![9]);
+
+        // Pressing Enter at col 0 on bookmarked line 5 leaves cursor on line 6 (`line_delta = +1`);
+        // the original text moved to line 6, so the bookmark must move to line 6 too.
+        let mut store = BookmarkStore::from_bookmarks(vec![Bookmark { path: path.clone(), line: 5, label: None }]);
+        let edit_line = bookmark_edit_line(6, 1);
+        assert_eq!(edit_line, 5);
+        assert!(store.adjust_for_edit(&path, edit_line, 1));
+        assert_eq!(store.lines_for_file(&path), vec![6]);
+
+        // Deleting 2 lines at line 3 leaves cursor on line 3 (`line_delta = -2`);
+        // a bookmark on line 7 shifts up to line 5.
+        let mut store = BookmarkStore::from_bookmarks(vec![Bookmark { path: path.clone(), line: 7, label: None }]);
+        let edit_line = bookmark_edit_line(3, -2);
+        assert_eq!(edit_line, 3);
+        assert!(store.adjust_for_edit(&path, edit_line, -2));
+        assert_eq!(store.lines_for_file(&path), vec![5]);
     }
 }

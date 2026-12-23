@@ -252,6 +252,53 @@ actions!(
         KeepChanges,
         /// Show who last changed each line of the file pane's file, or hide it.
         ToggleBlame,
+        /// Toggle line comments (or block comments for a mid-line selection) in
+        /// the active file editor.
+        ToggleComments,
+        /// Stage the git diff hunk under the cursor (or selected lines).
+        StageHunk,
+        /// Reset the git diff hunk under the cursor (or selected lines) back to
+        /// the git index in the editor buffer, preserving undo history.
+        ResetHunk,
+        /// Preview the git diff hunk under the cursor inline in the editor.
+        PreviewHunk,
+        /// Toggle a bookmark on the active editor's current line.
+        ToggleBookmark,
+        /// Jump to the next project bookmark, wrapping around across files.
+        NextBookmark,
+        /// Jump to the previous project bookmark, wrapping around across files.
+        PreviousBookmark,
+        /// Open the Command Palette listing all project bookmarks.
+        ListBookmarks,
+        /// Move keyboard focus spatially to the nearest visible pane to the left.
+        FocusPaneLeft,
+        /// Move keyboard focus spatially to the nearest visible pane to the right.
+        FocusPaneRight,
+        /// Move keyboard focus spatially to the nearest visible pane above.
+        FocusPaneUp,
+        /// Move keyboard focus spatially to the nearest visible pane below.
+        FocusPaneDown,
+        /// Activate the next tab in the currently focused pane group.
+        NextTab,
+        /// Activate the previous tab in the currently focused pane group.
+        PreviousTab,
+        /// Copy `<relative_path>:<line>` (or `<absolute_path>:<line>` outside
+        /// the project) to the clipboard.
+        CopyFileLocation,
+        /// Select all text in the active file editor.
+        SelectAll,
+        /// Open and focus the sidebar's Outline tab (or return to the editor
+        /// when already focused there).
+        ToggleOutline,
+        /// Open (if hidden) and focus the sidebar's Files explorer without
+        /// closing it when already open.
+        FocusExplorer,
+        /// Open and focus the active file editor's find bar.
+        FindInFile,
+        /// Accept the active inline completion suggestion in the focused editor.
+        AcceptInlineSuggestion,
+        /// Accept the next word of the active inline completion suggestion.
+        AcceptInlineSuggestionWord,
         /// The file pane's file's history, over the code.
         ShowFileHistory,
         /// The first run's welcome, again.
@@ -824,6 +871,28 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
         spec(File, "Go to implementation", Some("of the symbol at the cursor"), IconName::Shapes, GoToImplementation),
         spec(File, "Rename symbol", Some("everywhere it is used"), IconName::PencilLine, RenameSymbol),
         spec(File, "Format document", Some("with the file's language server"), IconName::WandSparkles, FormatDocument),
+        spec(
+            File,
+            "Toggle comments",
+            Some("line comments, or block comments for a mid-line selection"),
+            IconName::MessageSquare,
+            ToggleComments,
+        ),
+        spec(File, "Select all", Some("all text in the active editor"), IconName::FileCode, SelectAll),
+        spec(File, "Find in file", Some("search inside the active editor"), IconName::Search, FindInFile),
+        spec(File, "Copy file location", Some("relative path and line number (path:line)"), IconName::Copy, CopyFileLocation),
+        spec(File, "Accept inline suggestion", Some("insert the active inline completion"), IconName::Sparkles, AcceptInlineSuggestion),
+        spec(
+            File,
+            "Accept inline suggestion word",
+            Some("insert the next word of the active inline completion"),
+            IconName::Sparkles,
+            AcceptInlineSuggestionWord,
+        ),
+        spec(File, "Toggle bookmark", Some("mark or unmark the current line"), IconName::Bookmark, ToggleBookmark),
+        spec(File, "Next bookmark", Some("jump to the next bookmark across the project"), IconName::ArrowDown, NextBookmark),
+        spec(File, "Previous bookmark", Some("jump to the previous bookmark across the project"), IconName::ArrowUp, PreviousBookmark),
+        spec(File, "List bookmarks…", Some("browse and jump to every bookmark in this project"), IconName::Bookmark, ListBookmarks),
         spec(View, "Settings", Some("theme, material, navigation, toolchains"), IconName::Settings, OpenSettings),
         spec(
             View,
@@ -847,6 +916,16 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
     }
     commands.extend([
         spec(View, "Toggle explorer", None, IconName::PanelLeft, ToggleExplorer),
+        spec(View, "Focus explorer", Some("open and focus the Files sidebar"), IconName::FolderOpen, FocusExplorer),
+        spec(View, "Toggle outline", Some("open and focus the sidebar's Outline tab"), IconName::ListChecks, ToggleOutline),
+        spec(View, "Toggle left dock", Some("show or hide the left dock"), IconName::PanelLeft, ToggleLeftDock),
+        spec(View, "Toggle right dock", Some("show or hide the right dock"), IconName::PanelRight, ToggleRightDock),
+        spec(Blocks, "Focus pane left", Some("move focus to the nearest pane to the left"), IconName::ArrowLeft, FocusPaneLeft),
+        spec(Blocks, "Focus pane right", Some("move focus to the nearest pane to the right"), IconName::ArrowRight, FocusPaneRight),
+        spec(Blocks, "Focus pane up", Some("move focus to the nearest pane above"), IconName::ArrowUp, FocusPaneUp),
+        spec(Blocks, "Focus pane down", Some("move focus to the nearest pane below"), IconName::ArrowDown, FocusPaneDown),
+        spec(Blocks, "Next tab", Some("switch to the next tab in the focused pane"), IconName::ChevronRight, NextTab),
+        spec(Blocks, "Previous tab", Some("switch to the previous tab in the focused pane"), IconName::ChevronLeft, PreviousTab),
         spec(View, "Find in files", Some("search inside the project's files"), IconName::Search, FindInFiles),
         spec(View, "Toggle git panel", None, IconName::GitBranch, ToggleGitPanel),
         spec(
@@ -867,6 +946,9 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
         spec(Git, "Switch branch…", Some("the branch menu: switch, stash and switch, agents' branches"), IconName::GitBranch, ShowBranches),
         spec(Git, "New branch…", Some("from here, taking your changes along"), IconName::GitBranch, NewBranch),
         spec(Git, "Blame", Some("who last changed each line of this file"), IconName::RotateCcwClock, ToggleBlame),
+        spec(Git, "Stage hunk", Some("stage the git change at the cursor or selection"), IconName::Check, StageHunk),
+        spec(Git, "Reset hunk", Some("revert the git change at the cursor or selection in the buffer"), IconName::RotateCcw, ResetHunk),
+        spec(Git, "Preview hunk", Some("show or hide the git diff hunk inline at the cursor"), IconName::Eye, PreviewHunk),
         spec(Git, "File history", Some("every commit that changed this file"), IconName::RotateCcwClock, ShowFileHistory),
         spec(Git, "Pull requests", Some("waiting for your review, yours, recently merged"), IconName::GitPullRequest, OpenPullRequests),
         spec(View, "Toggle terminal dock", None, IconName::PanelBottom, ToggleTerminalDock),
