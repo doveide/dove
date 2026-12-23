@@ -351,9 +351,18 @@ pub fn sync(cx: &mut App) {
         cx.bind_keys(base);
         cx.bind_keys(switch_bindings(from, to, &actions::default_bindings()));
         cx.default_global::<Applied>().preset = to;
+        if to == Keymap::Vim {
+            crate::settings::store::set(
+                crate::vim::settings::VIM_ENABLED,
+                &crate::settings::store::Scope::User,
+                Some(serde_json::Value::Bool(true)),
+                cx,
+            );
+        }
     }
     migrate_legacy_if_needed(cx);
     reload_from_disk(cx);
+    crate::vim::settings::sync(cx);
     cx.refresh_windows();
 }
 
@@ -392,6 +401,7 @@ fn apply_load_result(loaded: KeymapLoadResult, kept_previous: bool, cx: &mut App
     let preset_kind = cx.default_global::<Applied>().preset;
     let preset_bindings: Vec<KeyBinding> = preset(preset_kind).into_iter().map(|b| b.binding).collect();
     cx.default_global::<Applied>().dispatcher = crate::commands::build_keymap_dispatcher(&preset_bindings, &effective.entries);
+    crate::vim::settings::sync(cx);
 }
 
 /// Replace all [`USER_META`] bindings in GPUI cleanly without disturbing any
@@ -416,6 +426,15 @@ fn project_sections_to_gpui(sections: &[KeymapSection], cx: &App) -> Vec<KeyBind
     let mut out = Vec::new();
 
     for section in sections {
+        // Sections targeting Vim modes (`vim_mode` or `VimControl`) are owned
+        // exclusively by `dove-vim` inside `FilePanel::vim_key_down` (which
+        // implements `timeout_ms` prefix ambiguity for chords like `j k`,
+        // non-recursive `vim::SendKeys`, custom `vim::Operator` motions, and
+        // `AppCommand` dispatch). Projecting them into GPUI's keymap would
+        // intercept keystrokes before `capture_key_down`.
+        if section.context.as_deref().is_some_and(|expr| !dove_vim::mapping_modes_from_context(Some(expr)).is_empty()) {
+            continue;
+        }
         let predicate = match section.context.as_deref() {
             None => None,
             Some(expr) => match gpui_kit::KeyBindingContextPredicate::parse(expr) {

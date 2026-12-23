@@ -313,6 +313,12 @@ mod tests {
         assert!(properties.contains_key("appearance.code_layout"));
         assert!(properties.contains_key("desktop_dock.settings"));
         assert!(properties.contains_key("keyboard.bindings"));
+        assert!(properties.contains_key("vim"));
+        assert!(properties.contains_key("vim_mode"));
+        assert!(properties.contains_key("vim.enabled"));
+        assert!(properties.contains_key("vim.leader"));
+        assert!(properties.contains_key("vim.timeout_ms"));
+        assert!(properties.contains_key("vim.map"));
         // Fonts offer suggestions without a restrictive enum.
         assert!(properties["appearance.code_font"].get("enum").is_none());
         assert!(properties["terminal.font"].get("enum").is_none());
@@ -347,6 +353,10 @@ mod tests {
         let cmds = km["$defs"]["commandId"]["enum"].as_array().unwrap();
         assert!(cmds.iter().any(|v| v == "dove::OpenSettings"));
         assert!(cmds.iter().any(|v| v == "dove::FileFinder"));
+        assert!(cmds.iter().any(|v| v == "vim::NormalBefore"));
+        assert!(cmds.iter().any(|v| v == "vim::SendKeys"));
+        assert!(cmds.iter().any(|v| v == "vim::Operator"));
+        assert!(cmds.iter().any(|v| v == "dove::ImportZedKeymap"));
 
         provide_schema();
 

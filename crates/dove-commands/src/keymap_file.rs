@@ -402,14 +402,20 @@ pub fn parse_keymap_jsonc(source: &str, source_layer: BindingSource, registry: O
         }
 
         // Parse optional `bindings` map.
+        let is_vim_section = parsed_section.context.as_deref().is_some_and(|ctx| ctx.contains("vim_mode") || ctx.contains("VimControl"));
         if let Some(bindings_val) = obj.get("bindings")
             && !bindings_val.is_null()
         {
             match bindings_val.as_object() {
                 Some(bindings_map) => {
                     for (key_str, rhs) in bindings_map {
-                        let keys = match parse_sequence(key_str) {
-                            Ok(keys) => keys,
+                        let parsed_keys = match parse_sequence(key_str) {
+                            Ok(keys) => Some(keys),
+                            Err(_) if is_vim_section && key_str.contains('<') && key_str.contains('>') => {
+                                // Vim angle-bracket notation (e.g. `<leader>ff`, `<C-h>`, `<S-l>`)
+                                // is validated and compiled directly by `dove-vim`.
+                                None
+                            }
                             Err(err) => {
                                 result.diagnostics.push(KeymapDiagnostic::error(
                                     Some(section_idx),
@@ -422,14 +428,18 @@ pub fn parse_keymap_jsonc(source: &str, source_layer: BindingSource, registry: O
                         match parse_binding_rhs(rhs) {
                             Ok(None) => {
                                 parsed_section.bindings.insert(key_str.clone(), None);
-                                result.entries.push(KeyBindingEntry::unbind(keys, predicate.clone(), source_layer));
+                                if let Some(keys) = parsed_keys {
+                                    result.entries.push(KeyBindingEntry::unbind(keys, predicate.clone(), source_layer));
+                                }
                             }
                             Ok(Some(mut invocation)) => {
                                 let resolved =
                                     resolve_and_warn(invocation.id.as_str(), registry, section_idx, key_str, &mut result.diagnostics);
                                 invocation.id = CommandId::new(resolved);
                                 parsed_section.bindings.insert(key_str.clone(), Some(invocation.clone()));
-                                result.entries.push(KeyBindingEntry::bind(keys, invocation, predicate.clone(), source_layer));
+                                if let Some(keys) = parsed_keys {
+                                    result.entries.push(KeyBindingEntry::bind(keys, invocation, predicate.clone(), source_layer));
+                                }
                             }
                             Err(msg) => {
                                 result.diagnostics.push(KeymapDiagnostic::error(Some(section_idx), Some(key_str.clone()), msg));
@@ -807,6 +817,9 @@ pub fn generate_keymap_schema(registry: &CommandRegistry) -> Value {
         "Workspace",
         "Editor",
         "Editor && vim_mode == normal",
+        "Editor && vim_mode == visual",
+        "Editor && vim_mode == insert",
+        "Editor && vim_mode == operator",
         "VimControl && !menu",
         "Terminal",
         "ProjectPanel && not_editing",

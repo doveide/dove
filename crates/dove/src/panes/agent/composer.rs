@@ -36,7 +36,7 @@ mod voice;
 
 use std::{
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use dove_agent::prompt::{
@@ -320,6 +320,7 @@ pub struct Composer {
     /// Per-composer GPUI-free Vim modal engine adapter (#494).
     vim: crate::vim::GpuiEditorAdapter,
     vim_synced_enabled: bool,
+    vim_timeout_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -432,6 +433,7 @@ impl Composer {
             own_drop_target: true,
             vim: crate::vim::GpuiEditorAdapter::new(),
             vim_synced_enabled: false,
+            vim_timeout_task: Task::ready(()),
             _subscriptions: subscriptions,
         };
         if this.steer_box.is_none() {
@@ -1076,6 +1078,23 @@ impl Composer {
         cx.notify();
     }
 
+    fn schedule_vim_timeout(&mut self, generation: u64, ms: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let weak_input = self.input.downgrade();
+        self.vim_timeout_task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(u64::from(ms))).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.vim.timeout_generation() != generation {
+                    return;
+                }
+                if let Some(input) = weak_input.upgrade()
+                    && this.vim.handle_timeout_textarea(&input, window, cx)
+                {
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     /// Intercept Ctrl+P/Ctrl+N (and unbound Up/Down/Tab/Enter/Esc) while the
     /// slash popup is open; keymap-bound Input actions are captured via
     /// `capture_action` so GPUI action dispatch doesn't bypass us.
@@ -1156,7 +1175,11 @@ impl Composer {
                     cx.notify();
                 }
                 keys::ComposerEscape::VimConsume => {
-                    if self.vim.handle_key_down_textarea(event, &self.input, window, cx) {
+                    let handled = self.vim.handle_key_down_textarea(event, &self.input, window, cx);
+                    if let Some((generation, ms)) = self.vim.take_armed_timeout() {
+                        self.schedule_vim_timeout(generation, ms, window, cx);
+                    }
+                    if handled {
                         cx.stop_propagation();
                         window.prevent_default();
                         cx.notify();
@@ -1169,7 +1192,11 @@ impl Composer {
             return;
         }
 
-        if self.vim.handle_key_down_textarea(event, &self.input, window, cx) {
+        let handled = self.vim.handle_key_down_textarea(event, &self.input, window, cx);
+        if let Some((generation, ms)) = self.vim.take_armed_timeout() {
+            self.schedule_vim_timeout(generation, ms, window, cx);
+        }
+        if handled {
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();

@@ -52,11 +52,14 @@ pub(crate) struct EditorPrefs {
 impl EditorPrefs {
     /// The values for a file of the project at `root`.
     pub fn read(root: Option<&Path>) -> Self {
-        let line_numbers = match get::<String>("editor.line_numbers", root).as_str() {
+        let mut line_numbers = match get::<String>("editor.line_numbers", root).as_str() {
             "relative" => LineNumbers::Relative,
             "off" => LineNumbers::Off,
             _ => LineNumbers::On,
         };
+        if line_numbers == LineNumbers::On && crate::vim::settings::effective_relative_line_numbers() {
+            line_numbers = LineNumbers::Relative;
+        }
         let whitespace = match get::<String>("editor.whitespace", root).as_str() {
             "none" => Whitespace::Never,
             "all" => Whitespace::Always,

@@ -123,7 +123,8 @@ impl VimKey {
                 // like `$`, `^`, `~`, `"`, `{`, `}`, `:` preserves the exact character produced
                 // by the user's keyboard layout.
                 let ch = if !modifiers.control && !modifiers.alt && !modifiers.platform {
-                    ks.key_char
+                    let ch = ks
+                        .key_char
                         .as_deref()
                         .and_then(|s| {
                             let mut chars = s.chars();
@@ -137,7 +138,12 @@ impl VimKey {
                                 return None;
                             }
                             if modifiers.shift && first.is_ascii_alphabetic() { Some(first.to_ascii_uppercase()) } else { Some(first) }
-                        })?
+                        })?;
+                    // Normalize `shift` so shifted punctuation (`>`, `<`, `?`, `:`, etc.)
+                    // matches `VimKey::char(ch)` in user mappings (which only sets `shift`
+                    // for uppercase ASCII letters).
+                    modifiers.shift = ch.is_ascii_uppercase();
+                    ch
                 } else {
                     let mut chars = ks.key.chars();
                     let first = chars.next()?;
@@ -146,9 +152,6 @@ impl VimKey {
                     }
                     first.to_ascii_lowercase()
                 };
-                if ch.is_ascii_uppercase() {
-                    modifiers.shift = true;
-                }
                 VimKeyCode::Char(ch)
             }
         };
@@ -216,7 +219,7 @@ impl VimKey {
     }
 }
 
-fn parse_angle_token(token: &str) -> Option<VimKey> {
+pub(crate) fn parse_angle_token(token: &str) -> Option<VimKey> {
     if token.is_empty() {
         return None;
     }
@@ -244,7 +247,9 @@ fn parse_angle_token(token: &str) -> Option<VimKey> {
         "del" | "delete" => VimKeyCode::Delete,
         "space" => VimKeyCode::Char(' '),
         "lt" => VimKeyCode::Char('<'),
+        "gt" => VimKeyCode::Char('>'),
         "bar" => VimKeyCode::Char('|'),
+        "bslash" => VimKeyCode::Char('\\'),
         "left" => VimKeyCode::Left,
         "right" => VimKeyCode::Right,
         "up" => VimKeyCode::Up,
@@ -267,8 +272,10 @@ fn parse_angle_token(token: &str) -> Option<VimKey> {
             if chars.next().is_some() {
                 return None;
             }
-            if modifiers.control {
+            if modifiers.control || modifiers.alt || modifiers.platform {
                 VimKeyCode::Char(ch.to_ascii_lowercase())
+            } else if modifiers.shift && ch.is_ascii_alphabetic() {
+                VimKeyCode::Char(ch.to_ascii_uppercase())
             } else {
                 if ch.is_ascii_uppercase() {
                     modifiers.shift = true;

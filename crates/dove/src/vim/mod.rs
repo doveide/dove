@@ -13,23 +13,28 @@ use gpui_kit::*;
 use crate::types_compat;
 
 mod adapter;
+pub mod settings;
 
 pub use adapter::GpuiEditorAdapter;
 
-/// Process-wide Vim configuration flag and shared registers/marks/jump list across open panes.
+/// Process-wide Vim configuration flag, user mappings, and shared registers/marks/jump list
+/// across open panes.
 #[derive(Default)]
 pub struct GlobalVimShared {
     pub enabled: bool,
     pub shared: VimShared,
+    pub last_system_clipboard: Option<String>,
+    pub last_diagnostics: Vec<String>,
 }
 
 impl Global for GlobalVimShared {}
 
-/// Initialize the global Vim state on GPUI's `App` if not already present.
+/// Initialize the global Vim state on GPUI's `App` and load initial Vim settings and mappings.
 pub fn init(cx: &mut App) {
     if cx.try_global::<GlobalVimShared>().is_none() {
         cx.set_global(GlobalVimShared::default());
     }
+    settings::sync(cx);
 }
 
 /// Whether Vim modal editing is currently enabled globally.

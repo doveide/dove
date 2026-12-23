@@ -3222,6 +3222,75 @@ impl Workspace {
         .detach();
     }
 
+    /// One-click Zed `keymap.json` import: detects `%APPDATA%\Zed\keymap.json`
+    /// (Windows) or `~/.config/zed/keymap.json` (macOS/Linux) when present, or opens
+    /// a file picker, then merges converted bindings into `<config>/dove/keymap.jsonc`.
+    fn import_zed_keymap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let detected = crate::vim::settings::default_zed_keymap_path().filter(|p| p.is_file());
+        if let Some(default_path) = detected {
+            let prompt = window.prompt(
+                PromptLevel::Info,
+                "Import Zed keymap",
+                Some(&format!("Merge {} into dove's keymap.jsonc? Existing keymap.jsonc is backed up first.", default_path.display())),
+                &["Import detected keymap", "Choose another file\u{2026}", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| match prompt.await {
+                Ok(0) => {
+                    let _ = cx.update(|window, cx| Self::finish_zed_keymap_import(&default_path, window, cx));
+                }
+                Ok(1) => {
+                    let _ = this.update_in(cx, |this, window, cx| this.pick_and_import_zed_keymap(window, cx));
+                }
+                _ => {}
+            })
+            .detach();
+            return;
+        }
+        self.pick_and_import_zed_keymap(window, cx);
+    }
+
+    fn pick_and_import_zed_keymap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Zed keymap.json".into()),
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = cx.update(|window, cx| Self::finish_zed_keymap_import(&path, window, cx));
+        })
+        .detach();
+    }
+
+    fn finish_zed_keymap_import(path: &Path, window: &mut Window, cx: &mut App) {
+        match crate::vim::settings::import_zed_keymap_from_path(path, cx) {
+            Ok(report) if report.imported_bindings + report.imported_unbinds > 0 => {
+                let mut msg = format!("Imported {} bindings", report.imported_bindings);
+                if report.imported_unbinds > 0 {
+                    msg.push_str(&format!(" and {} unbinds", report.imported_unbinds));
+                }
+                if report.skipped > 0 {
+                    msg.push_str(&format!(" ({} unmapped skipped)", report.skipped));
+                }
+                msg.push_str(" into keymap.jsonc");
+                notify(window, cx, NoticeLevel::Success, msg);
+            }
+            Ok(_) => {
+                notify(window, cx, NoticeLevel::Info, format!("No compatible bindings found in {}", path.display()));
+            }
+            Err(err) => {
+                notify(window, cx, NoticeLevel::Error, format!("Could not import Zed keymap: {err:#}"));
+            }
+        }
+    }
+
     /// Make `root` the workspace folder, with its own saved layout. The
     /// tool views of the old folder close.
     pub fn switch_folder(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -3697,6 +3766,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::actions::OpenKeyboardShortcuts, window, cx| {
                 this.open_settings_page(crate::settings::registry::Page::Keys, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &crate::actions::ImportZedKeymap, window, cx| this.import_zed_keymap(window, cx)))
             .on_action(cx.listener(|this, _: &OpenMcpSettings, window, cx| {
                 this.open_settings_page(crate::settings::registry::Page::Tools, window, cx)
             }))

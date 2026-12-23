@@ -1221,6 +1221,9 @@ fn tools(search: &Entity<InputState>, only_changed: bool, t: &Tokens, cx: &App) 
                 }))
                 .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child("Only changed")),
         )
+        .child(kit::outline_button("keys-import-zed-keymap", "Import Zed keymap\u{2026}", t, |window, cx| {
+            window.dispatch_action(Box::new(crate::actions::ImportZedKeymap), cx);
+        }))
         .child(kit::outline_button("keys-edit-keymap-jsonc", "Edit keymap.jsonc", t, |window, cx| {
             if let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) {
                 window.defer(cx, move |window, cx| settings_json::open_keymap(&workspace, window, cx));

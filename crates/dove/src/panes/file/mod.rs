@@ -333,9 +333,15 @@ pub struct FilePanel {
     /// Who changed each line: the blame column, the current line's note,
     /// the commit card and the histories.
     blame: blame::BlameView,
-    /// Per-pane GPUI-free Vim modal engine adapter (#494).
+    /// Per-pane GPUI-free Vim modal engine adapter (#494/#30).
     vim: crate::vim::GpuiEditorAdapter,
     vim_synced_enabled: bool,
+    /// Generation-checked async timer for ambiguous Vim mapping prefixes (`timeout_ms`).
+    vim_timeout_task: Task<()>,
+    /// Transient range highlight flashed on yanked text (`vim.highlight_yank_ms`).
+    vim_yank_mark: Option<input::RangeDecorationCollection>,
+    vim_yank_gen: u64,
+    vim_yank_task: Task<()>,
     /// Deferred restore state: while `true`, the file has not been read from
     /// disk, highlighted, or attached to an LSP server yet; it hydrates on
     /// first display or explicit navigation.
@@ -449,6 +455,10 @@ impl FilePanel {
             blame: blame::BlameView::default(),
             vim: crate::vim::GpuiEditorAdapter::new(),
             vim_synced_enabled: false,
+            vim_timeout_task: Task::ready(()),
+            vim_yank_mark: None,
+            vim_yank_gen: 0,
+            vim_yank_task: Task::ready(()),
             dormant: true,
             _subscriptions: Vec::new(),
         }
@@ -456,6 +466,88 @@ impl FilePanel {
 
     pub(crate) fn is_dormant(&self) -> bool {
         self.dormant
+    }
+
+    fn vim_key_context(&self, cx: &App) -> Vec<dove_types::KeyContext> {
+        let mut ws = dove_types::KeyContext::new();
+        ws.add("Workspace");
+        ws.add("DoveWorkspace");
+
+        let mut ed = dove_types::KeyContext::new();
+        ed.add("DoveFile");
+        ed.add("Editor");
+        let mode = self.vim.mode();
+        if mode.is_vim_control() {
+            ed.add("VimControl");
+        }
+        ed.set("vim_mode", mode.context_value());
+
+        let editor = self.editor.read(cx);
+        if self.menu.is_some() || self.quick_fix.is_some() || self.rename.is_some() || editor.completion_menu_state().open {
+            ed.add("menu");
+        }
+        if editor.has_inline_completion() {
+            ed.add("inline_suggestion");
+        }
+        vec![ws, ed]
+    }
+
+    fn schedule_vim_timeout(&mut self, generation: u64, ms: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let weak_editor = self.editor.downgrade();
+        self.vim_timeout_task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(u64::from(ms))).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.vim.timeout_generation() != generation {
+                    return;
+                }
+                if let Some(editor) = weak_editor.upgrade() {
+                    let ctx = this.vim_key_context(cx);
+                    if this.vim.handle_timeout_editor(&editor, &ctx, window, cx) {
+                        this.sync_vim_yank_highlight(window, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+    }
+
+    fn sync_vim_yank_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((ranges, duration_ms)) = self.vim.take_yank_highlight() else {
+            return;
+        };
+        if duration_ms == 0 || ranges.is_empty() {
+            return;
+        }
+        let color = crate::theme::with_alpha(tokens(cx).accent, 0x38);
+        let mark = self
+            .vim_yank_mark
+            .get_or_insert_with(|| self.editor.update(cx, |ed, cx| ed.create_range_decorations_collection(Vec::new(), cx)));
+        let decos: Vec<input::RangeDecoration> = ranges
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                input::RangeDecoration::new(r)
+                    .with_style(input::RangeDecorationStyle::Chip { height: px(18.), radius: px(3.) })
+                    .with_color(color)
+            })
+            .collect();
+        if decos.is_empty() {
+            return;
+        }
+        mark.set(decos, cx);
+        self.vim_yank_gen = self.vim_yank_gen.wrapping_add(1);
+        let generation = self.vim_yank_gen;
+        self.vim_yank_task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(u64::from(duration_ms))).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.vim_yank_gen == generation
+                    && let Some(mark) = &this.vim_yank_mark
+                {
+                    mark.set(Vec::new(), cx);
+                    cx.notify();
+                }
+            });
+        });
     }
 
     fn vim_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -467,7 +559,13 @@ impl FilePanel {
         if !self.editor.read(cx).focus_handle(cx).is_focused(window) {
             return;
         }
-        if self.vim.handle_key_down_editor(event, &self.editor, window, cx) {
+        let ctx = self.vim_key_context(cx);
+        let handled = self.vim.handle_key_down_editor_in_context(event, &self.editor, &ctx, window, cx);
+        if let Some((generation, ms)) = self.vim.take_armed_timeout() {
+            self.schedule_vim_timeout(generation, ms, window, cx);
+        }
+        self.sync_vim_yank_highlight(window, cx);
+        if handled {
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();
@@ -2192,8 +2290,18 @@ impl Render for FilePanel {
             self.vim.sync_editor(vim_enabled, &self.editor, cx);
         }
         let vim_active = vim_enabled && !self.rendered && self.load_error.is_none() && !self.view_only;
+        let mut gpui_ctx = self.vim.key_context("DoveFile Editor", vim_active);
+        {
+            let editor_state = self.editor.read(cx);
+            if self.menu.is_some() || self.quick_fix.is_some() || self.rename.is_some() || editor_state.completion_menu_state().open {
+                gpui_ctx.add("menu");
+            }
+            if editor_state.has_inline_completion() {
+                gpui_ctx.add("inline_suggestion");
+            }
+        }
         v_flex()
-            .key_context(self.vim.key_context("DoveFile Editor", vim_active))
+            .key_context(gpui_ctx)
             .size_full()
             .relative()
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {

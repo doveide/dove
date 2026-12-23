@@ -110,7 +110,8 @@ pub fn schema_entry(setting: &Setting) -> SchemaEntry {
                 | "ai.provider_budgets"
                 | "ai.shown_models"
                 | "ai.roles"
-                | "keyboard.bindings" => SchemaKind::Object,
+                | "keyboard.bindings"
+                | "vim.map" => SchemaKind::Object,
                 _ => match setting.default {
                     Def::Bool(_) => SchemaKind::Bool,
                     Def::Int(_) => SchemaKind::Int { min: None, max: None },
@@ -178,10 +179,34 @@ pub fn all_schema_entries() -> Vec<SchemaEntry> {
                         | "agents.approval_mode"
                         | "agents.isolation_merge"
                         | "keyboard.bindings"
+                        | "vim.map"
                 )
         })
         .map(schema_entry)
         .collect();
+    // Structured `"vim"` object and `"vim_mode"` compatibility alias in `settings.jsonc`.
+    entries.push(SchemaEntry {
+        id: "vim".to_owned(),
+        description: "Vim configuration object (`enabled`, `leader`, `clipboard`, `timeout_ms`, `smartcase`, `highlight_yank_ms`, `use_regex_search`, `relative_line_numbers`, `scrolloff`, `map`). Alternative to flat `vim.*` keys.".to_owned(),
+        default: Value::Null,
+        kind: SchemaKind::Object,
+        merge: MergeStrategy::Replace,
+        project_allowed: false,
+        trust_gated: false,
+        legacy: None,
+        dynamic_enum: None,
+    });
+    entries.push(SchemaEntry {
+        id: "vim_mode".to_owned(),
+        description: "Compatibility alias for `vim.enabled` (enables Vim modal editing).".to_owned(),
+        default: Value::Bool(false),
+        kind: SchemaKind::Bool,
+        merge: MergeStrategy::Replace,
+        project_allowed: false,
+        trust_gated: false,
+        legacy: None,
+        dynamic_enum: None,
+    });
     // Also include any GPUI-free settings registered via `inventory::submit!`.
     for spec in dove_config::registered_specs() {
         if !entries.iter().any(|e| e.id == spec.id) {
@@ -373,6 +398,9 @@ fn apply_external_change(event: &ConfigChanged, cx: &mut App) {
             if affected && let Some(run) = setting.on_change {
                 run(cx);
             }
+        }
+        if event.changed_keys.contains("vim_mode") || event.changed_keys.contains("vim") {
+            crate::vim::settings::sync(cx);
         }
     }
 }
