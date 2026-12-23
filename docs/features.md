@@ -652,13 +652,19 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     session's other agents back for the same time, instead of failing the turn.
   - **Context and compaction** — usage reports the context's tokens, the model's window, a
     system / conversation / files (`read` and `search` results) breakdown and the fraction at which
-    the session compacts itself. Compaction reports `Started { turns }`, then `Done { before,
-    after, kept_turns, summary }` (the summary is the markdown the model kept) or `Failed`;
+    the session compacts itself. Percentage-based and default triggers apply against an effective
+    auto-compaction ceiling of 256k tokens on larger-window models (such as 1M-token models), while
+    an explicit `compaction.thresholdTokens` still overrides up to the full window. Compaction
+    reports `Started { turns }`, live `Progress`, then `Done { before, after, kept_turns, summary }`
+    (the summary is the markdown handoff notes, with the live `<plan>` and `<files>` blocks
+    appended deterministically) or `Failed`; the task chat shows a live compacting banner and
+    expandable compaction dividers (`Compacted · before → after`) alongside a composer indicator.
     *Compact now* (`Command::Compact`) compacts at once when idle, or before the next request
     when busy. The notes are asked for in the conversation itself, as its next message: the
     request repeats the last one, so the provider reads it from its cache, and the model writes
-    from everything it saw. Only when that reply is no use, or the conversation no longer fits
-    a request, is the conversation retold (tool results cut short) to a fresh request. What a
+    from everything it saw (with extra output headroom on reasoning models). Only when that reply
+    is no use, or the conversation no longer fits a request, is the conversation retold (tool
+    results truncated head+tail so trailing errors survive) to a fresh request. What a
     compaction costs is part of the session's usage. A session also compacts before its window
     fills once that pays for itself: every request reads the whole conversation again, so when
     the requests since the last compaction have paid `compaction.carryFactor` (default 4) times

@@ -63,6 +63,16 @@ pub(super) fn filling(usage: &Usage, items: &[Item]) -> Option<Filling> {
     Some(Filling { tools: breakdown.conversation - messages, conversation: messages + breakdown.system, files: breakdown.files })
 }
 
+fn compaction_note(compact_at: Option<f32>, window_size: Option<u64>) -> String {
+    match (compact_at, window_size) {
+        (Some(at), Some(size)) if at.is_finite() && at > 0.0 && size > 0 => format!(
+            "Auto-compacts around {}. Summarizes older turns into handoff notes; the plan, touched files and latest messages stay verbatim.",
+            format_tokens((size as f64 * f64::from(at)).round() as u64)
+        ),
+        _ => "Summarizes older turns into handoff notes; the plan, touched files and latest messages stay verbatim.".to_owned(),
+    }
+}
+
 /// The context card, over the ring it opened from.
 pub(super) struct ContextCard<'a> {
     usage: Usage,
@@ -137,7 +147,7 @@ impl<'a> ContextCard<'a> {
                     .text_size(px(11.5))
                     .line_height(px(16.))
                     .text_color(t.text_muted)
-                    .child("Compacting summarizes tool output first. Your messages and the plan are kept word for word."),
+                    .child(SharedString::from(compaction_note(self.usage.compact_at, window_size))),
             )
             .on_mouse_down_out(dismiss);
         deferred(
@@ -156,7 +166,7 @@ impl<'a> ContextCard<'a> {
 mod tests {
     use dove_agents::{ContextBreakdown, Item, Usage};
 
-    use super::{Filling, filling};
+    use super::{Filling, compaction_note, filling};
 
     #[test]
     fn the_context_splits_into_tools_conversation_and_files() {
@@ -165,5 +175,16 @@ mod tests {
         let said = Item::Assistant { id: "a".into(), text: "x".repeat(148_000) };
         assert_eq!(filling(&usage, &[said]), Some(Filling { tools: 121_000, conversation: 41_000, files: 26_000 }));
         assert_eq!(filling(&Usage::default(), &[]), None);
+    }
+
+    #[test]
+    fn compaction_note_reports_effective_threshold_and_ignores_invalid_values() {
+        let note = compaction_note(Some(0.224), Some(1_000_000));
+        assert!(note.starts_with("Auto-compacts around 224k."), "{note}");
+        for (at, size) in [(None, Some(1_000_000)), (Some(0.0), Some(1_000_000)), (Some(f32::NAN), Some(1_000_000)), (Some(0.224), Some(0))]
+        {
+            let fallback = compaction_note(at, size);
+            assert!(!fallback.contains("Auto-compacts around"), "{fallback}");
+        }
     }
 }

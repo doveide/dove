@@ -420,3 +420,130 @@ fn left_behind_edits_become_a_branch_note() {
     assert!(note.contains("x.rs (modified)") && !note.contains("y.rs"), "{note}");
     assert!(abandoned_edits([user("only talk")].iter()).is_none());
 }
+
+#[test]
+fn large_windows_cap_percentage_and_default_triggers_but_respect_explicit_token_thresholds() {
+    let s = settings();
+    // 1M-window models (DeepSeek V4, Claude 5.x, Gemini 4.x, OpenAI API GPT-6.x)
+    // compact against EFFECTIVE_AUTO_WINDOW (256k), not 875k–950k.
+    assert_eq!(compaction_trigger(1_000_000, &s), 224_000);
+    assert_eq!(compaction_trigger(1_048_576, &with(|s| s.threshold_percent = Some(0.90))), 230_400);
+    assert_eq!(compaction_trigger(1_000_000, &with(|s| s.threshold_percent = Some(0.80))), 204_800);
+    assert!(needs_compaction(230_401, &model(1_000_000), &with(|s| s.threshold_percent = Some(0.90))));
+    assert!(!needs_compaction(230_400, &model(1_000_000), &with(|s| s.threshold_percent = Some(0.90))));
+    // Explicit thresholdTokens overrides the cap up to the full window.
+    assert_eq!(compaction_trigger(1_000_000, &with(|s| s.threshold_tokens = Some(500_000))), 500_000);
+    // Smaller windows (<= 256k) still use their own window unchanged.
+    assert_eq!(compaction_trigger(200_000, &with(|s| s.threshold_percent = Some(0.90))), 180_000);
+}
+
+#[test]
+fn reasoning_models_get_extra_output_headroom_for_notes() {
+    let s = settings();
+    let plain = model(200_000);
+    assert_eq!(notes_max_tokens(&plain, &s), 12_000);
+
+    let thinking = Some(dove_llm::ThinkingSpec {
+        mode: dove_llm::ThinkingMode::Effort,
+        efforts: vec![dove_llm::Effort::Low, dove_llm::Effort::High],
+        budgets: None,
+    });
+    let mut deepseek = model(1_000_000);
+    deepseek.thinking = thinking.clone();
+    deepseek.max_tokens = 262_144;
+    assert_eq!(notes_max_tokens(&deepseek, &s), REASONING_SUMMARY_CAP);
+
+    // Clamped to model.max_tokens when smaller than REASONING_SUMMARY_CAP.
+    let mut tight = model(1_000_000);
+    tight.thinking = thinking.clone();
+    tight.max_tokens = 16_384;
+    assert_eq!(notes_max_tokens(&tight, &s), 16_384);
+
+    // Clamped to window reserve on smaller windows (200k reserve = 25k).
+    let mut mid = model(200_000);
+    mid.thinking = thinking;
+    mid.max_tokens = 128_000;
+    assert_eq!(notes_max_tokens(&mid, &s), 25_000);
+}
+
+#[test]
+fn active_plan_is_preserved_verbatim_and_stale_plan_blocks_are_replaced() {
+    let set_plan = tool_call(
+        "p1",
+        "plan",
+        json!({
+            "set": [
+                { "text": "Audit compaction triggers", "status": "done" },
+                { "text": "Render compaction dividers", "status": "doing", "note": "in chat.rs" },
+                { "text": "Verify E2E on DeepSeek", "status": "todo" }
+            ]
+        }),
+    );
+    let mut entries = vec![
+        message(user("fix compaction")),
+        message(calls(vec![set_plan, edit_call("e1", "src/compaction.rs")])),
+        message(Message::ToolResult(dove_llm::ToolResultMessage {
+            tool_call_id: "p1".into(),
+            tool_name: "plan".into(),
+            content: vec![text_block("ok")],
+            is_error: false,
+            timestamp: 0,
+        })),
+        message(tool_result("e1", "ok")),
+        message(assistant("Updated compaction.")),
+        message(user("next")),
+    ];
+    let branch = chain(entries.clone());
+    let plan = plan_compaction(&branch, &keep(1), None).unwrap();
+    assert_eq!(plan.plan.len(), 3);
+    let summary = assemble_summary(&plan, Some("## Goal\nFix compaction\n\n<plan>\nstale item\n</plan>"), None);
+    assert_eq!(summary.matches("<plan>").count(), 1, "{summary}");
+    assert!(!summary.contains("stale item"), "{summary}");
+    assert!(summary.contains("[x] 1 Audit compaction triggers"), "{summary}");
+    assert!(summary.contains("[>] 2 Render compaction dividers — in chat.rs"), "{summary}");
+    assert!(summary.contains("[ ] 3 Verify E2E on DeepSeek"), "{summary}");
+    // `<plan>` appears before `<files>`.
+    assert!(summary.find("<plan>").unwrap() < summary.find("<files>").unwrap(), "{summary}");
+
+    // On a subsequent compaction, the old `<plan>` block is stripped from `<previous-summary>`.
+    entries.push(EntryBody::Compaction { summary, first_kept_entry_id: "e5".into(), tokens_before: 100 });
+    entries.push(message(user("after")));
+    entries.push(message(assistant("more")));
+    let branch2 = chain(entries);
+    let plan2 = plan_compaction(&branch2, &keep(1), None).unwrap();
+    let (history, _) = summary_requests(&plan2, &model(200_000), &keep(1));
+    let body = text_of(&history.unwrap().messages[0]);
+    assert!(!body.contains("<plan>"), "{body}");
+}
+
+#[test]
+fn retold_tool_results_keep_both_head_and_tail_for_trailing_errors() {
+    let mut output = String::from("HEADER_LINE\n");
+    output.push_str(&"m".repeat(5_000));
+    output.push_str("\nFATAL_ERROR_AT_BOTTOM: assertion failed at line 42");
+    let branch = chain(vec![
+        message(user("run tests")),
+        message(calls(vec![tool_call("b1", "bash", json!({ "command": "cargo test" }))])),
+        message(tool_result("b1", &output)),
+        message(assistant("Investigating")),
+        message(user("continue")),
+    ]);
+    let plan = plan_compaction(&branch, &keep(1), None).unwrap();
+    let (history, _) = summary_requests(&plan, &model(200_000), &keep(1));
+    let body = text_of(&history.unwrap().messages[0]);
+    assert!(body.contains("HEADER_LINE"), "{body}");
+    assert!(body.contains("FATAL_ERROR_AT_BOTTOM: assertion failed at line 42"), "{body}");
+    assert!(body.contains("more characters left out]"), "{body}");
+}
+
+#[test]
+fn in_place_prompt_warns_when_cut_splits_the_current_turn() {
+    let branch = chain(bodies());
+    let whole_turn = plan_compaction(&branch, &keep(1_300), None).unwrap();
+    assert!(whole_turn.turn_prefix.is_empty());
+    assert!(!in_place_prompt(&whole_turn).contains("cut mid-turn"));
+
+    let split_turn = plan_compaction(&branch, &keep(10), None).unwrap();
+    assert!(!split_turn.turn_prefix.is_empty());
+    assert!(in_place_prompt(&split_turn).contains("cut mid-turn"));
+}

@@ -26,6 +26,7 @@ use super::{
     Entry, EntryBody, EntryId,
     context::{entry_message, summary_message},
 };
+use crate::tools::plan::{self, PlanItem};
 
 /// The layout of every set of notes (first, update, in place), written
 /// once and appended to each of those prompts.
@@ -69,12 +70,26 @@ pub const NOTES_TOKENS: u64 = 4_000;
 /// One image: Anthropic's vision docs put a resized image at about 1 600
 /// tokens at most (1.15 megapixels / 750); dove does not look at its size.
 const IMAGE_TOKENS: u64 = 1_600;
-/// Upper bound of the notes' output: three times what they usually take,
-/// so a long session's notes are never cut off.
+/// Upper bound of the notes' output for non-reasoning models: three times
+/// what they usually take, so a long session's notes are never cut off.
 const SUMMARY_TOKENS_CAP: u32 = 12_000;
+/// Upper bound of the notes' output for reasoning models: thinking tokens
+/// often share `max_tokens` with the answer, so 12k can truncate the reply
+/// before the notes finish and force an uncached fallback.
+const REASONING_SUMMARY_CAP: u32 = 32_000;
+/// Practical context ceiling for automatic compaction when a model's
+/// advertised window is larger (e.g. 1M-token models): percentage-based
+/// triggers and default reserves apply to `window.min(EFFECTIVE_AUTO_WINDOW)`
+/// so long sessions compact before recall degrades. An explicit
+/// `thresholdTokens` setting still overrides up to the full `context_window`.
+pub const EFFECTIVE_AUTO_WINDOW: u64 = 256_000;
 /// A summary request's window when the model reports none: the most common
 /// window of today's coding models.
 const ASSUMED_WINDOW: u64 = 200_000;
+/// Opening/closing markers for the deterministic plan block appended to notes.
+const PLAN_OPEN: &str = "<plan>";
+const PLAN_CLOSE: &str = "</plan>";
+const PLAN_CAPTION: &str = "Current plan (keep these item numbers for `plan` updates):";
 /// A compacted context lands at most at this share of the trigger, in
 /// percent (with the notes): the 30 % left over is several steps of work
 /// before the next compaction, not one.
@@ -134,6 +149,8 @@ pub struct CompactionPlan {
     /// Files the condensed work read or changed, most recently touched
     /// first, merged with the previous summary's list.
     pub files: Vec<(String, FileAccess)>,
+    /// The active `plan` items at the moment of compaction, preserved verbatim.
+    pub plan: Vec<PlanItem>,
 }
 
 /// A retold summary request.
@@ -169,18 +186,21 @@ fn prompt_budget(window: u64, s: &CompactionSettings) -> u64 {
 }
 
 /// The context size above which a conversation in a window of
-/// `context_window` tokens is compacted: the configured threshold (tokens,
-/// else share of the window), else the window less its reserve. A token
-/// threshold at or past the window cannot be met and is ignored.
+/// `context_window` tokens is compacted: the configured token threshold
+/// (up to the full window), else the configured share of the effective
+/// auto-compaction window (`window.min(EFFECTIVE_AUTO_WINDOW)`), else that
+/// effective window less its reserve. A token threshold at or past the window
+/// cannot be met and is ignored.
 pub fn compaction_trigger(context_window: u32, s: &CompactionSettings) -> u64 {
     let window = u64::from(context_window);
     if let Some(threshold) = s.threshold_tokens.filter(|&threshold| threshold > 0 && threshold < window) {
         return threshold;
     }
+    let effective = window.min(EFFECTIVE_AUTO_WINDOW);
     if let Some(share) = s.threshold_percent.filter(|share| share.is_finite() && *share > 0.0) {
-        return (window as f64 * f64::from(share.clamp(SHARE_RANGE.0, SHARE_RANGE.1))).round() as u64;
+        return (effective as f64 * f64::from(share.clamp(SHARE_RANGE.0, SHARE_RANGE.1))).round() as u64;
     }
-    prompt_budget(window, s)
+    prompt_budget(effective, s)
 }
 
 /// Whether a context of `ctx_tokens` is past the trigger.
@@ -337,6 +357,7 @@ pub fn plan_compaction(branch: &[Entry], s: &CompactionSettings, model: Option<&
     if let Some(previous) = &previous_summary {
         files::merge_older(&mut files, files::parse_blocks(previous));
     }
+    let plan = plan::replay(branch);
     Some(CompactionPlan {
         first_kept_entry_id: items[first_kept].entry.id.clone(),
         to_summarize,
@@ -344,6 +365,7 @@ pub fn plan_compaction(branch: &[Entry], s: &CompactionSettings, model: Option<&
         previous_summary,
         tokens_before,
         files,
+        plan,
     })
 }
 
@@ -412,6 +434,40 @@ pub fn summary_max_tokens(s: &CompactionSettings) -> u32 {
     (configured_reserve(s) / 2).min(u64::from(SUMMARY_TOKENS_CAP)) as u32
 }
 
+/// The output limit of a notes request for `model`: [`summary_max_tokens`] for
+/// non-reasoning models, and up to [`REASONING_SUMMARY_CAP`] for reasoning
+/// models whose thinking tokens share `max_tokens` (clamped to `model.max_tokens`
+/// and the model's reserve when known).
+pub fn notes_max_tokens(model: &Model, s: &CompactionSettings) -> u32 {
+    let base = summary_max_tokens(s);
+    if model.thinking.is_none() {
+        return base;
+    }
+    let mut cap = base.max(REASONING_SUMMARY_CAP);
+    if model.context_window > 0 {
+        let reserve = window_reserve(u64::from(model.context_window), s).min(u64::from(u32::MAX)) as u32;
+        cap = cap.min(reserve.max(base));
+    }
+    if model.max_tokens > 0 {
+        cap = cap.min(model.max_tokens);
+    }
+    cap.max(1)
+}
+
+/// The prompt appended to the live conversation for in-place compaction.
+/// When the cut falls mid-turn, tells the model to capture the start of the
+/// current turn too since it will be replaced by the notes.
+pub fn in_place_prompt(plan: &CompactionPlan) -> Cow<'static, str> {
+    if plan.turn_prefix.is_empty() {
+        Cow::Borrowed(COMPACTION_IN_PLACE_PROMPT.trim())
+    } else {
+        Cow::Owned(format!(
+            "{}\n\nNote: the current turn is long and will be cut mid-turn. Include the user's current request and the steps already completed in this turn before the latest few messages.",
+            COMPACTION_IN_PLACE_PROMPT.trim()
+        ))
+    }
+}
+
 /// The output limit of the summary of a cut turn's start: a third of the
 /// notes', since it covers one turn.
 fn turn_prefix_max_tokens(s: &CompactionSettings) -> u32 {
@@ -429,13 +485,13 @@ pub fn summary_requests(plan: &CompactionPlan, model: &Model, s: &CompactionSett
         max_tokens,
     };
     let history = (!plan.to_summarize.is_empty()).then(|| {
-        let max_tokens = summary_max_tokens(s);
+        let max_tokens = notes_max_tokens(model, s);
         let conversation = transcript::clamp(transcript::render(&plan.to_summarize), model, max_tokens);
         let body = match &plan.previous_summary {
             Some(previous) => format!(
                 "<conversation>\n{}\n</conversation>\n\n<previous-summary>\n{}\n</previous-summary>\n\n{}",
                 transcript::escape(&conversation),
-                transcript::escape(files::strip_blocks(previous).trim()),
+                transcript::escape(strip_managed_blocks(previous).trim()),
                 UPDATE_NOTES_PROMPT.trim()
             ),
             None => format!("<conversation>\n{}\n</conversation>\n\n{}", transcript::escape(&conversation), FIRST_NOTES_PROMPT.trim()),
@@ -451,11 +507,60 @@ pub fn summary_requests(plan: &CompactionPlan, model: &Model, s: &CompactionSett
     (history, prefix)
 }
 
+/// The deterministic `<plan>` block for `items`; empty when there is no plan.
+fn plan_block(items: &[PlanItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(items.len() + 3);
+    lines.push(PLAN_OPEN.to_owned());
+    lines.push(PLAN_CAPTION.to_owned());
+    for item in items {
+        lines.push(item.row());
+    }
+    lines.push(PLAN_CLOSE.to_owned());
+    lines.join("\n")
+}
+
+/// Remove dove-managed `<plan>` and `<files>` blocks from `text`.
+fn strip_managed_blocks(text: &str) -> String {
+    let without_files = files::strip_blocks(text);
+    strip_tag_blocks(&without_files, PLAN_OPEN, PLAN_CLOSE)
+}
+
+fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(rel) = text[at..].find(open) {
+        let start = at + rel;
+        let inner = start + open.len();
+        let Some(end_rel) = text[inner..].find(close) else { break };
+        let end = inner + end_rel + close.len();
+        let before = text[at..start].trim_end();
+        if !before.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(if out.is_empty() { before } else { before.trim_start() });
+        }
+        at = end;
+    }
+    let rest = text[at..].trim();
+    if !rest.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
 /// The summary to store: the notes (`history`, else the previous notes),
-/// then the summary of a cut turn's start, then the file list in place of
-/// any list the text carried.
+/// then the summary of a cut turn's start, then the live `<plan>` block
+/// (when a plan exists), then the `<files>` list in place of any earlier
+/// dove-managed blocks.
 pub fn assemble_summary(plan: &CompactionPlan, history: Option<&str>, turn_prefix: Option<&str>) -> String {
-    let present = |text: Option<&str>| text.map(|text| files::strip_blocks(text).trim().to_owned()).filter(|t| !t.is_empty());
+    let present = |text: Option<&str>| text.map(|text| strip_managed_blocks(text).trim().to_owned()).filter(|t| !t.is_empty());
     let notes = present(history).or_else(|| present(plan.previous_summary.as_deref()));
     let turn = present(turn_prefix);
     let mut summary = match (notes, turn) {
@@ -464,6 +569,11 @@ pub fn assemble_summary(plan: &CompactionPlan, history: Option<&str>, turn_prefi
         (None, Some(turn)) => format!("{TURN_CAPTION}\n\n{turn}"),
         (None, None) => NOTHING_EARLIER.to_owned(),
     };
+    let plan_text = plan_block(&plan.plan);
+    if !plan_text.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(&plan_text);
+    }
     let block = files_block(&plan.files);
     if !block.is_empty() {
         summary.push_str("\n\n");

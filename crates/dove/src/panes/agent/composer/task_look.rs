@@ -174,6 +174,19 @@ impl Composer {
                 cx.stop_propagation();
                 cx.emit(ComposerEvent::AddContext);
             }));
+        let compacting_pill = self.compacting.is_some().then(|| {
+            h_flex()
+                .id("task-composer-compacting")
+                .flex_none()
+                .gap(px(4.))
+                .py(px(2.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .bg(with_alpha(t.purple, 0x1a))
+                .items_center()
+                .child(Icon::new(IconName::Minimize2).size(px(12.)).text_color(t.purple))
+                .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.purple).child("Compacting…"))
+        });
         let ring = self.context.map(|context| {
             let used = context.used.clamp(0., 1.);
             let full = used >= crate::ai::context_warning();
@@ -227,14 +240,16 @@ impl Composer {
                 }))
                 .child("Promote")
         });
-        // Many chips wrap onto more lines; Promote and the ring keep their
-        // place at the right (leaving the footer bar uncrowded in narrow columns).
+        // Many chips wrap onto more lines; Promote, Compacting and the ring
+        // keep their place at the right (leaving the footer bar uncrowded in
+        // narrow columns).
         h_flex()
             .w_full()
             .min_h(px(21.))
             .gap(px(6.))
             .child(h_flex().flex_1().min_w_0().flex_wrap().gap(px(6.)).children(chips).child(add))
             .children(promote)
+            .children(compacting_pill)
             .children(ring)
             .into_any_element()
     }
