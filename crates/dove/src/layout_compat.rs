@@ -13,9 +13,10 @@ use dove_layout::{
 };
 use dove_types::PaneId;
 use gpui_kit::component::dock::{
-    DockAreaState, DockArrangement as GpuiDockArrangement, DockPlacement, DockState as GpuiDockState, PanelInfo, PanelState,
+    DockArea, DockAreaState, DockArrangement as GpuiDockArrangement, DockPlacement, DockState as GpuiDockState, PaneNode, PaneRef, PanelId,
+    PanelInfo, PanelState,
 };
-use gpui_kit::{Axis, px};
+use gpui_kit::{App, Axis, px};
 use serde_json::Value;
 
 use crate::chrome::nest::NestKind;
@@ -116,6 +117,71 @@ pub fn summarize_from_layout(tree: &LayoutTree) -> Vec<LayoutPaneSummary> {
             summary,
         })
         .collect()
+}
+
+/// Project a live GPUI [`DockArea`] into a [`LayoutTree`] whose [`PaneId`]s
+/// equal each live [`PanelId::as_u64`] 1:1, allowing [`LayoutTree::focus_direction`],
+/// [`LayoutTree::next_tab`], and [`LayoutTree::prev_tab`] to resolve directly
+/// to live [`PanelId`]s across splits and open docks.
+pub fn from_live_dock_area(dock: &DockArea, focused: Option<PanelId>, cx: &App) -> LayoutTree {
+    let mut tree = LayoutTree::new();
+    tree.arrangement = arrangement_from_gpui(dock.arrangement());
+    if let Some(center) = dock.layout(DockPlacement::Center) {
+        tree.center = live_node_to_layout(center.root(), dock, cx);
+    }
+    tree.left = live_dock_to_state(dock, DockPlacement::Left, 264.0, cx);
+    tree.right = live_dock_to_state(dock, DockPlacement::Right, 344.0, cx);
+    tree.bottom = live_dock_to_state(dock, DockPlacement::Bottom, 270.0, cx);
+    tree.focused_pane = focused
+        .map(|id| PaneId(id.as_u64()))
+        .filter(|id| tree.find_pane(*id).is_some())
+        .or_else(|| tree.center.first_active_pane().map(|p| p.id))
+        .or_else(|| tree.all_panes().first().map(|p| p.id));
+    tree
+}
+
+fn live_dock_to_state(dock: &DockArea, placement: DockPlacement, default_size: f32, cx: &App) -> DockState {
+    let open = dock.has_dock(placement) && dock.is_dock_open(placement);
+    let size = dock.dock_size(placement).map(f32::from).unwrap_or(default_size);
+    let root = dock.layout(placement).map(|tree| live_node_to_layout(tree.root(), dock, cx)).filter(|node| !node.is_empty());
+    DockState { open: open && root.is_some(), size, dragged_ratio: None, root }
+}
+
+fn live_node_to_layout(node: &PaneNode, dock: &DockArea, cx: &App) -> LayoutNode {
+    match node.kind() {
+        PaneRef::Split { axis, children, sizes } => {
+            let split_axis = match axis {
+                Axis::Horizontal => SplitAxis::Horizontal,
+                Axis::Vertical => SplitAxis::Vertical,
+            };
+            let child_nodes: Vec<LayoutNode> = children.iter().map(|child| live_node_to_layout(child, dock, cx)).collect();
+            let ratios = if sizes.len() == child_nodes.len() && sizes.iter().all(|s| s.is_some_and(|px| f32::from(px) > 0.0)) {
+                let raw: Vec<f32> = sizes.iter().map(|s| f32::from(s.unwrap())).collect();
+                let sum: f32 = raw.iter().sum();
+                raw.into_iter().map(|r| r / sum).collect()
+            } else if child_nodes.is_empty() {
+                Vec::new()
+            } else {
+                vec![1.0 / child_nodes.len() as f32; child_nodes.len()]
+            };
+            LayoutNode::Split { axis: split_axis, ratios, children: child_nodes }
+        }
+        PaneRef::Tabs { panels, active_ix } => {
+            let mut tabs = Vec::with_capacity(panels.len());
+            let mut active = 0usize;
+            for (ix, &panel_id) in panels.iter().enumerate() {
+                let Some(panel) = dock.panel(panel_id) else {
+                    continue;
+                };
+                if ix == active_ix {
+                    active = tabs.len();
+                }
+                let kind = pane_kind_for_panel_name(panel.panel_name(cx), &Value::Null);
+                tabs.push(PaneRecord::new(PaneId(panel_id.as_u64()), kind));
+            }
+            LayoutNode::tabs(tabs, active)
+        }
+    }
 }
 
 /// Convert GPUI's [`DockArrangement`](GpuiDockArrangement) into [`dove_layout::DockArrangement`].
@@ -392,5 +458,62 @@ mod tests {
             assert_eq!(kind, expected, "panel {name}");
             assert_eq!(panel_name_for_pane_kind(&kind), name);
         }
+    }
+
+    #[test]
+    fn spatial_focus_and_tab_cycling_work_across_splits_and_open_docks() {
+        use dove_layout::{Direction, DockEdge, LayoutRegion};
+
+        let mut tree = LayoutTree::new();
+        let left_explorer = PaneId(10);
+        let center_left_a = PaneId(20);
+        let center_left_b = PaneId(21);
+        let center_right = PaneId(22);
+        let right_agents = PaneId(30);
+        let bottom_term = PaneId(40);
+        let bottom_problems = PaneId(41);
+
+        tree.open_tab(LayoutRegion::Dock(DockEdge::Left), PaneRecord::new(left_explorer, PaneKind::Explorer));
+        tree.open_tab(
+            LayoutRegion::Center,
+            PaneRecord::new(center_left_a, PaneKind::File { path: PathBuf::from("a.rs"), markdown: false }),
+        );
+        tree.open_tab_in_group(
+            center_left_a,
+            PaneRecord::new(center_left_b, PaneKind::File { path: PathBuf::from("b.rs"), markdown: false }),
+        )
+        .unwrap();
+        tree.split_horizontal(
+            center_left_b,
+            PaneRecord::new(center_right, PaneKind::File { path: PathBuf::from("c.rs"), markdown: false }),
+        )
+        .unwrap();
+        tree.open_tab(LayoutRegion::Dock(DockEdge::Right), PaneRecord::new(right_agents, PaneKind::Agent { session_id: None }));
+        tree.open_tab(LayoutRegion::Dock(DockEdge::Bottom), PaneRecord::new(bottom_term, PaneKind::Terminal { shell: None }));
+        tree.open_tab_in_group(bottom_term, PaneRecord::new(bottom_problems, PaneKind::Problems)).unwrap();
+
+        // Start focused on center_left_b (second tab of left center split).
+        assert!(tree.activate_tab(center_left_b));
+        assert_eq!(tree.focused_pane, Some(center_left_b));
+
+        // Tab cycling wraps inside the focused tab group.
+        assert_eq!(tree.next_tab(), Some(center_left_a));
+        assert_eq!(tree.next_tab(), Some(center_left_b));
+        assert_eq!(tree.prev_tab(), Some(center_left_a));
+        assert_eq!(tree.prev_tab(), Some(center_left_b));
+
+        // Spatial navigation: Left -> Explorer, Right -> center_left_b -> center_right -> right_agents.
+        assert_eq!(tree.focus_direction(Direction::Left), Some(left_explorer));
+        assert_eq!(tree.focus_direction(Direction::Right), Some(center_left_b));
+        assert_eq!(tree.focus_direction(Direction::Right), Some(center_right));
+        assert_eq!(tree.focus_direction(Direction::Right), Some(right_agents));
+
+        // From center_right, Down -> bottom dock active pane (bottom_problems), Up -> back to center.
+        assert!(tree.activate_tab(center_right));
+        assert_eq!(tree.focus_direction(Direction::Down), Some(bottom_problems));
+        // Tab cycling inside bottom dock cycles between bottom_problems and bottom_term.
+        assert_eq!(tree.next_tab(), Some(bottom_term));
+        assert_eq!(tree.prev_tab(), Some(bottom_problems));
+        assert!(matches!(tree.focus_direction(Direction::Up), Some(id) if id == center_left_b || id == center_right));
     }
 }

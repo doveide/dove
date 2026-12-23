@@ -226,6 +226,11 @@ pub fn stage_lines(root: &Path, file: &FileDiff, picked: &dyn Fn(usize, usize) -
         return crate::stage(root, &[file.path().to_string()]);
     }
     let patch = build_patch(file, picked, PatchMode::Forward).ok_or_else(|| anyhow!("no changed lines are picked"))?;
+    apply_cached_patch(root, &patch)
+}
+
+/// Apply a unified diff patch directly to the repository's git index (`--cached`).
+pub fn apply_cached_patch(root: &Path, patch: &str) -> Result<()> {
     cli::git_stdin(root, &["apply", "--cached", "--whitespace=nowarn", "-"], patch.as_bytes())?;
     Ok(())
 }

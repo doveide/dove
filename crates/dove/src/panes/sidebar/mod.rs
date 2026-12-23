@@ -169,6 +169,11 @@ impl SidebarPanel {
         self.tree.update(cx, |tree, cx| tree.reveal_folder(path, cx));
     }
 
+    /// The currently active sidebar tab.
+    pub fn tab(&self) -> SidebarTab {
+        self.tab
+    }
+
     /// Show `tab` with the keys in it (the query field on Search).
     pub fn show_tab(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;

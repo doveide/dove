@@ -105,57 +105,9 @@ pub(crate) fn github_link(remote: &str, commit: &str, relative: &str, first: u32
     Some(format!("https://github.com/{repo}/blob/{commit}/{path}#{lines}"))
 }
 
-/// The comment that starts a line in `language`.
-pub(crate) fn line_comment(language: &str) -> Option<&'static str> {
-    Some(match language {
-        "rust" | "c" | "cpp" | "go" | "javascript" | "typescript" | "tsx" | "java" | "kotlin" | "swift" | "csharp" | "zig" | "dart"
-        | "scala" | "json" => "//",
-        "python" | "bash" | "toml" | "yaml" | "ruby" | "make" | "cmake" | "powershell" | "r" | "elixir" | "nix" => "#",
-        "lua" | "sql" | "haskell" => "--",
-        _ => return None,
-    })
-}
-
-/// `lines` with a line comment put on each, at the smallest indent, or
-/// taken off when every non-blank line already has one.
-pub(crate) fn toggle_comments(lines: &[&str], prefix: &str) -> Vec<String> {
-    let filled: Vec<&&str> = lines.iter().filter(|line| !line.trim().is_empty()).collect();
-    let commented = !filled.is_empty() && filled.iter().all(|line| line.trim_start().starts_with(prefix));
-    if commented {
-        return lines
-            .iter()
-            .map(|line| {
-                if line.trim().is_empty() {
-                    return line.to_string();
-                }
-                let indent = line.len() - line.trim_start().len();
-                let rest = &line[indent + prefix.len()..];
-                format!("{}{}", &line[..indent], rest.strip_prefix(' ').unwrap_or(rest))
-            })
-            .collect();
-    }
-    // The leading whitespace every line shares, so lines indented with
-    // different characters (a tab, a no-break space) are cut where they agree.
-    let indent = filled.iter().fold(None::<&str>, |common, line| {
-        let lead = &line[..line.len() - line.trim_start().len()];
-        Some(match common {
-            None => lead,
-            Some(common) => {
-                let shared = common
-                    .char_indices()
-                    .zip(lead.chars())
-                    .find(|((_, a), b)| a != b)
-                    .map_or(common.len().min(lead.len()), |((at, _), _)| at);
-                &common[..shared]
-            }
-        })
-    });
-    let indent = indent.map_or(0, str::len);
-    lines
-        .iter()
-        .map(|line| if line.trim().is_empty() { line.to_string() } else { format!("{}{prefix} {}", &line[..indent], &line[indent..]) })
-        .collect()
-}
+use super::comments::line_comment;
+#[cfg(test)]
+use super::comments::toggle_line_comments as toggle_comments;
 
 /// What a right-click found before its menu opens.
 #[derive(Default)]
@@ -859,23 +811,7 @@ impl FilePanel {
 
     /// Ctrl /: comment the selected lines, or uncomment them.
     pub(super) fn toggle_line_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prefix) = line_comment(crate::panes::language_for(&self.path)) else {
-            return;
-        };
-        let (first, last) = self.menu_lines(cx);
-        let rope = self.editor.read(cx).text().clone();
-        let lines = rope.lines_len();
-        let start = rope.line_start_offset((first as usize - 1).min(lines - 1));
-        let end = rope.line_end_offset((last as usize - 1).min(lines - 1));
-        let text = rope.slice(start..end).to_string();
-        let old: Vec<&str> = text.split('\n').collect();
-        let new = toggle_comments(&old, prefix).join("\n");
-        self.editor.update(cx, |editor, cx| {
-            editor.set_selected_range(start..end, cx);
-            editor.replace(new.clone(), window, cx);
-            editor.set_selected_range(start..start + new.len(), cx);
-        });
-        self.on_edit(cx);
+        self.toggle_comments(window, cx);
     }
 
     /// Stage or revert the git change under the cursor (the saved file

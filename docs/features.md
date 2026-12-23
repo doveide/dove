@@ -1840,6 +1840,16 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+Shift+L (terminal) | Add the selection, or the latest output, to the agent chat. Ctrl+L, Ctrl+G, Ctrl+N, Ctrl+J, Ctrl+Q and Ctrl+/ stay the shell's |
 | Shift+PageUp / PageDown (terminal) | Scroll back |
 
+### Named commands & bookmarks (`keymap.jsonc` / Command Palette)
+
+Every editor, navigation, and git action is exposed as a stable `dove::*` command in the Command Palette (`>`), `CommandRegistry`, and `keymap.jsonc`'s live JSON Schema so Vim leader mappings and custom chords bind cleanly:
+
+- **Comments (`dove::ToggleComments`, alias `dove::ToggleLineComment`):** toggles line comments on the cursor line or full/multi-line selections across languages, and toggles block comments (`/* ... */`, `<!-- ... -->`, `{- ... -}`, `--[[ ... ]]`) around mid-line partial selections or block-comment-only languages.
+- **Git hunks (`dove::StageHunk`, `dove::ResetHunk`, `dove::PreviewHunk`, `dove::ToggleBlame`):** stage the hunk (or selected lines within a hunk) directly into the git index, reset the hunk back to the index inside the editor buffer with full undo support, or toggle an inline diff hunk preview card (`LineGap`) with Stage / Reset / Close controls.
+- **Bookmarks (`dove::ToggleBookmark`, `dove::NextBookmark`, `dove::PreviousBookmark`, `dove::ListBookmarks`):** mark and unmark lines per project (persisted in `state.json`), highlighted in the gutter and scrollbar overview ruler, tracking line insertions/deletions automatically. Cycle forward/backward across files with wrap-around, or browse and fuzzy-jump to bookmarks via the Command Palette (`'` prefix or `List bookmarks…`).
+- **Spatial pane focus & tab cycling (`dove::FocusPaneLeft`, `dove::FocusPaneRight`, `dove::FocusPaneUp`, `dove::FocusPaneDown`, `dove::NextTab`, `dove::PreviousTab`):** move focus spatially to the nearest visible pane across splits and open docks from any pane (editor, terminal, explorer, git, agent), and wrap-cycle tabs inside the focused pane group.
+- **Editor & sidebar helpers (`dove::CopyFileLocation`, `dove::SelectAll`, `dove::FindInFile`, `dove::ToggleOutline`, `dove::FocusExplorer`, `dove::ToggleLeftDock`, `dove::ToggleRightDock`, `dove::AcceptInlineSuggestion`, `dove::AcceptInlineSuggestionWord`, `dove::RenameSymbol`):** copy `<relative_path>:<line>` to the clipboard, select all text, open the in-file find bar, focus the Files sidebar without closing it, toggle focus to the Outline tab, and accept full or single-word inline completions.
+
 
 ## Narrow windows and the keyboard
 

@@ -495,6 +495,8 @@ pub struct Workspace {
     blank: bool,
     /// The files that were in front, for Back and Forward.
     history: History,
+    /// Per-project line bookmarks (persisted in `state.json`).
+    bookmarks: crate::bookmarks::BookmarkStore,
     /// The Code view's arrangement: hidden panels, closed tabs.
     code: code_layout::State,
     /// F6's areas, the keys overlay, the jump to what needs you, the
@@ -633,6 +635,14 @@ impl Workspace {
             cx.observe_global::<crate::shell::updates::Updates>(|_, cx| cx.notify()),
         ];
 
+        let bookmarks = if blank {
+            crate::bookmarks::BookmarkStore::new()
+        } else {
+            let key = settings::project_key(&project_root);
+            let saved = settings::state::read(|state| state.bookmarks.get(&key).cloned().unwrap_or_default());
+            crate::bookmarks::BookmarkStore::from_bookmarks(saved)
+        };
+
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             weak,
@@ -663,6 +673,7 @@ impl Workspace {
             save_task: None,
             blank,
             history: History::default(),
+            bookmarks,
             code: code_layout::State::default(),
             keys: keyboard::State::default(),
             dock_fit: DockFit::default(),
@@ -1433,6 +1444,204 @@ impl Workspace {
         };
         self.close_transient(window, cx);
         self.focus_panel(panel, window, cx);
+    }
+
+    /// Currently focused live panel id (or last focused block's active panel).
+    fn focused_panel_id(&self, window: &Window, cx: &App) -> Option<PanelId> {
+        let dock = self.dock_area.read(cx);
+        self.blocks
+            .iter()
+            .find(|block| dock.panel(block.active).is_some_and(|panel| panel.focus_handle(cx).contains_focused(window, cx)))
+            .map(|block| block.active)
+            .or_else(|| self.focused_block.and_then(|node| self.blocks.iter().find(|block| block.node == node)).map(|block| block.active))
+            .or_else(|| self.active_file().map(|file| PanelId::from(file.entity_id())))
+    }
+
+    /// `dove::FocusPaneLeft/Right/Up/Down`: move keyboard focus spatially to
+    /// the nearest visible pane in `direction` across splits and open docks.
+    fn focus_pane_direction(&mut self, direction: dove_layout::Direction, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_transient(window, cx);
+        if matches!(direction, dove_layout::Direction::Right)
+            && self.sidebar_railed()
+            && self.code_part_focus(true, cx).is_some_and(|f| f.contains_focused(window, cx))
+        {
+            self.close_over(window, cx);
+            return;
+        }
+        if matches!(direction, dove_layout::Direction::Left)
+            && self.agents_railed()
+            && self.code_part_focus(false, cx).is_some_and(|f| f.contains_focused(window, cx))
+        {
+            self.close_over(window, cx);
+            return;
+        }
+        let focused = self.focused_panel_id(window, cx);
+        let mut tree = crate::layout_compat::from_live_dock_area(self.dock_area.read(cx), focused, cx);
+        if let Some(target) = tree.focus_direction(direction) {
+            self.focus_panel(PanelId::from_u64(target.0), window, cx);
+        }
+    }
+
+    /// `dove::NextTab` / `dove::PreviousTab`: cycle to the next or previous tab
+    /// (wrapping around) inside the currently focused pane group.
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_transient(window, cx);
+        let focused = self.focused_panel_id(window, cx);
+        // When the focused panel is the standalone Sidebar, cycle its internal tabs.
+        if let Some(panel_id) = focused
+            && let Some(block) = self.blocks.iter().find(|block| block.active == panel_id)
+            && block.panels.len() == 1
+            && let Some(sidebar) = self.dock_area.read(cx).panel(panel_id).and_then(|panel| panel.view().downcast::<SidebarPanel>().ok())
+        {
+            sidebar.update(cx, |sidebar, cx| {
+                let all = SidebarTab::ALL;
+                let ix = all.iter().position(|tab| *tab == sidebar.tab()).unwrap_or(0);
+                let next = if forward { (ix + 1) % all.len() } else { (ix + all.len() - 1) % all.len() };
+                sidebar.show_tab(all[next], window, cx);
+            });
+            return;
+        }
+        let mut tree = crate::layout_compat::from_live_dock_area(self.dock_area.read(cx), focused, cx);
+        let target = if forward { tree.next_tab() } else { tree.prev_tab() };
+        if let Some(target) = target {
+            self.focus_panel(PanelId::from_u64(target.0), window, cx);
+        }
+    }
+
+    /// `dove::FocusExplorer`: open (if hidden) and focus the Files sidebar
+    /// without closing it when already open.
+    fn focus_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sidebar) = self.reveal_sidebar(SidebarTab::Files, window, cx) {
+            sidebar.update(cx, |sidebar, cx| sidebar.show_tab(SidebarTab::Files, window, cx));
+        }
+    }
+
+    /// `dove::ToggleOutline`: open and focus the sidebar's Outline tab, or
+    /// return focus to the active editor when Outline is already focused.
+    fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_focused = self.code_layout.sidebar
+            && self.panels_of::<SidebarPanel>(cx).into_iter().next().is_some_and(|sidebar| {
+                let read = sidebar.read(cx);
+                read.tab() == SidebarTab::Outline && read.focus_handle(cx).contains_focused(window, cx)
+            });
+        if already_focused {
+            if self.sidebar_railed() {
+                self.close_over(window, cx);
+            } else if let Some(file) = self.active_file() {
+                file.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            return;
+        }
+        if let Some(sidebar) = self.reveal_sidebar(SidebarTab::Outline, window, cx) {
+            sidebar.update(cx, |sidebar, cx| sidebar.show_tab(SidebarTab::Outline, window, cx));
+        }
+    }
+
+    /// 0-based bookmarked lines in `path`.
+    pub(crate) fn bookmark_lines_for(&self, path: &Path) -> Vec<usize> {
+        self.bookmarks.lines_for_file(path)
+    }
+
+    fn persist_bookmarks(&self, cx: &App) {
+        if self.blank {
+            return;
+        }
+        let key = settings::project_key(&self.root(cx));
+        let list = self.bookmarks.all().to_vec();
+        settings::state::update(move |state| {
+            if list.is_empty() {
+                state.bookmarks.remove(&key);
+            } else {
+                state.bookmarks.insert(key, list);
+            }
+        });
+    }
+
+    fn sync_file_bookmarks(&self, path: &Path, cx: &mut Context<Self>) {
+        let lines = self.bookmarks.lines_for_file(path);
+        for file in self.panels_of::<FilePanel>(cx) {
+            if same_path(file.read(cx).path(), path) {
+                file.update(cx, |file, cx| file.set_bookmarks(&lines, cx));
+            }
+        }
+    }
+
+    /// Adjust bookmark line numbers when lines are inserted or deleted in `path`.
+    pub(crate) fn adjust_bookmarks_for_edit(&mut self, path: &Path, edit_line: usize, line_delta: isize, cx: &mut Context<Self>) {
+        if self.bookmarks.adjust_for_edit(path, edit_line, line_delta) {
+            self.persist_bookmarks(cx);
+            self.sync_file_bookmarks(path, cx);
+        }
+    }
+
+    /// `dove::ToggleBookmark`: toggle a bookmark on the active file's current line.
+    fn toggle_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            notify(window, cx, NoticeLevel::Info, "Open a file to toggle a bookmark");
+            return;
+        };
+        let (path, line, preview) = {
+            let read = file.read(cx);
+            let line = read.cursor_line(cx);
+            let preview = read.line_text(line, cx).map(|s| s.trim().chars().take(80).collect::<String>());
+            (read.path().to_path_buf(), line, preview)
+        };
+        let added = self.bookmarks.toggle(path.clone(), line, preview);
+        self.persist_bookmarks(cx);
+        self.sync_file_bookmarks(&path, cx);
+        let root = self.root(cx);
+        let loc = crate::bookmarks::format_file_location(&path, Some(&root), line);
+        let msg = if added { format!("Bookmark added at {loc}") } else { format!("Bookmark removed at {loc}") };
+        notify(window, cx, NoticeLevel::Info, msg);
+    }
+
+    /// `dove::NextBookmark` / `dove::PreviousBookmark`: jump across project bookmarks.
+    fn jump_bookmark(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_file().map(|file| {
+            let read = file.read(cx);
+            (read.path().to_path_buf(), read.cursor_line(cx))
+        });
+        let target = if forward {
+            self.bookmarks.next_after(active.as_ref().map(|(p, _)| p.as_path()), active.as_ref().map_or(0, |(_, l)| *l))
+        } else {
+            self.bookmarks.prev_before(active.as_ref().map(|(p, _)| p.as_path()), active.as_ref().map_or(0, |(_, l)| *l))
+        }
+        .cloned();
+        let Some(bookmark) = target else {
+            notify(window, cx, NoticeLevel::Info, "No bookmarks set");
+            return;
+        };
+        self.open_file_at(bookmark.path, bookmark.line as u32 + 1, 0, window, cx);
+    }
+
+    /// `dove::ListBookmarks`: open the Command Palette in Bookmarks mode.
+    fn list_bookmarks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::Bookmarks, window, cx);
+    }
+
+    /// Build enriched bookmark rows with live line previews for the Command Palette.
+    fn bookmark_palette_items(&self, cx: &App) -> Vec<crate::palette::BookmarkItem> {
+        let root = self.root(cx);
+        let open_files = self.panels_of::<FilePanel>(cx);
+        self.bookmarks
+            .all()
+            .iter()
+            .map(|bm| {
+                let live_preview = open_files
+                    .iter()
+                    .find(|file| same_path(file.read(cx).path(), &bm.path))
+                    .and_then(|file| file.read(cx).line_text(bm.line, cx))
+                    .map(|line| line.trim().chars().take(100).collect::<String>())
+                    .filter(|s| !s.is_empty());
+                let preview = live_preview.or_else(|| bm.label.clone());
+                crate::palette::BookmarkItem {
+                    path: bm.path.clone(),
+                    display_path: crate::bookmarks::display_path(&bm.path, Some(&root)),
+                    line: bm.line,
+                    preview,
+                }
+            })
+            .collect()
     }
 
     /// Give focus back to the last focused block.
@@ -3097,6 +3306,7 @@ impl Workspace {
             new_files,
             branch: project.git().map(|git| SharedString::from(git.branch.name.clone())),
             active: self.active_file().map(|file| file.read(cx).path().to_path_buf()),
+            bookmarks: self.bookmark_palette_items(cx),
         };
         self.palette.update(cx, |palette, cx| palette.open(mode, context, window, cx));
     }
@@ -3538,6 +3748,26 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split(Placement::Right, window, cx)))
                     .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split(Placement::Bottom, window, cx)))
                     .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| this.toggle_explorer(window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusExplorer, window, cx| this.focus_explorer(window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleOutline, window, cx| this.toggle_outline(window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusPaneLeft, window, cx| {
+                        this.focus_pane_direction(dove_layout::Direction::Left, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusPaneRight, window, cx| {
+                        this.focus_pane_direction(dove_layout::Direction::Right, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusPaneUp, window, cx| {
+                        this.focus_pane_direction(dove_layout::Direction::Up, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusPaneDown, window, cx| {
+                        this.focus_pane_direction(dove_layout::Direction::Down, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(true, window, cx)))
+                    .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(false, window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleBookmark, window, cx| this.toggle_bookmark(window, cx)))
+                    .on_action(cx.listener(|this, _: &NextBookmark, window, cx| this.jump_bookmark(true, window, cx)))
+                    .on_action(cx.listener(|this, _: &PreviousBookmark, window, cx| this.jump_bookmark(false, window, cx)))
+                    .on_action(cx.listener(|this, _: &ListBookmarks, window, cx| this.list_bookmarks(window, cx)))
                     .on_action(cx.listener(|this, _: &ToggleGitPanel, window, cx| this.toggle_git_panel(window, cx)))
                     .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| this.toggle_side(DockPlacement::Left, window, cx)))
                     .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| this.toggle_side(DockPlacement::Right, window, cx)))
@@ -3637,6 +3867,51 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &CloseFile, window, cx| {
                         if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
                             file.update(cx, |file, cx| file.close(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleComments, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.toggle_comments(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &StageHunk, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.stage_hunk(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &ResetHunk, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.reset_hunk(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &PreviewHunk, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.toggle_preview_hunk(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &CopyFileLocation, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.copy_file_location(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.select_all(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &FindInFile, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.open_find_bar(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &AcceptInlineSuggestion, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.accept_inline_suggestion(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &AcceptInlineSuggestionWord, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.accept_inline_suggestion_word(window, cx));
                         }
                     }))
                     .on_action(cx.listener(|this, _: &BuildProject, window, cx| this.run_job(Job::Build, window, cx)))
