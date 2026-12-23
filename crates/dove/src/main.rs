@@ -26,6 +26,10 @@ mod capture;
 mod changes;
 mod chrome;
 mod cli;
+// Command registry and keymap dispatcher bridge onto GPUI actions (#485);
+// dispatch/resolution helpers are consumed incrementally by #489/#30/#567.
+#[allow(dead_code)]
+mod commands;
 mod crash;
 mod desktop_dock;
 mod diagram;
@@ -43,6 +47,10 @@ mod http_client;
 mod image_cache;
 mod keys;
 mod kit;
+// Bidirectional DockAreaState <-> dove_layout::LayoutTree adapter (#485);
+// layout projection helpers are consumed incrementally as views migrate.
+#[allow(dead_code)]
+mod layout_compat;
 mod lean;
 mod live_share;
 mod lsp;
@@ -326,6 +334,7 @@ fn main() {
         desktop_dock::DesktopDock::init(cx);
         driving::DrivingIndicator::init(cx);
         actions::bind_keys(cx);
+        commands::init(cx);
         first_run::keymap::install(cx);
         dove_terminal::init(cx);
         // Before the first window: each opens at the text size.

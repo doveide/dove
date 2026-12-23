@@ -650,7 +650,8 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
             Ok(json!({ "settled": settled }))
         }
         Command::Action { name, data } => {
-            let action = cx.update(|cx| cx.build_action(&name, data)).map_err(|error| error.to_string())?;
+            let invocation = dove_commands::CommandInvocation { id: name.into(), args: data };
+            let action = cx.update(|cx| crate::commands::resolve_action(&invocation, cx)).map_err(|error| error.to_string())?;
             let available = with_window(handle, cx, |window, cx| {
                 let available = window.is_action_available(action.as_ref(), cx);
                 window.dispatch_action(action, cx);

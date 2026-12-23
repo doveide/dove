@@ -288,28 +288,7 @@ fn saved_drags(json: &str) -> Option<HashMap<DockPlacement, f32>> {
 /// and the files it had open, in order. `None` for this version's layout
 /// or what isn't one.
 fn older_layout(json: &str) -> Option<(u64, Vec<PathBuf>)> {
-    fn files(state: &serde_json::Value, out: &mut Vec<PathBuf>) {
-        if state.get("panel_name").and_then(serde_json::Value::as_str) == Some(crate::panes::file::PANEL_NAME)
-            && let Some(path) = state.pointer("/info/panel/path").and_then(serde_json::Value::as_str)
-            && !out.iter().any(|known| known.as_os_str() == path)
-        {
-            out.push(PathBuf::from(path));
-        }
-        match state {
-            serde_json::Value::Object(map) => map.values().for_each(|value| files(value, out)),
-            serde_json::Value::Array(items) => items.iter().for_each(|value| files(value, out)),
-            _ => {}
-        }
-    }
-    let layout: serde_json::Value = serde_json::from_str(json).ok()?;
-    layout.get("center")?;
-    let version = layout.get("version").and_then(serde_json::Value::as_u64).unwrap_or(0);
-    if version == LAYOUT_VERSION as u64 {
-        return None;
-    }
-    let mut out = Vec::new();
-    files(&layout, &mut out);
-    Some((version, out))
+    dove_layout::extract_older_layout_files(json, LAYOUT_VERSION as u32)
 }
 
 /// The theme preference (`appearance.theme`) that picks `key`.
@@ -1235,6 +1214,15 @@ impl Workspace {
             Ok(()) => self.last_saved = Some(state),
             Err(err) => log::error!("could not save layout: {err:#}"),
         }
+    }
+
+    /// Project the live Code view `DockArea` into the GPUI-free [`dove_layout::LayoutTree`] model.
+    // Exposed for layout inspection and incremental migration off DockArea (#485).
+    #[allow(dead_code)]
+    pub(crate) fn layout_tree(&self, cx: &App) -> dove_layout::LayoutTree {
+        let dock = self.views.code().dock.read(cx);
+        let state = dock.dump(cx);
+        crate::layout_compat::from_dock_area_state(&state, Some(&self.dock_fit.dragged), Some(dock.arrangement()))
     }
 
     /// Whether this workspace can be dehydrated safely while hidden in the

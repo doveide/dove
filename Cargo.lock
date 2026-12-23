@@ -2219,6 +2219,7 @@ dependencies = [
  "dove-agent",
  "dove-agents",
  "dove-build",
+ "dove-commands",
  "dove-config",
  "dove-dap",
  "dove-diff",
@@ -2226,6 +2227,7 @@ dependencies = [
  "dove-flow",
  "dove-git",
  "dove-home",
+ "dove-layout",
  "dove-llm",
  "dove-lsp",
  "dove-os",
@@ -2365,6 +2367,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dove-commands"
+version = "0.1.4"
+dependencies = [
+ "dove-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dove-config"
 version = "0.1.4"
 dependencies = [
@@ -2456,6 +2467,16 @@ name = "dove-home"
 version = "0.1.4"
 dependencies = [
  "dirs 6.0.0",
+]
+
+[[package]]
+name = "dove-layout"
+version = "0.1.4"
+dependencies = [
+ "anyhow",
+ "dove-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

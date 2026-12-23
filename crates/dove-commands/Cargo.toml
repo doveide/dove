@@ -1,0 +1,15 @@
+[package]
+name = "dove-commands"
+description = "GPUI-free command registry, aliases, headless execution, and chorded keymap dispatcher for dove"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dove-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

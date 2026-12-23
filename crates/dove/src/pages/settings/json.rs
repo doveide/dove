@@ -65,7 +65,7 @@ pub fn hint(setting: &Setting) -> String {
 fn dynamic_enums() -> DynamicEnums {
     let languages = dove_lsp::registry::registry().languages.iter().map(|lang| lang.id.clone()).collect();
     let themes = crate::theme::registry_snapshot().theme_ids();
-    DynamicEnums { themes, fonts: vec!["JetBrains Mono".into(), "Inter".into()], languages, actions: Vec::new() }
+    DynamicEnums { themes, fonts: vec!["JetBrains Mono".into(), "Inter".into()], languages, actions: crate::commands::command_ids() }
 }
 
 /// Complete Draft 2019-09 JSON Schema for user `settings.jsonc` / `settings.json`.
@@ -228,6 +228,11 @@ mod tests {
         // Fonts offer suggestions without a restrictive enum.
         assert!(properties["appearance.code_font"].get("enum").is_none());
         assert!(properties["terminal.font"].get("enum").is_none());
+
+        // Dynamic enums populate actions from the central CommandRegistry.
+        let actions = dynamic_enums().actions;
+        assert!(actions.iter().any(|id| id == "dove::OpenSettings"));
+        assert!(actions.iter().any(|id| id == "dove::CommandPalette"));
 
         // Project schema contains only project-allowed settings.
         let proj_schema = project_schema();

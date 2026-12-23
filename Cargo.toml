@@ -27,6 +27,8 @@ members = [
     "crates/dove-types",
     "crates/dove-theme",
     "crates/dove-scheduler",
+    "crates/dove-layout",
+    "crates/dove-commands",
     "crates/xtask",
 ]
 default-members = ["crates/dove"]
@@ -61,6 +63,9 @@ dove-types = { path = "crates/dove-types" }
 # Data-driven GPUI-free theme engine: built-in & user themes, Refineable overrides, auto-slots, watcher.
 dove-theme = { path = "crates/dove-theme" }
 dove-scheduler = { path = "crates/dove-scheduler" }
+# GPUI-free workspace layout model and command/keymap dispatch.
+dove-layout = { path = "crates/dove-layout" }
+dove-commands = { path = "crates/dove-commands" }
 dove-terminal = { path = "crates/dove-terminal" }
 dove-git = { path = "crates/dove-git" }
 dove-agents = { path = "crates/dove-agents" }
