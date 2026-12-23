@@ -10,14 +10,19 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::{Regex, RegexBuilder};
+
+use crate::project::trigram::{
+    self, MAX_SEARCH_FILE_BYTES, ReadOutcome, TrigramQuery, TrigramSnapshot, is_binary, push_relative, read_bytes_into,
+};
 
 /// How the query is read: the search field's Aa, W and .* toggles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +35,75 @@ pub struct Options {
     pub regex: bool,
 }
 
+/// Compiled search plan: the UTF-8 regex for line extraction and replace, a
+/// matching raw-byte regex to prefilter files without UTF-8 validation, and an
+/// optional trigram query for instant candidate filtering in [`TrigramSnapshot`].
+#[derive(Clone)]
+pub struct SearchPlan {
+    pub text: Regex,
+    byte: regex::bytes::Regex,
+    trigrams: Option<TrigramQuery>,
+    case_sensitive: bool,
+}
+
+impl SearchPlan {
+    /// Compile a plan for a user query and `options`; `Ok(None)` for an empty
+    /// query, or the syntax error message.
+    pub fn for_query(query: &str, options: Options) -> Result<Option<Self>, String> {
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let pattern = if options.regex { query.to_string() } else { regex::escape(query) };
+        let pattern = if options.word { format!(r"\b(?:{pattern})\b") } else { pattern };
+        let text = build_text_regex(&pattern, !options.case)?;
+        let byte = build_byte_regex(&pattern, !options.case)?;
+        let trigrams =
+            if options.regex { TrigramQuery::from_regex(query, options.case) } else { TrigramQuery::from_literal(query, options.case) };
+        Ok(Some(Self { text, byte, trigrams, case_sensitive: options.case }))
+    }
+
+    /// Compile a case-insensitive plan matching any of `patterns` (`By meaning`).
+    pub fn for_any_of(patterns: &[String]) -> Result<Self, String> {
+        let joined: Vec<String> = patterns.iter().map(|pattern| format!("(?:{pattern})")).collect();
+        let pattern = joined.join("|");
+        let text = build_text_regex(&pattern, true)?;
+        let byte = build_byte_regex(&pattern, true)?;
+        let trigrams = TrigramQuery::from_any_of(patterns);
+        Ok(Self { text, byte, trigrams, case_sensitive: false })
+    }
+
+    /// Wrap an already-built `(text, byte)` regex pair and optional trigram
+    /// filter (used by command-palette declaration search).
+    pub fn custom(text: Regex, byte: regex::bytes::Regex, trigrams: Option<TrigramQuery>, case_sensitive: bool) -> Self {
+        Self { text, byte, trigrams, case_sensitive }
+    }
+}
+
+fn build_text_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .multi_line(true)
+        // `\r\n` is one line ending: `$` matches before it, `.` stops at it.
+        .crlf(true)
+        .size_limit(1 << 22)
+        .build()
+        .map_err(|err| match err {
+            regex::Error::Syntax(text) => text.lines().last().unwrap_or("not a regular expression").trim().to_string(),
+            other => other.to_string(),
+        })
+}
+
+fn build_byte_regex(pattern: &str, case_insensitive: bool) -> Result<regex::bytes::Regex, String> {
+    regex::bytes::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .multi_line(true)
+        .crlf(true)
+        .unicode(true)
+        .size_limit(1 << 22)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
 /// What `query` matches under `options`; `Ok(None)` for an empty query, the
 /// reason for a regular expression that doesn't parse.
 pub fn matcher(query: &str, options: Options) -> Result<Option<Regex>, String> {
@@ -38,18 +112,7 @@ pub fn matcher(query: &str, options: Options) -> Result<Option<Regex>, String> {
     }
     let pattern = if options.regex { query.to_string() } else { regex::escape(query) };
     let pattern = if options.word { format!(r"\b(?:{pattern})\b") } else { pattern };
-    RegexBuilder::new(&pattern)
-        .case_insensitive(!options.case)
-        .multi_line(true)
-        // `\r\n` is one line ending: `$` matches before it, `.` stops at it.
-        .crlf(true)
-        .size_limit(1 << 22)
-        .build()
-        .map(Some)
-        .map_err(|err| match err {
-            regex::Error::Syntax(text) => text.lines().last().unwrap_or("not a regular expression").trim().to_string(),
-            other => other.to_string(),
-        })
+    build_text_regex(&pattern, !options.case).map(Some)
 }
 
 /// Characters of a line a result shows at most.
@@ -178,6 +241,11 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// Whether this scope accepts every file without checking globs or folder.
+    pub fn is_unfiltered(&self) -> bool {
+        self.folder.is_none() && self.include.is_none() && self.exclude.is_none() && self.hidden.is_none()
+    }
+
     /// Whether the project file `relative` is searched.
     pub fn takes(&self, relative: &str) -> bool {
         if let Some(folder) = &self.folder
@@ -196,19 +264,38 @@ impl Scope {
 /// Every file under `root` (relative, `/` separated, sorted), ignored ones
 /// too, without `.git`: the files of a search that includes ignored files.
 pub fn all_files(root: &Path, cancel: &AtomicBool) -> Vec<String> {
-    let walker = ignore::WalkBuilder::new(root).standard_filters(false).filter_entry(|entry| entry.file_name() != ".git").build();
-    let mut files = Vec::new();
-    for entry in walker.flatten() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if entry.file_type().is_some_and(|kind| kind.is_file())
-            && let Some(relative) = dove_git::relative_path(root, entry.path())
-        {
-            files.push(relative);
+    struct Flush<'a> {
+        local: Vec<String>,
+        target: &'a Mutex<Vec<String>>,
+    }
+    impl Drop for Flush<'_> {
+        fn drop(&mut self) {
+            if !self.local.is_empty() {
+                self.target.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append(&mut self.local);
+            }
         }
     }
-    files.sort();
+    let collected: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    ignore::WalkBuilder::new(root).standard_filters(false).filter_entry(|entry| entry.file_name() != ".git").build_parallel().run(|| {
+        let mut batch = Flush { local: Vec::with_capacity(256), target: &collected };
+        Box::new(move |entry| {
+            if cancel.load(Ordering::Relaxed) {
+                return ignore::WalkState::Quit;
+            }
+            if let Ok(entry) = entry
+                && entry.file_type().is_some_and(|kind| kind.is_file())
+                && let Some(relative) = dove_git::relative_path(root, entry.path())
+            {
+                batch.local.push(relative);
+                if batch.local.len() >= 256 {
+                    batch.target.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append(&mut batch.local);
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    let mut files = collected.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    files.sort_unstable();
     files
 }
 
@@ -253,52 +340,233 @@ pub struct Batch {
     pub done: bool,
 }
 
-/// Files larger than this aren't searched (logs, dumps, bundles).
-const MAX_FILE_BYTES: u64 = 4 << 20;
 /// How often a running search reports.
 const BATCH_EVERY: Duration = Duration::from_millis(80);
+/// Files below this count scan directly on the caller's thread to avoid thread
+/// spawn overhead (typical when the trigram index narrows a repo to a handful
+/// of candidates).
+const PARALLEL_THRESHOLD: usize = 32;
+/// Candidate files claimed per worker fetch during parallel scanning.
+const SEARCH_CHUNK: usize = 16;
 
 /// Search `files` (relative to `root`) that `scope` takes for `re`,
 /// calling `report` with what was found as it goes and once at the end
 /// (`done`). Binary and very large files are skipped. Stops early when
 /// `cancel` is set; `report` returning false stops it too.
-pub fn search(root: &Path, files: &[String], scope: &Scope, re: &Regex, cancel: &Arc<AtomicBool>, mut report: impl FnMut(Batch) -> bool) {
-    let wanted: Vec<&String> = files.iter().filter(|file| scope.takes(file)).collect();
-    let total = wanted.len();
-    let mut found = Vec::new();
-    let mut last = Instant::now();
-    for (ix, relative) in wanted.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if let Some(text) = read_text(&path) {
-            let hits = find_in_text(&text, re);
-            if !hits.is_empty() {
-                found.push(FileHits { path, relative: (*relative).clone(), hits });
-            }
-        }
-        if last.elapsed() >= BATCH_EVERY {
-            last = Instant::now();
-            let batch = Batch { found: std::mem::take(&mut found), searched: ix + 1, total, done: false };
-            if !report(batch) {
+#[cfg(test)]
+pub fn search(root: &Path, files: &[String], scope: &Scope, re: &Regex, cancel: &Arc<AtomicBool>, report: impl FnMut(Batch) -> bool) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let candidates: Vec<&String> =
+        if scope.is_unfiltered() { files.iter().collect() } else { files.iter().filter(|file| scope.takes(file)).collect() };
+    let total = candidates.len();
+    search_candidates(root, &candidates, total, 0, re, None, cancel, report);
+}
+
+/// Search `files` using `plan` (raw-byte prefilter + optional trigram index
+/// narrowing via `trigrams`), falling back to a full parallel scan whenever
+/// the trigram index is unavailable or the query has no 3-byte literal run.
+pub fn search_indexed(
+    root: &Path,
+    files: &[String],
+    scope: &Scope,
+    plan: &SearchPlan,
+    trigrams: Option<&TrigramSnapshot>,
+    cancel: &Arc<AtomicBool>,
+    report: impl FnMut(Batch) -> bool,
+) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let unfiltered = scope.is_unfiltered();
+    let in_scope_total = if unfiltered { files.len() } else { files.iter().filter(|file| scope.takes(file)).count() };
+    if let (Some(snapshot), Some(query)) = (trigrams, &plan.trigrams) {
+        let raw = snapshot.candidates(files, query, plan.case_sensitive);
+        let candidates: Vec<&String> = if unfiltered { raw } else { raw.into_iter().filter(|file| scope.takes(file)).collect() };
+        let pre_skipped = in_scope_total.saturating_sub(candidates.len());
+        search_candidates(root, &candidates, in_scope_total, pre_skipped, &plan.text, Some(&plan.byte), cancel, report);
+    } else {
+        let candidates: Vec<&String> =
+            if unfiltered { files.iter().collect() } else { files.iter().filter(|file| scope.takes(file)).collect() };
+        search_candidates(root, &candidates, in_scope_total, 0, &plan.text, Some(&plan.byte), cancel, report);
+    }
+}
+
+fn scan_one_file(
+    root: &Path,
+    relative: &str,
+    text_re: &Regex,
+    byte_re: Option<&regex::bytes::Regex>,
+    buf: &mut Vec<u8>,
+    path_buf: &mut PathBuf,
+) -> Option<FileHits> {
+    push_relative(path_buf, root, relative);
+    if !matches!(read_bytes_into(path_buf, MAX_SEARCH_FILE_BYTES, buf), ReadOutcome::Ok) {
+        return None;
+    }
+    // Prefilter on raw bytes before checking for NUL bytes or validating UTF-8:
+    // skips 99%+ of non-matching files with SIMD literal search alone.
+    if let Some(byte_re) = byte_re
+        && !byte_re.is_match(buf)
+    {
+        return None;
+    }
+    if is_binary(buf) {
+        return None;
+    }
+    let text = std::str::from_utf8(buf).ok()?;
+    let hits = find_in_text(text, text_re);
+    (!hits.is_empty()).then(|| FileHits { path: path_buf.clone(), relative: relative.to_owned(), hits })
+}
+
+fn search_candidates(
+    root: &Path,
+    candidates: &[&String],
+    total: usize,
+    pre_skipped: usize,
+    text_re: &Regex,
+    byte_re: Option<&regex::bytes::Regex>,
+    cancel: &Arc<AtomicBool>,
+    mut report: impl FnMut(Batch) -> bool,
+) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    if candidates.is_empty() {
+        report(Batch { found: Vec::new(), searched: total, total, done: true });
+        return;
+    }
+    if candidates.len() <= PARALLEL_THRESHOLD {
+        let mut buf = Vec::with_capacity(16 * 1024);
+        let mut path_buf = PathBuf::new();
+        let mut found = Vec::new();
+        let mut last = Instant::now();
+        for (ix, relative) in candidates.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
                 return;
             }
+            if let Some(hits) = scan_one_file(root, relative, text_re, byte_re, &mut buf, &mut path_buf) {
+                found.push(hits);
+            }
+            if last.elapsed() >= BATCH_EVERY {
+                last = Instant::now();
+                let batch = Batch { found: std::mem::take(&mut found), searched: pre_skipped + ix + 1, total, done: false };
+                if !report(batch) {
+                    return;
+                }
+            }
         }
+        report(Batch { found, searched: total, total, done: true });
+        return;
     }
-    report(Batch { found, searched: total, total, done: true });
+
+    let workers =
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 16).min(candidates.len().div_ceil(PARALLEL_THRESHOLD));
+    let next_ix = AtomicUsize::new(0);
+    let scanned = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<FileHits>();
+
+    let mut pending = Vec::new();
+    let mut sent_first = false;
+    let mut last = Instant::now();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next_ix = &next_ix;
+            let scanned = &scanned;
+            let stopped = &stopped;
+            scope.spawn(move || {
+                let mut buf = Vec::with_capacity(16 * 1024);
+                let mut path_buf = PathBuf::new();
+                loop {
+                    if cancel.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let start = next_ix.fetch_add(SEARCH_CHUNK, Ordering::Relaxed);
+                    if start >= candidates.len() {
+                        break;
+                    }
+                    let end = (start + SEARCH_CHUNK).min(candidates.len());
+                    let mut done_in_chunk = 0usize;
+                    for relative in &candidates[start..end] {
+                        if cancel.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Some(hits) = scan_one_file(root, relative, text_re, byte_re, &mut buf, &mut path_buf)
+                            && tx.send(hits).is_err()
+                        {
+                            stopped.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        done_in_chunk += 1;
+                    }
+                    scanned.fetch_add(done_in_chunk, Ordering::Relaxed);
+                }
+            });
+        }
+        drop(tx);
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                stopped.store(true, Ordering::Relaxed);
+                break;
+            }
+            match rx.recv_timeout(BATCH_EVERY) {
+                Ok(hit) => {
+                    pending.push(hit);
+                    while pending.len() < 64 {
+                        match rx.try_recv() {
+                            Ok(more) => pending.push(more),
+                            Err(_) => break,
+                        }
+                    }
+                    // Surface the first batch immediately so matches appear without waiting for the full scan.
+                    if !sent_first || pending.len() >= 64 || last.elapsed() >= BATCH_EVERY {
+                        sent_first = true;
+                        last = Instant::now();
+                        let searched = (pre_skipped + scanned.load(Ordering::Relaxed)).min(total);
+                        if !report(Batch { found: std::mem::take(&mut pending), searched, total, done: false }) {
+                            stopped.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        stopped.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    last = Instant::now();
+                    let searched = (pre_skipped + scanned.load(Ordering::Relaxed)).min(total);
+                    if !report(Batch { found: std::mem::take(&mut pending), searched, total, done: false }) {
+                        stopped.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(rx);
+    });
+
+    if !cancel.load(Ordering::Relaxed) && !stopped.load(Ordering::Relaxed) {
+        report(Batch { found: pending, searched: total, total, done: true });
+    }
 }
 
 /// The file's text, unless it is too big, binary or not UTF-8.
 pub fn read_text(path: &Path) -> Option<String> {
-    if std::fs::metadata(path).ok()?.len() > MAX_FILE_BYTES {
+    let mut buf = Vec::new();
+    if !matches!(read_bytes_into(path, MAX_SEARCH_FILE_BYTES, &mut buf), ReadOutcome::Ok) {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
+    if trigram::is_binary(&buf) {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(buf).ok()
 }
 
 /// The searches "By meaning" runs at most.
@@ -591,5 +859,112 @@ mod tests {
             hits.iter().map(|hit| hit.ranges.iter().map(|range| (range.start, range.end)).collect()).collect();
         assert_eq!(ranges, [[(0, 3)], [(0, 3)]]);
         assert_eq!(find_in_text(text, &any_of(&["bar$".to_owned()]).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn parallel_and_trigram_indexed_search_match_brute_force_across_modes() {
+        let dir = std::env::temp_dir().join(format!("dove-sidebar-find-parallel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+
+        let mut files = Vec::new();
+        // > PARALLEL_THRESHOLD files to exercise both the worker pool and the trigram index.
+        for ix in 0..70 {
+            let rel = format!("src/mod_{ix:02}.rs");
+            let content = match ix {
+                5 => "fn Timing(ms: u64) -> u64 { ms }\r\n".to_owned(),
+                17 => "let timing_ms = Timing(42);\n".to_owned(),
+                29 => "fn helper() { /* TIMING(0) */ }\n".to_owned(),
+                41 => "let label = \"ma\u{017F}ter\";\n".to_owned(),
+                53 => "const KELVIN: &str = \"\u{212A}elvin\";\n".to_owned(),
+                61 => "fn settled_debounce() {}\n".to_owned(),
+                _ => format!("pub fn item_{ix}() -> usize {{ {ix} }}\n"),
+            };
+            std::fs::write(dir.join(&rel), content).unwrap();
+            files.push(rel);
+        }
+        std::fs::write(dir.join("src/binary.dat"), b"Timing(1)\0\0\0").unwrap();
+        files.push("src/binary.dat".to_owned());
+        std::fs::write(dir.join("src/invalid_utf8.dat"), [b'T', b'i', b'm', b'i', b'n', b'g', b'(', 0xFF, 0xFE]).unwrap();
+        files.push("src/invalid_utf8.dat".to_owned());
+        std::fs::write(dir.join("docs/guide.md"), "Call Timing(10) to measure.\n").unwrap();
+        files.push("docs/guide.md".to_owned());
+        files.sort();
+
+        let files = Arc::new(files);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let index = Arc::new(trigram::TrigramIndex::build(&dir, files.clone(), &cancel).unwrap());
+        assert_eq!(index.indexed_file_count(), files.len());
+        let snapshot = TrigramSnapshot::from_index(index);
+
+        let collect_plain = |scope: &Scope, re: &Regex| -> (Vec<(String, Vec<Hit>)>, usize) {
+            let mut out = Vec::new();
+            let mut total = 0;
+            search(&dir, &files, scope, re, &cancel, |batch| {
+                total = batch.total;
+                for file in batch.found {
+                    out.push((file.relative, file.hits));
+                }
+                true
+            });
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            (out, total)
+        };
+        let collect_indexed = |scope: &Scope, plan: &SearchPlan| -> (Vec<(String, Vec<Hit>)>, usize) {
+            let mut out = Vec::new();
+            let mut total = 0;
+            search_indexed(&dir, &files, scope, plan, Some(&snapshot), &cancel, |batch| {
+                total = batch.total;
+                for file in batch.found {
+                    out.push((file.relative, file.hits));
+                }
+                true
+            });
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            (out, total)
+        };
+
+        let cases = [
+            ("Timing(", Options::default()),
+            ("Timing(", Options { case: true, word: false, regex: false }),
+            ("timing", Options { case: false, word: true, regex: false }),
+            (r"Timing\(\d+\)", Options { case: false, word: false, regex: true }),
+            (r"Timing\(?.*", Options { case: true, word: false, regex: true }),
+            ("Timing|settled", Options { case: false, word: false, regex: true }),
+            ("[[:space:]]Timing", Options { case: false, word: false, regex: true }),
+            ("[[:space:]Timing]item_1", Options { case: false, word: false, regex: true }),
+            ("[a-z&&[^z]]_ms", Options { case: false, word: false, regex: true }),
+            (r"\b{start}Timing", Options { case: false, word: false, regex: true }),
+            ("ms", Options::default()),
+            ("master", Options::default()),
+            ("kelvin", Options::default()),
+            ("definitely_nowhere_in_repo", Options::default()),
+        ];
+
+        let scopes = [Scope::default(), Scope { folder: Some("src".into()), include: globs("*.rs").unwrap(), exclude: None, hidden: None }];
+
+        for scope in &scopes {
+            for (query, options) in cases {
+                let plan = SearchPlan::for_query(query, options).unwrap().unwrap();
+                let (plain, plain_total) = collect_plain(scope, &plan.text);
+                let (indexed, indexed_total) = collect_indexed(scope, &plan);
+                assert_eq!(indexed, plain, "mismatch for query={query:?} options={options:?}");
+                assert_eq!(indexed_total, plain_total, "total mismatch for query={query:?}");
+            }
+
+            let patterns = vec!["Timing\\(".to_owned(), "settled_debounce".to_owned()];
+            let plan = SearchPlan::for_any_of(&patterns).unwrap();
+            let (plain, plain_total) = collect_plain(scope, &plan.text);
+            let (indexed, indexed_total) = collect_indexed(scope, &plan);
+            assert_eq!(indexed, plain, "mismatch for any_of");
+            assert_eq!(indexed_total, plain_total, "total mismatch for any_of");
+        }
+
+        // Parallel `all_files` finds every non-`.git` file under `dir`.
+        let walked = all_files(&dir, &cancel);
+        assert_eq!(walked, *files);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

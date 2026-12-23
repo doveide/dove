@@ -194,13 +194,22 @@ pub(super) struct Declared {
 }
 
 /// Declarations whose name holds `query`, case aside.
-pub(super) fn declaration_matcher(query: &str) -> Option<regex::Regex> {
+pub(super) fn declaration_plan(query: &str) -> Option<find::SearchPlan> {
     let query = query.trim();
     if query.is_empty() {
         return None;
     }
     let keywords = "fn|struct|enum|trait|type|const|static|mod|union|class|def|function|interface|func";
-    regex::RegexBuilder::new(&format!(r"\b({keywords})\s+(\w*{}\w*)", regex::escape(query))).case_insensitive(true).build().ok()
+    let pattern = format!(r"\b({keywords})\s+(\w*{}\w*)", regex::escape(query));
+    let text = regex::RegexBuilder::new(&pattern).case_insensitive(true).build().ok()?;
+    let byte = regex::bytes::RegexBuilder::new(&pattern).case_insensitive(true).unicode(true).build().ok()?;
+    let trigrams = crate::project::trigram::TrigramQuery::from_literal(query, false);
+    Some(find::SearchPlan::custom(text, byte, trigrams, false))
+}
+
+#[cfg(test)]
+pub(super) fn declaration_matcher(query: &str) -> Option<regex::Regex> {
+    declaration_plan(query).map(|plan| plan.text)
 }
 
 /// The kind a declaring keyword gives its name.
@@ -217,8 +226,40 @@ fn declared_kind(keyword: &str) -> &'static str {
     }
 }
 
-/// Up to `limit` declarations `re` (from [`declaration_matcher`]) finds in
+/// Up to `limit` declarations `plan` (from [`declaration_plan`]) finds in
 /// `files`, the project's code before its prose.
+pub(super) fn declarations_indexed(
+    root: &Path,
+    files: &[String],
+    plan: &find::SearchPlan,
+    trigrams: Option<&crate::project::trigram::TrigramSnapshot>,
+    limit: usize,
+    cancel: &Arc<AtomicBool>,
+) -> Vec<Declared> {
+    let mut found = Vec::new();
+    find::search_indexed(root, files, &find::Scope::default(), plan, trigrams, cancel, |batch| {
+        for file in batch.found.into_iter().filter(|file| !is_prose(&file.relative)) {
+            for hit in &file.hits {
+                let Some(range) = hit.ranges.first() else { continue };
+                let Some(captures) = plan.text.captures(&hit.preview[range.start..]) else { continue };
+                let (Some(keyword), Some(name)) = (captures.get(1), captures.get(2)) else { continue };
+                let skipped = hit.preview[range.start..range.start + name.start()].chars().count() as u32;
+                found.push(Declared {
+                    name: name.as_str().to_owned(),
+                    kind: declared_kind(keyword.as_str()),
+                    path: file.path.clone(),
+                    line: hit.line,
+                    column: hit.column + skipped,
+                });
+            }
+        }
+        found.len() < limit
+    });
+    found.truncate(limit);
+    found
+}
+
+#[cfg(test)]
 pub(super) fn declarations(root: &Path, files: &[String], re: &regex::Regex, limit: usize, cancel: &Arc<AtomicBool>) -> Vec<Declared> {
     let mut found = Vec::new();
     find::search(root, files, &find::Scope::default(), re, cancel, |batch| {

@@ -220,6 +220,7 @@ pub struct PaletteContext {
     /// The active file's language server, for `@`.
     pub symbol_doc: Option<Rc<LspDocument>>,
     pub files: Arc<Vec<String>>,
+    pub trigrams: Option<crate::project::trigram::TrigramSnapshot>,
     pub root: PathBuf,
     /// The files you had in front, the latest first.
     pub recent: Vec<PathBuf>,
@@ -1029,7 +1030,11 @@ impl Palette {
         if query == self.symbols_query {
             return;
         }
-        let Some((root, files)) = self.context.as_ref().map(|context| (context.root.clone(), context.files.clone())) else { return };
+        let Some((root, files, trigrams)) =
+            self.context.as_ref().map(|context| (context.root.clone(), context.files.clone(), context.trigrams.clone()))
+        else {
+            return;
+        };
         self.symbols_task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SYMBOL_DEBOUNCE).await;
             let Ok(request) = this.update(cx, |_, cx| lsp::project_symbols(&root, &query, cx)) else {
@@ -1041,12 +1046,11 @@ impl Palette {
                 return;
             }
             // No server finds names: the project's text, where it declares them.
-            let declared = match more::declaration_matcher(&query) {
-                Some(re) => {
-                    cx.background_executor()
-                        .spawn(async move { more::declarations(&root, &files, &re, PREFIX_ROWS, &Arc::default()) })
-                        .await
-                }
+            let declared = match more::declaration_plan(&query) {
+                Some(plan) => cx
+                    .background_executor()
+                    .spawn(async move { more::declarations_indexed(&root, &files, &plan, trigrams.as_ref(), PREFIX_ROWS, &Arc::default()) })
+                    .await,
                 None => Vec::new(),
             };
             let _ = this.update(cx, |this, cx| this.declared_loaded(declared, query, cx));
@@ -1084,11 +1088,15 @@ impl Palette {
         self.stop_contents();
         self.contents_query = query.clone();
         let Some(context) = self.context.as_ref() else { return };
-        let Ok(Some(re)) = find::matcher(&query, find::Options::default()) else { return };
-        let (root, files, cancel) = (context.root.clone(), context.files.clone(), self.contents_cancel.clone());
+        let Ok(Some(plan)) = find::SearchPlan::for_query(&query, find::Options::default()) else { return };
+        let (root, files, trigrams, cancel) =
+            (context.root.clone(), context.files.clone(), context.trigrams.clone(), self.contents_cancel.clone());
         self.contents_task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SYMBOL_DEBOUNCE).await;
-            let found = cx.background_executor().spawn(async move { text_matches(&root, &files, &re, PER_GROUP, &cancel) }).await;
+            let found = cx
+                .background_executor()
+                .spawn(async move { text_matches_indexed(&root, &files, &plan, trigrams.as_ref(), PER_GROUP, &cancel) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this.contents_query == query {
                     this.contents = found;
@@ -2600,9 +2608,34 @@ fn short_dir(dir: &str) -> &str {
 /// Files a text search looks through for its rows at most.
 const TEXT_FILES: usize = 50;
 
-/// Up to `limit` of `files` (relative to `root`) whose text `re` matches,
+/// Up to `limit` of `files` (relative to `root`) whose text `plan` matches,
 /// each with the word around its first match: docs first (code is what
 /// the Symbols group is for), then in `files`' order.
+fn text_matches_indexed(
+    root: &Path,
+    files: &[String],
+    plan: &find::SearchPlan,
+    trigrams: Option<&crate::project::trigram::TrigramSnapshot>,
+    limit: usize,
+    cancel: &Arc<AtomicBool>,
+) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    find::search_indexed(root, files, &find::Scope::default(), plan, trigrams, cancel, |batch| {
+        for file in batch.found {
+            if let Some(hit) = file.hits.first()
+                && let Some(range) = hit.ranges.first()
+            {
+                found.push((file.relative, word_at(&hit.preview, range.clone()).to_string()));
+            }
+        }
+        found.len() < TEXT_FILES
+    });
+    found.sort_by_key(|(file, _)| !is_prose(file));
+    found.truncate(limit);
+    found
+}
+
+#[cfg(test)]
 fn text_matches(root: &Path, files: &[String], re: &regex::Regex, limit: usize, cancel: &Arc<AtomicBool>) -> Vec<(String, String)> {
     let mut found = Vec::new();
     find::search(root, files, &find::Scope::default(), re, cancel, |batch| {
@@ -3092,6 +3125,7 @@ mod tests {
             project_name: SharedString::default(),
             symbol_doc: None,
             files: Arc::default(),
+            trigrams: None,
             root: PathBuf::new(),
             recent: Vec::new(),
             new_files: HashSet::new(),

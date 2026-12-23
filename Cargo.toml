@@ -257,6 +257,10 @@ ttf-parser = { opt-level = 3 }
 tree-sitter = { opt-level = 3 }
 ropey = { opt-level = 3 }
 alacritty_terminal = { opt-level = 3 }
+regex = { opt-level = 3 }
+regex-automata = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+memchr = { opt-level = 3 }
 # pdb2 debug-asserts line records are ordered, which rustc's PDBs break
 # (the release code just clamps); the disassembly reads them in dev builds too.
 pdb2 = { opt-level = 2, debug-assertions = false }

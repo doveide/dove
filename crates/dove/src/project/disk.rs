@@ -24,13 +24,15 @@ use notify::{EventKind, RecursiveMode, Watcher as _, event::ModifyKind};
 pub(super) type Seen = Option<String>;
 
 /// Watch everything under `root`, sending what [`Filter::reports`] to
-/// `seen` and setting `git_dirty` whenever git metadata or a non-ignored
-/// worktree file changes; `None` when the system won't (the log says why).
+/// `seen`, setting `git_dirty` whenever git metadata or a non-ignored
+/// worktree file changes, and marking modified paths in `trigrams`; `None`
+/// when the system won't (the log says why).
 pub(super) fn watch(
     root: PathBuf,
     git_root: Option<PathBuf>,
     seen: smol::channel::Sender<Seen>,
     git_dirty: Arc<AtomicBool>,
+    trigrams: Arc<super::trigram::TrigramTracker>,
 ) -> Option<notify::RecommendedWatcher> {
     // macOS names the paths it reports as they really are (`/private/tmp`
     // for `/tmp`).
@@ -42,12 +44,14 @@ pub(super) fn watch(
             Ok(event) if !event.need_rescan() => event,
             Ok(_) => {
                 git_dirty.store(true, Ordering::Release);
+                trigrams.mark_all_dirty();
                 let _ = seen.try_send(None);
                 return;
             }
             Err(err) => {
                 log::debug!("watching {}: {err}", watched.display());
                 git_dirty.store(true, Ordering::Release);
+                trigrams.mark_all_dirty();
                 let _ = seen.try_send(None);
                 return;
             }
@@ -61,6 +65,9 @@ pub(super) fn watch(
             let Some(relative) = relative else { continue };
             if filter.affects_git(&event.kind, &relative) {
                 git_dirty.store(true, Ordering::Release);
+            }
+            if filter.affects_content(&event.kind, &relative) {
+                trigrams.mark_dirty(&relative);
             }
             if filter.reports(&event.kind, &relative) {
                 let _ = seen.try_send(Some(relative));
@@ -128,6 +135,23 @@ impl Filter {
             return false;
         }
         !self.ignored(relative)
+    }
+
+    /// Whether `kind` at `relative` can change indexed file content (any
+    /// non-ignored worktree file creation, removal, rename, or data edit).
+    fn affects_content(&mut self, kind: &EventKind, relative: &str) -> bool {
+        if relative == ".git" || relative.split('/').any(|part| part == ".git") {
+            return false;
+        }
+        let writes = matches!(
+            kind,
+            EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other)
+                | EventKind::Any
+                | EventKind::Other
+        );
+        writes && !self.ignored(relative)
     }
 
     /// Whether `kind` at `relative` (to the root, `/` separators) is worth
@@ -267,6 +291,25 @@ mod tests {
         assert!(!filter.affects_git(&saved, ".git/index.lock"));
         assert!(!filter.affects_git(&saved, ".git/objects/ab/1234"));
         assert!(!filter.affects_git(&saved, "target/app.exe"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_dirty_tracks_non_ignored_writes_and_skips_metadata_and_git() {
+        let root = scratch("content-dirty");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join(".gitignore"), "/target\n").unwrap();
+        let mut filter = Filter::new(root.clone(), Some(root.clone()));
+        let saved = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+        let meta = EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::Any));
+
+        assert!(filter.affects_content(&saved, "src/main.rs"));
+        assert!(filter.affects_content(&EventKind::Create(CreateKind::File), "src/new.rs"));
+        assert!(filter.affects_content(&EventKind::Remove(RemoveKind::File), "src/old.rs"));
+        assert!(!filter.affects_content(&meta, "src/main.rs"));
+        assert!(!filter.affects_content(&saved, ".git/index"));
+        assert!(!filter.affects_content(&saved, "target/app.exe"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
