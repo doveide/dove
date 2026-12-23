@@ -1759,7 +1759,7 @@ impl TaskView {
         }
         let one = images.len() == 1;
         let hover = vec![BoxShadow {
-            color: t.veil(0x40),
+            color: t.surface_step(0.251),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(1.),
@@ -1804,7 +1804,7 @@ impl TaskView {
             .rounded(px(8.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1a))
+            .border_color(t.border_default)
             .when_some(time, |this, time| this.child(div().pl(px(3.)).pr(px(4.)).text_size(px(11.)).text_color(t.text_faint).child(time)))
             .child(action(("chat-copy", item), IconName::Copy, "Copy", false, active, t).when(active, |this| {
                 this.on_click(move |_, _, cx| {
@@ -1947,7 +1947,7 @@ impl TaskView {
         // The reply the box quotes is framed (15832 · Reply).
         let quoted = self.quoting.is_some() && self.shown_items(cx).get(item).and_then(item_text) == self.quoting.as_deref();
         let column = if quoted {
-            column.py(px(6.)).px(px(8.)).rounded(px(8.)).bg(t.veil(0x0a)).border_1().border_color(t.veil(0x1a))
+            column.py(px(6.)).px(px(8.)).rounded(px(8.)).bg(t.surface_subtle).border_1().border_color(t.border_default)
         } else {
             column
         };
@@ -2033,7 +2033,7 @@ impl TaskView {
             .rounded(px(8.))
             .bg(t.shade(0x40))
             .border_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(header)
             .child(body)
             .into_any_element()
@@ -2054,7 +2054,7 @@ impl TaskView {
             .rounded(px(8.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1a))
+            .border_color(t.border_default)
             .child(action(("reply-copy", item), IconName::Copy, "Copy", false, active, t).when(active, |this| {
                 this.on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
@@ -2097,10 +2097,10 @@ impl TaskView {
                     .py(px(3.))
                     .px(px(6.))
                     .rounded(px(6.))
-                    .when(self.reply_menu == Some(item), |this| this.bg(t.veil(0x17)))
+                    .when(self.reply_menu == Some(item), |this| this.bg(t.surface_active))
                     .when(active, |this| {
                         this.cursor_pointer()
-                            .hover(|this| this.bg(t.veil(0x17)))
+                            .hover(|this| this.bg(t.surface_hover))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_reply_menu(item, window, cx)))
                     })
                     .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
@@ -2203,7 +2203,7 @@ impl TaskView {
         let label =
             SharedString::from(caption.as_deref().map_or_else(|| "Open image".to_string(), |caption| format!("Open image: {caption}")));
         let hover = vec![BoxShadow {
-            color: t.veil(0x40),
+            color: t.surface_step(0.251),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(1.),
@@ -2287,7 +2287,7 @@ impl TaskView {
             1 => "Rewound · 1 file restored".to_string(),
             n => format!("Rewound · {n} files restored"),
         };
-        let rule = || div().flex_1().h(px(1.)).bg(t.veil(0x1a));
+        let rule = || div().flex_1().h(px(1.)).bg(t.surface_active);
         h_flex()
             .w_full()
             .gap(px(8.))
@@ -2358,9 +2358,9 @@ impl TaskView {
         v_flex()
             .w_full()
             .rounded(px(7.))
-            .bg(t.veil(0x08))
+            .bg(t.surface_subtle)
             .border_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .overflow_hidden()
             .child(
                 h_flex()
@@ -2413,7 +2413,7 @@ impl TaskView {
 /// A message action: an icon and its label, 20px tall; `strong` is the
 /// filled one (Rewind on your message).
 fn action(id: impl Into<ElementId>, icon: IconName, label: &'static str, strong: bool, active: bool, t: &Tokens) -> Stateful<Div> {
-    let hover = t.veil(0x17);
+    let hover = t.surface_hover;
     h_flex()
         .id(id)
         .control(accesskit::Role::Button, label, t)
@@ -2423,7 +2423,7 @@ fn action(id: impl Into<ElementId>, icon: IconName, label: &'static str, strong:
         .pr(px(7.))
         .pl(px(6.))
         .rounded(px(6.))
-        .when(strong, |this| this.bg(t.veil(0x17)))
+        .when(strong, |this| this.bg(t.surface_active))
         .when(active, |this| this.cursor_pointer().hover(move |this| this.bg(hover)))
         .child(Icon::new(icon).size(px(if icon == IconName::Undo2 { 11. } else { 13. })).text_color(if strong {
             t.text
@@ -2438,9 +2438,9 @@ fn day_divider(label: SharedString, t: &Tokens) -> AnyElement {
     h_flex()
         .w_full()
         .gap(px(8.))
-        .child(div().flex_1().h(px(1.)).bg(t.veil(0x14)))
+        .child(div().flex_1().h(px(1.)).bg(t.surface_active))
         .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(label))
-        .child(div().flex_1().h(px(1.)).bg(t.veil(0x14)))
+        .child(div().flex_1().h(px(1.)).bg(t.surface_active))
         .into_any_element()
 }
 
@@ -2459,13 +2459,13 @@ impl TaskView {
             None => SharedString::new_static("Forked context"),
         };
         let action = if expanded { "Hide" } else { "Show" };
-        let hover = t.veil(0x12);
+        let hover = t.surface_hover;
         h_flex()
             .w_full()
             .min_w_0()
             .gap(px(6.))
             .items_center()
-            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)))
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.surface_active))
             .child(
                 h_flex()
                     .id("chat-fork-divider")
@@ -2477,9 +2477,9 @@ impl TaskView {
                     .py(px(3.))
                     .px(px(8.))
                     .rounded(px(20.))
-                    .bg(t.veil(0x0d))
+                    .bg(t.surface_subtle)
                     .border_1()
-                    .border_color(t.veil(0x14))
+                    .border_color(t.border_subtle)
                     .cursor_pointer()
                     .hover(move |this| this.bg(hover))
                     .items_center()
@@ -2501,7 +2501,7 @@ impl TaskView {
                         cx.notify();
                     })),
             )
-            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)))
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.surface_active))
             .into_any_element()
     }
 
@@ -2525,7 +2525,7 @@ impl TaskView {
             compacting.expected,
             compacting.writing_since.map(|(at, written)| (at.elapsed(), written)),
         );
-        let track = div().relative().w_full().h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).overflow_hidden();
+        let track = div().relative().w_full().h(px(4.)).rounded(px(2.)).bg(t.border_default).overflow_hidden();
         let bar = if let Some(done) = done {
             track.child(div().absolute().top_0().bottom_0().left_0().w(relative(done)).rounded(px(2.)).bg(t.purple)).into_any_element()
         } else {
@@ -2607,7 +2607,7 @@ impl TaskView {
         let summary = compaction.summary.trim().to_owned();
         let has_notes = !summary.is_empty();
         let action = if expanded { "Hide notes" } else { "Show notes" };
-        let hover = t.veil(0x12);
+        let hover = t.surface_hover;
         let pill = h_flex()
             .id(SharedString::from(format!("chat-compacted-{index}")))
             .flex_shrink(1.)
@@ -2617,9 +2617,9 @@ impl TaskView {
             .py(px(3.))
             .px(px(8.))
             .rounded(px(20.))
-            .bg(t.veil(0x0d))
+            .bg(t.surface_subtle)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .items_center()
             .child(Icon::new(IconName::Minimize2).size(px(11.)).text_color(t.purple))
             .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_secondary).child(SharedString::from(label)))
@@ -2649,9 +2649,9 @@ impl TaskView {
             .min_w_0()
             .gap(px(6.))
             .items_center()
-            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)))
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border_subtle))
             .child(pill)
-            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.veil(0x14)));
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border_subtle));
         if !expanded || !has_notes {
             return divider.into_any_element();
         }
@@ -2666,9 +2666,9 @@ impl TaskView {
                     .min_w_0()
                     .p(px(10.))
                     .rounded(px(8.))
-                    .bg(t.veil(0x0a))
+                    .bg(t.surface_subtle)
                     .border_1()
-                    .border_color(t.veil(0x14))
+                    .border_color(t.border_subtle)
                     .text_size(px(11.5))
                     .line_height(px(16.5))
                     .text_color(t.text_secondary)
@@ -2691,7 +2691,7 @@ fn code_block(block: Rc<CodeBlock>, key: (usize, usize), focus: FocusHandle, t: 
         .rounded(px(8.))
         .bg(t.shade(0x40))
         .border_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(
             h_flex()
                 .w_full()
@@ -2721,7 +2721,7 @@ fn code_block(block: Rc<CodeBlock>, key: (usize, usize), focus: FocusHandle, t: 
 /// swipe, the thin bar under the lines), while an up/down wheel goes on to the
 /// chat.
 fn code_lines(block: &CodeBlock, key: (usize, usize), focus: FocusHandle, t: &Tokens) -> AnyElement {
-    let (thumb, hover, active) = (t.veil(0x14), t.veil(0x24), t.veil(0x33));
+    let (thumb, hover, active) = (t.border_subtle, t.border_strong, t.surface_step(0.2));
     let thumb_style = |bg: Hsla| move |style: ScrollbarThumbStyle| style.bg(bg).width(px(4.)).inset(px(1.)).radius(px(2.));
     let lines = div()
         .id(SharedString::from(format!("chat-code-lines-{}-{}", key.0, key.1)))

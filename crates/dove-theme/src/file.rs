@@ -13,10 +13,12 @@ use serde_json::{Map, Value};
 
 use crate::{
     palette::{
-        DesignMetrics, DesignMetricsOverride, FileTypePalette, FileTypePaletteOverride, FlamePalette, FlamePaletteOverride, FlowPalette,
-        FlowPaletteOverride, SyntaxPalette, SyntaxPaletteOverride, ThemePalette, ThemePaletteOverride, ThemeSpec, ThemeSpecOverride,
+        AgentRoleColors, AgentRoleColorsOverride, DesignMetrics, DesignMetricsOverride, FileTypePalette, FileTypePaletteOverride,
+        FlamePalette, FlamePaletteOverride, FlowPalette, FlowPaletteOverride, SyntaxPalette, SyntaxPaletteOverride, ThemePalette,
+        ThemePaletteOverride, ThemeSpec, ThemeSpecOverride,
     },
     refine::Refineable as _,
+    syntax::{SyntaxTheme, parse_syntax_theme_override},
     types::{Appearance, ThemeKey, ThemeSource, normalize_theme_id},
     vars,
 };
@@ -291,11 +293,19 @@ fn merge_palette_override(dst: &mut ThemePaletteOverride, src: ThemePaletteOverr
         panel_bg,
         raised_bg,
         hover_bg,
+        surface_subtle,
+        surface_hover,
+        surface_active,
+        surface_selected,
         border,
+        border_subtle,
+        border_default,
         border_strong,
         hairline,
         input_bg,
         tooltip_bg,
+        tooltip_text,
+        tooltip_border,
         popover_bg,
         sheet_bg,
         card_bg,
@@ -303,11 +313,11 @@ fn merge_palette_override(dst: &mut ThemePaletteOverride, src: ThemePaletteOverr
         pill_bg,
         shadow,
         scrim,
+        toggle_knob,
         agent_stack_bg,
         agent_stack_ring,
         warning_surface,
         error_surface,
-        veil_base,
         text,
         text_secondary,
         text_muted,
@@ -324,12 +334,16 @@ fn merge_palette_override(dst: &mut ThemePaletteOverride, src: ThemePaletteOverr
         accent,
         accent_tint,
         accent_border,
+        on_accent,
         link,
         primary,
         on_primary,
         danger,
+        on_danger,
         warning,
+        on_warning,
         status_done,
+        on_success,
         red,
         yellow,
         green,
@@ -339,11 +353,15 @@ fn merge_palette_override(dst: &mut ThemePaletteOverride, src: ThemePaletteOverr
         indigo,
         purple,
         orange,
+        agent_roles,
         git_added,
         git_modified,
         git_deleted,
         git_conflict,
         mark_bg,
+        brand_tile_bg,
+        brand_mark_dark,
+        brand_mark_light,
         flock_tile,
         flock_mark,
         avatars,
@@ -354,6 +372,12 @@ fn merge_palette_override(dst: &mut ThemePaletteOverride, src: ThemePaletteOverr
         terminal_ansi,
         terminal_selection,
     );
+    if let Some(st) = src.syntax_theme {
+        match &mut dst.syntax_theme {
+            Some(existing) => existing.merge_from(st),
+            None => dst.syntax_theme = Some(st),
+        }
+    }
 }
 
 fn merge_metrics_override(dst: &mut DesignMetricsOverride, src: DesignMetricsOverride) {
@@ -399,11 +423,19 @@ fn is_override_section_or_token_key(key: &str) -> bool {
             | "panel_bg"
             | "raised_bg"
             | "hover_bg"
+            | "surface_subtle"
+            | "surface_hover"
+            | "surface_active"
+            | "surface_selected"
             | "border"
+            | "border_subtle"
+            | "border_default"
             | "border_strong"
             | "hairline"
             | "input_bg"
             | "tooltip_bg"
+            | "tooltip_text"
+            | "tooltip_border"
             | "popover_bg"
             | "sheet_bg"
             | "card_bg"
@@ -411,11 +443,11 @@ fn is_override_section_or_token_key(key: &str) -> bool {
             | "pill_bg"
             | "shadow"
             | "scrim"
+            | "toggle_knob"
             | "agent_stack_bg"
             | "agent_stack_ring"
             | "warning_surface"
             | "error_surface"
-            | "veil_base"
             | "text"
             | "text_secondary"
             | "text_muted"
@@ -432,12 +464,16 @@ fn is_override_section_or_token_key(key: &str) -> bool {
             | "accent"
             | "accent_tint"
             | "accent_border"
+            | "on_accent"
             | "link"
             | "primary"
             | "on_primary"
             | "danger"
+            | "on_danger"
             | "warning"
+            | "on_warning"
             | "status_done"
+            | "on_success"
             | "red"
             | "yellow"
             | "green"
@@ -447,11 +483,15 @@ fn is_override_section_or_token_key(key: &str) -> bool {
             | "indigo"
             | "purple"
             | "orange"
+            | "agent_roles"
             | "git_added"
             | "git_modified"
             | "git_deleted"
             | "git_conflict"
             | "mark_bg"
+            | "brand_tile_bg"
+            | "brand_mark_dark"
+            | "brand_mark_light"
             | "flock_tile"
             | "flock_mark"
             | "avatars"
@@ -492,7 +532,16 @@ fn parse_palette_override_from_root(root: &Map<String, Value>) -> Result<ThemePa
     // Optional top-level shorthand sections (`syntax`, `filetype`, `flame`, `flow`, `terminal`).
     if let Some(v) = root.get("syntax") {
         let Some(m) = v.as_object() else { bail!("\"syntax\" must be an object") };
-        out.syntax = Some(parse_syntax_override(m)?);
+        let (core, rich) = parse_syntax_section(m)?;
+        out.syntax = Some(core);
+        match &mut out.syntax_theme {
+            Some(existing) => existing.merge_from(rich),
+            None => out.syntax_theme = Some(rich),
+        }
+    }
+    if let Some(v) = root.get("agent_roles") {
+        let Some(m) = v.as_object() else { bail!("\"agent_roles\" must be an object") };
+        out.agent_roles = Some(parse_agent_roles_override(m)?);
     }
     if let Some(v) = root.get("filetype") {
         let Some(m) = v.as_object() else { bail!("\"filetype\" must be an object") };
@@ -559,11 +608,19 @@ fn parse_palette_override_map(map: &Map<String, Value>) -> Result<ThemePaletteOv
         panel_bg: opt_color(map, "panel_bg")?,
         raised_bg: opt_color(map, "raised_bg")?,
         hover_bg: opt_color(map, "hover_bg")?,
+        surface_subtle: opt_color(map, "surface_subtle")?,
+        surface_hover: opt_color(map, "surface_hover")?,
+        surface_active: opt_color(map, "surface_active")?,
+        surface_selected: opt_color(map, "surface_selected")?,
         border: opt_color(map, "border")?,
+        border_subtle: opt_color(map, "border_subtle")?,
+        border_default: opt_color(map, "border_default")?,
         border_strong: opt_color(map, "border_strong")?,
         hairline: opt_color(map, "hairline")?,
         input_bg: opt_color(map, "input_bg")?,
         tooltip_bg: opt_color(map, "tooltip_bg")?,
+        tooltip_text: opt_color(map, "tooltip_text")?,
+        tooltip_border: opt_color(map, "tooltip_border")?,
         popover_bg: opt_color(map, "popover_bg")?,
         sheet_bg: opt_color(map, "sheet_bg")?,
         card_bg: opt_color(map, "card_bg")?,
@@ -571,11 +628,11 @@ fn parse_palette_override_map(map: &Map<String, Value>) -> Result<ThemePaletteOv
         pill_bg: opt_color(map, "pill_bg")?,
         shadow: opt_color(map, "shadow")?,
         scrim: opt_color(map, "scrim")?,
+        toggle_knob: opt_color(map, "toggle_knob")?,
         agent_stack_bg: opt_color(map, "agent_stack_bg")?,
         agent_stack_ring: opt_color(map, "agent_stack_ring")?,
         warning_surface: opt_color(map, "warning_surface")?,
         error_surface: opt_color(map, "error_surface")?,
-        veil_base: opt_color(map, "veil_base")?,
         text: opt_color(map, "text")?,
         text_secondary: opt_color(map, "text_secondary")?,
         text_muted: opt_color(map, "text_muted")?,
@@ -592,12 +649,16 @@ fn parse_palette_override_map(map: &Map<String, Value>) -> Result<ThemePaletteOv
         accent: opt_color(map, "accent")?,
         accent_tint: opt_color(map, "accent_tint")?,
         accent_border: opt_color(map, "accent_border")?,
+        on_accent: opt_color(map, "on_accent")?,
         link: opt_color(map, "link")?,
         primary: opt_color(map, "primary")?,
         on_primary: opt_color(map, "on_primary")?,
         danger: opt_color(map, "danger")?,
+        on_danger: opt_color(map, "on_danger")?,
         warning: opt_color(map, "warning")?,
+        on_warning: opt_color(map, "on_warning")?,
         status_done: opt_color(map, "status_done")?,
+        on_success: opt_color(map, "on_success")?,
         red: opt_color(map, "red")?,
         yellow: opt_color(map, "yellow")?,
         green: opt_color(map, "green")?,
@@ -607,29 +668,40 @@ fn parse_palette_override_map(map: &Map<String, Value>) -> Result<ThemePaletteOv
         indigo: opt_color(map, "indigo")?,
         purple: opt_color(map, "purple")?,
         orange: opt_color(map, "orange")?,
+        agent_roles: None,
         git_added: opt_color(map, "git_added")?,
         git_modified: opt_color(map, "git_modified")?,
         git_deleted: opt_color(map, "git_deleted")?,
         git_conflict: opt_color(map, "git_conflict")?,
         mark_bg: opt_color(map, "mark_bg")?,
+        brand_tile_bg: opt_color(map, "brand_tile_bg")?,
+        brand_mark_dark: map.get("brand_mark_dark").map(|v| parse_color_array::<3>(v, "brand_mark_dark")).transpose()?,
+        brand_mark_light: map.get("brand_mark_light").map(|v| parse_color_array::<3>(v, "brand_mark_light")).transpose()?,
         flock_tile: opt_color(map, "flock_tile")?,
         flock_mark: opt_color(map, "flock_mark")?,
         avatars: map.get("avatars").map(|v| parse_color_array::<8>(v, "avatars")).transpose()?,
         filetype: None,
         syntax: None,
+        syntax_theme: None,
         flame: None,
         flow: None,
         terminal_ansi: map.get("terminal_ansi").map(|v| parse_color_array::<16>(v, "terminal_ansi")).transpose()?,
         terminal_selection: opt_color(map, "terminal_selection")?,
     };
 
+    if let Some(v) = map.get("agent_roles") {
+        let Some(m) = v.as_object() else { bail!("\"colors.agent_roles\" must be an object") };
+        o.agent_roles = Some(parse_agent_roles_override(m)?);
+    }
     if let Some(v) = map.get("filetype") {
         let Some(m) = v.as_object() else { bail!("\"colors.filetype\" must be an object") };
         o.filetype = Some(parse_filetype_override(m)?);
     }
     if let Some(v) = map.get("syntax") {
         let Some(m) = v.as_object() else { bail!("\"colors.syntax\" must be an object") };
-        o.syntax = Some(parse_syntax_override(m)?);
+        let (core, rich) = parse_syntax_section(m)?;
+        o.syntax = Some(core);
+        o.syntax_theme = Some(rich);
     }
     if let Some(v) = map.get("flame") {
         let Some(m) = v.as_object() else { bail!("\"colors.flame\" must be an object") };
@@ -643,23 +715,32 @@ fn parse_palette_override_map(map: &Map<String, Value>) -> Result<ThemePaletteOv
     Ok(o)
 }
 
-fn parse_syntax_override(map: &Map<String, Value>) -> Result<SyntaxPaletteOverride> {
-    Ok(SyntaxPaletteOverride {
-        keyword: opt_color(map, "keyword")?,
-        number: opt_color(map, "number")?,
-        string: opt_color(map, "string")?,
-        comment: opt_color(map, "comment")?,
-        type_: match opt_color(map, "type")? {
-            Some(c) => Some(c),
-            None => opt_color(map, "type_")?,
-        },
-        function: opt_color(map, "function")?,
-        constant: opt_color(map, "constant")?,
-        punctuation: opt_color(map, "punctuation")?,
-        tag: opt_color(map, "tag")?,
-        attribute: opt_color(map, "attribute")?,
-        title: opt_color(map, "title")?,
+fn parse_agent_roles_override(map: &Map<String, Value>) -> Result<AgentRoleColorsOverride> {
+    Ok(AgentRoleColorsOverride {
+        worker: opt_color(map, "worker")?,
+        reviewer: opt_color(map, "reviewer")?,
+        tester: opt_color(map, "tester")?,
+        lead: opt_color(map, "lead")?,
+        ai: opt_color(map, "ai")?,
     })
+}
+
+fn parse_syntax_section(map: &Map<String, Value>) -> Result<(SyntaxPaletteOverride, crate::syntax::SyntaxThemeOverride)> {
+    let rich = parse_syntax_theme_override(map)?;
+    let core = SyntaxPaletteOverride {
+        keyword: rich.entries.get("keyword").and_then(|s| s.color),
+        number: rich.entries.get("number").and_then(|s| s.color),
+        string: rich.entries.get("string").and_then(|s| s.color),
+        comment: rich.entries.get("comment").and_then(|s| s.color),
+        type_: rich.entries.get("type").and_then(|s| s.color),
+        function: rich.entries.get("function").and_then(|s| s.color),
+        constant: rich.entries.get("constant").and_then(|s| s.color),
+        punctuation: rich.entries.get("punctuation").and_then(|s| s.color),
+        tag: rich.entries.get("tag").and_then(|s| s.color),
+        attribute: rich.entries.get("attribute").and_then(|s| s.color),
+        title: rich.entries.get("title").and_then(|s| s.color),
+    };
+    Ok((core, rich))
 }
 
 fn parse_filetype_override(map: &Map<String, Value>) -> Result<FileTypePaletteOverride> {
@@ -792,17 +873,58 @@ fn parse_complete_palette(map: &Map<String, Value>) -> Result<ThemePalette> {
     let flame_map = map.get("flame").and_then(Value::as_object).ok_or_else(|| anyhow!("missing colors.flame"))?;
     let flow_map = map.get("flow").and_then(Value::as_object).ok_or_else(|| anyhow!("missing colors.flow"))?;
 
-    Ok(ThemePalette {
+    let panel_bg = req_color(map, "panel_bg")?;
+    let hover_bg = req_color(map, "hover_bg")?;
+    let border = req_color(map, "border")?;
+    let text = req_color(map, "text")?;
+    let text_muted = req_color(map, "text_muted")?;
+    let link = req_color(map, "link")?;
+    let accent = req_color(map, "accent")?;
+    let danger = req_color(map, "danger")?;
+    let warning = req_color(map, "warning")?;
+    let status_done = req_color(map, "status_done")?;
+    let pink = req_color(map, "pink")?;
+    let teal = req_color(map, "teal")?;
+    let indigo = req_color(map, "indigo")?;
+    let orange = req_color(map, "orange")?;
+    let purple = req_color(map, "purple")?;
+
+    let syntax = SyntaxPalette {
+        keyword: req_color(syn_map, "keyword")?,
+        number: req_color(syn_map, "number")?,
+        string: req_color(syn_map, "string")?,
+        comment: req_color(syn_map, "comment")?,
+        type_: req_color(syn_map, "type")?,
+        function: req_color(syn_map, "function")?,
+        constant: req_color(syn_map, "constant")?,
+        punctuation: req_color(syn_map, "punctuation")?,
+        tag: req_color(syn_map, "tag")?,
+        attribute: req_color(syn_map, "attribute")?,
+        title: req_color(syn_map, "title")?,
+    };
+    let mut syntax_theme = SyntaxTheme::from_palette_colors(&syntax, panel_bg, text, text_muted, link, accent);
+    let rich_syntax = parse_syntax_theme_override(syn_map)?;
+    syntax_theme.refine(&rich_syntax);
+
+    let mut palette = ThemePalette {
         window_bg: req_color(map, "window_bg")?,
         chrome_bg: req_color(map, "chrome_bg")?,
-        panel_bg: req_color(map, "panel_bg")?,
+        panel_bg,
         raised_bg: req_color(map, "raised_bg")?,
-        hover_bg: req_color(map, "hover_bg")?,
-        border: req_color(map, "border")?,
+        hover_bg,
+        surface_subtle: opt_color(map, "surface_subtle")?.unwrap_or(hover_bg),
+        surface_hover: opt_color(map, "surface_hover")?.unwrap_or(hover_bg),
+        surface_active: opt_color(map, "surface_active")?.unwrap_or(hover_bg),
+        surface_selected: opt_color(map, "surface_selected")?.unwrap_or(hover_bg),
+        border,
+        border_subtle: opt_color(map, "border_subtle")?.unwrap_or(border),
+        border_default: opt_color(map, "border_default")?.unwrap_or(border),
         border_strong: req_color(map, "border_strong")?,
         hairline: req_color(map, "hairline")?,
         input_bg: req_color(map, "input_bg")?,
         tooltip_bg: req_color(map, "tooltip_bg")?,
+        tooltip_text: opt_color(map, "tooltip_text")?.unwrap_or(text),
+        tooltip_border: opt_color(map, "tooltip_border")?.unwrap_or(border),
         popover_bg: req_color(map, "popover_bg")?,
         sheet_bg: req_color(map, "sheet_bg")?,
         card_bg: req_color(map, "card_bg")?,
@@ -810,14 +932,14 @@ fn parse_complete_palette(map: &Map<String, Value>) -> Result<ThemePalette> {
         pill_bg: req_color(map, "pill_bg")?,
         shadow: req_color(map, "shadow")?,
         scrim: req_color(map, "scrim")?,
+        toggle_knob: opt_color(map, "toggle_knob")?.unwrap_or(text),
         agent_stack_bg: req_color(map, "agent_stack_bg")?,
         agent_stack_ring: req_color(map, "agent_stack_ring")?,
         warning_surface: req_color(map, "warning_surface")?,
         error_surface: req_color(map, "error_surface")?,
-        veil_base: req_color(map, "veil_base")?,
-        text: req_color(map, "text")?,
+        text,
         text_secondary: req_color(map, "text_secondary")?,
-        text_muted: req_color(map, "text_muted")?,
+        text_muted,
         text_faint: req_color(map, "text_faint")?,
         line_number: req_color(map, "line_number")?,
         code_text: req_color(map, "code_text")?,
@@ -828,29 +950,37 @@ fn parse_complete_palette(map: &Map<String, Value>) -> Result<ThemePalette> {
         error_text: req_color(map, "error_text")?,
         struck_text: req_color(map, "struck_text")?,
         flag_ink: req_color(map, "flag_ink")?,
-        accent: req_color(map, "accent")?,
+        accent,
         accent_tint: req_color(map, "accent_tint")?,
         accent_border: req_color(map, "accent_border")?,
-        link: req_color(map, "link")?,
+        on_accent: opt_color(map, "on_accent")?.unwrap_or(text),
+        link,
         primary: req_color(map, "primary")?,
         on_primary: req_color(map, "on_primary")?,
-        danger: req_color(map, "danger")?,
-        warning: req_color(map, "warning")?,
-        status_done: req_color(map, "status_done")?,
+        danger,
+        on_danger: opt_color(map, "on_danger")?.unwrap_or(text),
+        warning,
+        on_warning: opt_color(map, "on_warning")?.unwrap_or(text),
+        status_done,
+        on_success: opt_color(map, "on_success")?.unwrap_or(text),
         red: req_color(map, "red")?,
         yellow: req_color(map, "yellow")?,
         green: req_color(map, "green")?,
         blue: req_color(map, "blue")?,
-        pink: req_color(map, "pink")?,
-        teal: req_color(map, "teal")?,
-        indigo: req_color(map, "indigo")?,
-        purple: req_color(map, "purple")?,
-        orange: req_color(map, "orange")?,
+        pink,
+        teal,
+        indigo,
+        purple,
+        orange,
+        agent_roles: AgentRoleColors { worker: pink, reviewer: teal, tester: indigo, lead: orange, ai: purple },
         git_added: req_color(map, "git_added")?,
         git_modified: req_color(map, "git_modified")?,
         git_deleted: req_color(map, "git_deleted")?,
         git_conflict: req_color(map, "git_conflict")?,
         mark_bg: req_color(map, "mark_bg")?,
+        brand_tile_bg: opt_color(map, "brand_tile_bg")?.unwrap_or(text),
+        brand_mark_dark: [Hsla::default(); 3],
+        brand_mark_light: [Hsla::default(); 3],
         flock_tile: req_color(map, "flock_tile")?,
         flock_mark: req_color(map, "flock_mark")?,
         avatars: parse_color_array::<8>(map.get("avatars").ok_or_else(|| anyhow!("missing colors.avatars"))?, "avatars")?,
@@ -867,19 +997,8 @@ fn parse_complete_palette(map: &Map<String, Value>) -> Result<ThemePalette> {
             typescript: req_color(ft_map, "typescript")?,
             zig: req_color(ft_map, "zig")?,
         },
-        syntax: SyntaxPalette {
-            keyword: req_color(syn_map, "keyword")?,
-            number: req_color(syn_map, "number")?,
-            string: req_color(syn_map, "string")?,
-            comment: req_color(syn_map, "comment")?,
-            type_: req_color(syn_map, "type")?,
-            function: req_color(syn_map, "function")?,
-            constant: req_color(syn_map, "constant")?,
-            punctuation: req_color(syn_map, "punctuation")?,
-            tag: req_color(syn_map, "tag")?,
-            attribute: req_color(syn_map, "attribute")?,
-            title: req_color(syn_map, "title")?,
-        },
+        syntax,
+        syntax_theme,
         flame: FlamePalette {
             system: req_color(flame_map, "system")?,
             hot: req_color(flame_map, "hot")?,
@@ -940,5 +1059,11 @@ fn parse_complete_palette(map: &Map<String, Value>) -> Result<ThemePalette> {
             "terminal_ansi",
         )?,
         terminal_selection: req_color(map, "terminal_selection")?,
-    })
+    };
+    let explicit = parse_palette_override_map(map)?;
+    palette.derive_semantic_tokens(Some(&explicit));
+    if let Some(roles) = &explicit.agent_roles {
+        palette.agent_roles.refine(roles);
+    }
+    Ok(palette)
 }

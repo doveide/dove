@@ -125,7 +125,7 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
                         .size(MARK_TILE)
                         .rounded(MARK_RADIUS)
                         .bg(t.mark_bg)
-                        .child(crate::kit::dove_mark(13.36, crate::kit::Ground::Light)),
+                        .child(crate::kit::dove_mark(13.36, crate::kit::Ground::Light, t)),
                 )
                 .dropdown_menu(move |menu, window, cx| {
                     let focused = before.read(cx).clone();

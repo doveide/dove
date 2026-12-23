@@ -957,7 +957,7 @@ fn render_updated_banner(updated: &JustUpdated, cx: &App) -> AnyElement {
                 .size(px(24.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x14)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                     dismiss_just_updated(cx);
@@ -989,15 +989,15 @@ fn render_install_status(dialog: &WhatsNew, cx: &App, t: &Tokens) -> Option<AnyE
                     .px(px(20.))
                     .py(px(10.))
                     .border_t_1()
-                    .border_color(t.veil(0x0f))
-                    .bg(t.veil(0x05))
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_subtle)
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child(label))
                     .child(
                         div()
                             .w_full()
                             .h(px(4.))
                             .rounded(px(2.))
-                            .bg(t.veil(0x14))
+                            .bg(t.surface_active)
                             .overflow_hidden()
                             .child(div().h_full().w(relative(pct.unwrap_or(15.0) / 100.0)).rounded(px(2.)).bg(t.blue)),
                     )
@@ -1012,7 +1012,7 @@ fn render_install_status(dialog: &WhatsNew, cx: &App, t: &Tokens) -> Option<AnyE
                 .px(px(20.))
                 .py(px(10.))
                 .border_t_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .bg(with_alpha(t.green, 0x10))
                 .child(Icon::new(IconName::CircleCheck).size(px(14.)).text_color(t.green))
                 .child(
@@ -1031,8 +1031,8 @@ fn render_install_status(dialog: &WhatsNew, cx: &App, t: &Tokens) -> Option<AnyE
                 .px(px(20.))
                 .py(px(10.))
                 .border_t_1()
-                .border_color(t.veil(0x0f))
-                .bg(t.veil(0x05))
+                .border_color(t.border_subtle)
+                .bg(t.surface_subtle)
                 .child(Icon::new(IconName::RefreshCw).size(px(13.)).text_color(t.blue))
                 .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Applying Dove {version}\u{2026}")))
                 .into_any_element(),
@@ -1045,7 +1045,7 @@ fn render_install_status(dialog: &WhatsNew, cx: &App, t: &Tokens) -> Option<AnyE
                 .px(px(20.))
                 .py(px(10.))
                 .border_t_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .bg(with_alpha(t.yellow, 0x12))
                 .child(Icon::new(IconName::TriangleAlert).size(px(14.)).text_color(t.yellow))
                 .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(error))
@@ -1057,8 +1057,8 @@ fn render_install_status(dialog: &WhatsNew, cx: &App, t: &Tokens) -> Option<AnyE
                     .px(px(20.))
                     .py(px(10.))
                     .border_t_1()
-                    .border_color(t.veil(0x0f))
-                    .bg(t.veil(0x05))
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_subtle)
                     .child(div().text_size(px(12.)).line_height(px(16.)).text_color(t.text_muted).child(reason))
                     .into_any_element(),
             ),
@@ -1151,7 +1151,7 @@ fn render_dialog_footer(dialog: &WhatsNew, url: String, cx: &App, t: &Tokens) ->
         .px(px(20.))
         .py(px(12.))
         .border_t_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .children(actions)
         .into_any_element()
 }
@@ -1181,7 +1181,7 @@ fn render_dialog(dialog: &WhatsNew, cx: &App) -> AnyElement {
         .rounded(px(14.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
         .overflow_hidden()
         .occlude()
@@ -1204,7 +1204,7 @@ fn render_dialog(dialog: &WhatsNew, cx: &App) -> AnyElement {
                 .px(px(20.))
                 .py(px(16.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(
                     div()
                         .flex()
@@ -1255,7 +1255,7 @@ fn render_dialog(dialog: &WhatsNew, cx: &App) -> AnyElement {
                         .size(px(26.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x14)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .on_click(|_, _, cx| close_dialog(cx))
                         .child(Icon::new(IconName::X).size(px(15.)).text_color(t.text_secondary)),
                 ),
@@ -1274,7 +1274,7 @@ fn render_dialog(dialog: &WhatsNew, cx: &App) -> AnyElement {
         .px(px(16.))
         .pt(px(56.))
         .pb(px(16.))
-        .bg(gpui_kit::black().opacity(0.45))
+        .bg(t.scrim)
         .flex()
         .justify_center()
         .items_start()
@@ -1386,7 +1386,7 @@ fn render_inline(row_ix: usize, input: &str, t: &Tokens) -> AnyElement {
     for (range, kind) in parsed.spans {
         let style = match kind {
             InlineSpanKind::Bold => HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), color: Some(t.text), ..Default::default() },
-            InlineSpanKind::Code => HighlightStyle { background_color: Some(t.veil(0x14)), color: Some(t.text), ..Default::default() },
+            InlineSpanKind::Code => HighlightStyle { background_color: Some(t.border_subtle), color: Some(t.text), ..Default::default() },
             InlineSpanKind::Link(url) => {
                 if let Some(url) = url {
                     link_ranges.push(range.clone());

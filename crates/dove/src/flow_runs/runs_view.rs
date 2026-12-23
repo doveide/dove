@@ -403,7 +403,7 @@ impl RunsView {
                 .rounded(px(10.))
                 .bg(t.raised_bg)
                 .border_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(big))
                 .child(div().text_size(px(12.)).text_color(t.text_muted).child(small))
         };
@@ -482,7 +482,7 @@ impl RunsView {
                     .rounded(px(7.))
                     .bg(t.input_bg)
                     .border_1()
-                    .border_color(t.veil(0x1a))
+                    .border_color(t.border_default)
                     .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                     .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5)))),
             )
@@ -494,9 +494,9 @@ impl RunsView {
                     .pl(px(10.))
                     .pr(px(8.))
                     .rounded(px(6.))
-                    .bg(t.veil(0x0f))
+                    .bg(t.surface_subtle)
                     .border_1()
-                    .border_color(t.veil(0x1a))
+                    .border_color(t.border_default)
                     .cursor_pointer()
                     .child(div().text_size(px(12.5)).text_color(t.text).child(self.range.label()))
                     .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
@@ -532,7 +532,7 @@ impl RunsView {
             .rounded(px(7.))
             .cursor_pointer()
             .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
-            .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+            .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 // Enter replays the picked run and Escape closes Compare: both need the tab focused.
                 this.focus.focus(window, cx);
@@ -631,7 +631,7 @@ impl RunsView {
                     .gap(px(12.))
                     .px(px(12.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(head("", 22., false))
                     .child(head("Run", 40., false))
                     .child(
@@ -683,7 +683,7 @@ impl RunsView {
             .py(px(14.))
             .px(px(16.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 h_flex()
                     .gap(px(7.))
@@ -710,14 +710,14 @@ impl RunsView {
             .px(px(12.))
             .pb(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(super::replay::mini_graph(run, t));
         let each = v_flex()
             .w_full()
             .py(px(10.))
             .px(px(16.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(div().pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Each step"))
             .children(steps.iter().map(|step| {
                 let bad = matches!(step.mark, Mark::Failed | Mark::Paused);
@@ -771,7 +771,7 @@ impl RunsView {
             .px(px(16.))
             .pb(px(14.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(
                 h_flex().child(
                     h_flex()
@@ -780,12 +780,10 @@ impl RunsView {
                         .py(px(3.))
                         .px(px(9.))
                         .rounded(px(6.))
-                        .bg(t.blue)
+                        .bg(t.accent)
                         .cursor_pointer()
-                        .child(Icon::new(IconName::Play).size(px(15.)).text_color(gpui::white()))
-                        .child(
-                            div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::white()).child("Replay this run"),
-                        )
+                        .child(Icon::new(IconName::Play).size(px(15.)).text_color(t.on_accent))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).child("Replay this run"))
                         .on_click(cx.listener(move |this, _, _, cx| this.start_replay(replay_run.clone(), cx))),
                 ),
             )
@@ -803,7 +801,7 @@ impl RunsView {
             .flex_none()
             .bg(t.chrome_bg)
             .border_l_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(head)
             .child(graph)
             .child(each)
@@ -825,7 +823,7 @@ impl RunsView {
                 div()
                     .size(px(32.))
                     .rounded(px(16.))
-                    .bg(t.veil(0x0d))
+                    .bg(t.surface_subtle)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -849,14 +847,14 @@ impl RunsView {
                     .py(px(3.))
                     .px(px(9.))
                     .rounded(px(6.))
-                    .bg(t.blue)
+                    .bg(t.accent)
                     .cursor_pointer()
-                    .child(Icon::new(IconName::Play).size(px(13.)).text_color(gpui::white()))
+                    .child(Icon::new(IconName::Play).size(px(13.)).text_color(t.on_accent))
                     .child(
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui::white())
+                            .text_color(t.on_accent)
                             .child("Try it with a sample request"),
                     )
                     .on_click(move |_, window, cx| try_sample(&flow, window, cx)),
@@ -883,14 +881,14 @@ impl RunsView {
                 )),
             )
         };
-        let line = || h_flex().w_full().h(px(34.)).flex_none().px(px(12.)).gap(px(10.)).border_b_1().border_color(t.veil(0x0f));
+        let line = || h_flex().w_full().h(px(34.)).flex_none().px(px(12.)).gap(px(10.)).border_b_1().border_color(t.border_subtle);
         let card = v_flex()
             .id("runs-compare")
             .w(px(660.))
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
             .overflow_hidden()
             .child(
@@ -972,7 +970,7 @@ impl RunsView {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
             .child(
                 h_flex()
@@ -1030,9 +1028,9 @@ impl RunsView {
                                 .py(px(3.))
                                 .px(px(7.))
                                 .rounded(px(6.))
-                                .bg(t.veil(0x0f))
+                                .bg(t.surface_subtle)
                                 .border_1()
-                                .border_color(if picker::is_open("again-model", cx) { t.blue } else { t.veil(0x1a) })
+                                .border_color(if picker::is_open("again-model", cx) { t.blue } else { t.border_default })
                                 .cursor_pointer()
                                 .child(div().text_size(px(11.5)).text_color(t.text).child(model_label.clone()))
                                 .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted))
@@ -1078,8 +1076,8 @@ impl RunsView {
                                 .id("again-save")
                                 .gap(px(6.))
                                 .cursor_pointer()
-                                .child(div().size(px(13.)).rounded(px(3.)).border_1().border_color(t.veil(0x33)).when(save, |this| {
-                                    this.bg(t.blue).child(Icon::new(IconName::Check).size(px(11.)).text_color(gpui::white()))
+                                .child(div().size(px(13.)).rounded(px(3.)).border_1().border_color(t.border_strong).when(save, |this| {
+                                    this.bg(t.accent).child(Icon::new(IconName::Check).size(px(11.)).text_color(t.on_accent))
                                 }))
                                 .child(
                                     div().text_size(px(11.)).text_color(t.text_secondary).child(format!("Save {model_label} to the flow")),

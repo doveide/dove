@@ -322,7 +322,7 @@ impl Render for ImageViewer {
             .pr(px(9.))
             .gap(px(4.))
             .border_b_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex_1()

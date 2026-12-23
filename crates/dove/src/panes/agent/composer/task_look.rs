@@ -65,7 +65,7 @@ impl Composer {
                     .child(div().min_w_0().truncate().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.purple).child(note)),
             )
         });
-        let border = if self.btw_active { with_alpha(t.purple, 0x66) } else { t.veil(0x1a) };
+        let border = if self.btw_active { with_alpha(t.purple, 0x66) } else { t.border_default };
         let (drop_border, drop_tint) = (t.blue, with_alpha(t.blue, 0x14));
         // Standalone hosts (Agents board's new-task dock) let the card handle
         // drops itself; panel hosts (TaskView, AgentsPanel) disable this and
@@ -124,7 +124,7 @@ impl Composer {
             .py(px(5.))
             .px(px(8.))
             .rounded(px(7.))
-            .bg(t.veil(0x0d))
+            .bg(t.surface_subtle)
             .child(div().flex_none().w(px(2.)).h(px(16.)).rounded(px(1.)).bg(t.text_muted))
             .child(Icon::new(IconName::Reply).size(px(13.)).text_color(t.text_muted))
             .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child("Replying to"))
@@ -151,7 +151,7 @@ impl Composer {
     fn render_context_row(&self, look: &TaskLook, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let chips: Vec<AnyElement> = self.chips.iter().enumerate().map(|(ix, chip)| task_chip(ix, chip, t, cx)).collect();
         let add_bounds = self.add_bounds.clone();
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         let add = h_flex()
             .id("task-composer-add")
             .control(gpui_kit::accesskit::Role::Button, "Add context", t)
@@ -163,7 +163,7 @@ impl Composer {
             .pl(px(5.))
             .rounded(px(5.))
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .cursor_pointer()
             .hover(move |this| this.bg(hover))
             .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_muted))
@@ -198,7 +198,7 @@ impl Composer {
                 .relative()
                 .flex_none()
                 .gap(px(5.))
-                .when(full, |this| this.py(px(2.)).pl(px(5.)).pr(px(6.)).rounded(px(6.)).bg(t.veil(0x12)))
+                .when(full, |this| this.py(px(2.)).pl(px(5.)).pr(px(6.)).rounded(px(6.)).bg(t.surface_active))
                 .cursor_pointer()
                 .child(ring(16., 2., used, ring_color, t))
                 .child(
@@ -218,7 +218,7 @@ impl Composer {
         });
         let promote = look.side_thread.then(|| {
             let hover = t.text;
-            let hover_bg = t.veil(0x0d);
+            let hover_bg = t.surface_subtle;
             div()
                 .id("task-composer-promote")
                 .control(gpui_kit::accesskit::Role::Button, "Promote to task", t)
@@ -259,7 +259,7 @@ impl Composer {
         let permission = look.permission;
         let segments = [Permission::Ask, Permission::AlwaysAllow].map(|option| {
             let selected = option == permission;
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             div()
                 .id(option.label())
                 .control(gpui_kit::accesskit::Role::RadioButton, option.label(), t)
@@ -270,7 +270,7 @@ impl Composer {
                 .rounded(px(5.))
                 .text_size(px(11.5))
                 .whitespace_nowrap()
-                .when(selected, |this| this.bg(t.veil(0x1a)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(selected, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
                 .when(!selected, |this| {
                     this.text_color(t.text_secondary).cursor_pointer().hover(move |this| this.bg(hover)).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
@@ -293,7 +293,7 @@ impl Composer {
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(6.))
-            .bg(t.veil(0x0d))
+            .bg(t.surface_subtle)
             .children(segments)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.permission_tip[0] = *hovered;
@@ -302,7 +302,7 @@ impl Composer {
         let fixed = look.model_fixed;
         let model = look.model.clone().map(|(name, logo)| {
             let bounds = self.model_bounds.clone();
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             let role = if fixed { gpui_kit::accesskit::Role::Label } else { gpui_kit::accesskit::Role::Button };
             h_flex()
                 .id("task-composer-model")
@@ -332,7 +332,7 @@ impl Composer {
         // chip"): a pill that opens the flow picker.
         let flow = look.flow.clone().map(|name| {
             let bounds = self.flow_bounds.clone();
-            let hover = t.veil(0x1a);
+            let hover = t.surface_hover;
             h_flex()
                 .id("task-composer-flow")
                 .control(gpui_kit::accesskit::Role::Button, format!("Flow: {name}"), t)
@@ -344,7 +344,7 @@ impl Composer {
                 .pl(px(7.))
                 .pr(px(8.))
                 .rounded(px(6.))
-                .bg(t.veil(0x0f))
+                .bg(t.surface_subtle)
                 .cursor_pointer()
                 .hover(move |this| this.bg(hover))
                 // #ff9f0a, the design's orange for flows (the conflict hue).
@@ -360,7 +360,7 @@ impl Composer {
         });
         let listening = self.is_dictating();
         #[cfg(feature = "voice")]
-        let (danger, mic_hover) = (t.red, t.veil(0x0d));
+        let (danger, mic_hover) = (t.red, t.surface_subtle);
         #[cfg(feature = "voice")]
         let mic = div()
             .id("task-composer-mic")
@@ -405,7 +405,7 @@ impl Composer {
                 .items_center()
                 .justify_center()
                 .rounded(px(7.))
-                .map(|stop| if buttons.send { stop.bg(t.veil(0x1a)) } else { stop.bg(t.primary) })
+                .map(|stop| if buttons.send { stop.bg(t.surface_active) } else { stop.bg(t.primary) })
                 .child(div().size(px(9.)).rounded(px(2.)).bg(if buttons.send { t.text } else { t.on_primary }))
                 .cursor_pointer()
                 .hover(|this| this.opacity(0.9))
@@ -431,7 +431,9 @@ impl Composer {
                 .justify_center()
                 .rounded(px(7.))
                 .bg(if btw_active { t.purple } else { t.primary })
-                .when(btw_active, |this| this.child(Icon::new(IconName::GitFork).size(px(14.)).text_color(rgb(0xffffff))))
+                .when(btw_active, |this| {
+                    this.child(Icon::new(IconName::GitFork).size(px(14.)).text_color(crate::theme::on_color(t.purple)))
+                })
                 .when(!btw_active, |this| this.child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(t.on_primary)))
                 .when(can_send, |send| send.cursor_pointer().hover(|this| this.opacity(0.9)))
                 // Above the button, its right edge on the button's (the panel's
@@ -585,7 +587,7 @@ fn render_permission_tip(external_cli: bool, t: &Tokens, cx: &mut Context<Compos
         .rounded(px(10.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(12., 32., 0xb0)])
         .overflow_hidden()
         .child(
@@ -603,7 +605,7 @@ fn render_permission_tip(external_cli: bool, t: &Tokens, cx: &mut Context<Compos
                             .w_full()
                             .pt(px(6.))
                             .border_t_1()
-                            .border_color(t.veil(0x14))
+                            .border_color(t.border_subtle)
                             .text_size(px(11.5))
                             .line_height(px(16.))
                             .text_color(t.text_muted)

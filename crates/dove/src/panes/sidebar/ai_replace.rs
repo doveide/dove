@@ -306,7 +306,7 @@ impl Render for AiReplace {
                     .px(px(12.))
                     .pb(px(10.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(
                         h_flex()
                             .gap(px(6.))
@@ -333,9 +333,9 @@ fn candidate_row(ix: usize, candidate: &Candidate, t: &Tokens) -> Stateful<Div> 
         .py(px(6.))
         .px(px(10.))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .cursor_pointer()
-        .hover(|style| style.bg(t.veil(0x08)))
+        .hover(|style| style.bg(t.surface_hover))
         .child(checkbox(on, t))
         .child(
             v_flex()
@@ -370,7 +370,7 @@ pub fn checkbox(on: bool, t: &Tokens) -> Div {
         .size(px(14.))
         .rounded(px(4.))
         .when(on, |this| this.bg(t.blue).child(Icon::new(IconName::Check).size(px(11.)).text_color(t.text)))
-        .when(!on, |this| this.border_1().border_color(t.veil(0x4d)))
+        .when(!on, |this| this.border_1().border_color(t.border_strong))
 }
 
 #[cfg(test)]

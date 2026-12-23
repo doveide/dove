@@ -137,7 +137,7 @@ fn way(title: String, line: String, button: impl IntoElement, chosen: bool, t: &
         .rounded(px(8.))
         .border_1()
         .when(chosen, |this| this.bg(with_alpha(t.blue, 0x12)).border_color(with_alpha(t.blue, 0x73)))
-        .when(!chosen, |this| this.border_color(t.veil(0x14)))
+        .when(!chosen, |this| this.border_color(t.border_subtle))
         .child(
             v_flex()
                 .flex_1()
@@ -165,7 +165,7 @@ fn code(line: String, t: &Tokens) -> Div {
         .py(px(5.))
         .px(px(8.))
         .rounded(px(6.))
-        .bg(gpui_kit::black().opacity(0.25))
+        .bg(t.well_bg)
         .text_size(px(11.5))
         .line_height(px(15.))
         .font_family(crate::theme::MONO_FONT)
@@ -179,7 +179,7 @@ fn bar(fraction: f32, color: Hsla, t: &Tokens) -> Div {
         .w_full()
         .h(px(4.))
         .rounded(px(2.))
-        .bg(t.veil(0x1a))
+        .bg(t.surface_active)
         .child(div().h_full().w(relative(fraction.clamp(0., 1.))).rounded(px(2.)).bg(color))
 }
 
@@ -704,7 +704,7 @@ fn retired(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<
                 .pl(px(5.))
                 .pr(px(6.))
                 .rounded(px(4.))
-                .bg(t.veil(0x0f))
+                .bg(t.surface_subtle)
                 .child(div().size(px(6.)).rounded_full().bg(hue))
                 .child(div().text_size(px(11.)).text_color(t.text).child(name))
         }))
@@ -828,7 +828,7 @@ fn stuck(
                     .rounded(px(7.))
                     .bg(t.input_bg)
                     .border_1()
-                    .border_color(if focused { t.blue } else { t.veil(0x1f) })
+                    .border_color(if focused { t.blue } else { t.border_default })
                     .child(Input::new(&hint).appearance(false).px_0().py_0().text_size(px(12.5))),
             ),
         )
@@ -880,9 +880,9 @@ pub fn today_banner(limit: f64, held: &[Entity<AgentSession>], cx: &mut App) -> 
                 .rounded(px(8.))
                 .bg(t.raised_bg)
                 .border_1()
-                .border_color(t.veil(0x12))
+                .border_color(t.border_subtle)
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x14)))
+                .hover(|this| this.bg(t.surface_hover))
                 .child(Icon::new(IconName::Pause).flex_none().size(px(14.)).text_color(t.yellow))
                 .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(title))
                 .on_click(move |_, window, cx| super::open_task(session.clone(), window, cx))

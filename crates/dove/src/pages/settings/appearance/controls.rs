@@ -3,7 +3,11 @@
 
 use std::sync::OnceLock;
 
-use gpui_kit::component::tooltip::{ManagedTooltipExt as _, Tooltip};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    Icon,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
@@ -220,8 +224,8 @@ pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                             .absolute()
                             .inset_0()
                             .rounded(px(9.))
-                            .when(picked || slot_badge.is_some(), |this| this.border_2().border_color(t.blue))
-                            .when(!picked && slot_badge.is_none(), |this| this.border_1().border_color(t.veil(0x1f))),
+                            .when(picked || slot_badge.is_some(), |this| this.border_2().border_color(t.accent))
+                            .when(!picked && slot_badge.is_none(), |this| this.border_1().border_color(t.border_default)),
                     )
                     .relative(),
             )
@@ -243,7 +247,7 @@ pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                                 .rounded(px(4.))
                                 .bg(t.accent_tint)
                                 .text_size(px(10.))
-                                .text_color(t.blue)
+                                .text_color(t.accent)
                                 .child(badge),
                         )
                     }),
@@ -286,8 +290,8 @@ pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                         .absolute()
                         .inset_0()
                         .rounded(px(9.))
-                        .when(system_picked, |this| this.border_2().border_color(t.blue))
-                        .when(!system_picked, |this| this.border_1().border_color(t.veil(0x1f))),
+                        .when(system_picked, |this| this.border_2().border_color(t.accent))
+                        .when(!system_picked, |this| this.border_1().border_color(t.border_default)),
                 )
                 .relative(),
         )
@@ -315,6 +319,27 @@ pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .into()
     };
 
+    let import_hover = t.surface_hover;
+    let import_button = div()
+        .id("appearance-import-theme")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(t.border_default)
+        .bg(t.surface_subtle)
+        .text_size(px(12.))
+        .text_color(t.text)
+        .cursor_pointer()
+        .hover(move |this| this.bg(import_hover))
+        .child(Icon::new(IconName::Download).size(px(13.)).text_color(t.text_secondary))
+        .child("Import VS Code / Zed theme…")
+        .on_click(|_, window, cx| theme::prompt_import_theme(window, cx));
+
     div()
         .flex()
         .flex_col()
@@ -333,12 +358,22 @@ pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .child(system_card)
                 .children(all_themes.iter().map(render_theme_card)),
         )
-        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(slot_note))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .w_full()
+                .child(div().flex_1().min_w(px(200.)).text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(slot_note))
+                .child(import_button),
+        )
         .into_any_element()
 }
 
 /// Settings › Appearance › Accent colour: six swatches, the picked one
-/// ringed in white.
+/// ringed with the theme's active knob ink.
 pub fn accents(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let current = Accent::from_id(row.value.as_str().unwrap_or_default());
@@ -357,7 +392,7 @@ pub fn accents(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .rounded(px(9.))
                 .bg(theme::accent_swatch(accent, t.dark))
                 .cursor_pointer()
-                .when(accent == current, |this| this.border_2().border_color(gpui_kit::white()))
+                .when(accent == current, |this| this.border_2().border_color(t.toggle_knob))
                 .managed_tooltip(move |window, cx| Tooltip::new(accent.label()).build(window, cx))
                 .on_click(move |_, _, cx| store::set(setting.id, &scope, Some(Value::from(accent.id())), cx))
         }))

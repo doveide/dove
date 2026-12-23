@@ -288,7 +288,7 @@ impl Render for FirstRun {
                     .pl(px(20.))
                     .pr(px(16.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(button("first-run-graph", "Look at the graph", Look::Outline, &t).on_click(cx.listener(
                         |this, _, window, cx| {
                             let at = this.at.clone();

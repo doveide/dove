@@ -513,9 +513,9 @@ impl Render for RulesView {
             .pr(px(8.))
             .rounded(px(6.))
             .border_1()
-            .border_color(t.veil(0x24))
+            .border_color(t.border_strong)
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x0d)))
+            .hover(|this| this.bg(t.surface_hover))
             .child(Icon::new(IconName::ChevronLeft).size(px(12.)).text_color(t.text))
             .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child("Agents"))
             .on_click(|_, _, cx| close(cx));
@@ -548,9 +548,9 @@ impl Render for RulesView {
                             .px(px(10.))
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(t.veil(0x24))
+                            .border_color(t.border_strong)
                             .cursor_pointer()
-                            .hover(|this| this.bg(t.veil(0x0d)))
+                            .hover(|this| this.bg(t.surface_hover))
                             .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text))
                             .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child("Add a rule"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
@@ -578,11 +578,11 @@ impl Render for RulesView {
                     .rounded(px(7.))
                     .bg(t.input_bg)
                     .border_1()
-                    .border_color(t.veil(0x1a))
+                    .border_color(t.border_default)
                     .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_faint))
                     .child(div().flex_1().min_w_0().text_size(px(12.5)).child(Input::new(&self.search).appearance(false))),
             )
-            .child(h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(FILTERS.iter().map(
+            .child(h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(FILTERS.iter().map(
                 |(option, label)| {
                     let on = *option == filter;
                     let option = *option;
@@ -591,11 +591,11 @@ impl Render for RulesView {
                         .py(px(3.))
                         .px(px(10.))
                         .rounded(px(5.))
-                        .when(on, |this| this.bg(t.veil(0x24)))
+                        .when(on, |this| this.bg(t.surface_active))
                         .text_size(px(12.))
                         .line_height(px(15.))
                         .when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text))
-                        .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.veil(0x0a))))
+                        .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.surface_hover)))
                         .child(*label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.filter = option;
@@ -630,7 +630,7 @@ impl Render for RulesView {
                 card_rows.push(
                     div()
                         .w_full()
-                        .when(n + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f)))
+                        .when(n + 1 < count, |this| this.border_b_1().border_color(t.border_subtle))
                         .child(element)
                         .into_any_element(),
                 );
@@ -661,9 +661,9 @@ impl Render for RulesView {
                         v_flex()
                             .w_full()
                             .rounded(px(10.))
-                            .bg(t.veil(0x07))
+                            .bg(t.surface_step(0.027))
                             .border_1()
-                            .border_color(t.veil(0x0f))
+                            .border_color(t.border_subtle)
                             .overflow_hidden()
                             .children(card_rows),
                     )
@@ -689,7 +689,7 @@ impl RulesView {
     fn render_row(&self, ix: usize, row: &Row, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let hovered = self.hovered == Some(ix);
         let removable = row.source != Source::Fixed;
-        let lit = t.veil(0x08);
+        let lit = t.surface_subtle;
         let code = (!row.code.is_empty()).then(|| {
             div()
                 .flex_none()
@@ -722,7 +722,7 @@ impl RulesView {
                 .py(px(1.))
                 .px(px(7.))
                 .rounded(px(5.))
-                .bg(t.veil(0x0f))
+                .bg(t.surface_subtle)
                 .text_size(px(11.))
                 .line_height(px(13.))
                 .text_color(t.text_secondary)
@@ -738,7 +738,7 @@ impl RulesView {
                 .items_center()
                 .justify_center()
                 .rounded(px(5.))
-                .when(hovered, |this| this.bg(t.veil(0x14)))
+                .when(hovered, |this| this.bg(t.surface_active))
                 .cursor_pointer()
                 .child(if hovered {
                     Icon::new(IconName::Trash).size(px(13.)).text_color(t.text)
@@ -804,7 +804,7 @@ impl RulesView {
         let Some(form) = &self.form else { return div().into_any_element() };
         let project = self.project_name();
         let seg = |id: &'static str, options: Vec<(&'static str, bool, Box<dyn Fn(&mut Form)>)>, cx: &mut Context<Self>| {
-            h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().enumerate().map(
+            h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(options.into_iter().enumerate().map(
                 |(n, (label, on, pick))| {
                     div()
                         .id((id, n))
@@ -813,7 +813,7 @@ impl RulesView {
                         .rounded(px(5.))
                         .text_size(px(12.))
                         .line_height(px(15.))
-                        .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                        .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
                         .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer())
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -856,7 +856,7 @@ impl RulesView {
             .w_full()
             .gap(px(10.))
             .p(px(14.))
-            .bg(t.veil(0x05))
+            .bg(t.surface_subtle)
             .child(h_flex().gap(px(10.)).child(target).child(effect).child(div().flex_1()).child(scope))
             .child(
                 div()
@@ -869,7 +869,7 @@ impl RulesView {
                     .rounded(px(7.))
                     .bg(t.input_bg)
                     .border_1()
-                    .border_color(t.veil(0x1a))
+                    .border_color(t.border_default)
                     .font_family(t.mono_font.clone())
                     .text_size(px(12.))
                     .child(Textarea::new(&form.input).appearance(false)),
@@ -971,7 +971,14 @@ impl RulesView {
                     ),
             )
             .child(
-                v_flex().w_full().rounded(px(10.)).bg(t.veil(0x07)).border_1().border_color(t.veil(0x0f)).overflow_hidden().children(rows),
+                v_flex()
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(t.surface_step(0.027))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .overflow_hidden()
+                    .children(rows),
             )
             .into_any_element()
     }

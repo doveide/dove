@@ -178,9 +178,9 @@ pub fn small_button(id: impl Into<ElementId>, icon: Option<IconName>, text: impl
         .py(px(3.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0a)))
+        .hover(|this| this.bg(t.surface_hover))
         .when_some(icon, |this, icon| this.child(Icon::new(icon).size(px(15.)).text_color(t.text)))
         .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child(text.into()))
 }
@@ -280,11 +280,11 @@ pub fn model_select(key: impl Into<SharedString>, job: Job, window: &mut Window,
         .pr(px(8.))
         .py(px(4.))
         .rounded(px(6.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .border_1()
-        .border_color(if open { t.blue } else { t.veil(0x1a) })
+        .border_color(if open { t.blue } else { t.border_default })
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x14)))
+        .hover(|this| this.bg(t.surface_hover))
         .map(|this| match &choice {
             Some(choice) => this
                 .child(div().flex_none().child(model_brand(choice, &t)))
@@ -354,7 +354,7 @@ pub fn starred_chips(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .pr(px(8.))
                 .py(px(3.))
                 .rounded(px(6.))
-                .bg(t.veil(0x12))
+                .bg(t.surface_active)
                 .map(|this| match &choice {
                     Some(choice) => this
                         .child(model_brand(choice, &t))
@@ -567,7 +567,7 @@ fn team_row(
                     .size(px(22.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x14)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .tooltip(move |window, cx| Tooltip::new(edit_tip).build(window, cx))
                     .on_click(move |_, window, cx| edit(window, cx))
                     .child(Icon::new(IconName::Pencil).size(px(13.)).text_color(t.text_secondary)),
@@ -696,7 +696,7 @@ pub fn team_custom(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
         .children(roles.into_iter().enumerate().map(|(ix, role)| {
             let select = model_select(format!("custom-{}", role.path.display()), Job::Custom(role.path.clone()), window, cx);
             let path = role.path.clone();
-            div().w_full().when(ix + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f))).child(team_row(
+            div().w_full().when(ix + 1 < count, |this| this.border_b_1().border_color(t.border_subtle)).child(team_row(
                 ElementId::Name(format!("custom-edit-{}", role.path.display()).into()),
                 Icon::new(IconName::Sparkles).size(px(15.)).text_color(t.purple).into_any_element(),
                 role.name.into(),

@@ -1772,7 +1772,7 @@ impl Palette {
             .h(px(30.))
             .px(px(10.))
             .rounded(px(7.))
-            .when(selected, |this| this.bg(t.veil(0x17)))
+            .when(selected, |this| this.bg(t.surface_active))
             .when(!row.disabled, |this| this.cursor_pointer())
             .when_some(slot, |this, slot| {
                 this.on_mouse_move(move |_, _, cx| {
@@ -1891,7 +1891,7 @@ impl Palette {
                                 div()
                                     .px(px(5.))
                                     .rounded(px(4.))
-                                    .bg(t.veil(0x0f))
+                                    .bg(t.surface_subtle)
                                     .text_size(px(10.5))
                                     .line_height(px(13.))
                                     .text_color(t.text_muted)
@@ -1949,7 +1949,7 @@ impl Palette {
             .pb(px(9.))
             .px(px(10.))
             .rounded(px(8.))
-            .when(selected, |this| this.bg(t.veil(0x17)))
+            .when(selected, |this| this.bg(t.surface_active))
             .cursor_pointer()
             .when_some(slot, |this, slot| {
                 this.on_mouse_move(move |_, _, cx| {
@@ -2009,7 +2009,7 @@ impl Palette {
             .rounded(px(5.))
             .bg(t.shade(0x40))
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x0d)))
+            .hover(|this| this.bg(t.surface_hover))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 if chip == Chip::Model {
@@ -2065,7 +2065,7 @@ impl Palette {
             .w(px(220.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(10.))
             .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
             .occlude()
@@ -2086,8 +2086,8 @@ impl Palette {
                         .px(px(9.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .when(at == Some(ix), |this| this.bg(t.veil(0x17)))
-                        .hover(|this| this.bg(t.veil(0x17)))
+                        .when(at == Some(ix), |this| this.bg(t.surface_active))
+                        .hover(|this| this.bg(t.surface_hover))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let apply = apply.clone();
@@ -2208,7 +2208,7 @@ impl Palette {
                             .py(px(1.))
                             .px(px(5.))
                             .rounded(px(4.))
-                            .bg(t.veil(0x14))
+                            .bg(t.surface_active)
                             .font_family(t.mono_font.clone())
                             .text_size(px(10.5))
                             .text_color(t.text_secondary)
@@ -2292,7 +2292,7 @@ impl Render for Palette {
             .w(width_in(window.viewport_size().width))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(12.))
             .shadow(vec![Tokens::drop_shadow(&t, 18., 48., 0xc0)])
             .font_family(t.ui_font.clone())

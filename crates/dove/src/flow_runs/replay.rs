@@ -227,7 +227,7 @@ impl Replay {
                     .py(px(3.))
                     .px(px(9.))
                     .rounded(px(6.))
-                    .bg(t.veil(0x0d))
+                    .bg(t.surface_subtle)
                     .text_size(px(12.))
                     .text_color(t.text_secondary)
                     .child(format!("{} this run", runs::money(self.run.cost()))),
@@ -253,7 +253,7 @@ impl Replay {
                     .cursor_pointer()
                     .when(selected, |this| this.bg(with_alpha(t.blue, 0x29)))
                     .when(future && !selected, |this| this.opacity(0.5))
-                    .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x08))))
+                    .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
                     .on_click(cx.listener(move |this, _, _, cx| this.go_moment(ix, cx)))
                     .child(
                         div()
@@ -300,7 +300,7 @@ impl Replay {
             .px(px(14.))
             .pb(px(12.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(
                 h_flex()
                     .w_full()
@@ -322,7 +322,7 @@ impl Replay {
                             .h(px(4.))
                             .flex_none()
                             .rounded(px(2.))
-                            .bg(t.veil(0x14))
+                            .bg(t.surface_active)
                             .child(div().h_full().w(px(84. * share)).rounded(px(2.)).bg(hue)),
                     )
                     .child(div().flex_1())
@@ -341,7 +341,7 @@ impl Replay {
                     .gap(px(8.))
                     .px(px(14.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("What happened"))
                     .child(div().flex_1())
                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} events", self.moments.len()))),
@@ -453,7 +453,7 @@ impl Replay {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x12)))
+                .hover(|this| this.bg(t.surface_hover))
                 .child(Icon::new(icon).size(px(12.)).text_color(t.text_secondary))
         };
         let loop_note = self.loop_note();
@@ -469,7 +469,7 @@ impl Replay {
             .rounded(px(10.))
             .bg(t.chrome_bg.opacity(0.96))
             .border_1()
-            .border_color(t.veil(0x1a))
+            .border_color(t.border_default)
             .child(
                 h_flex()
                     .w_full()
@@ -618,7 +618,7 @@ impl Replay {
                         .py(px(12.))
                         .px(px(14.))
                         .border_t_1()
-                        .border_color(t.veil(0x0f))
+                        .border_color(t.border_subtle)
                         .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(format!("What {name} had by now")))
                         .children(had.into_iter().map(|(port, from)| {
                             h_flex()
@@ -668,7 +668,7 @@ impl Replay {
             .flex_none()
             .bg(t.chrome_bg)
             .border_l_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 h_flex()
                     .w_full()
@@ -676,13 +676,13 @@ impl Replay {
                     .py(px(12.))
                     .px(px(14.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(
                         div()
                             .size(px(28.))
                             .flex_none()
                             .rounded(px(8.))
-                            .bg(t.veil(0x0d))
+                            .bg(t.surface_subtle)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -705,7 +705,7 @@ impl Replay {
                     .px(px(14.))
                     .pb(px(14.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(try_line))
                     .child(
                         h_flex()
@@ -743,7 +743,7 @@ impl Replay {
                         .rounded(px(9.))
                         .bg(t.raised_bg)
                         .border_1()
-                        .border_color(t.veil(0x14))
+                        .border_color(t.border_subtle)
                         .overflow_hidden()
                         .child(
                             h_flex()
@@ -788,7 +788,7 @@ impl Replay {
                         .rounded(px(9.))
                         .bg(t.raised_bg)
                         .border_1()
-                        .border_color(t.veil(0x14))
+                        .border_color(t.border_subtle)
                         .child(
                             h_flex()
                                 .w_full()
@@ -1249,7 +1249,7 @@ pub fn mini_graph(run: &RunRecord, t: &Tokens) -> AnyElement {
                 .rounded(px(5.))
                 .bg(t.raised_bg)
                 .when(failed, |this| this.border(px(1.5)).border_color(t.red))
-                .when(!failed, |this| this.border_1().border_color(t.veil(0x1f)))
+                .when(!failed, |this| this.border_1().border_color(t.border_default))
                 .when(mark.is_none() && !node.kind.is_trigger(), |this| this.opacity(0.4))
                 .overflow_hidden()
                 .child(
@@ -1272,7 +1272,7 @@ pub fn mini_graph(run: &RunRecord, t: &Tokens) -> AnyElement {
         .rounded(px(8.))
         .bg(t.input_bg)
         .border_1()
-        .border_color(t.veil(0x0d))
+        .border_color(t.border_subtle)
         .overflow_hidden()
         .child(wires)
         .children(tiles)

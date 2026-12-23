@@ -1355,7 +1355,7 @@ fn row_frame(id: (&'static str, usize), depth: usize, current: bool, t: &Tokens)
         .rounded(px(6.))
         .cursor_pointer()
         .when(current, |this| this.bg(with_alpha(t.blue, 0x24)))
-        .when(!current, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+        .when(!current, |this| this.hover(|this| this.bg(t.surface_hover)))
 }
 
 fn kind_cell(word: &'static str, color: Hsla, t: &Tokens) -> Div {
@@ -1460,9 +1460,9 @@ impl Render for OutlineView {
                             .px(px(9.))
                             .gap(px(7.))
                             .rounded(px(7.))
-                            .bg(t.veil(0x0d))
+                            .bg(t.surface_subtle)
                             .border_1()
-                            .border_color(t.veil(0x14))
+                            .border_color(t.border_subtle)
                             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                             .child(
                                 div()
@@ -1479,7 +1479,7 @@ impl Render for OutlineView {
                         .px(px(12.))
                         .gap(px(6.))
                         .border_b_1()
-                        .border_color(t.veil(0x0f))
+                        .border_color(t.border_subtle)
                         .child(
                             h_flex()
                                 .id("outline-follow")
@@ -1493,7 +1493,7 @@ impl Render for OutlineView {
                                 .pr(px(7.))
                                 .rounded(px(5.))
                                 .cursor_pointer()
-                                .bg(if follow { with_alpha(t.blue, 0x24) } else { t.veil(0x0f) })
+                                .bg(if follow { with_alpha(t.blue, 0x24) } else { t.surface_subtle })
                                 .when(follow, |this| this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.blue)))
                                 .child(
                                     div()
@@ -1519,7 +1519,7 @@ impl Render for OutlineView {
                                 .py(px(2.))
                                 .px(px(7.))
                                 .rounded(px(5.))
-                                .bg(t.veil(0x0f))
+                                .bg(t.surface_subtle)
                                 .cursor_pointer()
                                 .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(sort.label()))
                                 .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))

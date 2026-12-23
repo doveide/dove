@@ -381,7 +381,7 @@ pub fn selection_toolbar(
         .p(px(4.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .rounded(px(9.))
         .shadow(vec![Tokens::drop_shadow(t, 8., 20., 0x80)])
         .occlude()
@@ -393,7 +393,7 @@ pub fn selection_toolbar(
             let icon_only = action.label.is_empty();
             let primary_bg = with_alpha(t.purple, 0x29);
             let primary_hover = with_alpha(t.purple, 0x3b);
-            let subtle_hover = t.veil(0x12);
+            let subtle_hover = t.surface_hover;
             let button = h_flex()
                 .id(action.id.clone())
                 .control(accesskit::Role::Button, action.aria_label, t)

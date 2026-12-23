@@ -215,7 +215,7 @@ impl TasksList {
                     ),
             );
         }
-        let hover = t.veil(0x0a);
+        let hover = t.surface_hover;
         div()
             .id(SharedString::from(format!("task-row-{}", task.session.entity_id())))
             .control(accesskit::Role::Button, format!("Open task: {}", task.title), t)
@@ -224,7 +224,7 @@ impl TasksList {
             .px(px(10.))
             .pb(px(9.))
             .rounded(px(8.))
-            .when(current, |this| this.bg(t.veil(0x0a)).border_1().border_color(with_alpha(t.blue, 0x59)))
+            .when(current, |this| this.bg(t.surface_subtle).border_1().border_color(with_alpha(t.blue, 0x59)))
             .when(!current, |this| this.hover(move |this| this.bg(hover)))
             .cursor_pointer()
             .child(column)
@@ -499,7 +499,7 @@ impl TasksList {
                 .child(div().flex_1())
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
         });
-        let hover = t.veil(0x0a);
+        let hover = t.surface_hover;
         let session = task.session.clone();
         // Held before it began: by Tasks at once, or by the budget. Or cut
         // off when dove closed, or paused by you, waiting for Resume.
@@ -520,7 +520,7 @@ impl TasksList {
             .px(px(4.))
             .pb(px(6.))
             .rounded(px(9.))
-            .when(current, |this| this.bg(t.veil(0x0a)).border_1().border_color(with_alpha(t.blue, 0x59)))
+            .when(current, |this| this.bg(t.surface_subtle).border_1().border_color(with_alpha(t.blue, 0x59)))
             .when(!current, |this| this.hover(move |this| this.bg(hover)))
             .cursor_pointer()
             .child(title)
@@ -534,7 +534,7 @@ impl TasksList {
     /// files  +12 −3", Review.
     fn render_ready(&self, task: &TaskSummary, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let (review, session) = (task.session.clone(), task.session.clone());
-        let hover = t.veil(0x0a);
+        let hover = t.surface_hover;
         let files = match task.files {
             1 => "1 file".to_string(),
             n => format!("{n} files"),
@@ -755,9 +755,9 @@ impl Render for TasksList {
                             .pl(px(9.))
                             .pr(px(10.))
                             .rounded(px(7.))
-                            .bg(t.veil(0x0d))
+                            .bg(t.surface_subtle)
                             .border_1()
-                            .border_color(t.veil(0x14))
+                            .border_color(t.border_subtle)
                             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                             .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).text_size(px(12.5))))
                             .child(

@@ -125,7 +125,7 @@ pub fn render(
             .p(px(10.))
             .gap(px(10.))
             .rounded(px(8.))
-            .bg(t.veil(0x0a))
+            .bg(t.surface_subtle)
             .child(Icon::new(IconName::MessageSquare).size(px(15.)).text_color(t.text_secondary))
             .child(
                 v_flex()
@@ -287,9 +287,9 @@ pub fn render(
                 .p(px(10.))
                 .gap(px(8.))
                 .rounded(px(8.))
-                .bg(t.veil(0x0a))
+                .bg(t.surface_subtle)
                 .border_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .child(
                     h_flex()
                         .w_full()
@@ -378,7 +378,7 @@ pub fn render(
                 .rounded(px(8.))
                 .border_1()
                 .border_dashed()
-                .border_color(t.veil(0x24))
+                .border_color(t.border_strong)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .on_click(move |_, _, cx| {
@@ -463,7 +463,7 @@ pub fn render(
                 .py(px(10.))
                 .gap(px(8.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Report destinations"))
                 .child(
                     div()

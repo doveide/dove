@@ -202,7 +202,7 @@ impl Render for TaskPanel {
                     .pl(px(8.))
                     .pr(px(10.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .items_center()
                     .child(
                         h_flex()
@@ -236,7 +236,7 @@ impl Render for TaskPanel {
                             )
                             .on_click(move |_, window, cx| super::jump_to_parent(back_id.clone(), window, cx)),
                     )
-                    .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
+                    .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.surface_active))
                     .child(
                         h_flex()
                             .flex_1()

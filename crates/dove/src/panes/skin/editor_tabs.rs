@@ -429,7 +429,7 @@ fn render_tab(
                         .role(accesskit::Role::Button)
                         .aria_label(format!("Close {name}"))
                         .text_color(t.text_muted)
-                        .hover(|style| style.bg(t.veil(0x14)).text_color(t.text))
+                        .hover(|style| style.bg(t.surface_active).text_color(t.text))
                         .child(Icon::new(IconName::X).size(px(14.)))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
@@ -468,7 +468,7 @@ fn render_tab(
         .gap(TAB_GAP)
         .px(TAB_PAD)
         .when(selected, |tab| tab.bg(t.panel_bg))
-        .when(!selected && hovered, |tab| tab.bg(t.veil(0x0f)))
+        .when(!selected && hovered, |tab| tab.bg(t.surface_subtle))
         .text_size(px(13.))
         .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
         .text_color(if selected { t.text } else { t.text_secondary })
@@ -759,7 +759,7 @@ fn bar_button(id: ElementId, pressed: bool, cx: &App) -> Stateful<Div> {
         .items_center()
         .rounded(px(6.))
         .cursor_pointer()
-        .map(|button| if pressed { button.bg(t.veil(0x14)) } else { button.hover(|style| style.bg(t.veil(0x0f))) })
+        .map(|button| if pressed { button.bg(t.surface_active) } else { button.hover(|style| style.bg(t.surface_hover)) })
 }
 
 /// Split ▾: split this group, join the splits, the task's chat or a
@@ -856,8 +856,8 @@ fn overflow_button(
         .gap(px(5.))
         .h_full()
         .px(px(10.))
-        .bg(t.veil(if open { 0x1f } else { 0x14 }))
-        .hover(|this| this.bg(t.veil(0x1f)))
+        .bg(if open { t.surface_step(0.12) } else { t.surface_active })
+        .hover(|this| this.bg(t.surface_active))
         .cursor_pointer()
         .text_size(px(12.))
         .text_color(t.text)

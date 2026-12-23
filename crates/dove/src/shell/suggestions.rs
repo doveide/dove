@@ -133,7 +133,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
             .pl(px(8.))
             .pr(px(6.))
             .rounded(px(5.))
-            .bg(t.veil(0x12))
+            .bg(t.surface_active)
             .child(div().text_size(px(11.5)).text_color(t.text).child(entry.clone()))
             .child(
                 div()
@@ -159,9 +159,9 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
         .px(px(6.))
         .rounded(px(5.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0d)))
+        .hover(|this| this.bg(t.surface_hover))
         .on_click(|_, _, cx| {
             let adding = cx.default_global::<Adding>();
             adding.0 = !adding.0;
@@ -180,11 +180,11 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
             .h(px(21.))
             .px(px(6.))
             .rounded(px(5.))
-            .bg(t.veil(0x0a))
+            .bg(t.surface_subtle)
             .border_1()
-            .border_color(t.veil(0x1a))
+            .border_color(t.border_default)
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x14)))
+            .hover(|this| this.bg(t.surface_hover))
             .on_click(move |_, _, cx| {
                 let mut entries = store::get::<Vec<String>>(suggest::OFF_IN, None);
                 entries.push(take.clone());
@@ -210,7 +210,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
         .px(px(14.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .rounded(px(12.))
         .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
         .font_family(t.ui_font.clone())

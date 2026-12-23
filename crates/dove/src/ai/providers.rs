@@ -441,9 +441,9 @@ pub fn tile(provider: &str, size: f32, t: &Tokens) -> Div {
         .justify_center()
         .size(px(size))
         .rounded(px(7.))
-        .bg(t.veil(0x12))
+        .bg(t.surface_active)
         .border_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(ui::brand(provider, t))
 }
 
@@ -453,7 +453,7 @@ pub fn name_tag(text: &'static str, t: &Tokens) -> Div {
         .flex_none()
         .px(px(6.))
         .rounded(px(4.))
-        .bg(t.veil(0x12))
+        .bg(t.surface_active)
         .text_size(px(11.))
         .line_height(px(13.))
         .text_color(t.text_secondary)
@@ -565,8 +565,8 @@ pub fn card(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
                                 .size(px(22.))
                                 .rounded(px(5.))
                                 .cursor_pointer()
-                                .when(menu_open, |this| this.bg(t.veil(0x1f)))
-                                .hover(|this| this.bg(t.veil(0x14)))
+                                .when(menu_open, |this| this.bg(t.surface_active))
+                                .hover(|this| this.bg(t.surface_hover))
                                 .on_click(move |_, _, cx| {
                                     let open = (!menu_open).then(|| menu_id.clone());
                                     cx.set_global(Menu { open });
@@ -648,7 +648,7 @@ pub fn card(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             cells
                 .into_iter()
                 .enumerate()
-                .map(|(ix, cell)| div().w_full().when(ix < last, |this| this.border_b_1().border_color(t.veil(0x0f))).child(cell)),
+                .map(|(ix, cell)| div().w_full().when(ix < last, |this| this.border_b_1().border_color(t.border_subtle)).child(cell)),
         )
         .into_any_element()
 }
@@ -681,7 +681,7 @@ fn menu_item(
         .px(px(9.))
         .rounded(px(6.))
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0f)))
+        .hover(|this| this.bg(t.surface_hover))
         .child(div().flex_none().w(px(15.)).flex().justify_center().child(Icon::new(icon).size(px(icon_size)).text_color(if danger {
             t.red
         } else {
@@ -785,7 +785,7 @@ fn provider_menu(provider: Option<Provider>, id: &Arc<str>, count: usize, shown:
                 .into_any_element(),
         );
     }
-    items.push(div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.veil(0x14))).into_any_element());
+    items.push(div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.surface_active)).into_any_element());
     let gone = id.clone();
     items.push(
         menu_item(
@@ -827,7 +827,7 @@ fn provider_menu(provider: Option<Provider>, id: &Arc<str>, count: usize, shown:
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
             .occlude()
             .on_mouse_down_out(|_, _, cx| close_menu(cx))
@@ -1060,7 +1060,7 @@ fn key_editor(provider: Option<&Provider>, id: &Arc<str>, _: &mut Window, cx: &m
                                 .rounded(px(6.))
                                 .bg(t.input_bg)
                                 .border(px(if refused { 1.5 } else { 1. }))
-                                .border_color(if refused { t.red } else { t.veil(0x1a) })
+                                .border_color(if refused { t.red } else { t.border_default })
                                 .font_family(t.mono_font.clone())
                                 .child(Input::new(&field).appearance(false).px_0().py_0().text_size(px(12.5))),
                         )

@@ -117,7 +117,7 @@ impl RunPage {
                         .justify_center()
                         .rounded(px(4.))
                         .when(!active, |this| this.invisible().group_hover(group, |style| style.visible()))
-                        .hover(|style| style.bg(t.veil(0x14)))
+                        .hover(|style| style.bg(t.surface_hover))
                         .child(Icon::new(IconName::X).size(px(14.)).text_color(t.text_muted))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -137,7 +137,7 @@ impl RunPage {
             .gap(px(6.))
             .rounded(px(6.))
             .cursor_pointer()
-            .hover(|style| style.bg(t.veil(0x0d)))
+            .hover(|style| style.bg(t.surface_hover))
             .child(Icon::new(IconName::Columns2).size(px(15.)).text_color(t.text_secondary))
             .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Split"))
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.open_split_menu(event.position(), window, cx)));
@@ -151,7 +151,7 @@ impl RunPage {
             .justify_center()
             .rounded(px(6.))
             .cursor_pointer()
-            .hover(|style| style.bg(t.veil(0x0d)))
+            .hover(|style| style.bg(t.surface_hover))
             .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.open_more_menu(event.position(), window, cx)));
         let first = self.files.get(self.active_file).cloned();
@@ -222,9 +222,9 @@ impl RunPage {
                 .px(px(12.))
                 .py(px(8.))
                 .gap(px(4.))
-                .bg(t.veil(0x0a))
+                .bg(t.surface_subtle)
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(div().text_size(px(12.)).text_color(t.text_secondary).child(title))
                 .child(
                     div()
@@ -378,7 +378,7 @@ impl RunPage {
                     .px(px(if full { 12. } else { 11. }))
                     .gap(px(6.))
                     .cursor_pointer()
-                    .when(selected, |this| this.bg(t.veil(0x0a)))
+                    .when(selected, |this| this.bg(t.surface_subtle))
                     .when(selected && full, |this| this.border_b_2().border_color(t.text))
                     .child(
                         div()
@@ -400,7 +400,7 @@ impl RunPage {
             .pr(px(if full { 10. } else { 8. }))
             .bg(t.chrome_bg)
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .children(items)
             .child(div().flex_1())
             .children(action)
@@ -763,7 +763,7 @@ impl RunPage {
             .px(px(16.))
             .gap(px(8.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(div().font_family(t.mono_font.clone()).text_size(px(13.)).text_color(t.text_muted).child("›"))
             .child(
                 div()
@@ -804,7 +804,7 @@ impl RunPage {
                 .px(px(8.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(selected, |this| this.bg(t.veil(0x1a)))
+                .when(selected, |this| this.bg(t.surface_active))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -827,14 +827,14 @@ impl RunPage {
             .pr(px(12.))
             .gap(px(8.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 h_flex()
                     .flex_none()
                     .p(px(2.))
                     .gap(px(2.))
                     .rounded(px(6.))
-                    .bg(t.veil(0x0d))
+                    .bg(t.surface_subtle)
                     .child(segment("output-all", "All", None, LevelFilter::All))
                     .child(segment(
                         "output-warnings",
@@ -878,7 +878,7 @@ impl RunPage {
                             .items_center()
                             .justify_center()
                             .when(follow, |this| this.bg(t.blue))
-                            .when(!follow, |this| this.border_1().border_color(t.veil(0x33)))
+                            .when(!follow, |this| this.border_1().border_color(t.border_strong))
                             .when(follow, |this| this.child(Icon::new(IconName::Check).size(px(12.)).text_color(t.on_primary))),
                     )
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Follow new lines"))
@@ -1276,9 +1276,9 @@ impl RunPage {
                     .px(px(9.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(t.veil(0x24))
+                    .border_color(t.border_strong)
                     .cursor_pointer()
-                    .hover(|style| style.bg(t.veil(0x0d)))
+                    .hover(|style| style.bg(t.surface_hover))
                     .child(role_icon(Role::Worker, 13., t))
                     .child(div().text_size(px(12.)).text_color(t.text).child("Give to Worker"))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1696,9 +1696,9 @@ fn red_button(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<Div
         .px(px(10.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|style| style.bg(t.veil(0x0d)))
+        .hover(|style| style.bg(t.surface_hover))
         .text_size(px(12.))
         .text_color(t.red)
         .child(Icon::new(IconName::Square).size(px(13.)).text_color(t.red))

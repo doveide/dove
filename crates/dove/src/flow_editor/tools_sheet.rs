@@ -174,7 +174,7 @@ fn checkbox(state: Tri, t: &Tokens) -> Div {
         .size(px(15.))
         .rounded(px(4.))
         .border_1()
-        .border_color(if filled { t.accent } else { t.veil(0x33) })
+        .border_color(if filled { t.accent } else { t.surface_step(0.2) })
         .bg(if filled { with_alpha(t.accent, 0x2a) } else { transparent_black() })
         .flex()
         .items_center()
@@ -352,7 +352,7 @@ pub fn render(
                 .px(px(6.))
                 .gap(px(6.))
                 .rounded(px(6.))
-                .bg(t.veil(0x08))
+                .bg(t.surface_subtle)
                 .hover(move |style| style.bg(hover))
                 .child(
                     div()
@@ -476,7 +476,7 @@ pub fn render(
                 .py(px(10.))
                 .gap(px(8.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(
                     div()
                         .flex_1()

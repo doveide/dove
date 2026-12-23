@@ -115,7 +115,7 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
         .map(|this| if shared { this.w(px(560.)) } else { this.max_w(px(520.)) })
         .bg(if bare && t.dark { t.tooltip_bg } else { t.raised_bg })
         .border_1()
-        .border_color(if spending { with_alpha(t.yellow, 0x66) } else { t.veil(0x1f) })
+        .border_color(if spending { with_alpha(t.yellow, 0x66) } else { t.border_default })
         .rounded(px(10.))
         .shadow(vec![t.drop_shadow(10., 28., 0x90)])
         .cursor_pointer()
@@ -178,7 +178,7 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
                 .size(px(20.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x12)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     hide(id, cx);

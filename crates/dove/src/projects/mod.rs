@@ -2386,7 +2386,7 @@ impl Render for ProjectShell {
             };
             let this = cx.entity().downgrade();
             content_layer(
-                ui::scrim("projects-scrim", view, move |window, cx| {
+                ui::scrim("projects-scrim", view, &tokens(cx), move |window, cx| {
                     let _ = this.update(cx, |this, cx| this.dismiss_modal(window, cx));
                 })
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

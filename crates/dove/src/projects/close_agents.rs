@@ -398,7 +398,7 @@ impl Render for CloseAgentsDialog {
                         if on {
                             this.bg(with_alpha(t.blue, 0x14)).border(px(1.5)).border_color(t.blue)
                         } else {
-                            this.border_1().border_color(t.veil(0x1a)).hover(|this| this.bg(t.veil(0x08)))
+                            this.border_1().border_color(t.border_default).hover(|this| this.bg(t.surface_hover))
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -406,7 +406,7 @@ impl Render for CloseAgentsDialog {
                         cx.notify();
                     }))
                     .child(div().flex_none().size(px(16.)).rounded_full().map(|this| {
-                        if on { this.border(px(4.5)).border_color(t.blue) } else { this.border_1().border_color(t.veil(0x4d)) }
+                        if on { this.border(px(4.5)).border_color(t.blue) } else { this.border_1().border_color(t.border_strong) }
                     }))
                     .child(
                         div()
@@ -485,9 +485,9 @@ impl Render for CloseAgentsDialog {
                                         .justify_center()
                                         .size(px(14.))
                                         .rounded(px(4.))
-                                        .map(|this| if remember { this.bg(t.blue) } else { this.border_1().border_color(t.veil(0x4d)) })
+                                        .map(|this| if remember { this.bg(t.blue) } else { this.border_1().border_color(t.border_strong) })
                                         .when(remember, |this| {
-                                            this.child(Icon::new(IconName::Check).size(px(10.)).text_color(gpui_kit::white()))
+                                            this.child(Icon::new(IconName::Check).size(px(10.)).text_color(t.on_accent))
                                         }),
                                 )
                                 .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child("Don't ask again")),

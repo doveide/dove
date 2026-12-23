@@ -69,7 +69,7 @@ impl RunPage {
             .pr(px(10.))
             .gap(px(8.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .id("run-menu-title")
@@ -212,7 +212,7 @@ impl RunPage {
                 .p(px(10.))
                 .gap(px(7.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(
                     v_flex()
                         .w_full()
@@ -279,7 +279,7 @@ impl RunPage {
                 title: label.clone(),
                 state: "starting".into(),
                 tone: t.text_muted,
-                fill: t.veil(0x00),
+                fill: t.surface_step(0.0),
                 line: None,
                 actions: vec![self.stop_debug_button()],
             }),
@@ -288,7 +288,7 @@ impl RunPage {
                 title: config.name.clone().into(),
                 state: "building".into(),
                 tone: t.text_muted,
-                fill: t.veil(0x00),
+                fill: t.surface_step(0.0),
                 line: None,
                 actions: vec![self.stop_debug_button()],
             }),
@@ -362,7 +362,7 @@ impl RunPage {
                 title,
                 state: "building".into(),
                 tone: t.text_muted,
-                fill: t.veil(0x00),
+                fill: t.surface_step(0.0),
                 line: None,
                 actions: vec![self.stop_program_button(t)],
             },
@@ -407,9 +407,9 @@ impl RunPage {
                 let (state, tone, fill) = if crashed {
                     ("crashed", t.red, with_alpha(t.red, 0x0d))
                 } else if *stopped {
-                    ("stopped", t.text_muted, t.veil(0x00))
+                    ("stopped", t.text_muted, t.surface_step(0.0))
                 } else {
-                    ("exited", t.text_muted, t.veil(0x00))
+                    ("exited", t.text_muted, t.surface_step(0.0))
                 };
                 let line = match *ended {
                     _ if *stopped => format!("Stopped after {}", long_age(*after)),
@@ -526,7 +526,7 @@ impl RunPage {
                         .px(px(16.))
                         .pb(px(12.))
                         .border_t_1()
-                        .border_color(t.veil(0x12))
+                        .border_color(t.border_subtle)
                         .child(section_text("IT WOULD ADD", t))
                         .children(found.into_iter().map(|line| {
                             h_flex()
@@ -580,7 +580,7 @@ impl RunPage {
                 .gap(px(8.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .hover(|style| style.bg(t.veil(0x0a)))
+                .hover(|style| style.bg(t.surface_hover))
                 .child(if running {
                     spinner(15., t.text_secondary).into_any_element()
                 } else {
@@ -625,7 +625,7 @@ impl RunPage {
                 .gap(px(8.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .hover(|style| style.bg(t.veil(0x0a)))
+                .hover(|style| style.bg(t.surface_hover))
                 .child(if running {
                     spinner(15., t.text_secondary).into_any_element()
                 } else {
@@ -823,7 +823,7 @@ impl RunPage {
                 .py(px(2.))
                 .px(px(8.))
                 .rounded(px(5.))
-                .when(selected, |this| this.bg(t.veil(0x1a)))
+                .when(selected, |this| this.bg(t.surface_active))
                 .cursor_pointer()
                 .text_size(px(11.5))
                 .text_color(if selected { t.text } else { t.text_secondary })
@@ -840,7 +840,7 @@ impl RunPage {
             .p(px(2.))
             .gap(px(2.))
             .rounded(px(6.))
-            .bg(t.veil(0x0d))
+            .bg(t.surface_subtle)
             .child(item("tests-all", "All", None, TestFilter::All))
             .child(item("tests-failed", "Failed", Some(failed), TestFilter::Failed))
             .when(!self.handed.is_empty(), |this| this.child(item("tests-agents", "Agents'", None, TestFilter::Agents)))
@@ -1027,7 +1027,7 @@ impl RunPage {
             .gap(px(7.))
             .rounded(px(6.))
             .cursor_pointer()
-            .hover(|style| style.bg(t.veil(0x0a)))
+            .hover(|style| style.bg(t.surface_hover))
             .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(14.)).text_color(t.text_muted))
             .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(name))
             .child(div().flex_1())
@@ -1072,7 +1072,7 @@ impl RunPage {
                 .items_center()
                 .justify_center()
                 .rounded(px(5.))
-                .hover(|style| style.bg(t.veil(0x1f)))
+                .hover(|style| style.bg(t.surface_active))
                 .child(Icon::new(icon).size(px(size)).text_color(t.text_secondary))
                 // Under the button (frame "Run tab · tests, tasks and
                 // processes", Hover a test).
@@ -1135,7 +1135,7 @@ impl RunPage {
             .rounded(px(6.))
             .cursor_pointer()
             .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
-            .when(!selected, |this| this.hover(|style| style.bg(t.veil(0x0d))))
+            .when(!selected, |this| this.hover(|style| style.bg(t.surface_hover)))
             .child(status_icon(state, t))
             .child(div().truncate().when(hovered, |this| this.flex_shrink_0()).text_size(px(12.5)).text_color(t.text).child(name))
             .child(div().flex_1())
@@ -1201,7 +1201,7 @@ impl RunPage {
                 .px(px(14.))
                 .pb(px(12.))
                 .border_t_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(section_text("RUNNING IN THE BACKGROUND", t))
                 .children(rows)
                 .into_any_element(),
@@ -1277,7 +1277,7 @@ impl RunPage {
             .h(px(16.))
             .gap(px(8.))
             .cursor_pointer()
-            .hover(|style| style.bg(t.veil(0x0d)))
+            .hover(|style| style.bg(t.surface_hover))
             .child(div().flex_none().size(px(7.)).rounded_full().bg(t.green))
             .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text).child(process.command.clone()))
             .children(address.map(|address| div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(address)))
@@ -1564,9 +1564,9 @@ fn card_action(id: &'static str, icon: IconName, label: &'static str, ink: Hsla,
         .pr(px(9.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|style| style.bg(t.veil(0x0d)))
+        .hover(|style| style.bg(t.surface_hover))
         .text_size(px(12.))
         .line_height(px(15.))
         .text_color(ink)
@@ -1593,7 +1593,7 @@ fn render_card(card: Card, t: &Tokens) -> AnyElement {
         .line_height(px(15.))
         .bg(card.fill)
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(
             h_flex()
                 .w_full()
@@ -1632,7 +1632,7 @@ pub(crate) fn empty_icon(icon: IconName, size: f32, t: &Tokens) -> Div {
         .flex_none()
         .size(px(40.))
         .rounded(px(12.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .flex()
         .items_center()
         .justify_center()
@@ -1670,7 +1670,7 @@ pub(crate) fn progress_bar(fraction: f32, height: f32, t: &Tokens) -> Div {
         .w_full()
         .h(px(height))
         .rounded(px(2.))
-        .bg(t.veil(0x1a))
+        .bg(t.surface_active)
         .child(div().h_full().rounded(px(2.)).bg(t.blue).w(relative(fraction.clamp(0., 1.))))
 }
 

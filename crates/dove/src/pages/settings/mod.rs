@@ -350,7 +350,7 @@ impl SettingsView {
             .pl(px(10.))
             .pr(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .id("settings-back")
@@ -363,9 +363,9 @@ impl SettingsView {
                     .py(px(3.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(t.veil(0x24))
+                    .border_color(t.border_strong)
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x0a)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(cx.listener(|this, _, window, cx| this.leave(window, cx)))
                     .child(Icon::new(IconName::ChevronLeft).size(px(12.)).text_color(t.text))
                     .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child(back_label)),
@@ -380,9 +380,9 @@ impl SettingsView {
             .h(px(30.))
             .px(px(10.))
             .rounded(px(7.))
-            .bg(t.veil(0x0f))
+            .bg(t.surface_subtle)
             .when(searching, |this| this.border(px(1.5)).border_color(t.blue))
-            .when(!searching, |this| this.border_1().border_color(t.veil(0x14)))
+            .when(!searching, |this| this.border_1().border_color(t.border_subtle))
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(if searching { t.text_secondary } else { t.text_faint }))
             .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5))))
             .when(self.query.is_empty(), |this| {
@@ -438,7 +438,7 @@ impl SettingsView {
                     .gap(px(2.))
                     .p(px(2.))
                     .rounded(px(7.))
-                    .bg(t.veil(0x0f))
+                    .bg(t.surface_subtle)
                     .child(self.scope_option("scope-all", "All projects".into(), !self.project_only, false, &t, cx))
                     .child(self.scope_option(
                         "scope-project",
@@ -475,7 +475,7 @@ impl SettingsView {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .when(selected, |this| this.bg(with_alpha(t.blue, 0x2e)))
-                    .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+                    .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
                     .on_click(cx.listener(move |this, _, window, cx| this.pick(id, window, cx)))
                     .child(nav_icon(id, page.icon, if dim { t.text_faint } else { t.text_secondary }))
                     .child(
@@ -520,7 +520,7 @@ impl SettingsView {
             .pb(px(14.))
             .px(px(16.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(foot_link("settings-edit-json", IconName::Braces, edit_label).on_click(cx.listener(|this, _, window, cx| {
                 let workspace = this.deps.workspace.clone();
                 window.defer(cx, move |window, cx| json::open(&workspace, window, cx));
@@ -578,8 +578,8 @@ impl SettingsView {
             .px(px(8.))
             .py(px(4.))
             .rounded(px(5.))
-            .when(on, |this| this.bg(t.veil(0x24)))
-            .when(!on && (has_project || !project), |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0a))))
+            .when(on, |this| this.bg(t.surface_active))
+            .when(!on && (has_project || !project), |this| this.cursor_pointer().hover(|this| this.bg(t.surface_hover)))
             .when(project && !has_project, |this| this.opacity(0.5))
             .when(on_host, |this| {
                 this.tooltip(|window, cx| {

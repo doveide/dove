@@ -27,7 +27,7 @@ pub(crate) fn hint(keys: Option<&'static str>, text: impl Into<SharedString>, ta
         .rounded(px(6.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1a))
+        .border_color(t.border_default)
         .whitespace_nowrap()
         .when_some(keys, |this, keys| {
             this.child(div().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_secondary).child(keys))
@@ -46,7 +46,7 @@ pub(crate) fn ask_footer(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let label: SharedString = label.into();
-    div().flex_none().w_full().pt(px(8.)).px(px(10.)).pb(px(10.)).border_t_1().border_color(t.veil(0x0f)).child(
+    div().flex_none().w_full().pt(px(8.)).px(px(10.)).pb(px(10.)).border_t_1().border_color(t.border_subtle).child(
         div()
             .id(id)
             .flex()
@@ -91,9 +91,9 @@ pub(crate) fn state_button(
         .pr(px(9.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0d)))
+        .hover(|this| this.bg(t.surface_hover))
         .on_click(on_click)
         .control(accesskit::Role::Button, label, t)
         .when_some(icon, |this, icon| this.child(Icon::new(icon).size(px(15.)).text_color(t.text)))
@@ -174,7 +174,7 @@ pub(crate) fn centred_state(
         .gap(px(10.))
         .px(px(20.))
         .py(px(28.))
-        .child(div().flex().flex_none().items_center().justify_center().size(px(40.)).rounded(px(12.)).bg(t.veil(0x0f)).child(icon))
+        .child(div().flex().flex_none().items_center().justify_center().size(px(40.)).rounded(px(12.)).bg(t.surface_subtle).child(icon))
         .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).text_center().child(title.into()))
         .child(div().w(px(220.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text_muted).text_center().child(body.into()))
         .children(below)
@@ -187,7 +187,7 @@ pub(crate) fn progress_bar(done: f32, height: f32, rounded: bool, t: &Tokens) ->
         .w_full()
         .h(px(height))
         .when(rounded, |this| this.rounded(px(2.)))
-        .bg(t.veil(if rounded { 0x1a } else { 0x14 }))
+        .bg(if rounded { t.surface_active } else { t.surface_subtle })
         .overflow_hidden()
         .child(div().h_full().w(relative(done.clamp(0., 1.))).when(rounded, |this| this.rounded(px(2.))).bg(t.blue))
 }

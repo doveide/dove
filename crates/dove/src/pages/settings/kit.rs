@@ -219,10 +219,10 @@ pub fn section(title: impl Into<SharedString>, card: impl IntoElement, t: &Token
 /// A card of rows, each but the last ruled off from the next.
 pub fn card(rows: Vec<AnyElement>, t: &Tokens) -> Div {
     let last = rows.len().saturating_sub(1);
-    div().flex().flex_col().w_full().rounded(px(10.)).border_1().border_color(t.veil(0x0f)).bg(t.card_bg).children(
+    div().flex().flex_col().w_full().rounded(px(10.)).border_1().border_color(t.border_subtle).bg(t.card_bg).children(
         rows.into_iter()
             .enumerate()
-            .map(|(ix, row)| div().w_full().when(ix < last, |cell| cell.border_b_1().border_color(t.veil(0x0f))).child(row)),
+            .map(|(ix, row)| div().w_full().when(ix < last, |cell| cell.border_b_1().border_color(t.border_subtle)).child(row)),
     )
 }
 
@@ -262,9 +262,9 @@ pub fn plain_row(label_text: impl Into<SharedString>, desc: Option<SharedString>
 pub fn toggle(id: impl Into<ElementId>, on: bool, t: &Tokens, on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static) -> Stateful<Div> {
     let id: ElementId = id.into();
     let spring_id = SharedString::from(format!("toggle-spring-{id:?}"));
-    let track_off = t.veil(0x29);
+    let track_off = t.border_strong;
     // The vivid blue in both themes, as the light frames draw it.
-    let track_on = crate::theme::vivid(t.blue);
+    let track_on = crate::theme::derive_vivid(t.accent);
     div()
         .id(id)
         .relative()
@@ -282,16 +282,19 @@ pub fn toggle(id: impl Into<ElementId>, on: bool, t: &Tokens, on_toggle: impl Fn
             move |style| style.shadow(ring)
         })
         .on_click(move |_, window, cx| on_toggle(!on, window, cx))
-        .child(div().absolute().inset_0().rounded(px(9.)).with_spring(
-            spring_id,
-            SpringAnimation::new(crate::motion::spring_snappy()).to(on),
-            move |track, phase| {
-                let p = phase.0.clamp(0., 1.);
-                track
-                    .bg(phase.interpolate_clamped(track_off, track_on))
-                    .child(div().absolute().top(px(2.)).left(px(2. + 14. * p)).size(px(14.)).rounded_full().bg(gpui_kit::white()))
-            },
-        ))
+        .child({
+            let knob = t.toggle_knob;
+            div().absolute().inset_0().rounded(px(9.)).with_spring(
+                spring_id,
+                SpringAnimation::new(crate::motion::spring_snappy()).to(on),
+                move |track, phase| {
+                    let p = phase.0.clamp(0., 1.);
+                    track
+                        .bg(phase.interpolate_clamped(track_off, track_on))
+                        .child(div().absolute().top(px(2.)).left(px(2. + 14. * p)).size(px(14.)).rounded_full().bg(knob))
+                },
+            )
+        })
 }
 
 /// An outline button ("Change for dove", "Cancel", "Edit .editorconfig").
@@ -312,9 +315,9 @@ pub fn outline_button(
         .py(px(3.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0a)))
+        .hover(|this| this.bg(t.surface_hover))
         .text_size(px(12.))
         .line_height(px(15.))
         .text_color(t.text)
@@ -391,11 +394,11 @@ fn select_face(id: SharedString, choice: Option<&Choice>, fallback: &str, open: 
         .pr(px(8.))
         .py(px(4.))
         .rounded(px(6.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .border_1()
-        .border_color(if open { t.blue } else { t.veil(0x1a) })
+        .border_color(if open { t.blue } else { t.border_default })
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x14)))
+        .hover(|this| this.bg(t.surface_hover))
         .when_some(choice.and_then(|choice| choice.icon), |this, (icon, tone)| {
             this.child(Icon::new(icon).size(px(14.)).text_color(hue(tone, t)))
         })
@@ -451,7 +454,7 @@ pub fn select(
     // "Only in <project>".
     let face = select_face(SharedString::from(format!("select-{key}")), shown, &fallback, is_open || pending.is_some(), t)
         .when_some(setting, |this, setting| this.aria_label(format!("{}: {shown_label}", setting.label)))
-        .when(pending.is_some(), |this| this.bg(t.veil(0x1a)))
+        .when(pending.is_some(), |this| this.bg(t.surface_active))
         .on_key_down(move |event, _, cx| {
             let (open, confirm, _) = Popup::get(cx);
             let open = open.as_ref() == Some(&key_down_key);
@@ -533,7 +536,7 @@ pub fn select(
                 .py(px(7.))
                 .rounded(px(7.))
                 .cursor_pointer()
-                .when(highlight == Some(ix), |this| this.bg(t.veil(0x17)))
+                .when(highlight == Some(ix), |this| this.bg(t.surface_active))
                 .on_hover(move |hovered, _, cx| {
                     if *hovered {
                         Popup::set_highlight(ix, cx);
@@ -747,8 +750,8 @@ pub fn checkbox(checked: bool, t: &Tokens) -> Div {
         .size(px(14.))
         .rounded(px(4.))
         .when(checked, |this| this.bg(t.blue))
-        .when(!checked, |this| this.border_1().border_color(t.veil(0x4d)))
-        .when(checked, |this| this.child(Icon::new(IconName::Check).size(px(11.)).text_color(gpui_kit::white())))
+        .when(!checked, |this| this.border_1().border_color(t.border_strong))
+        .when(checked, |this| this.child(Icon::new(IconName::Check).size(px(11.)).text_color(t.on_accent)))
 }
 
 /// The raised card lists and confirms float in.
@@ -758,7 +761,7 @@ pub fn popup_card(t: &Tokens) -> Div {
         .flex_col()
         .rounded(px(10.))
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .bg(t.raised_bg)
         .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
 }
@@ -774,7 +777,7 @@ pub fn segmented(key: impl Into<SharedString>, choices: &'static [Choice], curre
         .gap(px(2.))
         .p(px(2.))
         .rounded(px(7.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .children(choices.iter().enumerate().map(|(ix, choice)| {
             let on = choice.value.matches(current);
             let on_pick = on_pick.clone();
@@ -790,8 +793,8 @@ pub fn segmented(key: impl Into<SharedString>, choices: &'static [Choice], curre
                 .py(px(4.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(on, |this| this.bg(t.veil(0x24)))
-                .when(!on, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+                .when(on, |this| this.bg(t.surface_active))
+                .when(!on, |this| this.hover(|this| this.bg(t.surface_hover)))
                 .when_some(choice.icon, |this, (icon, tone)| this.child(Icon::new(icon).size(px(13.)).text_color(hue(tone, t))))
                 .child(
                     div()
@@ -926,9 +929,9 @@ pub fn stepper(
         .items_center()
         .h(px(28.))
         .rounded(px(6.))
-        .bg(t.veil(0x0a))
+        .bg(t.surface_subtle)
         .when(bad, |this| this.border(px(1.5)).border_color(t.red))
-        .when(!bad, |this| this.border_1().border_color(t.veil(0x1a)))
+        .when(!bad, |this| this.border_1().border_color(t.border_default))
         .child(
             div()
                 .id("minus")
@@ -938,7 +941,7 @@ pub fn stepper(
                 .justify_center()
                 .size(px(26.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0a)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(bump(-step))
                 .child(Icon::new(IconName::Minus).size(px(16.)).text_color(t.text_secondary)),
         )
@@ -951,7 +954,7 @@ pub fn stepper(
                 .px(px(8.))
                 .border_l_1()
                 .border_r_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .child(
                     div()
                         .w(px(width))
@@ -971,7 +974,7 @@ pub fn stepper(
                 .justify_center()
                 .size(px(26.))
                 .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0a)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(bump(step))
                 .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary)),
         )
@@ -1050,7 +1053,7 @@ pub fn chips(
             .pr(px(6.))
             .py(px(2.))
             .rounded(px(5.))
-            .bg(t.veil(0x12))
+            .bg(t.surface_active)
             .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).line_height(px(15.)).text_color(t.text).child(item.clone()))
             .child(
                 div()
@@ -1091,9 +1094,9 @@ pub fn chips(
             .py(px(2.))
             .rounded(px(5.))
             .border_1()
-            .border_color(t.veil(0x24))
+            .border_color(t.border_strong)
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x0a)))
+            .hover(|this| this.bg(t.surface_hover))
             .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary))
             .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_secondary).child("Add"))
             .on_click(move |_, window, cx| {
@@ -1162,9 +1165,9 @@ pub fn text_field(key: impl Into<ElementId>, row: &RowCx, placeholder: &'static 
         .items_center()
         .px(px(8.))
         .rounded(px(6.))
-        .bg(t.veil(0x0a))
+        .bg(t.surface_subtle)
         .border_1()
-        .border_color(t.veil(0x1a))
+        .border_color(t.border_default)
         .child(Input::new(&input).appearance(false).px_0().py_0().text_size(px(12.5)))
         .into_any_element()
 }

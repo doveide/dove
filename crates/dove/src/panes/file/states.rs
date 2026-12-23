@@ -392,7 +392,7 @@ impl FilePanel {
                             .w(px(240.))
                             .h(px(4.))
                             .rounded(px(2.))
-                            .bg(t.veil(0x1a))
+                            .bg(t.surface_active)
                             .child(div().h_full().w(px(240. * share)).rounded(px(2.)).bg(t.blue)),
                     )
                     .child(div().text_size(px(12.)).text_color(t.text_muted).child(progress_label(read, loading.total)))
@@ -469,7 +469,7 @@ fn empty_state(icon: IconName, title: String, detail: String, t: &Tokens) -> Div
                 .justify_center()
                 .size(px(40.))
                 .rounded(px(12.))
-                .bg(t.veil(0x0f))
+                .bg(t.surface_subtle)
                 .child(Icon::new(icon).size(px(13.)).text_color(t.text_secondary)),
         )
         .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))

@@ -34,7 +34,7 @@ pub fn count(n: impl Into<SharedString>, t: &Tokens) -> Div {
 /// A rounded pill in `tone` on its own tint ("2 need you", "NEW").
 pub fn tag(label: impl Into<SharedString>, tone: Tone, t: &Tokens) -> Div {
     let (bg, text) = match tone {
-        Tone::Neutral => (t.veil(0x14), t.text_secondary),
+        Tone::Neutral => (t.border_subtle, t.text_secondary),
         tone => (with_alpha(tone.color(t), 0x2e), tone.color(t)),
     };
     div()
@@ -67,7 +67,7 @@ pub fn kbd(keys: impl Into<SharedString>, t: &Tokens) -> Div {
         .px(px(6.))
         .py(px(2.))
         .rounded(px(5.))
-        .bg(t.veil(0x12))
+        .bg(t.surface_active)
         .font_family(t.mono_font.clone())
         .text_size(px(10.5))
         .text_color(t.text_muted)

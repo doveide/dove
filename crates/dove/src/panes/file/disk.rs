@@ -494,13 +494,13 @@ pub(super) fn outline_button(id: &'static str, label: impl Into<SharedString>, t
         .pl(px(8.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .text_size(px(12.))
         .line_height(px(15.))
         .text_color(t.text)
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(|style| style.bg(t.veil(0x0d)))
+        .hover(|style| style.bg(t.surface_hover))
         .child(label.into())
 }
 

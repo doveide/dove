@@ -127,7 +127,7 @@ impl FileTree {
             .occlude()
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .rounded(px(10.))
             .shadow(vec![Tokens::drop_shadow(&t, 12., 32., 0xb0)])
             .overflow_hidden()

@@ -108,7 +108,7 @@ pub fn render_outcome(
             .py(px(8.))
             .px(px(10.))
             .rounded(px(8.))
-            .bg(t.veil(0x0a))
+            .bg(t.surface_subtle)
             .child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_muted))
             .child(
                 v_flex()

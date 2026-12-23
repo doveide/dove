@@ -28,7 +28,7 @@ pub fn tile(size: f32, radius: f32, bg: Hsla, child: impl IntoElement) -> Div {
 
 /// The blue button that moves on ("Continue", "Clone", "Create").
 pub fn blue_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Option<IconName>, t: &Tokens) -> Stateful<Div> {
-    filled(id, label, icon, t.blue, gpui_kit::white())
+    filled(id, label, icon, t.accent, t.on_accent)
 }
 
 /// The light filled button ("Open", "Switch to it", "Close dove").
@@ -70,9 +70,9 @@ pub fn outline_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, ico
         .px(px(10.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0a)))
+        .hover(|this| this.bg(t.surface_hover))
         .text_size(px(12.))
         .line_height(px(15.))
         .text_color(t.text)
@@ -88,7 +88,7 @@ pub fn kbd(keys: impl Into<SharedString>, t: &Tokens) -> Div {
         .px(px(6.))
         .py(px(1.))
         .rounded(px(4.))
-        .bg(t.veil(0x12))
+        .bg(t.surface_active)
         .font_family(t.mono_font.clone())
         .text_size(px(10.5))
         .line_height(px(14.))
@@ -103,7 +103,7 @@ pub fn field_frame(focused: bool, error: bool, t: &Tokens) -> Div {
         match (error, focused) {
             (true, _) => this.border(px(1.5)).border_color(t.red),
             (false, true) => this.border(px(1.5)).border_color(t.blue),
-            _ => this.border_1().border_color(t.veil(0x1a)),
+            _ => this.border_1().border_color(t.border_default),
         }
     })
 }
@@ -120,7 +120,7 @@ pub fn progress_bar(fraction: f32, t: &Tokens) -> Div {
         .w_full()
         .h(px(4.))
         .rounded(px(2.))
-        .bg(t.veil(0x1a))
+        .bg(t.surface_active)
         .child(div().absolute().left_0().top_0().bottom_0().w(relative(fraction.clamp(0., 1.))).rounded(px(2.)).bg(t.blue))
 }
 
@@ -134,7 +134,7 @@ pub fn card(id: impl Into<ElementId>, width: f32, t: &Tokens) -> Stateful<Div> {
         .rounded(px(14.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
         .overflow_hidden()
         .occlude()
@@ -168,7 +168,7 @@ pub fn head_with(
         .pl(px(18.))
         .pr(px(14.))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .children(icon)
         .child(
             div()
@@ -190,7 +190,7 @@ pub fn head_with(
                 .flex_none()
                 .cursor_pointer()
                 .rounded(px(5.))
-                .hover(|this| this.bg(t.veil(0x0f)))
+                .hover(|this| this.bg(t.surface_hover))
                 .on_click(move |_, window, cx| on_close(window, cx))
                 .child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_muted)),
         )
@@ -214,7 +214,7 @@ pub fn foot(t: &Tokens) -> Div {
         .pl(px(20.))
         .pr(px(16.))
         .border_t_1()
-        .border_color(t.veil(0x12))
+        .border_color(t.border_subtle)
 }
 
 /// A foot's note ("Opens when done").
@@ -234,7 +234,12 @@ pub fn note(icon: IconName, icon_color: Hsla, text: impl Into<SharedString>, t: 
 
 /// The dimmed layer a dialog sits on, over the window's content (between
 /// the top bar and the status bar); a click on it runs `on_dismiss`.
-pub fn scrim(id: impl Into<ElementId>, dialog: impl IntoElement, on_dismiss: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub fn scrim(
+    id: impl Into<ElementId>,
+    dialog: impl IntoElement,
+    t: &Tokens,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .absolute()
@@ -242,7 +247,7 @@ pub fn scrim(id: impl Into<ElementId>, dialog: impl IntoElement, on_dismiss: imp
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui_kit::black().opacity(0.45))
+        .bg(t.scrim)
         .occlude()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| on_dismiss(window, cx))
         .child(dialog)
@@ -271,7 +276,7 @@ pub fn toast(
         .rounded(px(10.))
         .bg(t.tooltip_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(10., 28., 0x90)])
         .occlude()
         .child(Icon::new(icon).size(px(15.)).text_color(icon_color))

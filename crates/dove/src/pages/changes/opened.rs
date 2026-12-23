@@ -104,7 +104,7 @@ impl ChangesPage {
             .pr(px(14.))
             .bg(t.chrome_bg)
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(back_button(
                 "changes-back",
                 "Your changes",
@@ -128,7 +128,7 @@ impl ChangesPage {
             .pb(px(10.))
             .px(px(16.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex()
@@ -165,7 +165,7 @@ impl ChangesPage {
                         ),
                 )
             });
-        let mut list = div().flex().flex_col().flex_none().gap(px(1.)).p(px(6.)).border_b_1().border_color(t.veil(0x0f));
+        let mut list = div().flex().flex_col().flex_none().gap(px(1.)).p(px(6.)).border_b_1().border_color(t.border_subtle);
         for file in &files {
             let selected = Some(file.id) == picked;
             let (name, folder) = model::name_and_folder(&file.display);
@@ -181,7 +181,7 @@ impl ChangesPage {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
-                    .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0f))))
+                    .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Mode::Opened(opened) = &mut this.mode {
                             opened.picked = Some(id);
@@ -253,9 +253,9 @@ pub(super) fn back_button(
         .pr(px(8.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0d)))
+        .hover(|this| this.bg(t.surface_hover))
         .on_click(move |event, window, cx| on_click(event, window, cx))
         .child(Icon::new(IconName::ChevronLeft).size(px(14.)).text_color(t.text))
         .child(div().text_size(px(12.)).text_color(t.text).child(label))

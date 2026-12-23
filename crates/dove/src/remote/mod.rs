@@ -598,7 +598,7 @@ pub(crate) fn status_item(root: &Path, cx: &App) -> Option<AnyElement> {
     let t = tokens(cx);
     Some(
         crate::kit::status_item("status-host", &t)
-            .when(hosts.switcher.is_some(), |this| this.bg(t.veil(0x1a)))
+            .when(hosts.switcher.is_some(), |this| this.bg(t.surface_active))
             .when(hosts.switcher.is_none(), |this| {
                 this.tooltip(|window, cx| Tooltip::new("Switch host").action(&SwitchHost, None).build(window, cx))
             })

@@ -87,9 +87,12 @@ crates/
   dove-theme/      GPUI-free data-driven theme engine: embedded built-in themes (Dark, Light,
                    Gruvbox Dark, Ayu Light, Nord, Catppuccin Mocha), user JSON/JSONC theme files in
                    `<config>/dove/themes/`, recursive `vars` palette aliases with cycle detection,
-                   `Refineable` partial overrides (`appearance.theme_overrides`), dual dark/light
-                   auto-slots (`mode: system | dark | light`), non-destructive live preview, Draft
-                   2019-09 JSON Schema generation, and debounced symlink-safe hot-reload watching
+                   OKLab/OKLCH perceptual state/contrast/tint/agent-role derivation and color-blind
+                   diff mode, full `SyntaxTheme` with O(1) style IDs and longest dot-prefix
+                   fallback, VS Code & Zed theme importers, `Refineable` partial overrides
+                   (`appearance.theme_overrides`), dual dark/light auto-slots (`mode: system |
+                   dark | light`), non-destructive live preview, Draft 2019-09 JSON Schema
+                   generation, and debounced symlink-safe hot-reload watching
   dove-config/     GPUI-free configuration engine: JSONC parsing and tree-sitter surgical editing,
                    per-field validation diagnostics, in-memory versioned migrations, layered merge
                    (User, OS, Project, Language), Draft 2019-09 JSON Schema generation, and global

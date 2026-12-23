@@ -329,7 +329,7 @@ fn field(id: &'static str, value: &str, width: f32, save: Save, window: &mut Win
         .rounded(px(6.))
         .bg(t.input_bg)
         .border_1()
-        .border_color(t.veil(0x1a))
+        .border_color(t.border_default)
         .child(div().flex_1().min_w_0().child(Input::new(&input).appearance(false).px_0().py_0().text_size(px(12.5))))
         .into_any_element()
 }
@@ -374,7 +374,7 @@ fn field_row(row: &RowCx, value: Option<String>, dot: bool, width: f32, save: Sa
 
 /// A field's place while git's settings are read.
 fn kit_loading(width: f32, t: &Tokens) -> AnyElement {
-    div().flex_none().w(px(width)).h(px(28.)).rounded(px(6.)).bg(t.veil(0x07)).into_any_element()
+    div().flex_none().w(px(width)).h(px(28.)).rounded(px(6.)).bg(t.surface_step(0.027)).into_any_element()
 }
 
 fn name_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {

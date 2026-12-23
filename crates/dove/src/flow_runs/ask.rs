@@ -258,7 +258,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
                         .rounded(px(8.))
                         .bg(t.input_bg)
                         .border_1()
-                        .border_color(if selected { t.blue } else { t.veil(0x14) })
+                        .border_color(if selected { t.blue } else { t.border_subtle })
                         .cursor_pointer()
                         .on_click(move |_, _, cx| {
                             ui.update(cx, |ui, cx| {
@@ -307,7 +307,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
                                 .pl(px(5.))
                                 .pr(px(6.))
                                 .rounded(px(4.))
-                                .bg(t.veil(0x0f))
+                                .bg(t.surface_subtle)
                                 .child(dot(t.flow.pin_text).size(px(6.)))
                                 .child(div().text_size(px(11.)).text_color(t.text).child(format!(
                                     "{} · {}",
@@ -343,7 +343,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
                     .px(px(5.))
                     .py(px(2.))
                     .rounded(px(4.))
-                    .bg(t.veil(0x0f))
+                    .bg(t.surface_subtle)
                     .cursor_pointer()
                     .text_size(px(10.5))
                     .font_family(crate::theme::MONO_FONT)
@@ -482,7 +482,7 @@ fn shown_box(ui: &Entity<AskUi>, run: &RunRecord, shown: &Shown, show_all: bool,
         .rounded(px(8.))
         .bg(t.input_bg)
         .border_1()
-        .border_color(t.veil(0x14))
+        .border_color(t.border_subtle)
         .child(
             h_flex()
                 .gap(px(6.))
@@ -599,9 +599,9 @@ fn change_form(
                             .pl(px(8.))
                             .pr(px(6.))
                             .rounded(px(6.))
-                            .bg(t.veil(0x0f))
+                            .bg(t.surface_subtle)
                             .border_1()
-                            .border_color(t.veil(0x1a))
+                            .border_color(t.border_default)
                             .cursor_pointer()
                             .on_click(cycle)
                             .child(dot(hue).size(px(6.)))
@@ -667,7 +667,7 @@ fn stop_confirm(session: &Entity<AgentSession>, id: &Arc<str>, run: &RunRecord, 
         .rounded(px(8.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x14))
+        .border_color(t.border_subtle)
         .shadow(vec![t.drop_shadow(8., 24., 0x80)])
         .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Stop this run?"))
         .child(div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(format!("{kept}{next}")))
@@ -707,7 +707,7 @@ fn timed_out_card(session: &Entity<AgentSession>, id: &Arc<str>, info: &AskInfo,
         .rounded(px(10.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .child(
             h_flex()
                 .gap(px(6.))
@@ -805,7 +805,7 @@ pub fn panel_strip(open: Option<&Entity<AgentSession>>, cx: &mut App) -> Option<
         .pb(px(if folded { 10. } else { 12. }))
         .bg(with_alpha(t.yellow, 0x0d))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(head);
     if folded {
         return Some(strip.into_any_element());
@@ -880,7 +880,7 @@ pub fn board_section(session: &Entity<AgentSession>, approval: &Approval, spent:
             .gap(px(7.))
             .pt(px(9.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(h_flex().w_full().items_start().gap(px(6.)).child(div().mt(px(6.)).child(dot(t.yellow).size(px(6.)))).child(
                 div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(short_question(&info.question)),
             ))

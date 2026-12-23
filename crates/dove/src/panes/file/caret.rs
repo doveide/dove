@@ -166,7 +166,7 @@ impl FilePanel {
         let pane = self.bounds.get();
         let t = tokens(cx);
         // The flag and caret are solid marks: the vivid hue in both themes.
-        let color = crate::theme::vivid(at.role.color(&t));
+        let color = crate::theme::derive_vivid(at.role.color(&t));
         let left = line.left() - pane.left();
         let top = line.top() - pane.top();
         let flag = div()
@@ -241,7 +241,7 @@ impl FilePanel {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![Tokens::drop_shadow(t, 12., 32., 0xb0)])
             .overflow_hidden()
             .font_family(t.ui_font.clone())

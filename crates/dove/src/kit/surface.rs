@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use crate::{
     motion,
-    theme::{Tokens, vivid},
+    theme::{Tokens, derive_vivid, on_color},
 };
 
 /// One loading pulse of a skeleton.
@@ -22,7 +22,7 @@ pub fn popover(t: &Tokens) -> Div {
         .flex_col()
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .rounded(px(10.))
         .shadow(vec![t.drop_shadow(12., 32., 0xb0)])
         .overflow_hidden()
@@ -31,7 +31,7 @@ pub fn popover(t: &Tokens) -> Div {
 /// A text field's shell (the top bar's search, a panel's filter): a faint
 /// fill and stroke, 8px corners. The caller sets its height and children.
 pub fn field(t: &Tokens) -> Div {
-    div().flex().items_center().gap(px(9.)).rounded(px(8.)).bg(t.veil(0x0d)).border_1().border_color(t.veil(0x14))
+    div().flex().items_center().gap(px(9.)).rounded(px(8.)).bg(t.surface_subtle).border_1().border_color(t.border_subtle)
 }
 
 /// A section's caps label ("NEEDS YOU · 2", "TESTS"): semibold 10.5px.
@@ -48,7 +48,7 @@ pub fn section_label(label: impl Into<SharedString>, color: Hsla) -> Div {
 
 /// A 1px vertical rule `height`px tall, as between top bar groups.
 pub fn vertical_divider(height: f32, t: &Tokens) -> Div {
-    div().flex_none().w(px(1.)).h(px(height)).bg(t.veil(0x1a))
+    div().flex_none().w(px(1.)).h(px(height)).bg(t.border_default)
 }
 
 /// A project's letter tile (20px, 5px corners) in its colour.
@@ -63,7 +63,7 @@ pub fn avatar(letter: impl Into<SharedString>, color: Hsla, size: f32) -> Div {
         .bg(color)
         .text_size(px(size * 0.525))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(white())
+        .text_color(on_color(color))
         .child(letter.into())
 }
 
@@ -85,11 +85,11 @@ pub fn steps(states: &[StepState], width: f32, t: &Tokens) -> Div {
     div().flex().flex_none().items_center().gap(px(3.)).children(states.iter().map(|state| {
         let color = match state {
             StepState::Done => t.step_done,
-            // Solid marks: the vivid hues in both themes.
-            StepState::Active => vivid(t.blue),
-            StepState::Needs => vivid(t.yellow),
-            StepState::Failed => vivid(t.red),
-            StepState::Todo => t.veil(0x1f),
+            // Solid marks: OKLCH vivid hues in both themes.
+            StepState::Active => derive_vivid(t.blue),
+            StepState::Needs => derive_vivid(t.yellow),
+            StepState::Failed => derive_vivid(t.red),
+            StepState::Todo => t.border_default,
         };
         div().flex_none().w(px(width)).h(px(4.)).rounded(px(2.)).bg(color)
     }))
@@ -104,7 +104,7 @@ pub fn skeleton(id: impl Into<ElementId>, width: Length, height: f32, t: &Tokens
 /// them lighter (the sidebar's icon blocks are `#ffffff12`, the Outline's
 /// bars `#ffffff0f`).
 pub fn skeleton_veiled(id: impl Into<ElementId>, width: Length, height: f32, alpha: u8, t: &Tokens, cx: &App) -> AnyElement {
-    let bar = div().flex_none().w(width).h(px(height)).rounded(px((height / 2.).min(5.))).bg(t.veil(alpha));
+    let bar = div().flex_none().w(width).h(px(height)).rounded(px((height / 2.).min(5.))).bg(t.surface_step(f32::from(alpha) / 255.0));
     let pulse = motion::duration(PULSE, cx);
     if pulse.is_zero() {
         return bar.into_any_element();

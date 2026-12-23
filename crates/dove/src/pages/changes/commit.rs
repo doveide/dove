@@ -77,7 +77,7 @@ impl ChangesPage {
                 if written.is_some() && self.menu.is_none() {
                     this.border(px(1.5)).border_color(t.blue)
                 } else {
-                    this.border_1().border_color(t.veil(0x1a))
+                    this.border_1().border_color(t.border_default)
                 }
             })
             // Cmd+Enter (Ctrl+Enter off macOS) commits, with Shift and
@@ -189,9 +189,9 @@ impl ChangesPage {
                 .h(px(28.))
                 .px(px(10.))
                 .rounded(px(7.))
-                .bg(t.veil(0x0d))
+                .bg(t.surface_subtle)
                 .border_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_muted))
                 .child(div().flex_1().child(Input::new(&branch).appearance(false).px_0().py_0().text_size(px(12.5))))
         });
@@ -202,7 +202,7 @@ impl ChangesPage {
             .items_center()
             .h(px(26.))
             .rounded(px(7.))
-            .bg(if can_commit { t.primary } else { t.veil(0x33) })
+            .bg(if can_commit { t.primary } else { t.surface_step(0.2) })
             .text_color(t.on_primary)
             .child(
                 div()
@@ -251,7 +251,7 @@ impl ChangesPage {
             .pb(px(12.))
             .px(px(12.))
             .border_t_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .children(branch)
             .child(message)
             .when(amend && self.commit.amend_pushed, |this| {

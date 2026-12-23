@@ -1376,7 +1376,7 @@ impl TaskView {
                 .py(px(6.))
                 .px(px(8.))
                 .rounded(px(7.))
-                .when(selected, |this| this.bg(t.veil(0x0f)))
+                .when(selected, |this| this.bg(t.surface_subtle))
                 .cursor_pointer()
                 .child(
                     div()
@@ -2128,7 +2128,7 @@ impl TaskView {
                 .px(px(12.))
                 .bg(with_alpha(t.green, 0x0f))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(t.green))
                 .child(
                     div()
@@ -2191,7 +2191,7 @@ impl TaskView {
                     .px(px(12.))
                     .bg(with_alpha(t.green, 0x0f))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(Icon::new(IconName::GitBranch).size(px(12.)).text_color(t.green))
                     .child(
                         div()
@@ -2234,9 +2234,9 @@ impl TaskView {
                 .gap(px(8.))
                 .py(px(6.))
                 .px(px(12.))
-                .bg(t.veil(0x08))
+                .bg(t.surface_subtle)
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(Icon::new(IconName::GitBranch).size(px(12.)).text_color(t.blue))
                 .child(
                     div()
@@ -2680,7 +2680,7 @@ impl Render for TaskView {
                 .rounded(px(13.))
                 .bg(t.tooltip_bg)
                 .border_1()
-                .border_color(t.veil(0x1a))
+                .border_color(t.border_default)
                 .shadow(vec![Tokens::drop_shadow(&t, 4., 12., 0x60)])
                 .cursor_pointer()
                 .child(Icon::new(IconName::ArrowDown).size(px(13.)).text_color(t.text))
@@ -3039,7 +3039,7 @@ pub(super) fn drop_target(t: &Tokens) -> Div {
 /// The chat's scrollbar: a thin thumb on the right edge, as the editor's,
 /// over the list (no track, so the chat keeps its full width).
 fn chat_scrollbar(list: &ListState, t: &Tokens) -> impl IntoElement {
-    let (thumb, hover, active) = (t.veil(0x14), t.veil(0x24), t.veil(0x33));
+    let (thumb, hover, active) = (t.border_subtle, t.border_strong, t.surface_step(0.2));
     let thumb_style = |bg: Hsla| move |style: ScrollbarThumbStyle| style.bg(bg).width(px(6.)).inset(px(0.)).radius(px(3.));
     div().absolute().top_0().left_0().size_full().child(Scrollbar::vertical(list).mode(ScrollbarMode::Always).styles(|styles| {
         styles

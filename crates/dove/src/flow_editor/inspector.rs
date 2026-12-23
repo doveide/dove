@@ -669,7 +669,7 @@ impl Inspector {
             .px(px(14.))
             .py(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex_none()
@@ -701,7 +701,7 @@ impl Inspector {
                             .rounded(px(7.))
                             .bg(hue(choice, &t))
                             .cursor_pointer()
-                            .when(choice == color, |dot| dot.border_2().border_color(gpui_kit::white()))
+                            .when(choice == color, |dot| dot.border_2().border_color(t.toggle_knob))
                             .on_click(move |_, _, cx| set_color(choice, cx))
                     }))),
             )
@@ -1046,7 +1046,7 @@ impl Inspector {
                     .px(px(8.))
                     .gap(px(7.))
                     .rounded(px(6.))
-                    .bg(t.veil(0x0a))
+                    .bg(t.surface_subtle)
                     .child(ui::dot(node_card::pin_color(pin, &t.flow)))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(label))
                     .child(div().flex_1())
@@ -1154,7 +1154,7 @@ impl Inspector {
                     .px(px(8.))
                     .gap(px(7.))
                     .rounded(px(6.))
-                    .bg(t.veil(0x0a))
+                    .bg(t.surface_subtle)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
@@ -1220,7 +1220,7 @@ impl Inspector {
                     .px(px(8.))
                     .gap(px(7.))
                     .rounded(px(6.))
-                    .bg(t.veil(0x0a))
+                    .bg(t.surface_subtle)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
@@ -1268,7 +1268,7 @@ impl Inspector {
         if chips.is_empty() {
             uses = uses.child(div().text_size(px(12.5)).text_color(t.text_muted).child("No tools"));
         } else {
-            let hover = t.veil(0x14);
+            let hover = t.surface_hover;
             let chip_hover = t.hover_bg;
             for chip in chips {
                 let label = chip.label();
@@ -2148,7 +2148,7 @@ impl Inspector {
                 .px(px(8.))
                 .gap(px(7.))
                 .rounded(px(6.))
-                .bg(t.veil(0x0a))
+                .bg(t.surface_subtle)
                 .child(Icon::new(IconName::MessageSquare).size(px(13.)).text_color(t.text_muted))
                 .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Task chat"))
                 .child(div().text_size(px(11.)).text_color(t.text_muted).child("always")),
@@ -2171,7 +2171,7 @@ impl Inspector {
                     .px(px(8.))
                     .gap(px(7.))
                     .rounded(px(6.))
-                    .bg(t.veil(0x0a))
+                    .bg(t.surface_subtle)
                     .child(Icon::new(IconName::LayoutGrid).size(px(13.)).text_color(t.text_muted))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(format!(
                         "{} · {}",
@@ -2530,7 +2530,7 @@ impl Inspector {
                     .px(px(8.))
                     .gap(px(7.))
                     .rounded(px(7.))
-                    .bg(t.veil(0x0a))
+                    .bg(t.surface_subtle)
                     .cursor_pointer()
                     .child(ui::dot(hue(geometry::node_color(member), &t)))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, member)))
@@ -2701,7 +2701,7 @@ impl Inspector {
                 .px(px(8.))
                 .gap(px(8.))
                 .rounded(px(6.))
-                .bg(t.veil(0x0a))
+                .bg(t.surface_subtle)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .on_click(move |_, _, cx| {
@@ -2718,7 +2718,7 @@ impl Inspector {
             .px(px(14.))
             .py(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex_none()
@@ -2817,7 +2817,7 @@ impl Inspector {
                     .h(px(TABS_H))
                     .px(px(14.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title)),
             )
             .child(ui::section("Selection", None, &t).child(actions))
@@ -2834,7 +2834,7 @@ impl Inspector {
         let now: f64 = uses.iter().map(|model| model.cost).sum();
         let before = doc.ai().map(|ai| models::uses(&ai.before, &catalog).iter().map(|model| model.cost).sum::<f64>());
         let mut list =
-            v_flex().w_full().gap(px(4.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.veil(0x0f)).child(ui::caps("MODELS", &t));
+            v_flex().w_full().gap(px(4.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.border_subtle).child(ui::caps("MODELS", &t));
         for model in &uses {
             list = list.child(
                 h_flex()
@@ -2866,7 +2866,7 @@ impl Inspector {
                 .pt(px(8.))
                 .mt(px(4.))
                 .border_t_1()
-                .border_color(t.veil(0x12))
+                .border_color(t.border_subtle)
                 .child(div().text_size(px(12.5)).text_color(t.text).child("About a run"))
                 .child(div().flex_1())
                 .map(|row| match before {
@@ -2883,7 +2883,7 @@ impl Inspector {
             .px(px(14.))
             .py(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(ui::caps("WHO TALKS TO WHOM", &t));
         let graph = &flow.graph;
         let mut any = false;
@@ -2945,7 +2945,7 @@ impl Inspector {
                     .h(px(TABS_H))
                     .px(px(14.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("This flow"))
                     .child(div().flex_1())
                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child("select a node to edit it")),
@@ -3062,7 +3062,7 @@ pub fn step_money(now: Option<f64>, up: bool) -> Option<f64> {
 }
 
 fn problems_section(heading: &'static str, problems: &[dove_flow::Problem], jump: bool, t: &Tokens) -> Div {
-    let mut sec = v_flex().w_full().gap(px(6.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.veil(0x0f)).child(
+    let mut sec = v_flex().w_full().gap(px(6.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.border_subtle).child(
         if heading.chars().all(|c| !c.is_lowercase()) {
             ui::caps(heading, t)
         } else {
@@ -3107,7 +3107,7 @@ fn area_box(state: &Entity<TextareaState>, t: &Tokens) -> Div {
         .rounded(px(7.))
         .bg(t.input_bg)
         .border_1()
-        .border_color(t.veil(0x1a))
+        .border_color(t.border_default)
         .child(Textarea::new(state).appearance(false).xsmall().text_size(px(12.)))
 }
 

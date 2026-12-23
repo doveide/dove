@@ -320,7 +320,7 @@ impl Render for InlinePrompt {
                 .py(px(2.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .hover(|style| style.bg(t.veil(0x0d)))
+                .hover(|style| style.bg(t.surface_hover))
                 .text_size(px(12.))
                 .text_color(t.text_secondary)
                 .children(choice.logo.map(|logo| svg().path(logo).flex_none().size(px(12.)).text_color(t.text_secondary)))

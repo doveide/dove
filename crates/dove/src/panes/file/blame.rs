@@ -488,9 +488,9 @@ impl FilePanel {
                 .h(px(28.))
                 .pl(px(10.))
                 .pr(px(12.))
-                .bg(t.veil(0x08))
+                .bg(t.surface_subtle)
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(Icon::new(IconName::RotateCcwClock).size(px(15.)).text_color(t.text_secondary))
                 .child(div().text_size(px(12.)).text_color(t.text).child("Blame: who last changed each line"))
                 .child(
@@ -499,8 +499,8 @@ impl FilePanel {
                         .items_center()
                         .gap(px(5.))
                         .child(swatch(t.pink, "today"))
-                        .child(swatch(t.veil(0x73), "this week"))
-                        .child(swatch(t.veil(0x1f), "older")),
+                        .child(swatch(t.surface_step(0.451), "this week"))
+                        .child(swatch(t.border_default, "older")),
                 )
                 .child(div().flex_1())
                 .child(
@@ -562,7 +562,7 @@ impl FilePanel {
                     .rounded(px(10.))
                     .bg(t.chrome_bg)
                     .border_1()
-                    .border_color(t.veil(0x14))
+                    .border_color(t.border_subtle)
                     .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
                     .overflow_hidden()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -619,7 +619,7 @@ impl FilePanel {
             .rounded(px(12.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
             .child(
                 div()
@@ -698,7 +698,7 @@ impl FilePanel {
             .h(px(38.))
             .px(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(file_icon(&self.path, t.text_secondary, t).size(px(14.)))
             .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(self.name.clone()))
             .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(count))
@@ -760,7 +760,7 @@ impl FilePanel {
             .h(px(38.))
             .px(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(Icon::new(IconName::RotateCcwClock).size(px(15.)).text_color(t.text_secondary))
             .child(
                 div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("Line {} over time", line + 1)),
@@ -785,7 +785,7 @@ impl FilePanel {
                     // still a change, in green.
                     let origin = ix + 1 == versions.len() && version.removed.is_empty();
                     let mut block =
-                        div().flex().flex_col().gap(px(4.)).py(px(8.)).px(px(12.)).border_b_1().border_color(t.veil(0x0f)).child(
+                        div().flex().flex_col().gap(px(4.)).py(px(8.)).px(px(12.)).border_b_1().border_color(t.border_subtle).child(
                             div()
                                 .flex()
                                 .items_center()
@@ -840,7 +840,7 @@ fn column_renderer(
             let who = data.who(commit);
             let first = ix == 0 || line.line == 0 || data.blame.lines.get(line.line - 1) != Some(&commit_ix);
             let (bar, fill) = match (who.role, commit.is_uncommitted()) {
-                (_, true) => (t.veil(0x1f), None),
+                (_, true) => (t.border_default, None),
                 (Some(role), false) => (role.color(&t), Some(with_alpha(role.color(&t), 0x1a))),
                 (None, false) => (age_color(Age::of(commit.time, now), &t), None),
             };
@@ -901,9 +901,9 @@ fn column_renderer(
 fn age_color(age: Age, t: &Tokens) -> Hsla {
     match age {
         Age::Today => t.pink,
-        Age::ThisWeek => t.veil(0x73),
-        Age::ThisMonth => t.veil(0x40),
-        Age::Older => t.veil(0x1f),
+        Age::ThisWeek => t.surface_step(0.451),
+        Age::ThisMonth => t.surface_step(0.251),
+        Age::Older => t.border_default,
     }
 }
 
@@ -932,10 +932,10 @@ fn history_row(
         .py(px(8.))
         .px(px(12.))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .cursor_pointer()
         .when(picked, |this| this.bg(with_alpha(t.blue, 0x24)))
-        .when(!picked, |this| this.hover(|this| this.bg(t.veil(0x08))))
+        .when(!picked, |this| this.hover(|this| this.bg(t.surface_hover)))
         .on_click(move |_, window, cx| crate::pages::changes::show_commit(id.clone(), window, cx))
         .child(div().pt(px(1.)).child(match who.role {
             Some(role) => role_icon(role, 13., t).into_any_element(),
@@ -978,11 +978,11 @@ fn history_row(
                                     .h(px(19.))
                                     .px(px(5.))
                                     .rounded(px(4.))
-                                    .bg(t.veil(0x0f))
+                                    .bg(t.surface_subtle)
                                     .text_size(px(11.))
                                     .text_color(t.text_secondary)
                                     .when_some(session, |this, session| {
-                                        this.cursor_pointer().hover(|this| this.bg(t.veil(0x1a))).on_click(move |_, window, cx| {
+                                        this.cursor_pointer().hover(|this| this.bg(t.surface_hover)).on_click(move |_, window, cx| {
                                             cx.stop_propagation();
                                             crate::pages::agents::open_task(session.clone(), window, cx)
                                         })

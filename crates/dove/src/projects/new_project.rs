@@ -256,7 +256,7 @@ impl Render for NewProjectDialog {
                         if on {
                             this.bg(with_alpha(t.blue, 0x1a)).border(px(1.5)).border_color(t.blue)
                         } else {
-                            this.bg(t.veil(0x08)).border_1().border_color(t.veil(0x14)).hover(|this| this.bg(t.veil(0x0f)))
+                            this.bg(t.surface_subtle).border_1().border_color(t.border_subtle).hover(|this| this.bg(t.surface_hover))
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {

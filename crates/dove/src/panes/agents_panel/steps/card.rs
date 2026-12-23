@@ -50,7 +50,7 @@ impl TaskView {
 /// The card's box: a faint fill, a hairline border, 8 px corners; its
 /// header, body and footer go in it.
 pub(super) fn shell(t: &Tokens) -> Div {
-    v_flex().w_full().rounded(px(8.)).overflow_hidden().bg(t.veil(0x08)).border_1().border_color(t.veil(0x14))
+    v_flex().w_full().rounded(px(8.)).overflow_hidden().bg(t.surface_subtle).border_1().border_color(t.border_subtle)
 }
 
 /// "⊕ Searched the web  query … (4 sources)": its icon, title, what it
@@ -109,7 +109,7 @@ pub(super) fn footer(note: Option<SharedString>, links: Vec<AnyElement>, t: &Tok
         .py(px(6.))
         .bg(t.shade(0x24))
         .border_t_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).children(note))
         .children(links)
 }

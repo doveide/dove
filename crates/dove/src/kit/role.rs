@@ -49,10 +49,10 @@ impl Role {
 
     pub fn color(self, t: &Tokens) -> Hsla {
         match self {
-            Role::Worker => t.pink,
-            Role::Reviewer => t.teal,
-            Role::Tester => t.indigo,
-            Role::Ai => t.purple,
+            Role::Worker => t.agent_roles.worker,
+            Role::Reviewer => t.agent_roles.reviewer,
+            Role::Tester => t.agent_roles.tester,
+            Role::Ai => t.agent_roles.ai,
         }
     }
 }

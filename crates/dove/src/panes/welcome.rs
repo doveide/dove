@@ -108,7 +108,7 @@ impl Render for WelcomePanel {
         }
         let root = home_relative(project.root());
         base.gap(px(20.))
-            .child(crate::kit::dove_mark(112., crate::kit::Ground::of(&t)))
+            .child(crate::kit::dove_mark(112., crate::kit::Ground::of(&t), &t))
             .child(div().text_size(t.row_size).text_color(t.text_muted).child(root))
             .child(
                 v_flex()

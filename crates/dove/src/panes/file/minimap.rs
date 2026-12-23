@@ -228,7 +228,7 @@ impl Minimap {
         let t = tokens(cx);
         let ink = t.code_text;
         let default_line_height = t.editor_line_height;
-        let band = t.veil(0x0f);
+        let band = t.surface_subtle;
         let press = {
             let editor = editor.downgrade();
             let bounds = self.bounds.clone();

@@ -301,6 +301,8 @@ actions!(
         FlowZoomOut,
         /// Frame the selection.
         FlowFrameSelection,
+        /// Import a VS Code or Zed theme file (.json / .jsonc) into Dove.
+        ImportTheme,
     ]
 );
 
@@ -690,6 +692,7 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<CopyLiveShareLink>(),
         TypeId::of::<ShowFirstRun>(),
         TypeId::of::<SelectTheme>(),
+        TypeId::of::<ImportTheme>(),
     ]
     .contains(&id)
 }
@@ -916,6 +919,13 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
             SelectTheme(SharedString::from(theme.key.id.clone())),
         ));
     }
+    commands.push(spec(
+        View,
+        "Theme: Import VS Code or Zed theme…",
+        Some("convert a .json or .jsonc color theme into Dove"),
+        IconName::Download,
+        ImportTheme,
+    ));
     if !project {
         for command in &mut commands {
             if !works_without_project(command.action.as_ref()) {

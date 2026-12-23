@@ -158,14 +158,14 @@ impl RenderOnce for Btn {
         };
         let (bg, hover_bg, text, weight) = match self.kind {
             Kind::Primary => (t.primary, t.primary.opacity(0.88), t.on_primary, FontWeight::SEMIBOLD),
-            Kind::Outline => (t.veil(0x00), t.veil(0x0d), t.text, FontWeight::NORMAL),
-            Kind::Soft => (t.veil(0x12), t.veil(0x1a), t.text, FontWeight::MEDIUM),
+            Kind::Outline => (t.surface_step(0.0), t.surface_subtle, t.text, FontWeight::NORMAL),
+            Kind::Soft => (t.border_subtle, t.border_default, t.text, FontWeight::MEDIUM),
         };
         // A small outline button reads secondary ("Undo" beside "Keep").
         let text = if self.kind == Kind::Outline && self.size == Size::Small && self.kbd.is_none() { t.text_secondary } else { text };
         let stroke = match (self.kind, self.size) {
-            (Kind::Outline, Size::Small) => Some(t.veil(0x1f)),
-            (Kind::Outline, _) => Some(t.veil(0x24)),
+            (Kind::Outline, Size::Small) => Some(t.border_default),
+            (Kind::Outline, _) => Some(t.border_strong),
             _ => None,
         };
         let kbd_color = if self.kind == Kind::Primary { t.text_faint } else { t.text_muted };
@@ -291,7 +291,7 @@ impl IconBtn {
 impl RenderOnce for IconBtn {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         let color = self.color.unwrap_or(t.text_secondary);
         let on_click = self.on_click;
         let name: SharedString = self.name.or_else(|| self.tooltip.clone()).unwrap_or_else(|| format!("{:?}", self.icon).into());

@@ -264,7 +264,7 @@ impl TaskView {
             .px(px(10.))
             .pb(px(9.))
             .border_t_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 h_flex()
                     .id("plan-pause")
@@ -309,7 +309,7 @@ impl TaskView {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .overflow_hidden()
             .child(header)
             .child(progress)
@@ -374,7 +374,7 @@ impl TaskView {
                 .py(px(3.))
                 .px(px(6.))
                 .rounded(px(6.))
-                .bg(t.veil(0x1a))
+                .bg(t.surface_active)
                 .cursor_pointer()
                 .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
                 .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
@@ -410,7 +410,7 @@ impl TaskView {
         // wider: gap 6 and 10 below (4315's and 7996's Reviewer).
         let roomy = needs_you || ran.is_some() || request.is_some();
         let agent = step.agent.clone();
-        let row_hover = t.veil(0x0d);
+        let row_hover = t.surface_subtle;
         let row = v_flex()
             .id(("plan-step", ix))
             .map(|this| {
@@ -713,13 +713,13 @@ impl TaskView {
                 }
                 (None, None) => div().into_any_element(),
             };
-        let hover = t.veil(0x1a);
+        let hover = t.surface_hover;
         v_flex()
             .w_full()
             .flex_none()
             .bg(t.raised_bg)
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 h_flex()
                     .w_full()
@@ -737,7 +737,7 @@ impl TaskView {
                             .text_color(t.text_muted)
                             .child(SharedString::from(format!("{done} of {total}"))),
                     )
-                    .child(div().flex_none().w(px(1.)).h(px(12.)).bg(t.veil(0x1f)))
+                    .child(div().flex_none().w(px(1.)).h(px(12.)).bg(t.surface_active))
                     .child(div().flex_1().min_w_0().child(state))
                     .child(
                         h_flex()
@@ -748,7 +748,7 @@ impl TaskView {
                             .py(px(2.))
                             .px(px(6.))
                             .rounded(px(5.))
-                            .bg(t.veil(0x0f))
+                            .bg(t.surface_subtle)
                             .cursor_pointer()
                             .hover(move |this| this.bg(hover))
                             .child(div().text_size(px(11.5)).text_color(t.text).child("Show"))
@@ -894,7 +894,7 @@ impl TaskView {
 
 /// A plan's progress: a 2px track with the share done in green.
 fn progress_bar(done: f32, t: &Tokens) -> AnyElement {
-    div().w_full().h(px(2.)).bg(t.veil(0x0f)).child(div().h_full().w(relative(done.clamp(0., 1.))).bg(t.green)).into_any_element()
+    div().w_full().h(px(2.)).bg(t.surface_subtle).child(div().h_full().w(relative(done.clamp(0., 1.))).bg(t.green)).into_any_element()
 }
 
 /// Lines `agent` added and removed over its edits: as they came in, else

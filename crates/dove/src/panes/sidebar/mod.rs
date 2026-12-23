@@ -243,8 +243,8 @@ impl SidebarPanel {
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .line_height(px(15.))
-                    .when(selected, |this| this.bg(t.veil(0x17)).font_weight(FontWeight::MEDIUM).text_color(t.text))
-                    .when(!selected, |this| this.text_color(t.text_secondary).hover(|this| this.bg(t.veil(0x0a))))
+                    .when(selected, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                    .when(!selected, |this| this.text_color(t.text_secondary).hover(|this| this.bg(t.surface_hover)))
                     .control(accesskit::Role::Tab, tab.label(), &t)
                     .aria_selected(selected)
                     .child(tab.label())
@@ -263,7 +263,7 @@ impl SidebarPanel {
                         .size(px(26.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x0d)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_muted))
                         .managed_tooltip(|window, cx| {
                             Tooltip::new("New file").action(&explorer::NewFile, Some("DoveExplorer")).build(window, cx)
@@ -292,8 +292,8 @@ impl SidebarPanel {
                     .size(px(28.))
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(current, |this| this.bg(t.veil(0x1a)))
-                    .when(!current, |this| this.hover(|this| this.bg(t.veil(0x0d))))
+                    .when(current, |this| this.bg(t.surface_active))
+                    .when(!current, |this| this.hover(|this| this.bg(t.surface_hover)))
                     .child(Icon::new(icon).size(px(size)).text_color(if current { t.text } else { t.text_muted }))
                     // Beside the strip, as drawn, with Ctrl B: the binding
                     // without a context (a focused editor's keys would hide

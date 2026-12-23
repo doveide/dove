@@ -529,7 +529,7 @@ impl ModelPicker {
                 // tag, nor for a fixed price column.
                 let compact = self.effort.is_some();
                 let tag = if *hidden {
-                    Some(tag("hidden", t.text_muted, t.veil(0x14)))
+                    Some(tag("hidden", t.text_muted, t.border_subtle))
                 } else if !connected && !compact && is_fast(choice) {
                     Some(tag("very fast", t.green, with_alpha(t.green, 0x1f)))
                 } else {
@@ -659,7 +659,7 @@ fn row_box(ix: usize, selected: bool, tall: bool, label: String, t: &Tokens) -> 
         .rounded(px(6.))
         .cursor_pointer()
         .when(selected, |this| this.bg(with_alpha(t.blue, 0x38)))
-        .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0f))))
+        .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
 }
 
 fn tag(text: &'static str, color: Hsla, bg: Hsla) -> Div {
@@ -682,9 +682,9 @@ impl Render for ModelPicker {
             .h(px(30.))
             .px(px(9.))
             .rounded(px(7.))
-            .bg(t.veil(0x0f))
+            .bg(t.surface_subtle)
             .border_1()
-            .border_color(if focused && !query.is_empty() { t.blue } else { t.veil(0x14) })
+            .border_color(if focused && !query.is_empty() { t.blue } else { t.border_subtle })
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
             .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5))))
             .when(!query.trim().is_empty(), |this| {
@@ -710,7 +710,7 @@ impl Render for ModelPicker {
                     .px(px(8.))
                     .py(px(2.))
                     .rounded(px(5.))
-                    .bg(if on { with_alpha(t.blue, 0x38) } else { t.veil(0x0f) })
+                    .bg(if on { with_alpha(t.blue, 0x38) } else { t.surface_subtle })
                     .cursor_pointer()
                     .text_size(px(11.5))
                     .line_height(px(14.))
@@ -764,9 +764,9 @@ impl Render for ModelPicker {
                 .pt(px(8.))
                 .pb(px(4.))
                 .border_t_1()
-                .border_color(t.veil(0x12))
+                .border_color(t.border_subtle)
                 .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Effort"))
-                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(
                     ["low", "medium", "high"].into_iter().map(|option| {
                         let on = &*level == option;
                         div()
@@ -777,7 +777,7 @@ impl Render for ModelPicker {
                             .px(px(10.))
                             .py(px(2.))
                             .rounded(px(5.))
-                            .when(on, |this| this.bg(t.veil(0x24)))
+                            .when(on, |this| this.bg(t.surface_active))
                             .cursor_pointer()
                             .text_size(px(12.))
                             .text_color(if on { t.text } else { t.text_secondary })
@@ -801,10 +801,10 @@ impl Render for ModelPicker {
                 .pt(px(8.))
                 .pb(px(4.))
                 .border_t_1()
-                .border_color(t.veil(0x12))
+                .border_color(t.border_subtle)
                 .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child(label))
-                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().enumerate().map(
-                    |(ix, option)| {
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(
+                    options.into_iter().enumerate().map(|(ix, option)| {
                         let on = ix == chosen;
                         div()
                             .id(("model-picker-scope", ix))
@@ -814,7 +814,7 @@ impl Render for ModelPicker {
                             .px(px(10.))
                             .py(px(2.))
                             .rounded(px(5.))
-                            .when(on, |this| this.bg(t.veil(0x24)))
+                            .when(on, |this| this.bg(t.surface_active))
                             .cursor_pointer()
                             .text_size(px(12.))
                             .text_color(if on { t.text } else { t.text_secondary })
@@ -823,8 +823,8 @@ impl Render for ModelPicker {
                                 cx.notify();
                             }))
                             .child(option)
-                    },
-                )))
+                    }),
+                ))
         });
         let keys =
             if self.scopes.is_some() { "↑↓ move · Tab where · Enter pick · S star" } else { "↑↓ move · Enter pick · S star" };
@@ -837,7 +837,7 @@ impl Render for ModelPicker {
             .p(px(6.))
             .rounded(px(12.))
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .bg(t.raised_bg)
             .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
             .occlude()
@@ -875,7 +875,7 @@ impl Render for ModelPicker {
                     .pb(px(3.))
                     .px(px(9.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(
                         div()
                             .id("model-picker-add-provider")

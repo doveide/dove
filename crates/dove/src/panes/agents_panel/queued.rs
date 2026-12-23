@@ -107,9 +107,9 @@ pub(super) fn queued_rows(session: &Entity<AgentSession>, composer: &Entity<Comp
             .py(px(7.))
             .px(px(9.))
             .rounded(px(8.))
-            .bg(t.veil(0x08))
+            .bg(t.surface_subtle)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .child(first)
             .child(second)
     });

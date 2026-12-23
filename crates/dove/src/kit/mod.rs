@@ -2,7 +2,7 @@
 //! keys, segmented controls, rings, step bars, role marks and surfaces every
 //! screen is built from, so each looks the same wherever it appears.
 //!
-//! Colours come from [`Tokens`](crate::theme::Tokens) (`t.veil(0x14)` for the
+//! Colours come from [`Tokens`](crate::theme::Tokens) (`t.border_subtle` for the
 //! design's `#ffffff14`, `with_alpha(t.green, 0x14)` for `#30d15814`); sizes,
 //! paddings and radii are the design's own numbers, written as they are.
 

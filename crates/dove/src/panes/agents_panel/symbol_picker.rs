@@ -200,7 +200,7 @@ fn extent(text: &str, start: usize) -> Range<usize> {
 impl Render for SymbolPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let hover = t.veil(0x17);
+        let hover = t.surface_hover;
         let note = |text: SharedString, t: &Tokens| {
             div()
                 .w_full()
@@ -237,7 +237,7 @@ impl Render for SymbolPicker {
                         .gap(px(9.))
                         .px(px(9.))
                         .rounded(px(6.))
-                        .when(selected, |this| this.bg(t.veil(0x17)))
+                        .when(selected, |this| this.bg(t.surface_active))
                         .hover(move |this| this.bg(hover))
                         .cursor_pointer()
                         .child(Icon::new(IconName::Braces).size(px(12.)).text_color(t.text_secondary))
@@ -256,7 +256,7 @@ impl Render for SymbolPicker {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
             .occlude()
             .child(

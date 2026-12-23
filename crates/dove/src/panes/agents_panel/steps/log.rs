@@ -441,7 +441,7 @@ impl TaskView {
         let failed_only = cached.failed_only;
         let default_open = live || cached.stopped || waiting;
         let label = format!("{title}{rest}");
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         let key = (from, start);
         let log_chev_id = SharedString::from(format!("chat-log-chev-{}-{start}", super::from_id(from)));
         let failed_pill = (failed_count > 0).then(|| {
@@ -453,7 +453,7 @@ impl TaskView {
             };
             let bg = if failed_only { t.red } else { with_alpha(t.red, 0x29) };
             let hover_bg = if failed_only { t.red.opacity(0.88) } else { with_alpha(t.red, 0x3d) };
-            let fg = if failed_only { white() } else { t.red };
+            let fg = if failed_only { t.on_danger } else { t.red };
             div()
                 .id(SharedString::from(format!("chat-log-failed-{}-{start}", super::from_id(from))))
                 .control(accesskit::Role::Button, aria, t)
@@ -784,7 +784,7 @@ impl TaskView {
         let object = if open { step.opened.as_ref().unwrap_or(&step.object) } else { &step.object };
         let line = step_line(step, object, chevrons, chevron, Some(at), t, cx);
         let line = if step.opens {
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             let item = step.item;
             line.id(at.id("step"))
                 .control(accesskit::Role::Button, step_label(step), t)
@@ -841,7 +841,7 @@ impl TaskView {
             opened: None,
             time: None,
         };
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         let id = SharedString::from(format!("chat-group-{}-{}-{group}", super::from_id(key.0), key.1));
         let chev_id = SharedString::from(format!("chat-group-chev-{}-{}-{group}", super::from_id(key.0), key.1));
         let toggled = (key.0, key.1, group);
@@ -1111,7 +1111,7 @@ fn rail_wrap(inner: AnyElement, indented: bool, first_in_rail: bool, last_in_rai
             v_flex()
                 .w_full()
                 .border_l_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .when(first_in_rail, |this| this.pt(px(1.)))
                 .when(last_in_rail, |this| this.pb(px(1.)))
                 .pl(px(if indented { 32. } else { 11. }))
@@ -1317,7 +1317,7 @@ fn file_chip(path: &std::path::Path, name: SharedString, t: &Tokens) -> Div {
         .pl(px(5.))
         .pr(px(7.))
         .rounded(px(5.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .child(crate::panes::file_icon(path, t.text_muted, t).size(px(14.)))
         .child(div().text_size(px(11.5)).text_color(t.text).child(name))
 }
@@ -1334,7 +1334,7 @@ fn file_chip_link(
     cx: &mut Context<TaskView>,
 ) -> Stateful<Div> {
     let name = SharedString::from(super::file_name(path));
-    let hover = t.veil(0x1a);
+    let hover = t.surface_hover;
     let open = path.to_path_buf();
     let aria = match range {
         Some((start, end)) if end > start => format!("Open {name}, lines {start}–{end}"),
@@ -1374,7 +1374,7 @@ fn detail_view(step: &Step, single_file: Option<&PathBuf>, at: Option<At>, t: &T
         return Some(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(detail.clone()).into_any_element());
     }
     let name = super::file_name(path);
-    let hover = t.veil(0x14);
+    let hover = t.surface_hover;
     if spans.len() == 1 {
         let span = spans[0];
         let open = path.clone();
@@ -1495,7 +1495,7 @@ fn badge_view(badge: &Badge, t: &Tokens) -> AnyElement {
             .h(px(13.))
             .px(px(5.))
             .rounded(px(4.))
-            .bg(t.veil(0x0f))
+            .bg(t.surface_subtle)
             .text_size(px(10.5))
             .text_color(t.text_muted)
             .child(badge.label.clone())

@@ -128,6 +128,197 @@ impl Rgba {
         Oklab { l: a.l + (b.l - a.l) * t, a: a.a + (b.a - a.a) * t, b: a.b + (b.b - a.b) * t, alpha: a.alpha + (b.alpha - a.alpha) * t }
             .into()
     }
+
+    /// WCAG 2.1 relative luminance (`0.0` for black ..= `1.0` for white).
+    pub fn relative_luminance(&self) -> f32 {
+        0.2126 * srgb_to_linear(self.r) + 0.7152 * srgb_to_linear(self.g) + 0.0722 * srgb_to_linear(self.b)
+    }
+
+    /// WCAG 2.1 contrast ratio between `self` and `other` (`1.0..=21.0`).
+    pub fn contrast_ratio(self, other: Self) -> f32 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Pick whichever of `dark_fg` or `light_fg` yields the higher WCAG contrast
+    /// ratio against `bg`.
+    pub fn best_foreground(bg: Self, dark_fg: Self, light_fg: Self) -> Self {
+        if bg.contrast_ratio(light_fg) >= bg.contrast_ratio(dark_fg) { light_fg } else { dark_fg }
+    }
+
+    /// Pick a WCAG-safe foreground (`>= 4.5:1` contrast ratio) on top of `self`.
+    ///
+    /// Prefers crisp white (`#ffffff`) or near-black (`#111113`), falling back to
+    /// pure `#000000` / `#ffffff` near the luminance crossover so contrast is
+    /// mathematically guaranteed `>= 4.5:1` on every sRGB fill.
+    pub fn on_color(self) -> Self {
+        let opaque = self.with_alpha(1.0);
+        let soft_dark = Self::from_u32(0x111113ff);
+        let candidate = Self::best_foreground(opaque, soft_dark, Self::WHITE);
+        if opaque.contrast_ratio(candidate) >= 4.5 { candidate } else { Self::best_foreground(opaque, Self::BLACK, Self::WHITE) }
+    }
+
+    /// Shift lightness in OKLab by `delta_l`, clamping chroma into sRGB gamut
+    /// while preserving hue and alpha.
+    pub fn shift_lightness_oklab(self, delta_l: f32) -> Self {
+        let mut lch = Oklch::from(Oklab::from(self));
+        lch.l = (lch.l + delta_l).clamp(0.0, 1.0);
+        oklch_to_rgba_in_gamut(lch)
+    }
+
+    /// Scale chroma in OKLCH by `chroma_scale`, clamping into sRGB gamut while
+    /// preserving lightness, hue, and alpha.
+    pub fn with_chroma_oklch(self, chroma_scale: f32) -> Self {
+        let mut lch = Oklch::from(Oklab::from(self));
+        lch.c = (lch.c * chroma_scale.max(0.0)).max(0.0);
+        oklch_to_rgba_in_gamut(lch)
+    }
+
+    /// Rotate hue in OKLCH to `hue_radians`, clamping chroma into sRGB gamut
+    /// while preserving lightness and alpha.
+    pub fn with_hue_oklch(self, hue_radians: f32) -> Self {
+        let mut lch = Oklch::from(Oklab::from(self));
+        lch.h = hue_radians;
+        oklch_to_rgba_in_gamut(lch)
+    }
+
+    /// Perceptually uniform surface tint of `hue` blended onto `bg` in OKLab.
+    ///
+    /// Works cleanly on neutral or tinted dark, light, and high-contrast
+    /// surfaces without hex lookup tables or washed-out alpha hacks.
+    pub fn derive_tint_oklab(bg: Self, hue: Self, strength: f32) -> Self {
+        let t = strength.clamp(0.0, 1.0);
+        let bg_opaque = bg.with_alpha(1.0);
+        let mut hue_lch = Oklch::from(Oklab::from(hue.with_alpha(1.0)));
+        let bg_l = Oklab::from(bg_opaque).l;
+        // Lift deepened light-mode inks toward a vivid tint lightness over light surfaces
+        // so tints stay crisp rather than muddy grey.
+        if bg_l > 0.5 && hue_lch.c > 0.02 && hue_lch.l < 0.68 {
+            hue_lch.l = (hue_lch.l + (0.72 - hue_lch.l) * 0.55).clamp(0.0, 1.0);
+            hue_lch.c *= 1.08;
+        }
+        let target = oklch_to_rgba_in_gamut(hue_lch);
+        bg_opaque.mix_oklab(target, t).with_alpha(1.0)
+    }
+
+    /// Adjust OKLab lightness (preserving OKLCH hue) via binary search until
+    /// `self.contrast_ratio(bg) >= min_ratio`.
+    ///
+    /// Returns `self` unchanged if it already satisfies `min_ratio`.
+    pub fn ensure_contrast(self, bg: Self, min_ratio: f32) -> Self {
+        let bg_opaque = bg.with_alpha(1.0);
+        let opaque = self.with_alpha(1.0);
+        if opaque.contrast_ratio(bg_opaque) >= min_ratio {
+            return self;
+        }
+
+        let orig = Oklch::from(Oklab::from(self));
+        let eval = |l: f32| oklch_to_rgba_in_gamut(Oklch { l: l.clamp(0.0, 1.0), c: orig.c, h: orig.h, alpha: self.a });
+
+        let search_lighter = || -> Option<Self> {
+            let max_c = eval(1.0);
+            if max_c.with_alpha(1.0).contrast_ratio(bg_opaque) < min_ratio {
+                return None;
+            }
+            let (mut lo, mut hi) = (orig.l, 1.0_f32);
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                if eval(mid).with_alpha(1.0).contrast_ratio(bg_opaque) >= min_ratio {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            Some(eval(hi))
+        };
+
+        let search_darker = || -> Option<Self> {
+            let min_c = eval(0.0);
+            if min_c.with_alpha(1.0).contrast_ratio(bg_opaque) < min_ratio {
+                return None;
+            }
+            let (mut lo, mut hi) = (0.0_f32, orig.l);
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                if eval(mid).with_alpha(1.0).contrast_ratio(bg_opaque) >= min_ratio {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            Some(eval(lo))
+        };
+
+        let prefer_lighter = bg_opaque.relative_luminance() < 0.5;
+        let resolved = if prefer_lighter { search_lighter().or_else(search_darker) } else { search_darker().or_else(search_lighter) };
+
+        resolved.unwrap_or_else(|| {
+            let light_end = eval(1.0);
+            let dark_end = eval(0.0);
+            if light_end.with_alpha(1.0).contrast_ratio(bg_opaque) >= dark_end.with_alpha(1.0).contrast_ratio(bg_opaque) {
+                light_end
+            } else {
+                dark_end
+            }
+        })
+    }
+}
+
+/// Convenience wrapper for [`Rgba::best_foreground`].
+pub fn best_foreground(bg: Rgba, dark_fg: Rgba, light_fg: Rgba) -> Rgba {
+    Rgba::best_foreground(bg, dark_fg, light_fg)
+}
+
+fn oklab_to_linear_rgb(c: Oklab) -> (f32, f32, f32) {
+    let l_ = c.l + 0.39633778 * c.a + 0.21580376 * c.b;
+    let m_ = c.l - 0.105561346 * c.a - 0.06385417 * c.b;
+    let s_ = c.l - 0.08948418 * c.a - 1.2914855 * c.b;
+
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+
+    let r = 4.0767417 * l - 3.3077116 * m + 0.23096994 * s;
+    let g = -1.268438 * l + 2.6097574 * m - 0.34131938 * s;
+    let b = -0.0041960863 * l - 0.7034186 * m + 1.7076147 * s;
+    (r, g, b)
+}
+
+fn in_linear_srgb_gamut((r, g, b): (f32, f32, f32)) -> bool {
+    const EPS: f32 = 1e-5;
+    let range = -EPS..=1.0 + EPS;
+    range.contains(&r) && range.contains(&g) && range.contains(&b)
+}
+
+/// Convert OKLCH to sRGB, binary-searching chroma down only when out of gamut
+/// so lightness and hue are preserved accurately.
+fn oklch_to_rgba_in_gamut(lch: Oklch) -> Rgba {
+    let l = lch.l.clamp(0.0, 1.0);
+    if l <= 1e-6 {
+        return Rgba::new(0.0, 0.0, 0.0, lch.alpha);
+    }
+    if l >= 1.0 - 1e-6 {
+        return Rgba::new(1.0, 1.0, 1.0, lch.alpha);
+    }
+    let full = Oklab::from(Oklch { l, c: lch.c.max(0.0), h: lch.h, alpha: lch.alpha });
+    let rgb = oklab_to_linear_rgb(full);
+    if in_linear_srgb_gamut(rgb) {
+        return Rgba { r: linear_to_srgb(rgb.0), g: linear_to_srgb(rgb.1), b: linear_to_srgb(rgb.2), a: lch.alpha };
+    }
+    let (mut lo, mut hi) = (0.0_f32, lch.c.max(0.0));
+    for _ in 0..18 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = Oklab::from(Oklch { l, c: mid, h: lch.h, alpha: lch.alpha });
+        if in_linear_srgb_gamut(oklab_to_linear_rgb(candidate)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let clamped = oklab_to_linear_rgb(Oklab::from(Oklch { l, c: lo, h: lch.h, alpha: lch.alpha }));
+    Rgba { r: linear_to_srgb(clamped.0), g: linear_to_srgb(clamped.1), b: linear_to_srgb(clamped.2), a: lch.alpha }
 }
 
 /// Error returned when parsing a hex color string fails.
@@ -494,5 +685,56 @@ mod tests {
         assert!((0.0..=1.0).contains(&mid.r));
         assert!((0.0..=1.0).contains(&mid.g));
         assert!((0.0..=1.0).contains(&mid.b));
+    }
+
+    #[test]
+    fn wcag_luminance_contrast_and_on_color_guarantees() {
+        assert!((Rgba::BLACK.relative_luminance() - 0.0).abs() < 1e-6);
+        assert!((Rgba::WHITE.relative_luminance() - 1.0).abs() < 1e-6);
+        assert!((Rgba::BLACK.contrast_ratio(Rgba::WHITE) - 21.0).abs() < 1e-4);
+        assert!((Rgba::WHITE.contrast_ratio(Rgba::WHITE) - 1.0).abs() < 1e-6);
+
+        // `on_color` guarantees >= 4.5:1 across dark, light, bright, and mid-tone fills.
+        for hex in [
+            "#000000", "#ffffff", "#409cff", "#0a6cdb", "#ffd60a", "#30d158", "#ff453a", "#bf5af2", "#ff6482", "#8e8e93", "#767676",
+            "#777777", "#232326", "#f3f3f5",
+        ] {
+            let bg = Rgba::from_hex(hex).unwrap();
+            let fg = bg.on_color();
+            assert!(bg.contrast_ratio(fg) >= 4.5, "on_color({hex}) gave ratio {}", bg.contrast_ratio(fg));
+        }
+    }
+
+    #[test]
+    fn ensure_contrast_reaches_target_while_preserving_hue() {
+        let dark_bg = Rgba::from_hex("#1e1e2e").unwrap();
+        let dim_blue = Rgba::from_hex("#2a3b6c").unwrap();
+        assert!(dim_blue.contrast_ratio(dark_bg) < 4.5);
+        let fixed = dim_blue.ensure_contrast(dark_bg, 4.5);
+        assert!(fixed.contrast_ratio(dark_bg) >= 4.49);
+        let orig_h = Oklch::from(Oklab::from(dim_blue)).h;
+        let fixed_h = Oklch::from(Oklab::from(fixed)).h;
+        assert!((orig_h - fixed_h).abs() < 0.05, "hue drifted: {orig_h} vs {fixed_h}");
+
+        let light_bg = Rgba::from_hex("#fafafa").unwrap();
+        let pale_green = Rgba::from_hex("#a8e6a3").unwrap();
+        let fixed_light = pale_green.ensure_contrast(light_bg, 4.5);
+        assert!(fixed_light.contrast_ratio(light_bg) >= 4.49);
+    }
+
+    #[test]
+    fn shift_lightness_chroma_and_derive_tint_oklab() {
+        let base = Rgba::from_hex("#0a6cdb").unwrap();
+        let lighter = base.shift_lightness_oklab(0.15);
+        assert!(Oklab::from(lighter).l > Oklab::from(base).l);
+
+        let muted = base.with_chroma_oklch(0.4);
+        assert!(Oklch::from(Oklab::from(muted)).c < Oklch::from(Oklab::from(base)).c);
+
+        let dark_bg = Rgba::from_hex("#232326").unwrap();
+        let green = Rgba::from_hex("#30d158").unwrap();
+        let tint = Rgba::derive_tint_oklab(dark_bg, green, 0.14);
+        assert_ne!(tint.to_u32(), dark_bg.to_u32());
+        assert_eq!(tint.a, 1.0);
     }
 }

@@ -1,11 +1,12 @@
-//! Pure GPUI-free color palettes, design metrics, appearance preferences, and
-//! derived preview / accent helpers.
+//! Pure GPUI-free color palettes, OKLab/OKLCH perceptual token derivation,
+//! design metrics, appearance preferences, and derived preview / accent helpers.
 
-use dove_types::{Hsla, Rgba};
+use dove_types::{Hsla, Oklab, Oklch, Rgba};
 
 use crate::{
     impl_refineable_struct,
     refine::Refineable,
+    syntax::{SyntaxTheme, SyntaxThemeOverride},
     types::{Appearance, ThemeKey, ThemeSource},
 };
 
@@ -14,7 +15,28 @@ pub const UI_FONT: &str = "Inter";
 /// Default bundled monospace font family.
 pub const MONO_FONT: &str = "JetBrains Mono";
 
-/// Syntax colors for the code editor and markdown code blocks.
+/// Hue-steered OKLCH agent role colors guaranteed legible against the active
+/// panel background and visually separated from the theme accent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentRoleColors {
+    pub worker: Hsla,
+    pub reviewer: Hsla,
+    pub tester: Hsla,
+    pub lead: Hsla,
+    pub ai: Hsla,
+}
+
+impl_refineable_struct! {
+    pub struct AgentRoleColorsOverride for AgentRoleColors {
+        pub worker: Hsla,
+        pub reviewer: Hsla,
+        pub tester: Hsla,
+        pub lead: Hsla,
+        pub ai: Hsla,
+    }
+}
+
+/// Core syntax colors for the code editor, previews, and markdown code blocks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SyntaxPalette {
     pub keyword: Hsla,
@@ -203,11 +225,19 @@ pub struct ThemePalette {
     pub panel_bg: Hsla,
     pub raised_bg: Hsla,
     pub hover_bg: Hsla,
+    pub surface_subtle: Hsla,
+    pub surface_hover: Hsla,
+    pub surface_active: Hsla,
+    pub surface_selected: Hsla,
     pub border: Hsla,
+    pub border_subtle: Hsla,
+    pub border_default: Hsla,
     pub border_strong: Hsla,
     pub hairline: Hsla,
     pub input_bg: Hsla,
     pub tooltip_bg: Hsla,
+    pub tooltip_text: Hsla,
+    pub tooltip_border: Hsla,
     pub popover_bg: Hsla,
     pub sheet_bg: Hsla,
     pub card_bg: Hsla,
@@ -215,11 +245,11 @@ pub struct ThemePalette {
     pub pill_bg: Hsla,
     pub shadow: Hsla,
     pub scrim: Hsla,
+    pub toggle_knob: Hsla,
     pub agent_stack_bg: Hsla,
     pub agent_stack_ring: Hsla,
     pub warning_surface: Hsla,
     pub error_surface: Hsla,
-    pub veil_base: Hsla,
 
     // Text / ink
     pub text: Hsla,
@@ -236,18 +266,22 @@ pub struct ThemePalette {
     pub struck_text: Hsla,
     pub flag_ink: Hsla,
 
-    // Accents & status
+    // Accents & WCAG-safe foregrounds
     pub accent: Hsla,
     pub accent_tint: Hsla,
     pub accent_border: Hsla,
+    pub on_accent: Hsla,
     pub link: Hsla,
     pub primary: Hsla,
     pub on_primary: Hsla,
     pub danger: Hsla,
+    pub on_danger: Hsla,
     pub warning: Hsla,
+    pub on_warning: Hsla,
     pub status_done: Hsla,
+    pub on_success: Hsla,
 
-    // 9 semantic hues
+    // 9 literal semantic hues (decoupled from `accent`)
     pub red: Hsla,
     pub yellow: Hsla,
     pub green: Hsla,
@@ -258,6 +292,9 @@ pub struct ThemePalette {
     pub purple: Hsla,
     pub orange: Hsla,
 
+    // Hue-steered agent role colors
+    pub agent_roles: AgentRoleColors,
+
     // Git
     pub git_added: Hsla,
     pub git_modified: Hsla,
@@ -266,6 +303,9 @@ pub struct ThemePalette {
 
     // Brand marks & avatars
     pub mark_bg: Hsla,
+    pub brand_tile_bg: Hsla,
+    pub brand_mark_dark: [Hsla; 3],
+    pub brand_mark_light: [Hsla; 3],
     pub flock_tile: Hsla,
     pub flock_mark: Hsla,
     pub avatars: [Hsla; 8],
@@ -273,6 +313,7 @@ pub struct ThemePalette {
     // Sub-palettes
     pub filetype: FileTypePalette,
     pub syntax: SyntaxPalette,
+    pub syntax_theme: SyntaxTheme,
     pub flame: FlamePalette,
     pub flow: FlowPalette,
 
@@ -289,11 +330,19 @@ pub struct ThemePaletteOverride {
     pub panel_bg: Option<Hsla>,
     pub raised_bg: Option<Hsla>,
     pub hover_bg: Option<Hsla>,
+    pub surface_subtle: Option<Hsla>,
+    pub surface_hover: Option<Hsla>,
+    pub surface_active: Option<Hsla>,
+    pub surface_selected: Option<Hsla>,
     pub border: Option<Hsla>,
+    pub border_subtle: Option<Hsla>,
+    pub border_default: Option<Hsla>,
     pub border_strong: Option<Hsla>,
     pub hairline: Option<Hsla>,
     pub input_bg: Option<Hsla>,
     pub tooltip_bg: Option<Hsla>,
+    pub tooltip_text: Option<Hsla>,
+    pub tooltip_border: Option<Hsla>,
     pub popover_bg: Option<Hsla>,
     pub sheet_bg: Option<Hsla>,
     pub card_bg: Option<Hsla>,
@@ -301,11 +350,11 @@ pub struct ThemePaletteOverride {
     pub pill_bg: Option<Hsla>,
     pub shadow: Option<Hsla>,
     pub scrim: Option<Hsla>,
+    pub toggle_knob: Option<Hsla>,
     pub agent_stack_bg: Option<Hsla>,
     pub agent_stack_ring: Option<Hsla>,
     pub warning_surface: Option<Hsla>,
     pub error_surface: Option<Hsla>,
-    pub veil_base: Option<Hsla>,
 
     pub text: Option<Hsla>,
     pub text_secondary: Option<Hsla>,
@@ -324,12 +373,16 @@ pub struct ThemePaletteOverride {
     pub accent: Option<Hsla>,
     pub accent_tint: Option<Hsla>,
     pub accent_border: Option<Hsla>,
+    pub on_accent: Option<Hsla>,
     pub link: Option<Hsla>,
     pub primary: Option<Hsla>,
     pub on_primary: Option<Hsla>,
     pub danger: Option<Hsla>,
+    pub on_danger: Option<Hsla>,
     pub warning: Option<Hsla>,
+    pub on_warning: Option<Hsla>,
     pub status_done: Option<Hsla>,
+    pub on_success: Option<Hsla>,
 
     pub red: Option<Hsla>,
     pub yellow: Option<Hsla>,
@@ -341,18 +394,24 @@ pub struct ThemePaletteOverride {
     pub purple: Option<Hsla>,
     pub orange: Option<Hsla>,
 
+    pub agent_roles: Option<AgentRoleColorsOverride>,
+
     pub git_added: Option<Hsla>,
     pub git_modified: Option<Hsla>,
     pub git_deleted: Option<Hsla>,
     pub git_conflict: Option<Hsla>,
 
     pub mark_bg: Option<Hsla>,
+    pub brand_tile_bg: Option<Hsla>,
+    pub brand_mark_dark: Option<[Hsla; 3]>,
+    pub brand_mark_light: Option<[Hsla; 3]>,
     pub flock_tile: Option<Hsla>,
     pub flock_mark: Option<Hsla>,
     pub avatars: Option<[Hsla; 8]>,
 
     pub filetype: Option<FileTypePaletteOverride>,
     pub syntax: Option<SyntaxPaletteOverride>,
+    pub syntax_theme: Option<SyntaxThemeOverride>,
     pub flame: Option<FlamePaletteOverride>,
     pub flow: Option<FlowPaletteOverride>,
 
@@ -381,11 +440,19 @@ impl Refineable for ThemePalette {
             panel_bg,
             raised_bg,
             hover_bg,
+            surface_subtle,
+            surface_hover,
+            surface_active,
+            surface_selected,
             border,
+            border_subtle,
+            border_default,
             border_strong,
             hairline,
             input_bg,
             tooltip_bg,
+            tooltip_text,
+            tooltip_border,
             popover_bg,
             sheet_bg,
             card_bg,
@@ -393,11 +460,11 @@ impl Refineable for ThemePalette {
             pill_bg,
             shadow,
             scrim,
+            toggle_knob,
             agent_stack_bg,
             agent_stack_ring,
             warning_surface,
             error_surface,
-            veil_base,
             text,
             text_secondary,
             text_muted,
@@ -414,12 +481,16 @@ impl Refineable for ThemePalette {
             accent,
             accent_tint,
             accent_border,
+            on_accent,
             link,
             primary,
             on_primary,
             danger,
+            on_danger,
             warning,
+            on_warning,
             status_done,
+            on_success,
             red,
             yellow,
             green,
@@ -434,6 +505,9 @@ impl Refineable for ThemePalette {
             git_deleted,
             git_conflict,
             mark_bg,
+            brand_tile_bg,
+            brand_mark_dark,
+            brand_mark_light,
             flock_tile,
             flock_mark,
             avatars,
@@ -526,11 +600,39 @@ impl Refineable for ThemePalette {
         if let Some(syn) = &r.syntax {
             self.syntax.refine(syn);
         }
+        // Rebuild derived SyntaxTheme scopes whenever core palette or syntax tokens changed,
+        // then layer any explicit rich `syntax_theme` overrides on top.
+        let core_syntax_changed = r.syntax.is_some() || r.panel_bg.is_some() || r.text.is_some() || r.link.is_some() || r.accent.is_some();
+        if core_syntax_changed {
+            let mut rebuilt =
+                SyntaxTheme::from_palette_colors(&self.syntax, self.panel_bg, self.text, self.text_muted, self.link, self.accent);
+            // Preserve any custom scopes previously loaded on `self.syntax_theme` that aren't in the defaults.
+            for (scope, style) in self.syntax_theme.iter() {
+                if !rebuilt.captures.contains_key(scope) {
+                    rebuilt.insert(scope.to_owned(), style);
+                }
+            }
+            self.syntax_theme = rebuilt;
+        }
+        if let Some(st) = &r.syntax_theme {
+            self.syntax_theme.refine(st);
+            // Mirror core 11 scopes back onto `self.syntax` so preview cards stay in sync.
+            self.sync_syntax_palette_from_theme();
+        }
         if let Some(fl) = &r.flame {
             self.flame.refine(fl);
         }
         if let Some(flow) = &r.flow {
             self.flow.refine(flow);
+        }
+
+        // Auto-derive OKLab semantic state tokens, WCAG foregrounds, tooltip contrast,
+        // and hue-steered agent roles only when their upstream inputs changed in `r`,
+        // preserving any explicit custom values on the base palette.
+        self.derive_semantic_tokens_for_refinement(r);
+
+        if let Some(roles) = &r.agent_roles {
+            self.agent_roles.refine(roles);
         }
     }
 }
@@ -562,14 +664,442 @@ impl ThemePalette {
         }
     }
 
-    /// Translucent overlay tinted with `veil_base` (white on dark, black on light).
-    pub fn veil(&self, appearance: Appearance, alpha: u8) -> Hsla {
-        with_alpha(self.veil_base, if appearance.is_dark() { alpha } else { light_veil(alpha) })
+    /// Perceptually uniform OKLab surface-blended overlay step (`strength` in `0.0..=1.0`).
+    ///
+    /// Tints toward the active theme's ink (never raw `#ffffff`/`#000000`) with a
+    /// continuous perceptual opacity curve that adapts to dark, light, tinted,
+    /// and high-contrast themes.
+    pub fn surface_step(&self, strength: f32) -> Hsla {
+        let s = strength.clamp(0.0, 1.0);
+        if s <= 1e-4 {
+            return Hsla::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let bg = self.panel_bg.to_rgba();
+        let fg = self.text.to_rgba();
+        let bg_l = Oklab::from(bg).l.clamp(0.0, 1.0);
+        // Harmonize overlay ink with the theme's own foreground in OKLab.
+        let ink = bg.mix_oklab(fg, 0.92).with_alpha(1.0);
+        // Continuous perceptual opacity curve: gentle on bright light surfaces,
+        // crisp on dark and high-contrast surfaces.
+        let alpha = s.powf(1.0 + 0.12 * bg_l).clamp(0.0, 1.0);
+        Hsla::from(ink.with_alpha(alpha))
     }
 
-    /// Sunken black fill at `alpha` (scaled to 20% on light themes).
+    /// Sunken black shade at `alpha` (scaled gently on light themes based on OKLab lightness).
     pub fn shade(&self, appearance: Appearance, alpha: u8) -> Hsla {
-        with_alpha(hsla_hex(0x000000), if appearance.is_dark() { alpha } else { scale_alpha(alpha, 0.2) })
+        let factor = if appearance.is_dark() { 1.0 } else { 0.2 };
+        Hsla { a: f32::from(scale_alpha(alpha, factor)) / 255.0, ..hsla_hex(0x000000) }
+    }
+
+    /// Auto-derive semantic state tokens, WCAG-safe foregrounds, tooltip contrast,
+    /// and hue-steered agent roles via OKLab for every token not explicitly set in
+    /// `explicit`.
+    pub fn derive_semantic_tokens(&mut self, explicit: Option<&ThemePaletteOverride>) {
+        let is_dark = Oklab::from(self.panel_bg.to_rgba()).l < 0.5;
+
+        if explicit.is_none_or(|e| e.surface_subtle.is_none()) {
+            self.surface_subtle = self.surface_step(0.045);
+        }
+        if explicit.is_none_or(|e| e.surface_hover.is_none()) {
+            self.surface_hover = if explicit.is_some_and(|e| e.hover_bg.is_some()) { self.hover_bg } else { self.surface_step(0.065) };
+        }
+        if explicit.is_none_or(|e| e.hover_bg.is_none()) {
+            self.hover_bg = self.surface_hover;
+        }
+        if explicit.is_none_or(|e| e.surface_active.is_none()) {
+            self.surface_active = self.surface_step(0.105);
+        }
+        if explicit.is_none_or(|e| e.surface_selected.is_none()) {
+            self.surface_selected = derive_surface_tint(self.panel_bg, self.accent, if is_dark { 0.16 } else { 0.12 });
+        }
+        if explicit.is_none_or(|e| e.border_subtle.is_none()) {
+            self.border_subtle = self.surface_step(0.08);
+        }
+        if explicit.is_none_or(|e| e.border_default.is_none()) {
+            self.border_default = if explicit.is_some_and(|e| e.border.is_some()) { self.border } else { self.surface_step(0.125) };
+        }
+        if explicit.is_none_or(|e| e.border.is_none()) {
+            self.border = self.border_default;
+        }
+        if explicit.is_none_or(|e| e.border_strong.is_none()) && explicit.is_some_and(|e| e.panel_bg.is_some() || e.text.is_some()) {
+            self.border_strong = self.surface_step(0.19);
+        }
+
+        // WCAG-safe foregrounds (>= 4.5:1 guaranteed by `Rgba::on_color`).
+        if explicit.is_none_or(|e| e.on_primary.is_none())
+            && (explicit.is_none() || explicit.is_some_and(|e| e.primary.is_some() || e.text.is_some()))
+        {
+            self.on_primary = on_color(self.primary);
+        }
+        if explicit.is_none_or(|e| e.on_accent.is_none()) {
+            self.on_accent = on_color(self.accent);
+        }
+        if explicit.is_none_or(|e| e.on_danger.is_none()) {
+            self.on_danger = on_color(self.danger);
+        }
+        if explicit.is_none_or(|e| e.on_warning.is_none()) {
+            self.on_warning = on_color(self.warning);
+        }
+        if explicit.is_none_or(|e| e.on_success.is_none()) {
+            self.on_success = on_color(self.status_done);
+        }
+
+        // Theme-aware tooltip text & border (fixes hardcoded dark-only #ececf1 tooltip ink).
+        if explicit.is_none_or(|e| e.tooltip_text.is_none()) {
+            let tt_bg = self.tooltip_bg.to_rgba();
+            let candidate = Rgba::best_foreground(tt_bg, Rgba::from_u32(0x18181bff), Rgba::from_u32(0xf2f2f7ff));
+            self.tooltip_text = candidate.ensure_contrast(tt_bg, 4.5).into();
+        }
+        if explicit.is_none_or(|e| e.tooltip_border.is_none()) {
+            let tt_bg = self.tooltip_bg.to_rgba();
+            let tt_fg = self.tooltip_text.to_rgba();
+            self.tooltip_border = tt_bg.mix_oklab(tt_fg, 0.16).into();
+        }
+        if explicit.is_none_or(|e| e.toggle_knob.is_none()) {
+            self.toggle_knob = hsla_hex(0xfafafc);
+        }
+        if explicit.is_none_or(|e| e.scrim.is_none()) && explicit.is_some_and(|e| e.panel_bg.is_some()) {
+            self.scrim = Rgba::new(0.0, 0.0, 0.0, if is_dark { 0.45 } else { 0.25 }).into();
+        }
+
+        // Brand mark defaults when not explicitly overridden.
+        if explicit.is_none_or(|e| e.brand_tile_bg.is_none()) {
+            self.brand_tile_bg = if is_dark { hsla_hex(0xffffff) } else { hsla_hex(0x1c1c1e) };
+        }
+        if explicit.is_none_or(|e| e.brand_mark_dark.is_none()) {
+            self.brand_mark_dark = [hsla_hex(0xaeb7bd), hsla_hex(0xffffff), hsla_hex(0xd0d4d8)];
+        }
+        if explicit.is_none_or(|e| e.brand_mark_light.is_none()) {
+            self.brand_mark_light = [hsla_hex(0x56565e), hsla_hex(0x1c1c1e), hsla_hex(0x3a3a40)];
+        }
+
+        // Hue-steered OKLCH agent roles.
+        if explicit.is_none_or(|e| e.agent_roles.is_none()) {
+            self.agent_roles = derive_agent_roles(self.panel_bg, self.accent, self.pink, self.teal, self.indigo, self.orange, self.purple);
+        }
+    }
+
+    /// Re-derive OKLab semantic state tokens, WCAG foregrounds, tooltip contrast,
+    /// and hue-steered agent roles during a partial [`Refineable::refine`] call
+    /// **only** when an upstream input token changed in `r`, so unrelated partial
+    /// overrides (e.g. overriding only `syntax.keyword`) never clobber custom
+    /// tokens already set on the base theme.
+    fn derive_semantic_tokens_for_refinement(&mut self, r: &ThemePaletteOverride) {
+        let is_dark = Oklab::from(self.panel_bg.to_rgba()).l < 0.5;
+        let surface_inputs = r.panel_bg.is_some() || r.text.is_some();
+
+        if r.surface_subtle.is_none() && surface_inputs {
+            self.surface_subtle = self.surface_step(0.045);
+        }
+        match (r.surface_hover.is_some(), r.hover_bg.is_some()) {
+            (true, false) => self.hover_bg = self.surface_hover,
+            (false, true) => self.surface_hover = self.hover_bg,
+            (false, false) if surface_inputs => {
+                self.surface_hover = self.surface_step(0.065);
+                self.hover_bg = self.surface_hover;
+            }
+            _ => {}
+        }
+        if r.surface_active.is_none() && surface_inputs {
+            self.surface_active = self.surface_step(0.105);
+        }
+        if r.surface_selected.is_none() && (r.panel_bg.is_some() || r.accent.is_some()) {
+            self.surface_selected = derive_surface_tint(self.panel_bg, self.accent, if is_dark { 0.16 } else { 0.12 });
+        }
+        if r.border_subtle.is_none() && surface_inputs {
+            self.border_subtle = self.surface_step(0.08);
+        }
+        match (r.border_default.is_some(), r.border.is_some()) {
+            (true, false) => self.border = self.border_default,
+            (false, true) => self.border_default = self.border,
+            (false, false) if surface_inputs => {
+                self.border_default = self.surface_step(0.125);
+                self.border = self.border_default;
+            }
+            _ => {}
+        }
+        if r.border_strong.is_none() && surface_inputs {
+            self.border_strong = self.surface_step(0.19);
+        }
+
+        // WCAG-safe foregrounds re-derive only when their backing fill changed.
+        if r.on_primary.is_none() && (r.primary.is_some() || r.text.is_some()) {
+            self.on_primary = on_color(self.primary);
+        }
+        if r.on_accent.is_none() && r.accent.is_some() {
+            self.on_accent = on_color(self.accent);
+        }
+        if r.on_danger.is_none() && (r.danger.is_some() || r.red.is_some()) {
+            self.on_danger = on_color(self.danger);
+        }
+        if r.on_warning.is_none() && (r.warning.is_some() || r.yellow.is_some()) {
+            self.on_warning = on_color(self.warning);
+        }
+        if r.on_success.is_none() && (r.status_done.is_some() || r.green.is_some()) {
+            self.on_success = on_color(self.status_done);
+        }
+
+        let tooltip_text_changed = if r.tooltip_text.is_none() && r.tooltip_bg.is_some() {
+            let tt_bg = self.tooltip_bg.to_rgba();
+            let candidate = Rgba::best_foreground(tt_bg, Rgba::from_u32(0x18181bff), Rgba::from_u32(0xf2f2f7ff));
+            self.tooltip_text = candidate.ensure_contrast(tt_bg, 4.5).into();
+            true
+        } else {
+            r.tooltip_text.is_some()
+        };
+        if r.tooltip_border.is_none() && (r.tooltip_bg.is_some() || tooltip_text_changed) {
+            let tt_bg = self.tooltip_bg.to_rgba();
+            let tt_fg = self.tooltip_text.to_rgba();
+            self.tooltip_border = tt_bg.mix_oklab(tt_fg, 0.16).into();
+        }
+        if r.scrim.is_none() && r.panel_bg.is_some() {
+            self.scrim = Rgba::new(0.0, 0.0, 0.0, if is_dark { 0.45 } else { 0.25 }).into();
+        }
+        if r.brand_tile_bg.is_none() && r.panel_bg.is_some() {
+            self.brand_tile_bg = if is_dark { hsla_hex(0xffffff) } else { hsla_hex(0x1c1c1e) };
+        }
+
+        let role_inputs = r.panel_bg.is_some()
+            || r.accent.is_some()
+            || r.pink.is_some()
+            || r.teal.is_some()
+            || r.indigo.is_some()
+            || r.orange.is_some()
+            || r.purple.is_some();
+        if r.agent_roles.is_none() && role_inputs {
+            self.agent_roles = derive_agent_roles(self.panel_bg, self.accent, self.pink, self.teal, self.indigo, self.orange, self.purple);
+        }
+    }
+
+    /// Apply a user accent choice (`Settings › Appearance › Accent colour`)
+    /// without overwriting the literal semantic `blue` hue.
+    pub fn apply_accent(&mut self, accent: Accent, appearance: Appearance) {
+        if accent == Accent::Blue {
+            return;
+        }
+        let color = accent.color(appearance);
+        self.accent = color;
+        self.accent_tint = with_alpha(color, 0x24);
+        self.accent_border = with_alpha(color, 0x80);
+        self.on_accent = on_color(color);
+        self.link = color;
+        self.surface_selected = derive_surface_tint(self.panel_bg, color, if appearance.is_dark() { 0.16 } else { 0.12 });
+        self.terminal_selection = with_alpha(color, 0x48);
+        // Re-steer agent roles if any role hue now sits too close to the chosen accent.
+        self.agent_roles = derive_agent_roles(self.panel_bg, self.accent, self.pink, self.teal, self.indigo, self.orange, self.purple);
+    }
+
+    /// Shift diff-added green toward distinguishable cyan/blue in OKLCH for
+    /// red-green color-vision accessibility (`appearance.color_blind_mode`).
+    pub fn apply_color_blind_mode(&mut self) {
+        let bg = self.panel_bg.to_rgba();
+        // ~228° (sky-cyan/blue) is cleanly distinct from red/orange for deuteranopia & protanopia.
+        const ADDED_HUE_RAD: f32 = 228.0_f32.to_radians();
+        const DELETED_HUE_RAD: f32 = 34.0_f32.to_radians();
+
+        let shift_hue = |c: Hsla, target_rad: f32, min_contrast: f32| -> Hsla {
+            let shifted = c.to_rgba().with_hue_oklch(target_rad).ensure_contrast(bg, min_contrast);
+            shifted.into()
+        };
+
+        self.git_added = shift_hue(self.git_added, ADDED_HUE_RAD, 4.5);
+        self.added_ink = shift_hue(self.added_ink, ADDED_HUE_RAD, 4.5);
+        self.status_done = shift_hue(self.status_done, ADDED_HUE_RAD, 4.5);
+        self.flow.done = shift_hue(self.flow.done, ADDED_HUE_RAD, 3.0);
+        self.flow.wire_yes = shift_hue(self.flow.wire_yes, ADDED_HUE_RAD, 3.0);
+
+        self.git_deleted = shift_hue(self.git_deleted, DELETED_HUE_RAD, 4.5);
+        self.removed_text = shift_hue(self.removed_text, DELETED_HUE_RAD, 4.5);
+        self.removed_code = shift_hue(self.removed_code, DELETED_HUE_RAD, 4.5);
+        self.flow.failed = shift_hue(self.flow.failed, DELETED_HUE_RAD, 3.0);
+        self.flow.wire_no = shift_hue(self.flow.wire_no, DELETED_HUE_RAD, 3.0);
+
+        self.on_success = on_color(self.status_done);
+        self.on_danger = on_color(self.danger);
+    }
+
+    /// Auto-derive all Dove-specific sub-palettes (`flow`, `flame`, diff surfaces,
+    /// semantic states, and `agent_roles`) in OKLab so an imported VS Code or Zed
+    /// theme looks cohesive across Code, Agents, Changes, Run, Flows, and Profiler.
+    pub fn derive_cohesive_dove_tokens(&mut self, appearance: Appearance) {
+        self.derive_cohesive_dove_tokens_with_explicit(appearance, None);
+    }
+
+    /// Same as [`Self::derive_cohesive_dove_tokens`], while preserving any semantic
+    /// tokens recorded as explicitly imported in `explicit`.
+    pub(crate) fn derive_cohesive_dove_tokens_with_explicit(&mut self, appearance: Appearance, explicit: Option<&ThemePaletteOverride>) {
+        // Derive missing semantic surfaces/borders/foregrounds first so Flow and
+        // Flame sub-palettes below read the imported theme's final tokens rather
+        // than stale defaults, while preserving every token explicitly imported.
+        self.derive_semantic_tokens(explicit);
+
+        let is_dark = appearance.is_dark();
+        let bg = self.panel_bg.to_rgba();
+        let chrome = self.chrome_bg.to_rgba();
+
+        self.warning_surface = derive_surface_tint(self.panel_bg, self.warning, if is_dark { 0.16 } else { 0.14 });
+        self.error_surface = derive_surface_tint(self.panel_bg, self.danger, if is_dark { 0.16 } else { 0.12 });
+        self.removed_text = self.danger.to_rgba().mix_oklab(self.text.to_rgba(), 0.25).ensure_contrast(bg, 4.5).into();
+        self.removed_code = self.danger.to_rgba().mix_oklab(self.text.to_rgba(), 0.15).ensure_contrast(bg, 4.5).into();
+        self.added_ink = self.git_added.to_rgba().mix_oklab(self.text.to_rgba(), 0.20).ensure_contrast(bg, 4.5).into();
+        self.error_text = self.danger.to_rgba().ensure_contrast(bg, 4.5).into();
+        self.struck_text = self.text_muted.to_rgba().mix_oklab(self.danger.to_rgba(), 0.25).into();
+        self.step_done = self.text_secondary;
+        self.flag_ink = on_color(self.pink);
+
+        // Cohesive Flow editor palette derived via OKLab.
+        self.flow.canvas_bg = self.panel_bg;
+        self.flow.chrome_bg = self.chrome_bg;
+        self.flow.grid_minor = self.surface_step(0.03);
+        self.flow.grid_major = self.surface_step(0.06);
+        self.flow.node_bg = self.raised_bg;
+        self.flow.node_bg_selected = derive_surface_tint(self.raised_bg, self.accent, if is_dark { 0.18 } else { 0.14 });
+        self.flow.node_border = self.border_default;
+        self.flow.node_shadow = Rgba::new(0.0, 0.0, 0.0, if is_dark { 0.44 } else { 0.14 }).into();
+        self.flow.chip_bg = self.well_bg;
+        self.flow.tool_chip_bg = self.surface_subtle;
+        self.flow.head_agent = with_alpha(self.pink, 0x29);
+        self.flow.head_control = with_alpha(self.purple, 0x29);
+        self.flow.head_tool = with_alpha(self.blue, 0x29);
+        self.flow.head_trigger = with_alpha(self.green, 0x29);
+        self.flow.head_output = with_alpha(self.yellow, 0x29);
+        self.flow.icon_control = self.purple;
+        self.flow.icon_tool = self.blue;
+        self.flow.icon_trigger = self.green;
+        self.flow.icon_output = self.yellow;
+        self.flow.exec = self.code_text;
+        self.flow.delegate = self.pink;
+        self.flow.data = self.blue;
+        self.flow.talk = self.purple;
+        self.flow.pin_text = self.teal;
+        self.flow.pin_files = self.green;
+        self.flow.pin_yesno = self.orange;
+        self.flow.pin_list = self.indigo;
+        self.flow.ask = self.text_secondary;
+        self.flow.wire_yes = self.green;
+        self.flow.wire_no = self.red;
+        self.flow.ai = self.purple;
+        self.flow.grey = self.text_muted;
+        self.flow.port_fill = self.chrome_bg;
+        self.flow.selection = self.accent;
+        self.flow.marquee_fill = with_alpha(self.accent, 0x1a);
+        self.flow.pill_bg = self.panel_bg;
+        self.flow.pill_border = with_alpha(self.text_muted, 0x80);
+        self.flow.legend_bg = chrome.with_alpha(0.92).into();
+        self.flow.legend_border = self.border_subtle;
+        self.flow.badge_bg = self.surface_active;
+        self.flow.running = self.accent;
+        self.flow.done = self.status_done;
+        self.flow.failed = self.danger;
+        self.flow.queued = self.text_muted;
+
+        // Cohesive Profiler flame graph palette derived via OKLab.
+        let bar = |hue: Hsla| -> Hsla {
+            let lch = Oklch::from(Oklab::from(hue.to_rgba()));
+            let target_l = if is_dark { 0.62 } else { 0.78 };
+            let shifted = hue.to_rgba().shift_lightness_oklab(target_l - lch.l).with_chroma_oklch(0.75);
+            shifted.into()
+        };
+        self.flame.system = bg.mix_oklab(self.text_muted.to_rgba(), 0.45).into();
+        self.flame.hot = self.danger;
+        self.flame.palette = [bar(self.teal), bar(self.blue), bar(self.yellow), bar(self.green), bar(self.purple)];
+        self.flame.text = on_color(self.flame.palette[0]);
+    }
+
+    pub(crate) fn sync_syntax_palette_from_theme(&mut self) {
+        if let Some(c) = self.syntax_theme.style("keyword").and_then(|s| s.color) {
+            self.syntax.keyword = c;
+        }
+        if let Some(c) = self.syntax_theme.style("number").and_then(|s| s.color) {
+            self.syntax.number = c;
+        }
+        if let Some(c) = self.syntax_theme.style("string").and_then(|s| s.color) {
+            self.syntax.string = c;
+        }
+        if let Some(c) = self.syntax_theme.style("comment").and_then(|s| s.color) {
+            self.syntax.comment = c;
+        }
+        if let Some(c) = self.syntax_theme.style("type").and_then(|s| s.color) {
+            self.syntax.type_ = c;
+        }
+        if let Some(c) = self.syntax_theme.style("function").and_then(|s| s.color) {
+            self.syntax.function = c;
+        }
+        if let Some(c) = self.syntax_theme.style("constant").and_then(|s| s.color) {
+            self.syntax.constant = c;
+        }
+        if let Some(c) = self.syntax_theme.style("punctuation").and_then(|s| s.color) {
+            self.syntax.punctuation = c;
+        }
+        if let Some(c) = self.syntax_theme.style("tag").and_then(|s| s.color) {
+            self.syntax.tag = c;
+        }
+        if let Some(c) = self.syntax_theme.style("attribute").and_then(|s| s.color) {
+            self.syntax.attribute = c;
+        }
+        if let Some(c) = self.syntax_theme.style("title").and_then(|s| s.color) {
+            self.syntax.title = c;
+        }
+    }
+}
+
+/// Shortest angular distance in radians between two hues (`0..=PI`).
+fn hue_distance_rad(a: f32, b: f32) -> f32 {
+    let diff = (a - b).rem_euclid(std::f32::consts::TAU);
+    if diff > std::f32::consts::PI { std::f32::consts::TAU - diff } else { diff }
+}
+
+/// Steer agent role hues in OKLCH so every role has legible contrast against
+/// `panel_bg` and avoids clashing with `accent` or neighboring roles.
+fn derive_agent_roles(panel_bg: Hsla, accent: Hsla, pink: Hsla, teal: Hsla, indigo: Hsla, orange: Hsla, purple: Hsla) -> AgentRoleColors {
+    let bg = panel_bg.to_rgba();
+    let accent_lch = Oklch::from(Oklab::from(accent.to_rgba()));
+    let accent_chromatic = accent_lch.c > 0.04;
+    const MIN_SEP: f32 = 18.0_f32.to_radians();
+
+    let mut used_hues: Vec<f32> = Vec::with_capacity(6);
+    if accent_chromatic {
+        used_hues.push(accent_lch.h);
+    }
+
+    let mut steer = |seed: Hsla, fallback_deg: f32| -> Hsla {
+        let mut rgba = seed.to_rgba();
+        let mut lch = Oklch::from(Oklab::from(rgba));
+        if lch.c < 0.04 {
+            // Seed is grey/achromatic: give it a gentle chromatic hue at fallback angle.
+            lch.c = 0.14;
+            lch.h = fallback_deg.to_radians();
+            rgba = Rgba::from(Oklab::from(lch));
+        }
+        // Check angular separation from accent and previously assigned roles.
+        if used_hues.iter().any(|&h| hue_distance_rad(lch.h, h) < MIN_SEP) {
+            let orig_h = lch.h;
+            for step in 1..=12 {
+                let delta = (step as f32) * 14.0_f32.to_radians();
+                let plus = (orig_h + delta).rem_euclid(std::f32::consts::TAU);
+                if used_hues.iter().all(|&h| hue_distance_rad(plus, h) >= MIN_SEP) {
+                    rgba = rgba.with_hue_oklch(plus);
+                    lch.h = plus;
+                    break;
+                }
+                let minus = (orig_h - delta).rem_euclid(std::f32::consts::TAU);
+                if used_hues.iter().all(|&h| hue_distance_rad(minus, h) >= MIN_SEP) {
+                    rgba = rgba.with_hue_oklch(minus);
+                    lch.h = minus;
+                    break;
+                }
+            }
+        }
+        used_hues.push(lch.h);
+        rgba.ensure_contrast(bg, 4.5).into()
+    };
+
+    AgentRoleColors {
+        worker: steer(pink, 12.0),
+        reviewer: steer(teal, 192.0),
+        tester: steer(indigo, 278.0),
+        lead: steer(orange, 66.0),
+        ai: steer(purple, 316.0),
     }
 }
 
@@ -690,11 +1220,12 @@ pub struct AppearancePrefs {
     pub code_ligatures: bool,
     pub file_icons: bool,
     pub agent_labels: bool,
+    pub color_blind_mode: bool,
 }
 
 impl Default for AppearancePrefs {
     fn default() -> Self {
-        Self { code_ligatures: true, file_icons: true, agent_labels: true }
+        Self { code_ligatures: true, file_icons: true, agent_labels: true, color_blind_mode: false }
     }
 }
 
@@ -797,46 +1328,50 @@ impl Accent {
     pub fn swatch(self, appearance: Appearance) -> Hsla {
         match (self, appearance.is_dark()) {
             (Accent::Graphite, false) => hsla_hex(0xaeaeb2),
-            _ => vivid(self.color(appearance)),
+            _ => derive_vivid(self.color(appearance)),
         }
     }
 }
 
-/// The light theme's deepened ink hues paired with their vivid tint hues.
-const LIGHT_INKS: [(u32, u32); 12] = [
-    (0xd70015, 0xff453a),
-    (0xa05a00, 0xffd60a),
-    (0x1e8e3e, 0x30d158),
-    (0x0a6cdb, 0x409cff),
-    (0xd42a55, 0xff6482),
-    (0x0f8c88, 0x63e6e2),
-    (0x5856d6, 0x7d7aff),
-    (0x8e3cc4, 0xbf5af2),
-    (0xc46a00, 0xff9f0a),
-    (0x0a84c6, 0x64d2ff),
-    (0x4c8c0e, 0xa8db5a),
-    (0x6e56cf, 0xb4a1ff),
-];
-
-/// Map a light theme's deepened ink hue back to its vivid tint hue; other
-/// colors pass through unchanged.
-pub fn vivid(color: Hsla) -> Hsla {
-    if color.s == 0.0 {
+/// Promote a deepened chromatic ink (such as light-theme accessible text inks)
+/// to a vivid fill/tint hue in OKLCH without any hardcoded hex lookup table.
+///
+/// Achromatic colors (greys, black, white) and already-vivid colors pass through
+/// unchanged.
+pub fn derive_vivid(color: Hsla) -> Hsla {
+    let rgba = color.to_rgba();
+    let lch = Oklch::from(Oklab::from(rgba));
+    if lch.c < 0.018 || lch.l >= 0.65 {
         return color;
     }
-    let rgba = color.to_rgba();
-    let channel = |v: f32| u32::from((v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    let value = (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b);
-    match LIGHT_INKS.iter().find(|(ink, _)| *ink == value) {
-        Some((_, bright)) => Hsla { a: color.a, ..hsla_hex(*bright) },
-        None => color,
-    }
+    // Lift deepened chromatic inks smoothly in OKLab lightness and gently boost
+    // chroma while preserving hue and alpha.
+    let target_l = (lch.l + (0.72 - lch.l) * 0.62).clamp(lch.l, 0.78);
+    let lifted = rgba.shift_lightness_oklab(target_l - lch.l).with_chroma_oklch(1.12);
+    Hsla::from(lifted.with_alpha(color.a))
 }
 
-/// Apply an alpha byte `0..=255` to `color`, promoting deepened light inks to
-/// their vivid counterpart first.
+/// Perceptually uniform surface tint of `hue` blended onto `bg` in OKLab.
+pub fn derive_surface_tint(bg: Hsla, hue: Hsla, strength: f32) -> Hsla {
+    Rgba::derive_tint_oklab(bg.to_rgba(), hue.to_rgba(), strength).into()
+}
+
+/// Ensure `fg` meets at least `min_ratio` WCAG 2.1 contrast against `bg` by
+/// searching OKLab lightness while preserving hue.
+pub fn ensure_contrast(fg: Hsla, bg: Hsla, min_ratio: f32) -> Hsla {
+    fg.to_rgba().ensure_contrast(bg.to_rgba(), min_ratio).into()
+}
+
+/// Pick a WCAG-safe (`>= 4.5:1`) foreground ink on top of `bg`.
+pub fn on_color(bg: Hsla) -> Hsla {
+    bg.to_rgba().on_color().into()
+}
+
+/// Apply an alpha byte `0..=255` to `color`, promoting deepened chromatic inks
+/// via [`derive_vivid`] so translucent badges and fills stay crisp on both light
+/// and dark themes.
 pub fn with_alpha(color: Hsla, alpha: u8) -> Hsla {
-    Hsla { a: f32::from(alpha) / 255.0, ..vivid(color) }
+    Hsla { a: f32::from(alpha) / 255.0, ..derive_vivid(color) }
 }
 
 /// Construct an opaque [`Hsla`] from `0xRRGGBB`.
@@ -851,8 +1386,4 @@ pub fn hsla_hexa(rgba: u32) -> Hsla {
 
 pub fn scale_alpha(alpha: u8, factor: f32) -> u8 {
     (f32::from(alpha) * factor).round() as u8
-}
-
-pub fn light_veil(alpha: u8) -> u8 {
-    scale_alpha(alpha, if alpha < 0x0f { 0.7 } else { 0.8 })
 }

@@ -1,9 +1,9 @@
-use gpui::{App, FontWeight, HighlightStyle, Hsla, SharedString};
+use gpui::{App, FontWeight, HighlightStyle, Hsla, SharedString, StrikethroughStyle, UnderlineStyle, px};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ops::Deref,
     sync::{
         Arc, LazyLock, Mutex,
@@ -173,6 +173,9 @@ pub struct SyntaxColors {
     #[serde(rename = "variable.special")]
     pub variable_special: Option<ThemeStyle>,
     pub variant: Option<ThemeStyle>,
+    // dove patch (syntax theme): arbitrary dotted capture scopes resolved via longest dot-prefix fallback.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, ThemeStyle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
@@ -180,6 +183,8 @@ pub struct SyntaxColors {
 pub enum FontStyle {
     Normal,
     Italic,
+    // dove patch (syntax theme): support oblique slant from dove-theme SyntaxTheme.
+    Oblique,
     Underline,
 }
 
@@ -188,6 +193,8 @@ impl From<FontStyle> for gpui::FontStyle {
         match style {
             FontStyle::Normal => gpui::FontStyle::Normal,
             FontStyle::Italic => gpui::FontStyle::Italic,
+            // dove patch (syntax theme)
+            FontStyle::Oblique => gpui::FontStyle::Oblique,
             FontStyle::Underline => gpui::FontStyle::Normal,
         }
     }
@@ -224,31 +231,71 @@ impl From<FontWeightContent> for FontWeight {
 }
 
 // dove patch (direct theme config): expose fields so hosts can construct `HighlightThemeStyle` directly in Rust without JSON round-trips.
+// dove patch (syntax theme): support background_color, underline, underline_wavy, and strikethrough from dove-theme SyntaxTheme.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
 pub struct ThemeStyle {
     pub color: Option<Hsla>,
+    #[serde(default)]
+    pub background_color: Option<Hsla>,
     pub font_style: Option<FontStyle>,
     pub font_weight: Option<FontWeightContent>,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub underline_wavy: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
 }
 
 impl From<ThemeStyle> for HighlightStyle {
     fn from(style: ThemeStyle) -> Self {
+        let underline = if style.underline || style.font_style == Some(FontStyle::Underline) {
+            Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: style.color,
+                wavy: style.underline_wavy,
+            })
+        } else {
+            None
+        };
+        let strikethrough = style.strikethrough.then_some(StrikethroughStyle {
+            thickness: px(1.0),
+            color: style.color,
+        });
         HighlightStyle {
             color: style.color,
+            background_color: style.background_color,
             font_weight: style.font_weight.map(Into::into),
             font_style: style.font_style.map(Into::into),
+            underline,
+            strikethrough,
             ..Default::default()
         }
     }
 }
 
 impl SyntaxColors {
+    // dove patch (syntax theme): lookup exact match or longest dot-prefix fallback
+    // (`function.method.call` -> `function.method` -> `function`) across `extra` and built-in slots.
     pub fn style(&self, name: &str) -> Option<HighlightStyle> {
-        if name.is_empty() {
-            return None;
+        let mut current = name.trim();
+        while !current.is_empty() {
+            if let Some(style) = self.exact_style(current) {
+                return Some(style.into());
+            }
+            match current.rfind('.') {
+                Some(dot) => current = &current[..dot],
+                None => break,
+            }
         }
+        None
+    }
 
-        let style = match name {
+    fn exact_style(&self, name: &str) -> Option<ThemeStyle> {
+        if let Some(style) = self.extra.get(name) {
+            return Some(*style);
+        }
+        match name {
             "attribute" => self.attribute,
             "boolean" => self.boolean,
             "comment" => self.comment,
@@ -291,22 +338,6 @@ impl SyntaxColors {
             "variable.special" => self.variable_special,
             "variant" => self.variant,
             _ => None,
-        }
-        .map(|s| s.into());
-
-        if style.is_some() {
-            style
-        } else {
-            // Fallback `keyword.modifier` to `keyword`
-            if name.contains(".") {
-                if let Some(prefix) = name.split(".").next() {
-                    return self.style(prefix);
-                }
-
-                None
-            } else {
-                None
-            }
         }
     }
 

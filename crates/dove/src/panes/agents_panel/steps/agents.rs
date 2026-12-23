@@ -123,7 +123,7 @@ impl Kind for Agents {
                 .w_full()
                 .pl(px(9.))
                 .border_l_1()
-                .border_color(t.veil(0x29))
+                .border_color(t.border_strong)
                 .text_size(px(12.))
                 .line_height(px(17.))
                 .text_color(t.text_secondary)

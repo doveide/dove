@@ -1803,9 +1803,9 @@ fn tip(at: Pos, width: f32, lines: Vec<(SharedString, Hsla, bool)>, t: &Tokens) 
         .py(px(8.))
         .rounded(px(8.))
         // The design's canvas tips sit a step lighter than other tooltips (#48484a in Dark).
-        .bg(t.tooltip_bg.blend(white().opacity(0.07)))
+        .bg(t.tooltip_bg.blend(t.surface_step(0.07)))
         .border_1()
-        .border_color(t.veil(0x14))
+        .border_color(t.tooltip_border)
         .shadow(vec![t.drop_shadow(10., 24., 0x80)])
         .occlude()
         .child(v_flex().gap(px(3.)).children(lines.into_iter().map(|(text, color, strong)| {
@@ -1876,7 +1876,7 @@ impl Render for FlowCanvas {
         // the Lead can ask.
         if let Some(slot) = self.member_slot(cx) {
             let at = view.to_screen([slot.x, slot.y]);
-            let hover = t.veil(0x08);
+            let hover = t.surface_hover;
             comments.push(
                 v_flex()
                     .id("flow-add-member-card")
@@ -1888,7 +1888,7 @@ impl Render for FlowCanvas {
                     .rounded(px(geometry::RADIUS * z))
                     .border(px(1.5))
                     .border_dashed()
-                    .border_color(t.veil(0x33))
+                    .border_color(t.border_strong)
                     .items_center()
                     .justify_center()
                     .gap(px(3. * z))
@@ -2439,7 +2439,7 @@ impl Render for FlowCanvas {
                     .flex()
                     .items_center()
                     .rounded(px(4.))
-                    .bg(t.veil(0x12))
+                    .bg(t.surface_active)
                     .font_family(t.mono_font.clone())
                     .text_size(px(10.5))
                     .child(key)

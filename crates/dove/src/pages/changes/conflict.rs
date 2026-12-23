@@ -128,7 +128,7 @@ impl ChangesPage {
                 .px(px(14.))
                 .bg(with_alpha(if resolved { t.green } else { t.red }, 0x14))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(
                     div()
                         .flex()
@@ -296,10 +296,10 @@ impl ChangesPage {
                         .justify_center()
                         .size(px(20.))
                         .rounded(px(10.))
-                        .bg(if active { t.blue } else { t.veil(0x14) })
+                        .bg(if active { t.accent } else { t.surface_active })
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if active { white() } else { t.text_muted })
+                        .text_color(if active { t.on_accent } else { t.text_muted })
                         .child(n.to_string()),
                 )
                 .child(
@@ -323,7 +323,7 @@ impl ChangesPage {
                 .flex_col()
                 .size_full()
                 .bg(t.chrome_bg)
-                .child(div().flex().flex_none().items_center().h(px(44.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(
+                .child(div().flex().flex_none().items_center().h(px(44.)).px(px(14.)).border_b_1().border_color(t.border_subtle).child(
                     div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Finish the {what}")),
                 ))
                 .child(
@@ -362,9 +362,9 @@ impl ChangesPage {
                         .py(px(10.))
                         .px(px(14.))
                         .border_t_1()
-                        .border_color(t.veil(0x12))
+                        .border_color(t.border_subtle)
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x08)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .on_click(cx.listener(move |this, _, window, cx| this.give(worker_prompt.clone(), window, cx)))
                         .child(Icon::new(IconName::Pencil).size(px(13.)).text_color(t.pink))
                         .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Let Worker resolve it"))
@@ -378,7 +378,7 @@ impl ChangesPage {
                         .gap(px(8.))
                         .p(px(12.))
                         .border_t_1()
-                        .border_color(t.veil(0x12))
+                        .border_color(t.border_subtle)
                         .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(if resolved {
                             "Ready to finish".to_string()
                         } else if left_count == 1 {
@@ -402,7 +402,7 @@ impl ChangesPage {
                                 .h(px(25.))
                                 .px(px(12.))
                                 .rounded(px(7.))
-                                .bg(t.veil(0x1f))
+                                .bg(t.surface_active)
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.text_muted)
@@ -455,7 +455,7 @@ impl ChangesPage {
             .pr(px(12.))
             .bg(t.chrome_bg)
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(file_icon(&open, t.text_secondary, t).size(px(14.)))
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
             .child(div().text_size(px(12.)).text_color(t.red).child(match left {

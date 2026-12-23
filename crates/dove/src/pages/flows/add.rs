@@ -585,9 +585,9 @@ impl AddFlow {
                 .gap(px(14.))
                 .p(px(12.))
                 .rounded(px(10.))
-                .bg(t.veil(0x08))
+                .bg(t.surface_subtle)
                 .border_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .child(thumb::thumbnail(picked.as_ref().unwrap_or(flow), 290., 96., &self.models, &attention, true, cx))
                 .child(
                     div()
@@ -707,7 +707,7 @@ impl AddFlow {
                     .py(px(9.))
                     .px(px(10.))
                     .rounded(px(8.))
-                    .bg(t.veil(0x08))
+                    .bg(t.surface_subtle)
                     .child(Icon::new(IconName::ShieldCheck).size(px(15.)).text_color(t.text_secondary))
                     .child(
                         div()
@@ -755,9 +755,9 @@ impl AddFlow {
             .pl(px(10.))
             .pr(px(8.))
             .rounded(px(6.))
-            .bg(t.veil(0x0f))
+            .bg(t.surface_subtle)
             .border_1()
-            .border_color(if open { t.blue } else { t.veil(0x1a) })
+            .border_color(if open { t.blue } else { t.border_default })
             .cursor_pointer()
             .child(brand(&model_id, &t))
             .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name.clone()))
@@ -794,7 +794,7 @@ impl AddFlow {
             .gap(px(10.))
             .py(px(8.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(div().w(px(92.)).flex_none().truncate().text_size(px(12.5)).text_color(t.text).child(row.role))
             .child(
                 div()
@@ -836,8 +836,8 @@ impl Render for AddFlow {
                 .px(px(10.))
                 .rounded(px(5.))
                 .text_size(px(12.))
-                .when(on, |el| el.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
-                .when(!on, |el| el.text_color(t.text_secondary).cursor_pointer().hover(|el| el.bg(t.veil(0x0d))))
+                .when(on, |el| el.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(!on, |el| el.text_color(t.text_secondary).cursor_pointer().hover(|el| el.bg(t.surface_hover)))
                 .child(label)
         };
         let tabs = div()
@@ -847,7 +847,7 @@ impl Render for AddFlow {
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(7.))
-            .bg(t.veil(0x0f))
+            .bg(t.surface_subtle)
             .child(tab("add-link", "From a link", Tab::Link, self).on_click(cx.listener(|this, _, _, cx| {
                 this.tab = Tab::Link;
                 let text = this.link.read(cx).value().to_string();
@@ -959,7 +959,7 @@ impl Render for AddFlow {
             .pb(px(12.))
             .pl(px(20.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .when(shown, |this| {
                 this.child(div().text_size(px(12.)).text_color(t.text_muted).child("Add to")).child(
                     div()
@@ -971,9 +971,9 @@ impl Render for AddFlow {
                         .pl(px(10.))
                         .pr(px(8.))
                         .rounded(px(6.))
-                        .bg(t.veil(0x0f))
+                        .bg(t.surface_subtle)
                         .border_1()
-                        .border_color(t.veil(0x1a))
+                        .border_color(t.border_default)
                         .cursor_pointer()
                         .child(div().text_size(px(12.5)).text_color(t.text).child(dest))
                         .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted))

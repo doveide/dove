@@ -88,7 +88,7 @@ impl RunPage {
             .pr(px(12.))
             .gap(px(8.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Paused here"))
             .children(thread.map(|thread| div().text_size(px(12.)).text_color(t.text_muted).child(format!("thread {thread}"))))
             .child(div().flex_1())
@@ -216,7 +216,7 @@ impl RunPage {
                 .gap(px(6.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .hover(|style| style.bg(t.veil(0x0a)))
+                .hover(|style| style.bg(t.surface_hover))
                 .child(
                     Icon::new(if row.expanded { IconName::ChevronDown } else { IconName::ChevronRight })
                         .size(px(12.))
@@ -274,7 +274,7 @@ impl RunPage {
             .rounded(px(5.))
             .cursor_pointer()
             .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
-            .when(!selected, |this| this.hover(|style| style.bg(t.veil(0x0a))))
+            .when(!selected, |this| this.hover(|style| style.bg(t.surface_hover)))
             .child(chevron)
             .child(
                 div()
@@ -421,7 +421,7 @@ impl RunPage {
                 .rounded(px(5.))
                 .when(ix == 0, |this| this.bg(with_alpha(t.blue, 0x24)))
                 .cursor_pointer()
-                .hover(|style| style.bg(t.veil(0x0d)))
+                .hover(|style| style.bg(t.surface_hover))
                 .child(div().truncate().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.syntax.keyword).child(expression))
                 .child(div().flex_1())
                 .children(type_.map(|type_| div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(type_)))
@@ -455,7 +455,9 @@ impl RunPage {
             .child(
                 v_flex()
                     .w_full()
-                    .when(!typed.is_empty(), |this| this.p(px(4.)).rounded(px(8.)).bg(t.raised_bg).border_1().border_color(t.veil(0x1f)))
+                    .when(!typed.is_empty(), |this| {
+                        this.p(px(4.)).rounded(px(8.)).bg(t.raised_bg).border_1().border_color(t.border_default)
+                    })
                     .children(rows),
             )
             .into_any_element()
@@ -485,7 +487,7 @@ impl RunPage {
                 .pr(px(10.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .hover(|style| style.bg(t.veil(0x0a)))
+                .hover(|style| style.bg(t.surface_hover))
                 .text_size(px(11.5))
                 .text_color(t.text_faint)
                 .map(|this| {
@@ -537,8 +539,8 @@ impl RunPage {
                 .rounded(px(5.))
                 .cursor_pointer()
                 .when(stopped, |this| this.bg(with_alpha(t.yellow, 0x1f)))
-                .when(picked, |this| this.bg(t.veil(0x1a)))
-                .when(!stopped && !picked, |this| this.hover(|style| style.bg(t.veil(0x0a))))
+                .when(picked, |this| this.bg(t.surface_active))
+                .when(!stopped && !picked, |this| this.hover(|style| style.bg(t.surface_hover)))
                 .child(
                     div()
                         .flex_none()
@@ -616,7 +618,7 @@ impl RunPage {
                     .gap(px(8.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .hover(|style| style.bg(t.veil(0x0a)))
+                    .hover(|style| style.bg(t.surface_hover))
                     .child(dot)
                     .child(div().flex_none().text_size(px(12.)).text_color(if spec.enabled { t.text } else { t.text_muted }).child(name))
                     .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(detail))
@@ -644,7 +646,7 @@ impl RunPage {
                 .pr(px(10.))
                 .gap(px(8.))
                 .rounded(px(5.))
-                .hover(|style| style.bg(t.veil(0x0a)))
+                .hover(|style| style.bg(t.surface_hover))
                 .child(
                     div()
                         .flex_none()
@@ -670,7 +672,7 @@ impl RunPage {
                         .rounded(px(4.))
                         .invisible()
                         .group_hover(group, |style| style.visible())
-                        .hover(|style| style.bg(t.veil(0x14)))
+                        .hover(|style| style.bg(t.surface_hover))
                         .child(Icon::new(IconName::X).size(px(12.)).text_color(t.text_muted))
                         .on_click(cx.listener(move |this, _, _, cx| this.debug.update(cx, |store, cx| store.remove_watchpoint(ix, cx)))),
                 )
@@ -768,9 +770,9 @@ impl RunPage {
                     .pb(px(12.))
                     .gap(px(8.))
                     .border_t_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .cursor_pointer()
-                    .hover(|style| style.bg(t.veil(0x08)))
+                    .hover(|style| style.bg(t.surface_hover))
                     .child(Icon::new(IconName::Bot).size(px(19.)).text_color(t.text_secondary))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(label))
                     .child(div().flex_1())
@@ -825,7 +827,7 @@ impl RunPage {
                 .size(px(14.))
                 .rounded_full()
                 .border_1()
-                .border_color(if selected { t.blue } else { t.veil(0x40) })
+                .border_color(if selected { t.blue } else { t.surface_step(0.251) })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -912,7 +914,7 @@ impl RunPage {
                             .py(px(8.))
                             .gap(px(4.))
                             .rounded(px(7.))
-                            .bg(t.veil(0x0a))
+                            .bg(t.surface_subtle)
                             .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Includes"))
                             .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(includes)),
                     )
@@ -964,7 +966,7 @@ impl RunPage {
             .px(px(14.))
             .gap(px(8.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Variables"))
             .child(div().flex_1())
             .child(div().text_size(px(12.)).text_color(t.green).child("running"));
@@ -1008,7 +1010,7 @@ impl RunPage {
                         .px(px(14.))
                         .pb(px(6.))
                         .border_t_1()
-                        .border_color(t.veil(0x12))
+                        .border_color(t.border_subtle)
                         .child(crate::kit::section_label(format!("WATCH · {}", watches.len()), t.text_muted)),
                 )
                 .children(watches.iter().filter(|row| row.depth == 0).map(|row| {
@@ -1048,7 +1050,7 @@ impl RunPage {
             .px(px(14.))
             .gap(px(8.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(div().flex_none().size(px(8.)).rounded_full().bg(t.green))
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Running"))
             .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(format!("pid {pid}")))
@@ -1064,7 +1066,7 @@ impl RunPage {
                 .px(px(14.))
                 .gap(px(6.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(
                     h_flex()
                         .w_full()
@@ -1088,7 +1090,7 @@ impl RunPage {
                 .px(px(14.))
                 .gap(px(16.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .children(last.threads.map(|threads| figure("Threads", threads.to_string())))
                 .children(last.handles.map(|handles| figure(stats::handles_label(), handles.to_string())))
         });
@@ -1161,7 +1163,7 @@ impl RunPage {
             .px(px(14.))
             .gap(px(8.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(action("process-attach", IconName::Bug, 15., "Attach the debugger", "keeps it running").on_click(cx.listener(
                 move |_, _, window, cx| {
                     let process = dove_dap::process::ProcessInfo { pid, name: name.clone(), exe: None, command: String::new(), memory: 0 };
@@ -1239,7 +1241,7 @@ impl RunPage {
 /// the session.
 fn chat_footer(agent: debugger::driver::Agent, t: &Tokens) -> AnyElement {
     let label = format!("Open {}'s chat", agent.name);
-    let hover = t.veil(0x08);
+    let hover = t.surface_hover;
     h_flex()
         .id("inspector-agent-chat")
         .control(accesskit::Role::Link, label.clone(), t)
@@ -1250,7 +1252,7 @@ fn chat_footer(agent: debugger::driver::Agent, t: &Tokens) -> AnyElement {
         .pb(px(12.))
         .gap(px(8.))
         .border_t_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(Icon::new(IconName::Bot).size(px(19.)).text_color(t.text_secondary))

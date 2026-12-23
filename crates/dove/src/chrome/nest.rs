@@ -920,7 +920,7 @@ fn render_thumb(thumb: &Thumb, t: &Tokens) -> Div {
             .items_center()
             .justify_center()
             .gap(px(14.))
-            .child(crate::kit::dove_mark(40., crate::kit::Ground::of(t)).opacity(0.85))
+            .child(crate::kit::dove_mark(40., crate::kit::Ground::of(t), t).opacity(0.85))
             .child(bar(108., BAR_HEIGHT, t.text))
             .child(bar(150., BAR_HEIGHT, t.text_secondary)),
         Thumb::Rows(rows) => area.gap(px(ROW_GAP)).children(rows.iter().map(|row| render_row(row, t))),

@@ -190,6 +190,17 @@ pub const SETTINGS: &[Setting] = &[
         .words("keyboard focus ring outline contrast accessibility")
         .on_change(|cx| cx.refresh_windows()),
     Setting::new(
+        "appearance.color_blind_mode",
+        Page::Appearance,
+        "Accessibility",
+        "Colour-blind diff palette",
+        Def::Bool(false),
+        Control::Toggle,
+    )
+    .desc("Shifts added diff green toward cyan-blue in OKLCH for red-green colour vision.")
+    .words("color blind colour blind deuteranopia protanopia diff green blue accessibility")
+    .on_change(crate::theme::apply_look),
+    Setting::new(
         "appearance.a11y_code_size",
         Page::Appearance,
         "Accessibility",

@@ -943,7 +943,7 @@ impl TerminalPanel {
                     .into_any_element(),
             ),
             (FeedStatus::Stopped { after }, _) => (
-                t.veil(0x0f),
+                t.surface_subtle,
                 format!("{who}'s run stopped"),
                 format!("stopped after {} \u{b7} nothing left running", seconds(after)),
                 Btn::new("dove-terminal-close", "Close tab")
@@ -972,11 +972,11 @@ impl TerminalPanel {
                         .py(px(2.))
                         .rounded(px(5.))
                         .border_1()
-                        .border_color(t.veil(0x24))
+                        .border_color(t.border_strong)
                         .text_size(px(11.5))
                         .text_color(t.purple)
                         .cursor_pointer()
-                        .hover(|button| button.bg(t.veil(0x0f)))
+                        .hover(|button| button.bg(t.surface_hover))
                         .child("Explain")
                         .on_click(move |_, window, cx| entity.update(cx, |this, cx| this.explain(&ExplainOutput, window, cx)))
                         .into_any_element(),
@@ -1121,7 +1121,7 @@ impl TerminalPanel {
                             .px(px(10.))
                             .py(px(8.))
                             .rounded(px(7.))
-                            .bg(t.veil(0x0a))
+                            .bg(t.surface_subtle)
                             .child(Icon::new(IconName::RotateCcwClock).size(px(15.)).text_color(t.text_secondary))
                             .child(div().flex_1().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!(
                                 "Taking longer than usual: {} has been loading for {:.1} s. This is often nvm or conda.",
@@ -1160,7 +1160,7 @@ impl TerminalPanel {
             .py(px(10.))
             .rounded(px(9.))
             .when(failed, |card| card.bg(with_alpha(t.red, 0x14)).border_1().border_color(with_alpha(t.red, 0x59)))
-            .when(!failed, |card| card.bg(t.veil(0x0a)))
+            .when(!failed, |card| card.bg(t.surface_subtle))
             .child(
                 div()
                     .flex()

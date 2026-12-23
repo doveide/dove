@@ -545,7 +545,7 @@ impl FlowsPage {
             .px(px(16.))
             .bg(t.chrome_bg)
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(tasks_flows_switch(true, &t))
             .child(
                 div()
@@ -568,9 +568,9 @@ impl FlowsPage {
                     .pr(px(11.))
                     .rounded(px(7.))
                     .border_1()
-                    .border_color(t.veil(0x24))
+                    .border_color(t.border_strong)
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x0d)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .child(Icon::new(IconName::ArrowDown).size(px(12.)).text_color(t.text))
                     .child(div().text_size(px(12.5)).text_color(t.text).child("Import"))
                     .on_click(|_, window, cx| add::open(None, window, cx)),
@@ -667,7 +667,7 @@ impl FlowsPage {
         } else if used {
             with_alpha(t.blue, 0x73)
         } else {
-            t.veil(0x14)
+            t.border_subtle
         };
         let summary = match (&entry.at, entry.flow.as_deref()) {
             (FlowRef::Builtin, _) => DEFAULT_TEAM_SUMMARY.to_owned(),
@@ -696,7 +696,7 @@ impl FlowsPage {
             .border_1()
             .border_color(border)
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x0a).blend(t.raised_bg)))
+            .hover(|this| this.bg(t.surface_subtle.blend(t.raised_bg)))
             .on_click(move |_, window, cx| Self::edit(&at, window, cx))
             .child(
                 div()
@@ -760,7 +760,7 @@ impl FlowsPage {
                             .justify_center()
                             .size(px(22.))
                             .rounded(px(5.))
-                            .hover(|this| this.bg(t.veil(0x14)))
+                            .hover(|this| this.bg(t.surface_hover))
                             .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_muted))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
@@ -771,7 +771,7 @@ impl FlowsPage {
             )
             .child(div().w_full().h(px(108.)).overflow_hidden().child(match entry.flow.as_deref() {
                 Some(flow) => thumb::thumbnail(flow, thumb_w, 108., &self.models, &BTreeMap::new(), true, cx),
-                None => div().size_full().rounded(px(8.)).bg(gpui_kit::black().opacity(0.22)).into_any_element(),
+                None => div().size_full().rounded(px(8.)).bg(t.well_bg).into_any_element(),
             }))
             .child(
                 div()
@@ -823,9 +823,9 @@ impl FlowsPage {
             .rounded(px(12.))
             .border_1()
             .border_dashed()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x08)))
+            .hover(|this| this.bg(t.surface_hover))
             .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary))
             .child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Start from an empty flow"))
             .on_click(cx.listener(|this, _, window, cx| this.new_empty(window, cx)))
@@ -934,9 +934,9 @@ impl FlowsPage {
                         .px(px(12.))
                         .rounded(px(10.))
                         .border_1()
-                        .border_color(t.veil(0x14))
+                        .border_color(t.border_subtle)
                         .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x08)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .child(tile(icon, hue, 26., 8., &t))
                         .child(
                             div()
@@ -1042,7 +1042,7 @@ pub fn file_banner(path: &Path, cx: &App) -> Option<AnyElement> {
             .py(px(8.))
             .bg(with_alpha(t.orange, 0x14))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(Icon::new(if conflicted { IconName::GitCompare } else { IconName::GitFork }).size(px(13.)).text_color(t.orange))
             .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(words))
             .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(more))
@@ -1100,8 +1100,8 @@ pub fn tasks_flows_switch(flows: bool, t: &Tokens) -> AnyElement {
             .px(px(12.))
             .rounded(px(6.))
             .text_size(px(13.))
-            .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
-            .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
+            .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
+            .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.surface_hover)))
             .child(label)
     };
     div()
@@ -1114,7 +1114,7 @@ pub fn tasks_flows_switch(flows: bool, t: &Tokens) -> AnyElement {
         .gap(px(2.))
         .p(px(2.))
         .rounded(px(8.))
-        .bg(t.veil(0x0f))
+        .bg(t.surface_subtle)
         .child(option("show-tasks", "Tasks", !flows).on_click(|_, _, cx| show(false, cx)))
         .child(option("show-flows", "Flows", flows).on_click(|_, window, cx| open(window, cx)))
         .into_any_element()
@@ -1131,9 +1131,9 @@ pub(crate) fn search_field(input: &Entity<InputState>, w: f32, h: f32, t: &Token
         .h(px(h))
         .px(px(10.))
         .rounded(px(7.))
-        .bg(t.veil(0x0d))
+        .bg(t.surface_subtle)
         .border_1()
-        .border_color(t.veil(0x14))
+        .border_color(t.border_subtle)
         .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
         .child(div().flex_1().min_w_0().child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.5))))
         .into_any_element()
@@ -1175,10 +1175,12 @@ pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, l
         .cursor_pointer()
         .whitespace_nowrap();
     match look {
-        Look::Outline => base.px(px(10.)).border_1().border_color(t.veil(0x24)).text_color(t.text).hover(|this| this.bg(t.veil(0x0d))),
+        Look::Outline => {
+            base.px(px(10.)).border_1().border_color(t.border_strong).text_color(t.text).hover(|this| this.bg(t.surface_hover))
+        }
         Look::Light => base.px(px(9.)).bg(t.text).text_color(t.chrome_bg).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.9)),
         Look::Blue => {
-            base.px(px(9.)).bg(t.blue).text_color(gpui_kit::white()).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.9))
+            base.px(px(9.)).bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.9))
         }
     }
     .child(label.into())

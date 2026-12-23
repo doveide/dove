@@ -72,7 +72,7 @@ fn chip(chip: Chip, t: &Tokens) -> Div {
 }
 
 fn optional_tag(t: &Tokens) -> Div {
-    div().px(px(6.)).rounded(px(4.)).bg(t.veil(0x0f)).text_size(px(11.)).line_height(px(15.)).text_color(t.text_muted).child("Optional")
+    div().px(px(6.)).rounded(px(4.)).bg(t.surface_subtle).text_size(px(11.)).line_height(px(15.)).text_color(t.text_muted).child("Optional")
 }
 
 /// Allow (filled: macOS's prompt) or Open Settings (outlined: it leaves

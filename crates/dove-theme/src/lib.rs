@@ -18,13 +18,17 @@
 //!   live preview (`set_preview`, `commit_preview`, `cancel_preview`).
 //! - [`watch`]: debounced, symlink-safe [`ThemeWatcher`] that keeps the active
 //!   theme intact on mid-edit JSON errors and recovers cleanly once fixed.
+//! - [`syntax`]: full [`SyntaxTheme`] with O(1) style IDs and longest dot-prefix fallback.
+//! - [`importer`]: GPUI-free VS Code & Zed theme importers with OKLab derivation.
 //! - [`schema`]: Draft 2019-09 JSON Schema generation ([`theme_schema`]).
 
 pub mod file;
+pub mod importer;
 pub mod palette;
 pub mod refine;
 pub mod registry;
 pub mod schema;
+pub mod syntax;
 pub mod types;
 pub mod vars;
 pub mod watch;
@@ -32,15 +36,20 @@ pub mod watch;
 pub use file::{
     ThemeDiagnostic, ThemeOverrides, default_dark_palette, default_light_palette, default_palette_for, parse_theme_file, parse_theme_str,
 };
+pub use importer::{
+    DetectedThemeFormat, detect_theme_format, import_theme_file_to_dir, import_theme_str, import_vscode_theme, import_zed_theme,
+    theme_spec_to_json,
+};
 pub use palette::{
-    Accent, AppearancePrefs, DesignMetrics, DesignMetricsOverride, FileTypePalette, FileTypePaletteOverride, FlamePalette,
-    FlamePaletteOverride, FlowPalette, FlowPaletteOverride, MONO_FONT, SyntaxPalette, SyntaxPaletteOverride, ThemePalette,
-    ThemePaletteOverride, ThemePreviewData, ThemeSpec, ThemeSpecOverride, UI_FONT, hsla_hex, hsla_hexa, light_veil, scale_alpha, vivid,
-    with_alpha,
+    Accent, AgentRoleColors, AgentRoleColorsOverride, AppearancePrefs, DesignMetrics, DesignMetricsOverride, FileTypePalette,
+    FileTypePaletteOverride, FlamePalette, FlamePaletteOverride, FlowPalette, FlowPaletteOverride, MONO_FONT, SyntaxPalette,
+    SyntaxPaletteOverride, ThemePalette, ThemePaletteOverride, ThemePreviewData, ThemeSpec, ThemeSpecOverride, UI_FONT,
+    derive_surface_tint, derive_vivid, ensure_contrast, hsla_hex, hsla_hexa, on_color, scale_alpha, with_alpha,
 };
 pub use refine::Refineable;
 pub use registry::{ThemeManager, ThemeRegistry, is_theme_filename, user_themes_dir};
 pub use schema::theme_schema;
+pub use syntax::{SyntaxStyleOverride, SyntaxTheme, SyntaxThemeOverride};
 pub use types::{Appearance, ThemeKey, ThemeMode, ThemeSelection, ThemeSource, normalize_theme_id};
 pub use watch::{ThemeReloadEvent, ThemeWatcher};
 
@@ -52,7 +61,6 @@ mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use dove_types::Rgba;
     use serde_json::json;
 
     use super::*;
@@ -390,12 +398,337 @@ mod tests {
     }
 
     #[test]
-    fn vivid_and_with_alpha_preserve_light_ink_mapping() {
+    fn oklab_vivid_derivation_works_for_any_hue_and_leaves_greys_alone() {
         let light = default_light_palette();
         let dark = default_dark_palette();
-        assert_eq!(hex_u32(vivid(light.green)), hex_u32(dark.green));
-        assert_eq!(hex_u32(with_alpha(light.green, 0x14)), 0x30d15814);
-        assert_eq!(hex_u32(with_alpha(dark.blue, 0x29)), 0x409cff29);
-        assert_eq!(Rgba::from(vivid(hsla_hex(0x000000))).to_u32(), 0x000000ff);
+        // Deepened light chromatic inks lift in OKLab lightness while preserving hue.
+        for ink in [light.green, light.blue, light.red, light.purple, light.pink, light.orange] {
+            let lifted = derive_vivid(ink);
+            let orig_lch = dove_types::Oklch::from(dove_types::Oklab::from(ink.to_rgba()));
+            let lifted_lch = dove_types::Oklch::from(dove_types::Oklab::from(lifted.to_rgba()));
+            assert!(lifted_lch.l > orig_lch.l, "expected deepened ink to lift in lightness");
+            assert!((lifted_lch.h - orig_lch.h).abs() < 0.08, "hue should remain stable");
+        }
+        // Already-vivid dark inks and achromatic greys pass through unchanged.
+        for c in [dark.blue, dark.green, hsla_hex(0x000000), hsla_hex(0xffffff), hsla_hex(0x808080)] {
+            assert_eq!(hex_u32(derive_vivid(c)), hex_u32(c));
+        }
+        // Arbitrary custom deepened emerald (not in any lookup table!) also lifts cleanly.
+        let custom_emerald = hsla_hex(0x0f766e);
+        let lifted_custom = derive_vivid(custom_emerald);
+        assert!(dove_types::Oklab::from(lifted_custom.to_rgba()).l > dove_types::Oklab::from(custom_emerald.to_rgba()).l);
+    }
+
+    #[test]
+    fn wcag_contrast_across_builtins_high_contrast_and_tinted_themes() {
+        let reg = ThemeRegistry::with_builtins();
+        let mut specs: Vec<ThemeSpec> = reg.list().into_iter().cloned().collect();
+
+        // Add synthetic High Contrast Dark, High Contrast Light, tinted dark, and tinted light themes.
+        let synthetics = [
+            r##"{ "name": "High Contrast Dark", "appearance": "dark", "colors": { "chrome_bg": "#000000", "panel_bg": "#000000", "raised_bg": "#111111", "tooltip_bg": "#000000", "text": "#ffffff", "accent": "#ffd60a" } }"##,
+            r##"{ "name": "High Contrast Light", "appearance": "light", "colors": { "chrome_bg": "#ffffff", "panel_bg": "#ffffff", "raised_bg": "#f5f5f5", "tooltip_bg": "#ffffff", "text": "#000000", "accent": "#0044cc" } }"##,
+            r##"{ "name": "Deep Ocean Tinted", "appearance": "dark", "colors": { "chrome_bg": "#0a192f", "panel_bg": "#112240", "raised_bg": "#1d3557", "tooltip_bg": "#1d3557", "text": "#e6f1ff", "accent": "#64ffda" } }"##,
+            r##"{ "name": "Warm Sepia Light", "appearance": "light", "colors": { "chrome_bg": "#f4ecd8", "panel_bg": "#fbf5e6", "raised_bg": "#efe5cc", "tooltip_bg": "#efe5cc", "text": "#2c221e", "accent": "#b45309" } }"##,
+        ];
+        for src in synthetics {
+            specs.extend(parse_theme_str(src, ThemeSource::BuiltIn).unwrap());
+        }
+
+        for spec in &specs {
+            let p = &spec.palette;
+            let name = &spec.name;
+            // Text on panel/chrome/tooltip >= 4.5:1.
+            assert!(
+                p.text.to_rgba().contrast_ratio(p.panel_bg.to_rgba()) >= 4.5,
+                "{name}: text on panel_bg ratio {}",
+                p.text.to_rgba().contrast_ratio(p.panel_bg.to_rgba())
+            );
+            assert!(
+                p.tooltip_text.to_rgba().contrast_ratio(p.tooltip_bg.to_rgba()) >= 4.5,
+                "{name}: tooltip_text on tooltip_bg ratio {}",
+                p.tooltip_text.to_rgba().contrast_ratio(p.tooltip_bg.to_rgba())
+            );
+            // WCAG-safe foregrounds on accent/danger/warning/success >= 4.5:1.
+            assert!(p.on_accent.to_rgba().contrast_ratio(p.accent.to_rgba()) >= 4.5, "{name}: on_accent");
+            assert!(p.on_danger.to_rgba().contrast_ratio(p.danger.to_rgba()) >= 4.5, "{name}: on_danger");
+            assert!(p.on_warning.to_rgba().contrast_ratio(p.warning.to_rgba()) >= 4.5, "{name}: on_warning");
+            assert!(p.on_success.to_rgba().contrast_ratio(p.status_done.to_rgba()) >= 4.5, "{name}: on_success");
+            // Agent roles legible on panel_bg.
+            for (role, color) in [
+                ("worker", p.agent_roles.worker),
+                ("reviewer", p.agent_roles.reviewer),
+                ("tester", p.agent_roles.tester),
+                ("lead", p.agent_roles.lead),
+                ("ai", p.agent_roles.ai),
+            ] {
+                assert!(
+                    color.to_rgba().contrast_ratio(p.panel_bg.to_rgba()) >= 4.49,
+                    "{name}: agent_roles.{role} ratio {}",
+                    color.to_rgba().contrast_ratio(p.panel_bg.to_rgba())
+                );
+            }
+            // Diff / surface tints distinguishable from panel_bg.
+            assert_ne!(hex_u32(p.surface_selected), hex_u32(p.panel_bg), "{name}: surface_selected");
+            assert_ne!(hex_u32(p.warning_surface), hex_u32(p.panel_bg), "{name}: warning_surface");
+            assert_ne!(hex_u32(p.error_surface), hex_u32(p.panel_bg), "{name}: error_surface");
+        }
+    }
+
+    #[test]
+    fn accent_decoupled_from_literal_blue_and_color_blind_shifts_added_hue() {
+        let mut dark = default_dark_palette().clone();
+        let original_blue = dark.blue;
+        for accent in [Accent::Purple, Accent::Pink, Accent::Yellow, Accent::Green, Accent::Graphite] {
+            let mut p = dark.clone();
+            p.apply_accent(accent, Appearance::Dark);
+            assert_eq!(p.blue, original_blue, "accent {:?} must NOT overwrite literal blue", accent);
+            assert_eq!(p.accent, accent.color(Appearance::Dark));
+            assert_eq!(p.link, accent.color(Appearance::Dark));
+            assert!(p.on_accent.to_rgba().contrast_ratio(p.accent.to_rgba()) >= 4.5);
+        }
+
+        // Color-blind mode shifts diff-added green toward blue/cyan in OKLCH.
+        let orig_added_h = dove_types::Oklch::from(dove_types::Oklab::from(dark.git_added.to_rgba())).h.to_degrees().rem_euclid(360.0);
+        dark.apply_color_blind_mode();
+        let cb_added_h = dove_types::Oklch::from(dove_types::Oklab::from(dark.git_added.to_rgba())).h.to_degrees().rem_euclid(360.0);
+        assert!((120.0..170.0).contains(&orig_added_h), "expected green hue, got {orig_added_h}");
+        assert!((200.0..260.0).contains(&cb_added_h), "expected blue/cyan hue in color-blind mode, got {cb_added_h}");
+        assert!(dark.git_added.to_rgba().contrast_ratio(dark.panel_bg.to_rgba()) >= 4.49);
+    }
+
+    #[test]
+    fn syntax_theme_longest_dot_prefix_fallback_and_font_styles() {
+        let src = r##"{
+            "name": "Rich Syntax",
+            "appearance": "dark",
+            "syntax": {
+                "function": "#f0cf8e",
+                "function.method": { "color": "#7fd8cf", "font_style": "italic", "font_weight": 600 },
+                "comment.doc": { "color": "#8899aa", "font_style": "oblique", "underline": true }
+            }
+        }"##;
+        let spec = &parse_theme_str(src, ThemeSource::BuiltIn).unwrap()[0];
+        let st = &spec.palette.syntax_theme;
+
+        let id_fn = st.resolve_id("function").unwrap();
+        let id_method = st.resolve_id("function.method").unwrap();
+        // Longest dot-prefix fallback: "function.method.call.async" -> "function.method", NOT "function"!
+        let id_call = st.resolve_id("function.method.call.async").unwrap();
+        assert_eq!(id_call, id_method);
+        assert_ne!(id_method, id_fn);
+
+        let method_style = st.style_by_id(id_call).unwrap();
+        assert_eq!(hex_u32(method_style.color.unwrap()), 0x7fd8cfff);
+        assert_eq!(method_style.font_style, Some(dove_types::FontStyle::Italic));
+        assert_eq!(method_style.font_weight, Some(dove_types::FontWeight::SEMIBOLD));
+
+        // Unknown sub-scope under "function" falls back to "function".
+        assert_eq!(st.resolve_id("function.custom_unknown"), Some(id_fn));
+
+        let doc_style = st.style("comment.doc").unwrap();
+        assert_eq!(doc_style.font_style, Some(dove_types::FontStyle::Oblique));
+        assert!(doc_style.underline.is_some());
+    }
+
+    #[test]
+    fn vscode_and_zed_importers_round_trip_through_registry() {
+        let vscode_jsonc = r##"{
+            // Realistic VS Code theme
+            "name": "Tokyo Night Sample",
+            "type": "dark",
+            "colors": {
+                "editor.background": "#1a1b26",
+                "editor.foreground": "#c0caf5",
+                "sideBar.background": "#16161e",
+                "activityBar.background": "#16161e",
+                "editorLineNumber.foreground": "#3b4261",
+                "focusBorder": "#7aa2f7",
+                "list.activeSelectionBackground": "#283457",
+                "terminal.ansiRed": "#f7768e",
+                "terminal.ansiGreen": "#9ece6a",
+                "terminal.ansiYellow": "#e0af68",
+                "terminal.ansiBlue": "#7aa2f7",
+                "terminal.ansiMagenta": "#bb9af7",
+                "terminal.ansiCyan": "#7dcfff",
+                "gitDecoration.modifiedResourceForeground": "#e0af68"
+            },
+            "tokenColors": [
+                {
+                    "scope": "comment, comment.block.documentation",
+                    "settings": { "foreground": "#565f89", "fontStyle": "italic" }
+                },
+                {
+                    "scope": ["keyword", "storage.type"],
+                    "settings": { "foreground": "#9d7cd8", "fontStyle": "bold" }
+                },
+                {
+                    "scope": "entity.name.function",
+                    "settings": { "foreground": "#7aa2f7" }
+                },
+                {
+                    "scope": "string",
+                    "settings": { "foreground": "#9ece6a" }
+                },
+                {
+                    "scope": "variable.parameter",
+                    "settings": { "foreground": "#e0af68", "fontStyle": "italic" }
+                }
+            ]
+        }"##;
+
+        let vs_spec = import_vscode_theme(vscode_jsonc, None).unwrap();
+        assert_eq!(vs_spec.key.id, "tokyo-night-sample");
+        assert_eq!(vs_spec.key.appearance, Appearance::Dark);
+        assert_eq!(hex_u32(vs_spec.palette.panel_bg), 0x1a1b26ff);
+        assert_eq!(hex_u32(vs_spec.palette.chrome_bg), 0x16161eff);
+        assert_eq!(hex_u32(vs_spec.palette.accent), 0x7aa2f7ff);
+        assert_eq!(hex_u32(vs_spec.palette.syntax_theme.style("keyword").unwrap().color.unwrap()), 0x9d7cd8ff);
+        assert_eq!(vs_spec.palette.syntax_theme.style("keyword").unwrap().font_weight, Some(dove_types::FontWeight::BOLD));
+        assert_eq!(vs_spec.palette.syntax_theme.style("comment").unwrap().font_style, Some(dove_types::FontStyle::Italic));
+        assert_eq!(hex_u32(vs_spec.palette.syntax_theme.style("variable.parameter").unwrap().color.unwrap()), 0xe0af68ff);
+        // Derived Dove tokens are populated and legible, and imported semantic tokens are preserved.
+        assert_eq!(hex_u32(vs_spec.palette.surface_selected), 0x283457ff);
+        assert_eq!(vs_spec.palette.flow.canvas_bg, vs_spec.palette.panel_bg);
+        assert!(vs_spec.palette.on_accent.to_rgba().contrast_ratio(vs_spec.palette.accent.to_rgba()) >= 4.5);
+        assert!(vs_spec.palette.agent_roles.worker.to_rgba().contrast_ratio(vs_spec.palette.panel_bg.to_rgba()) >= 4.49);
+
+        let zed_jsonc = r##"{
+            "name": "Rosé Pine Family",
+            "author": "Rosé Pine",
+            "themes": [
+                {
+                    "name": "Rosé Pine",
+                    "appearance": "dark",
+                    "style": {
+                        "background": "#191724",
+                        "surface.background": "#1f1d2e",
+                        "editor.background": "#191724",
+                        "editor.foreground": "#e0def4",
+                        "text": "#e0def4",
+                        "text.muted": "#908caa",
+                        "text.accent": "#c4a7e7",
+                        "border": "#26233a",
+                        "element.hover": "#26233a",
+                        "created": "#9ccfd8",
+                        "deleted": "#eb6f92",
+                        "modified": "#f6c177",
+                        "syntax": {
+                            "keyword": { "color": "#31748f", "font_weight": 600 },
+                            "function": { "color": "#ebbcba" },
+                            "comment": { "color": "#6e6a86", "font_style": "italic" }
+                        }
+                    }
+                },
+                {
+                    "name": "Rosé Pine Dawn",
+                    "appearance": "light",
+                    "style": {
+                        "background": "#faf4ed",
+                        "surface.background": "#fffaf3",
+                        "editor.background": "#faf4ed",
+                        "editor.foreground": "#575279",
+                        "text": "#575279",
+                        "text.muted": "#797593",
+                        "text.accent": "#907aa9",
+                        "border": "#dfdad9",
+                        "syntax": {
+                            "keyword": { "color": "#286983" },
+                            "function": { "color": "#d7827e" }
+                        }
+                    }
+                }
+            ]
+        }"##;
+
+        let zed_specs = import_zed_theme(zed_jsonc).unwrap();
+        assert_eq!(zed_specs.len(), 2);
+        assert_eq!(zed_specs[0].key.appearance, Appearance::Dark);
+        assert_eq!(zed_specs[1].key.appearance, Appearance::Light);
+        assert_eq!(hex_u32(zed_specs[0].palette.panel_bg), 0x191724ff);
+        assert_eq!(hex_u32(zed_specs[1].palette.panel_bg), 0xfaf4edff);
+        assert_eq!(zed_specs[0].palette.syntax_theme.style("keyword").unwrap().font_weight, Some(dove_types::FontWeight::SEMIBOLD));
+        assert_eq!(zed_specs[0].palette.syntax_theme.style("comment").unwrap().font_style, Some(dove_types::FontStyle::Italic));
+        // Explicitly imported Zed border and hover tokens are preserved and feed derived flow borders.
+        assert_eq!(hex_u32(zed_specs[0].palette.border), 0x26233aff);
+        assert_eq!(hex_u32(zed_specs[0].palette.border_default), 0x26233aff);
+        assert_eq!(hex_u32(zed_specs[0].palette.surface_hover), 0x26233aff);
+        assert_eq!(hex_u32(zed_specs[0].palette.hover_bg), 0x26233aff);
+        assert_eq!(hex_u32(zed_specs[0].palette.flow.node_border), 0x26233aff);
+
+        // Round-trip both files through `import_theme_file_to_dir` + `ThemeRegistry::load`.
+        let dir = scratch_dir("importer-rt");
+        let src_vs = dir.join("src_vscode.jsonc");
+        let src_zed = dir.join("src_zed.json");
+        let out_dir = dir.join("installed");
+        std::fs::write(&src_vs, vscode_jsonc).unwrap();
+        std::fs::write(&src_zed, zed_jsonc).unwrap();
+
+        let written_vs = import_theme_file_to_dir(&src_vs, &out_dir).unwrap();
+        let written_zed = import_theme_file_to_dir(&src_zed, &out_dir).unwrap();
+        assert_eq!(written_vs.len(), 1);
+        assert_eq!(written_zed.len(), 2);
+
+        let reg = ThemeRegistry::load(&out_dir);
+        assert!(reg.diagnostics().is_empty(), "diagnostics: {:?}", reg.diagnostics());
+        assert!(reg.get("tokyo-night-sample").is_some());
+        assert!(reg.get("Rosé Pine").is_some());
+        assert!(reg.get("Rosé Pine Dawn").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unrelated_theme_override_preserves_base_semantic_tokens() {
+        let custom_src = r##"{
+            "name": "Custom Semantic",
+            "appearance": "dark",
+            "colors": {
+                "panel_bg": "#1e1e2e",
+                "hover_bg": "#45475a",
+                "border": "#585b70",
+                "toggle_knob": "#f5e0dc",
+                "tooltip_bg": "#313244",
+                "tooltip_text": "#cdd6f4",
+                "agent_roles": { "worker": "#f38ba8" }
+            }
+        }"##;
+        let base = parse_theme_str(custom_src, ThemeSource::BuiltIn).unwrap().pop().unwrap();
+        assert_eq!(hex_u32(base.palette.hover_bg), 0x45475aff);
+        assert_eq!(hex_u32(base.palette.surface_hover), 0x45475aff);
+        assert_eq!(hex_u32(base.palette.border), 0x585b70ff);
+        assert_eq!(hex_u32(base.palette.border_default), 0x585b70ff);
+        assert_eq!(hex_u32(base.palette.toggle_knob), 0xf5e0dcff);
+        assert_eq!(hex_u32(base.palette.tooltip_text), 0xcdd6f4ff);
+        assert_eq!(hex_u32(base.palette.agent_roles.worker), 0xf38ba8ff);
+
+        // Refining an unrelated syntax token must NOT clobber base theme semantic tokens.
+        let overrides = ThemeOverrides::from_value(&json!({
+            "syntax": { "keyword": "#cba6f7" }
+        }))
+        .unwrap();
+        let mut refined = base.clone();
+        overrides.apply_to(&mut refined);
+        assert_eq!(hex_u32(refined.palette.syntax.keyword), 0xcba6f7ff);
+        assert_eq!(hex_u32(refined.palette.hover_bg), 0x45475aff);
+        assert_eq!(hex_u32(refined.palette.surface_hover), 0x45475aff);
+        assert_eq!(hex_u32(refined.palette.border), 0x585b70ff);
+        assert_eq!(hex_u32(refined.palette.border_default), 0x585b70ff);
+        assert_eq!(hex_u32(refined.palette.toggle_knob), 0xf5e0dcff);
+        assert_eq!(hex_u32(refined.palette.tooltip_text), 0xcdd6f4ff);
+        assert_eq!(hex_u32(refined.palette.agent_roles.worker), 0xf38ba8ff);
+
+        // Refining `accent` updates `on_accent` and `surface_selected`, while preserving `hover_bg`/`border`/`toggle_knob`.
+        let accent_override = ThemeOverrides::from_value(&json!({
+            "accent": "#ffd60a"
+        }))
+        .unwrap();
+        let mut accent_refined = base;
+        accent_override.apply_to(&mut accent_refined);
+        assert_eq!(hex_u32(accent_refined.palette.accent), 0xffd60aff);
+        assert!(accent_refined.palette.on_accent.to_rgba().contrast_ratio(accent_refined.palette.accent.to_rgba()) >= 4.5);
+        assert_eq!(hex_u32(accent_refined.palette.hover_bg), 0x45475aff);
+        assert_eq!(hex_u32(accent_refined.palette.border), 0x585b70ff);
+        assert_eq!(hex_u32(accent_refined.palette.toggle_knob), 0xf5e0dcff);
     }
 }

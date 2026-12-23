@@ -626,7 +626,7 @@ impl ChangesPage {
                     .py(px(9.))
                     .px(px(14.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(Icon::new(IconName::ArrowDown).size(px(12.)).text_color(t.text_muted))
                     .child(
                         div()
@@ -674,7 +674,7 @@ impl ChangesPage {
             .h(px(38.))
             .px(px(12.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(Icon::new(IconName::GitCompare).size(px(12.)).text_color(t.text_secondary))
             .child(
                 div()
@@ -728,7 +728,7 @@ impl ChangesPage {
             .rounded(px(10.))
             .bg(t.chrome_bg)
             .border_1()
-            .border_color(t.veil(0x14))
+            .border_color(t.border_subtle)
             .overflow_hidden()
             .child(head);
         let card = match &compare.read {
@@ -744,7 +744,7 @@ impl ChangesPage {
                         .py(px(10.))
                         .px(px(12.))
                         .border_b_1()
-                        .border_color(t.veil(0x0f))
+                        .border_color(t.border_subtle)
                         .child(div().text_size(px(12.5)).text_color(t.text).child(format!("{} ahead", commits(comparison.ahead))))
                         .child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!("{} behind", comparison.behind)))
                         .child(div().flex_1())
@@ -1027,7 +1027,7 @@ impl ChangesPage {
                     .pl(px(8.))
                     .pr(px(6.))
                     .rounded(px(5.))
-                    .bg(t.veil(0x12))
+                    .bg(t.surface_active)
                     .child(div().text_size(px(11.5)).text_color(t.text).child(login.clone()))
                     .child(
                         div()
@@ -1058,9 +1058,9 @@ impl ChangesPage {
                     .px(px(6.))
                     .rounded(px(5.))
                     .border_1()
-                    .border_color(t.veil(0x24))
+                    .border_color(t.border_strong)
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x0d)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .on_click(cx.listener(|this, event: &ClickEvent, _, cx| this.add_reviewer_menu(event.position(), cx)))
                     .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text))
                     .child(div().text_size(px(11.5)).text_color(t.text).child("Add")),
@@ -1119,12 +1119,12 @@ impl ChangesPage {
                     .py(px(3.))
                     .px(px(9.))
                     .rounded(px(6.))
-                    .bg(t.blue)
+                    .bg(t.accent)
                     .when(opening, |this| this.opacity(0.6))
                     .cursor_pointer()
                     .hover(|this| this.opacity(0.9))
                     .on_click(cx.listener(|this, _, window, cx| this.open_pr(window, cx)))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child(if opening {
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent).child(if opening {
                         "Opening\u{2026}"
                     } else {
                         "Open pull request"
@@ -1144,7 +1144,7 @@ fn dialog(width: f32, t: &Tokens) -> Div {
         .rounded(px(14.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
         .overflow_hidden()
 }
@@ -1160,7 +1160,7 @@ fn head(icon: IconName, size: f32, title: String, route: Option<String>, t: &Tok
         .pl(px(18.))
         .pr(px(14.))
         .border_b_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .child(Icon::new(icon).size(px(size)).text_color(if icon == IconName::GitPullRequest { t.green } else { t.text_secondary }))
         .child(div().flex_none().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
         .when_some(route, |this, route| {
@@ -1193,7 +1193,7 @@ fn foot(t: &Tokens) -> Div {
         .pl(px(20.))
         .pr(px(16.))
         .border_t_1()
-        .border_color(t.veil(0x12))
+        .border_color(t.border_subtle)
 }
 
 /// One of a question's answers: a radio, its words and what it means.
@@ -1216,7 +1216,7 @@ fn option(
         .px(px(11.))
         .rounded(px(8.))
         .when(on, |this| this.bg(with_alpha(t.blue, 0x14)).border(px(1.5)).border_color(t.blue))
-        .when(!on, |this| this.border_1().border_color(t.veil(0x1a)).hover(|this| this.bg(t.veil(0x06))))
+        .when(!on, |this| this.border_1().border_color(t.border_default).hover(|this| this.bg(t.surface_subtle)))
         .cursor_pointer()
         .on_click(on_click)
         .child(
@@ -1225,7 +1225,7 @@ fn option(
                 .size(px(16.))
                 .rounded_full()
                 .when(on, |this| this.border(px(4.5)).border_color(t.blue))
-                .when(!on, |this| this.border_1().border_color(t.veil(0x4d))),
+                .when(!on, |this| this.border_1().border_color(t.border_strong)),
         )
         .child(
             div()

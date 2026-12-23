@@ -25,18 +25,57 @@ pub fn theme_schema() -> Value {
     let mut syntax_props = Map::new();
     for (k, desc) in [
         ("keyword", "Keywords and control flow tokens."),
+        ("keyword.control", "Control-flow keywords."),
+        ("keyword.return", "Return/yield keywords."),
         ("number", "Numeric literals."),
+        ("boolean", "Boolean literals."),
         ("string", "String literals."),
-        ("comment", "Comments and documentation comments."),
-        ("type", "Type names and constructors."),
-        ("function", "Function and method names."),
-        ("constant", "Constants and booleans."),
+        ("string.escape", "Escape sequences inside strings."),
+        ("string.regex", "Regular expression literals."),
+        ("comment", "Comments."),
+        ("comment.doc", "Documentation comments."),
+        ("type", "Type names."),
+        ("type.builtin", "Built-in primitive types."),
+        ("function", "Function names."),
+        ("function.method", "Method names."),
+        ("function.method.call", "Method call expressions."),
+        ("variable", "Identifiers and local variables."),
+        ("variable.builtin", "Built-in variables (self, this, super)."),
+        ("variable.parameter", "Function parameters."),
+        ("property", "Object fields and struct properties."),
+        ("operator", "Operators."),
+        ("constant", "Constants."),
+        ("constant.builtin", "Built-in constants."),
+        ("constructor", "Type constructors."),
+        ("enum", "Enum types."),
+        ("variant", "Enum variants."),
         ("punctuation", "Punctuation and delimiters."),
+        ("punctuation.bracket", "Brackets, braces, and parentheses."),
+        ("punctuation.delimiter", "Commas, colons, and semicolons."),
+        ("punctuation.special", "Special interpolation or macro punctuation."),
         ("tag", "Markup tags."),
         ("attribute", "Attributes and annotations."),
+        ("preproc", "Preprocessor directives and macros."),
+        ("label", "Loop and jump labels."),
+        ("embedded", "Embedded code spans."),
+        ("emphasis", "Italicized markup text."),
+        ("emphasis.strong", "Bold markup text."),
         ("title", "Headings and titles."),
+        ("link_text", "Markdown/doc link label text."),
+        ("link_uri", "Markdown/doc link destination URI."),
     ] {
-        syntax_props.insert(k.to_owned(), color_prop(desc));
+        syntax_props.insert(k.to_owned(), json!({ "$ref": "#/$defs/syntaxEntry", "description": desc }));
+    }
+
+    let mut agent_role_props = Map::new();
+    for (k, desc) in [
+        ("worker", "Worker agent role ink."),
+        ("reviewer", "Reviewer agent role ink."),
+        ("tester", "Tester agent role ink."),
+        ("lead", "Lead/orchestrator agent role ink."),
+        ("ai", "Direct AI response ink."),
+    ] {
+        agent_role_props.insert(k.to_owned(), color_prop(desc));
     }
 
     let mut filetype_props = Map::new();
@@ -107,23 +146,31 @@ pub fn theme_schema() -> Value {
         ("panel_bg", "Main editor and pane body background."),
         ("raised_bg", "Raised surfaces: cards, popovers, inputs, active segments."),
         ("hover_bg", "Hovered rows and active tab fill."),
+        ("surface_subtle", "Subtle elevated/filled state surface derived via OKLab when omitted."),
+        ("surface_hover", "Interactive hover state surface derived via OKLab when omitted."),
+        ("surface_active", "Interactive pressed/active state surface derived via OKLab when omitted."),
+        ("surface_selected", "Selected row/card surface tint derived via OKLab when omitted."),
         ("border", "Default subtle hairline border."),
+        ("border_subtle", "Quiet divider and separator border derived via OKLab when omitted."),
+        ("border_default", "Standard control and card border derived via OKLab when omitted."),
         ("border_strong", "Stronger border for inputs, popovers, and thumbs."),
         ("hairline", "1px divider between window regions."),
         ("input_bg", "Sunken text input background."),
         ("tooltip_bg", "Tooltip card fill."),
+        ("tooltip_text", "Tooltip foreground ink (WCAG-derived against tooltip_bg when omitted)."),
+        ("tooltip_border", "Tooltip card border (OKLab-derived when omitted)."),
         ("popover_bg", "Popover and dropdown background."),
         ("sheet_bg", "Modal sheet background."),
         ("card_bg", "Settings card surface."),
         ("well_bg", "Sunken well background inside panes."),
         ("pill_bg", "Small counter and badge pill fill."),
         ("shadow", "Base drop shadow color."),
-        ("scrim", "Dimming overlay behind sheets and modals."),
+        ("scrim", "Theme-aware dimming overlay behind sheets and modals."),
+        ("toggle_knob", "Switch knob and active ring fill."),
         ("agent_stack_bg", "Dock agent stack pill background."),
         ("agent_stack_ring", "Ring around agent icons in the stack."),
         ("warning_surface", "Warning banner fill over code."),
         ("error_surface", "Error card fill over code."),
-        ("veil_base", "Base hue for translucent hover/border veils (#ffffff on dark, #000000 on light)."),
         ("text", "Primary foreground ink."),
         ("text_secondary", "Secondary foreground ink."),
         ("text_muted", "Muted labels, metadata, and secondary hints."),
@@ -140,12 +187,16 @@ pub fn theme_schema() -> Value {
         ("accent", "Primary focus ring, caret, and selection accent."),
         ("accent_tint", "Selected row tint."),
         ("accent_border", "Selected row border."),
+        ("on_accent", "WCAG-safe foreground ink on top of accent fills."),
         ("link", "Hyperlink and info foreground."),
         ("primary", "Primary filled button background."),
         ("on_primary", "Foreground text on primary filled buttons."),
         ("danger", "Destructive action and error hue."),
+        ("on_danger", "WCAG-safe foreground ink on top of danger fills."),
         ("warning", "Warning status hue."),
+        ("on_warning", "WCAG-safe foreground ink on top of warning fills."),
         ("status_done", "Completed/passed status hue."),
+        ("on_success", "WCAG-safe foreground ink on top of success fills."),
         ("red", "Semantic red (failures, deletes, stops)."),
         ("yellow", "Semantic yellow (warnings, needs attention)."),
         ("green", "Semantic green (passed, added, done)."),
@@ -168,7 +219,11 @@ pub fn theme_schema() -> Value {
     }
     color_props.insert("avatars".to_owned(), color_array_prop(8, "Eight project avatar tile colors."));
     color_props.insert("terminal_ansi".to_owned(), color_array_prop(16, "16 ANSI terminal palette colors (0..15)."));
-    color_props.insert("syntax".to_owned(), json!({ "type": "object", "properties": syntax_props.clone() }));
+    color_props.insert("agent_roles".to_owned(), json!({ "type": "object", "properties": agent_role_props.clone() }));
+    color_props.insert(
+        "syntax".to_owned(),
+        json!({ "type": "object", "properties": syntax_props.clone(), "additionalProperties": { "$ref": "#/$defs/syntaxEntry" } }),
+    );
     color_props.insert("filetype".to_owned(), json!({ "type": "object", "properties": filetype_props.clone() }));
     color_props.insert("flame".to_owned(), json!({ "type": "object", "properties": flame_props.clone() }));
     color_props.insert("flow".to_owned(), json!({ "type": "object", "properties": flow_props.clone() }));
@@ -223,8 +278,14 @@ pub fn theme_schema() -> Value {
             },
             "syntax": {
                 "type": "object",
-                "description": "Shorthand syntax highlighting overrides (same as colors.syntax).",
-                "properties": syntax_props
+                "description": "Shorthand syntax highlighting overrides (supports dotted scopes and full style objects).",
+                "properties": syntax_props,
+                "additionalProperties": { "$ref": "#/$defs/syntaxEntry" }
+            },
+            "agent_roles": {
+                "type": "object",
+                "description": "Shorthand agent role color overrides (same as colors.agent_roles).",
+                "properties": agent_role_props
             },
             "filetype": {
                 "type": "object",
@@ -263,6 +324,40 @@ pub fn theme_schema() -> Value {
                 "type": "string",
                 "pattern": "^(#[0-9a-fA-F]{3,8}|\\$[A-Za-z0-9_.-]+|var\\([A-Za-z0-9_.-]+\\))$",
                 "description": "Hex color (#RGB, #RGBA, #RRGGBB, #RRGGBBAA) or palette variable ($name or var(name))."
+            },
+            "syntaxStyle": {
+                "type": "object",
+                "description": "Rich syntax scope style with optional color, background, font style, weight, and decorations.",
+                "properties": {
+                    "color": { "$ref": "#/$defs/color" },
+                    "background_color": { "$ref": "#/$defs/color" },
+                    "font_style": { "type": "string", "enum": ["normal", "italic", "oblique"] },
+                    "font_weight": {
+                        "oneOf": [
+                            { "type": "number", "minimum": 100, "maximum": 900 },
+                            { "type": "string", "enum": ["thin", "extralight", "light", "normal", "medium", "semibold", "bold", "extrabold", "black"] }
+                        ]
+                    },
+                    "underline": {
+                        "oneOf": [
+                            { "type": "boolean" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "color": { "$ref": "#/$defs/color" },
+                                    "wavy": { "type": "boolean" }
+                                }
+                            }
+                        ]
+                    },
+                    "strikethrough": { "type": "boolean" }
+                }
+            },
+            "syntaxEntry": {
+                "oneOf": [
+                    { "$ref": "#/$defs/color" },
+                    { "$ref": "#/$defs/syntaxStyle" }
+                ]
             },
             "theme": theme_def
         },

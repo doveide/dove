@@ -91,7 +91,7 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
         .w(px(WIDTH))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .rounded(px(12.))
         .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
         .overflow_hidden()
@@ -103,7 +103,7 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
                 .py(px(12.))
                 .px(px(14.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(
                     div()
                         .flex()
@@ -127,7 +127,7 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
                             .w_full()
                             .h(px(4.))
                             .rounded(px(2.))
-                            .bg(t.veil(0x1a))
+                            .bg(t.surface_active)
                             .child(div().h_full().w(relative(share)).rounded(px(2.)).bg(fill)),
                     )
                 })
@@ -172,7 +172,7 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
                 .py(px(8.))
                 .px(px(14.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -265,9 +265,9 @@ pub fn task_cost_chip(
         .py(px(1.))
         .px(px(6.))
         .rounded(px(5.))
-        .bg(t.veil(0x1f))
+        .bg(t.surface_active)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x29)))
+        .hover(|this| this.bg(t.border_strong))
         .text_size(px(11.5))
         .text_color(t.text)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -337,7 +337,7 @@ fn task_cost_card(session: &AgentSession, limit: Option<f64>, t: &Tokens, cx: &A
         .w_full()
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .rounded(px(12.))
         .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
         .overflow_hidden()
@@ -366,7 +366,7 @@ fn task_cost_card(session: &AgentSession, limit: Option<f64>, t: &Tokens, cx: &A
                 .pb(px(10.))
                 .px(px(14.))
                 .border_t_1()
-                .border_color(t.veil(0x12))
+                .border_color(t.border_subtle)
                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child(match limit {
                     Some(limit) => format!("Per-task limit {}", super::usd_short(limit)),
                     None => "No per-task limit".into(),
@@ -378,7 +378,7 @@ fn task_cost_card(session: &AgentSession, limit: Option<f64>, t: &Tokens, cx: &A
                             .w(px(120.))
                             .h(px(4.))
                             .rounded(px(2.))
-                            .bg(t.veil(0x1a))
+                            .bg(t.surface_active)
                             .child(div().h_full().w(relative(share)).rounded(px(2.)).bg(if share >= 1. { t.red } else { t.blue })),
                     )
                 }),

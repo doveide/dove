@@ -90,7 +90,7 @@ fn external(url: &'static str, cx: &mut App) -> AnyElement {
         .p(px(4.))
         .rounded(px(5.))
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0f)))
+        .hover(|this| this.bg(t.surface_hover))
         .on_click(move |_, _, cx| cx.open_url(url))
         .child(Icon::new(IconName::ExternalLink).size(px(14.)).text_color(t.text_muted))
         .into_any_element()
@@ -174,17 +174,14 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .size(px(56.))
                 .rounded(px(14.))
                 .border_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .bg(t.raised_bg)
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(34.))
-                        .rounded(px(6.))
-                        .bg(t.mark_bg)
-                        .child(crate::kit::dove_mark(22.7, crate::kit::Ground::Light)),
+                    div().flex().items_center().justify_center().size(px(34.)).rounded(px(6.)).bg(t.mark_bg).child(crate::kit::dove_mark(
+                        22.7,
+                        crate::kit::Ground::Light,
+                        &t,
+                    )),
                 ),
         )
         .child(
@@ -272,10 +269,10 @@ fn community_card(
         .pb(px(12.))
         .rounded(px(10.))
         .border_1()
-        .border_color(t.veil(0x0f))
-        .bg(t.veil(0x07))
+        .border_color(t.border_subtle)
+        .bg(t.surface_step(0.027))
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0a)))
+        .hover(|this| this.bg(t.surface_hover))
         .on_click(move |_, _, cx| cx.open_url(url))
         .child(
             div()
@@ -334,9 +331,9 @@ fn report_bug(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .py(px(3.))
         .rounded(px(6.))
         .border_1()
-        .border_color(t.veil(0x24))
+        .border_color(t.border_strong)
         .cursor_pointer()
-        .hover(|this| this.bg(t.veil(0x0a)))
+        .hover(|this| this.bg(t.surface_hover))
         .on_click(|_, _, cx| cx.open_url(&issue_url("", &bug_body())))
         .child(Icon::default().path(GITHUB_LOGO).size(px(14.)).text_color(t.text))
         .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child("Open on GitHub"))

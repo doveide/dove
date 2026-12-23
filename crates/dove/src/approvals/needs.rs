@@ -68,7 +68,7 @@ pub fn render_needs(cx: &App) -> AnyElement {
         .rounded(px(12.))
         .bg(t.raised_bg)
         .border_1()
-        .border_color(t.veil(0x1f))
+        .border_color(t.border_default)
         .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
         .overflow_hidden()
         .child(
@@ -78,7 +78,7 @@ pub fn render_needs(cx: &App) -> AnyElement {
                 .py(px(10.))
                 .px(px(12.))
                 .border_b_1()
-                .border_color(t.veil(0x0f))
+                .border_color(t.border_subtle)
                 .child(dot(t.yellow).size(px(7.)))
                 .child(
                     div()
@@ -116,14 +116,14 @@ pub fn render_needs(cx: &App) -> AnyElement {
         let key = format!("{}-{}", session.entity_id(), approval.id);
         let (deny, allow, show) = ((session.clone(), approval.clone()), (session.clone(), approval.clone()), session.clone());
         let button = |id: String, label: &'static str| {
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             div()
                 .id(SharedString::from(id))
                 .py(px(3.))
                 .px(px(10.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(t.veil(0x24))
+                .border_color(t.border_strong)
                 .text_size(px(12.))
                 .line_height(px(15.))
                 .text_color(t.text)
@@ -138,7 +138,7 @@ pub fn render_needs(cx: &App) -> AnyElement {
                 .gap(px(6.))
                 .py(px(9.))
                 .px(px(10.))
-                .when(!last, |this| this.border_b_1().border_color(t.veil(0x0f)))
+                .when(!last, |this| this.border_b_1().border_color(t.border_subtle))
                 .child(
                     h_flex()
                         .w_full()
@@ -231,7 +231,7 @@ pub fn render_needs(cx: &App) -> AnyElement {
         let since = ago(task.last_activity.elapsed());
         let last = first_other + ix + 1 == count;
         let show = task.session.clone();
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         let open = div()
             .id(SharedString::from(format!("needs-open-task-{}", task.session.entity_id())))
             .flex_none()
@@ -239,7 +239,7 @@ pub fn render_needs(cx: &App) -> AnyElement {
             .px(px(10.))
             .rounded(px(6.))
             .border_1()
-            .border_color(t.veil(0x24))
+            .border_color(t.border_strong)
             .text_size(px(12.))
             .line_height(px(15.))
             .text_color(t.text)
@@ -273,7 +273,7 @@ pub fn render_needs(cx: &App) -> AnyElement {
                 .child(div().min_w_0().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(what)),
         );
         let row =
-            div().flex().flex_col().gap(px(6.)).py(px(9.)).px(px(10.)).when(!last, |this| this.border_b_1().border_color(t.veil(0x0f)));
+            div().flex().flex_col().gap(px(6.)).py(px(9.)).px(px(10.)).when(!last, |this| this.border_b_1().border_color(t.border_subtle));
         card = card.child(if answers.is_empty() {
             row.child(head.child(open))
         } else {
@@ -297,7 +297,7 @@ pub fn render_needs(cx: &App) -> AnyElement {
                 let answer = if offer.primary {
                     answer.bg(t.primary).font_weight(FontWeight::SEMIBOLD).text_color(t.on_primary).hover(|this| this.opacity(0.88))
                 } else {
-                    answer.border_1().border_color(t.veil(0x24)).text_color(t.text).hover(move |this| this.bg(hover))
+                    answer.border_1().border_color(t.border_strong).text_color(t.text).hover(move |this| this.bg(hover))
                 };
                 answer.on_click(move |_, _, cx| {
                     crate::tasks::offers::send(&session, &approval, &offer, cx);

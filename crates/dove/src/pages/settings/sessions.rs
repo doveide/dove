@@ -420,8 +420,8 @@ impl SessionsDialog {
                 .py(px(5.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(on, |this| this.bg(t.veil(0x24)))
-                .hover(|this| this.bg(t.veil(if on { 0x24 } else { 0x12 })))
+                .when(on, |this| this.bg(t.surface_active))
+                .hover(|this| this.bg(if on { t.surface_step(0.14) } else { t.surface_hover }))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tab(which, cx)))
                 .child(
                     div()
@@ -438,7 +438,7 @@ impl SessionsDialog {
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(8.))
-            .bg(t.veil(0x0f))
+            .bg(t.surface_subtle)
             .child(tab_btn("sessions-tab-import", "Import sessions", SessionsTab::Import))
             .child(tab_btn("sessions-tab-backup", "Backup & restore", SessionsTab::Backup))
     }
@@ -455,9 +455,9 @@ impl SessionsDialog {
                 .rounded(px(99.))
                 .cursor_pointer()
                 .border_1()
-                .border_color(if active { t.accent_border } else { t.veil(0x18) })
-                .bg(if active { t.accent_tint } else { t.veil(0x0a) })
-                .hover(|this| this.bg(if active { t.accent_tint } else { t.veil(0x16) }))
+                .border_color(if active { t.accent_border } else { t.border_default })
+                .bg(if active { t.accent_tint } else { t.surface_subtle })
+                .hover(|this| this.bg(if active { t.accent_tint } else { t.border_default }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.source_filter = target;
                     this.refilter(false, cx);
@@ -492,7 +492,7 @@ impl SessionsDialog {
             .h(px(30.))
             .rounded(px(7.))
             .border_1()
-            .border_color(t.veil(0x20))
+            .border_color(t.border_strong)
             .cursor_pointer()
             .hover(|this| this.bg(t.hover_bg))
             .on_click(cx.listener(|this, _, _, cx| this.pick_custom_path(false, cx)))
@@ -506,7 +506,7 @@ impl SessionsDialog {
                 .py(px(6.))
                 .gap(px(8.))
                 .rounded(px(7.))
-                .bg(t.veil(0x0f))
+                .bg(t.surface_subtle)
                 .child(Icon::new(IconName::FolderOpen).size(px(13.)).text_color(t.accent))
                 .child(
                     div()
@@ -541,9 +541,9 @@ impl SessionsDialog {
                     .px(px(8.))
                     .gap(px(7.))
                     .rounded(px(7.))
-                    .bg(t.veil(0x0d))
+                    .bg(t.surface_subtle)
                     .border_1()
-                    .border_color(t.veil(0x1a))
+                    .border_color(t.border_default)
                     .child(Icon::new(IconName::Search).size(px(13.5)).text_color(t.text_muted))
                     .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5)))),
             )
@@ -557,8 +557,8 @@ impl SessionsDialog {
                         .h(px(30.))
                         .rounded(px(7.))
                         .border_1()
-                        .border_color(if self.project_only { t.accent_border } else { t.veil(0x1a) })
-                        .bg(if self.project_only { t.accent_tint } else { t.veil(0x0a) })
+                        .border_color(if self.project_only { t.accent_border } else { t.border_default })
+                        .bg(if self.project_only { t.accent_tint } else { t.surface_subtle })
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.project_only = !this.project_only;
@@ -577,8 +577,8 @@ impl SessionsDialog {
                     .h(px(30.))
                     .rounded(px(7.))
                     .border_1()
-                    .border_color(if self.only_actionable { t.accent_border } else { t.veil(0x1a) })
-                    .bg(if self.only_actionable { t.accent_tint } else { t.veil(0x0a) })
+                    .border_color(if self.only_actionable { t.accent_border } else { t.border_default })
+                    .bg(if self.only_actionable { t.accent_tint } else { t.surface_subtle })
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.only_actionable = !this.only_actionable;
@@ -625,9 +625,9 @@ impl SessionsDialog {
                         let checked = self.selected.contains(&key);
                         let (badge_bg, badge_fg) = match s.sync_status {
                             SyncStatus::New => (t.accent_tint, t.accent),
-                            SyncStatus::Updated { .. } => (t.veil(0x16), t.yellow),
-                            SyncStatus::Imported { .. } => (t.veil(0x10), t.text_muted),
-                            SyncStatus::Diverged { .. } => (t.veil(0x10), t.text_muted),
+                            SyncStatus::Updated { .. } => (t.border_default, t.yellow),
+                            SyncStatus::Imported { .. } => (t.surface_step(0.063), t.text_muted),
+                            SyncStatus::Diverged { .. } => (t.surface_step(0.063), t.text_muted),
                         };
                         let folder = s
                             .cwd
@@ -646,7 +646,7 @@ impl SessionsDialog {
                             .gap(px(10.))
                             .rounded(px(7.))
                             .border_b_1()
-                            .border_color(t.veil(0x0b))
+                            .border_color(t.surface_subtle)
                             .cursor_pointer()
                             .hover(|this| this.bg(t.hover_bg))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(key.clone(), cx)))
@@ -666,7 +666,7 @@ impl SessionsDialog {
                                                     .px(px(6.))
                                                     .py(px(1.))
                                                     .rounded(px(5.))
-                                                    .bg(t.veil(0x14))
+                                                    .bg(t.surface_active)
                                                     .text_size(px(10.5))
                                                     .text_color(t.text_secondary)
                                                     .child(s.source.short_label()),
@@ -711,8 +711,8 @@ impl SessionsDialog {
                     .track_scroll(&self.scroll)
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(t.veil(0x14))
-                    .bg(t.veil(0x06))
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_subtle)
                     .children(rows)
                     .into_any_element()
             }
@@ -762,7 +762,7 @@ impl SessionsDialog {
                         .py(px(5.))
                         .rounded(px(6.))
                         .border_1()
-                        .border_color(t.veil(0x24))
+                        .border_color(t.border_strong)
                         .cursor_pointer()
                         .text_size(px(12.))
                         .text_color(t.text)
@@ -819,8 +819,8 @@ impl SessionsDialog {
                 .gap(px(3.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(if on { t.accent_border } else { t.veil(0x1a) })
-                .bg(if on { t.accent_tint } else { t.veil(0x0a) })
+                .border_color(if on { t.accent_border } else { t.border_default })
+                .bg(if on { t.accent_tint } else { t.surface_subtle })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.backup_format = fmt;
@@ -839,8 +839,8 @@ impl SessionsDialog {
             .gap(px(10.))
             .rounded(px(10.))
             .border_1()
-            .border_color(t.veil(0x16))
-            .bg(t.veil(0x08))
+            .border_color(t.border_default)
+            .bg(t.surface_subtle)
             .child(
                 v_flex()
                     .gap(px(2.))
@@ -927,8 +927,8 @@ impl SessionsDialog {
             .gap(px(10.))
             .rounded(px(10.))
             .border_1()
-            .border_color(t.veil(0x16))
-            .bg(t.veil(0x08))
+            .border_color(t.border_default)
+            .bg(t.surface_subtle)
             .child(
                 v_flex()
                     .gap(px(2.))
@@ -949,7 +949,7 @@ impl SessionsDialog {
                         .py(px(6.))
                         .rounded(px(6.))
                         .border_1()
-                        .border_color(t.veil(0x24))
+                        .border_color(t.border_strong)
                         .cursor_pointer()
                         .hover(|this| this.bg(t.hover_bg))
                         .text_size(px(12.))
@@ -979,7 +979,7 @@ impl SessionsDialog {
                     .py(px(5.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(t.veil(0x24))
+                    .border_color(t.border_strong)
                     .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(t.text)
@@ -1046,7 +1046,7 @@ impl Render for SessionsDialog {
             }))
             .absolute()
             .inset_0()
-            .bg(gpui_kit::black().opacity(0.45))
+            .bg(t.scrim)
             .px(px(16.))
             .flex()
             .justify_center()
@@ -1066,7 +1066,7 @@ impl Render for SessionsDialog {
                     .pb(px(16.))
                     .rounded(px(14.))
                     .border_1()
-                    .border_color(t.veil(0x1f))
+                    .border_color(t.border_default)
                     .bg(t.raised_bg)
                     .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
                     .font_family(t.ui_font.clone())

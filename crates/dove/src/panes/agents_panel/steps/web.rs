@@ -602,8 +602,13 @@ fn shot(
     let label = SharedString::from(
         caption.as_deref().map_or_else(|| "Open screenshot".to_string(), |caption| format!("Open screenshot: {caption}")),
     );
-    let hover =
-        vec![BoxShadow { color: t.veil(0x40), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }];
+    let hover = vec![BoxShadow {
+        color: t.surface_step(0.251),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(1.),
+        inset: false,
+    }];
     v_flex()
         .gap(px(5.))
         .child(
@@ -616,7 +621,7 @@ fn shot(
                 .rounded(px(6.))
                 .overflow_hidden()
                 .border_1()
-                .border_color(t.veil(0x14))
+                .border_color(t.border_subtle)
                 .cursor_pointer()
                 .hover(move |this| this.shadow(hover))
                 .child(img(path).flex_none().w(px(shown_width)).h(px(full_height)).object_fit(ObjectFit::Contain))
@@ -776,7 +781,7 @@ fn search_card(query: &str, answer: &str, sources: &[WebSource], who: &str, cost
         let url = source.url.clone();
         let site = domain(&url);
         let tip = SharedString::from(if source.title.is_empty() { url.clone() } else { format!("{}\n{url}", source.title) });
-        let hover = t.veil(0x1a);
+        let hover = t.surface_hover;
         h_flex()
             .id(body.at.id(&format!("web-source-{ix}")))
             .control(
@@ -788,7 +793,7 @@ fn search_card(query: &str, answer: &str, sources: &[WebSource], who: &str, cost
             .h(px(16.))
             .px(px(7.))
             .rounded(px(5.))
-            .bg(t.veil(0x0f))
+            .bg(t.surface_subtle)
             .cursor_pointer()
             .hover(move |this| this.bg(hover))
             .text_size(px(11.5))
@@ -948,7 +953,7 @@ fn fetch_card(page: &Page, body: &Body, cx: &mut Context<TaskView>) -> AnyElemen
     let size = size_label(page.kind, page.size);
     let head = card::header(IconName::Globe, "Fetched", Some(shown.clone().into()), Some(pill(size.into(), Tone::Quiet, t)), t);
     let head = if extract {
-        let hover = t.veil(0x0d);
+        let hover = t.surface_hover;
         let (from, item) = (at.from, at.item);
         head.id(at.id("web-page"))
             .control(accesskit::Role::Button, format!("Fetched {shown}"), t)

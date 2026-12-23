@@ -1068,7 +1068,7 @@ impl DockView {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(crate::kit::dove_mark(22. * k, crate::kit::Ground::of(t)))
+            .child(crate::kit::dove_mark(22. * k, crate::kit::Ground::of(t), t))
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 if this.dragged {

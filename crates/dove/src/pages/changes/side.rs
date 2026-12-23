@@ -189,7 +189,7 @@ impl ChangesPage {
                 .rounded(px(6.))
                 .text_size(px(12.5))
                 .cursor_pointer()
-                .when(on, |this| this.bg(t.veil(0x17)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(on, |this| this.bg(t.surface_active).font_weight(FontWeight::MEDIUM).text_color(t.text))
                 .when(!on, |this| this.text_color(t.text_secondary).hover(|this| this.text_color(t.text)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.side.tab = tab;
@@ -220,7 +220,7 @@ impl ChangesPage {
             .h(px(44.))
             .px(px(10.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex()
@@ -242,8 +242,8 @@ impl ChangesPage {
                         .size(px(22.))
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .when(filtering, |this| this.bg(t.veil(0x1a)))
-                        .hover(|this| this.bg(t.veil(0x0d)))
+                        .when(filtering, |this| this.bg(t.surface_active))
+                        .hover(|this| this.bg(t.surface_hover))
                         .managed_tooltip_at(gpui_kit::component::Placement::Bottom, |window, cx| {
                             Tooltip::new("Filter commits").build(window, cx)
                         })
@@ -305,7 +305,7 @@ impl ChangesPage {
                     .gap(px(8.))
                     .py(px(8.))
                     .px(px(14.))
-                    .bg(t.veil(0x08))
+                    .bg(t.surface_subtle)
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(what))
                     .child(link(
                         "changes-history-all",
@@ -335,7 +335,7 @@ impl ChangesPage {
                     .pr(px(10.))
                     .bg(with_alpha(t.blue, 0x14))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .child(Icon::new(IconName::ArrowDown).size(px(12.)).text_color(t.blue))
                     .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child(if count == 1 {
                         format!("1 new commit on {remote}")
@@ -351,10 +351,10 @@ impl ChangesPage {
                             .h(px(21.))
                             .px(px(9.))
                             .rounded(px(6.))
-                            .bg(t.blue)
+                            .bg(t.accent)
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(white())
+                            .text_color(t.on_accent)
                             .cursor_pointer()
                             .hover(|this| this.opacity(0.9))
                             .on_click(cx.listener(|this, _, window, cx| this.ask_pull(false, window, cx)))
@@ -472,7 +472,7 @@ impl ChangesPage {
             list = list.child(
                 empty_note(
                     IconName::RotateCcwClock,
-                    t.veil(0x0f),
+                    t.surface_subtle,
                     t.text_secondary,
                     "No commits yet",
                     "This is a new repository. Commit your changes to start the history.",
@@ -521,7 +521,7 @@ impl ChangesPage {
                         .pb(px(4.))
                         .px(px(14.))
                         .border_t_1()
-                        .border_color(t.veil(0x0f))
+                        .border_color(t.border_subtle)
                         .child(section_label("Pull requests", t.text_muted)),
                 );
                 for (pr, mine) in prs {
@@ -583,7 +583,7 @@ impl ChangesPage {
                     .flex()
                     .items_center()
                     .rounded(px(4.))
-                    .bg(t.veil(0x14))
+                    .bg(t.surface_active)
                     .text_size(px(11.))
                     .text_color(t.text_secondary)
                     .child(label)
@@ -605,7 +605,7 @@ impl ChangesPage {
         rail_row(SharedString::from(format!("commit:{}", commit.id)), node, first, last, title, meta, t)
             .control(accesskit::Role::Button, format!("Commit: {}", commit.summary), t)
             .cursor_pointer()
-            .hover(|this| this.bg(t.veil(0x08)))
+            .hover(|this| this.bg(t.surface_hover))
             .on_hover(cx.listener({
                 let id = id.clone();
                 move |this, hovered: &bool, _, cx| {
@@ -758,7 +758,7 @@ impl ChangesPage {
             .pb(px(10.))
             .px(px(14.))
             .border_t_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(words))
             .when(remote, |this| {
                 this.child(
@@ -1026,7 +1026,7 @@ impl ChangesPage {
                         false,
                         t,
                     )
-                    .when(hovered, |this| this.bg(t.veil(0x0d)))
+                    .when(hovered, |this| this.bg(t.surface_subtle))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         let next = if *hovered {
                             Some(id.clone())
@@ -1100,7 +1100,7 @@ impl ChangesPage {
                 sight.push(
                     BRANCH_ROW_HEIGHT,
                     branch_row(("changes-branch-remote", ix), IconName::GitBranch, &branch.name, author, false, t)
-                        .hover(|this| this.bg(t.veil(0x0d)))
+                        .hover(|this| this.bg(t.surface_hover))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), true, window, cx)))
                         .into_any_element(),
@@ -1202,7 +1202,7 @@ impl ChangesPage {
                 .child(
                     empty_note(
                         IconName::GitPullRequest,
-                        t.veil(0x0f),
+                        t.surface_subtle,
                         t.text_secondary,
                         "Sign in to see pull requests",
                         "Dove signs in through GitHub CLI (gh), which asks GitHub for access to all your repositories.",
@@ -1233,7 +1233,7 @@ impl ChangesPage {
                 .child(
                     empty_note(
                         IconName::GitPullRequest,
-                        t.veil(0x0f),
+                        t.surface_subtle,
                         t.text_secondary,
                         "No pull requests here",
                         &error.to_string(),
@@ -1304,7 +1304,7 @@ impl ChangesPage {
                         .flex_1()
                         .items_center()
                         .justify_center()
-                        .child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, title, detail, 240., t))
+                        .child(empty_note(IconName::GitPullRequest, t.surface_subtle, t.text_secondary, title, detail, 240., t))
                         .into_any_element()
                 } else {
                     let mut list = div().id("changes-prs").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
@@ -1321,7 +1321,7 @@ impl ChangesPage {
                     .py(px(10.))
                     .px(px(12.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(Icon::new(IconName::Github).size(px(14.)).text_color(t.text_muted))
                     .child(
                         div()
@@ -1440,7 +1440,7 @@ impl ChangesPage {
             .aria_selected(picked)
             .pt(px(10.))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.open_pull(open, cx)));
         match review {
@@ -1450,13 +1450,13 @@ impl ChangesPage {
                     .id(("changes-prereview-card", number as usize))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(self.render_prereview(number, &review, t, cx));
-                row.gap(px(10.)).pb(px(12.)).bg(t.veil(0x08)).child(card).into_any_element()
+                row.gap(px(10.)).pb(px(12.)).bg(t.surface_subtle).child(card).into_any_element()
             }
             None => row
                 .gap(px(3.))
                 .pb(px(10.))
                 .when(picked, |this| this.bg(with_alpha(t.blue, 0x24)))
-                .when(!picked, |this| this.hover(|this| this.bg(t.veil(0x05))))
+                .when(!picked, |this| this.hover(|this| this.bg(t.surface_subtle)))
                 .into_any_element(),
         }
     }
@@ -1786,7 +1786,7 @@ fn rail_row(
     meta: impl IntoElement,
     t: &Tokens,
 ) -> Stateful<Div> {
-    let line = t.veil(0x24);
+    let line = t.border_strong;
     let dot = div().size(px(10.)).rounded(px(5.)).map(|this| match node {
         Node::Commit => this.bg(t.text_secondary),
         Node::Merge => this.bg(t.blue),
@@ -1860,7 +1860,7 @@ fn small_icon(
         .justify_center()
         .size(px(22.))
         .rounded(px(5.))
-        .hover(|this| this.bg(t.veil(0x12)))
+        .hover(|this| this.bg(t.surface_hover))
         .when_some(tip, |this, tip| {
             this.managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)).control(accesskit::Role::Button, tip, t)
         })

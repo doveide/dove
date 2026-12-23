@@ -229,7 +229,7 @@ impl Render for Question {
                     .pl(px(20.))
                     .pr(px(16.))
                     .border_t_1()
-                    .border_color(t.veil(0x12))
+                    .border_color(t.border_subtle)
                     .child(div().flex_1())
                     .child(
                         button("project-trust-off", "Keep them off", Look::Outline, &t)

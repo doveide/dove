@@ -190,7 +190,7 @@ pub(super) fn render(
                 .min_w_0()
                 .overflow_x_scroll()
                 .children(plain)
-                .when(!agents.is_empty(), |this| this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1a))).children(agents)),
+                .when(!agents.is_empty(), |this| this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.surface_active)).children(agents)),
         )
         .child(div().flex_1())
         .child(new_button(node.as_u64() as usize, workspace, &menu, cx))
@@ -239,7 +239,7 @@ fn render_tab(
         .gap(px(7.))
         .h_full()
         .px(px(11.))
-        .when(selected && filled, |tab| tab.bg(t.veil(0x0a)))
+        .when(selected && filled, |tab| tab.bg(t.surface_subtle))
         .text_size(px(12.5))
         .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
         .text_color(if selected { t.text } else { t.text_secondary })
@@ -339,7 +339,7 @@ fn close_button(ix: usize, label: &SharedString, ends: &TabEnds, cx: &App) -> im
         .role(accesskit::Role::Button)
         .aria_label(format!("Close {label}"))
         .text_color(t.text_muted)
-        .hover(|style| style.bg(t.veil(0x14)).text_color(t.text))
+        .hover(|style| style.bg(t.surface_active).text_color(t.text))
         .child(Icon::new(IconName::X).size(px(14.)))
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -430,7 +430,7 @@ fn new_button(key: usize, workspace: &WeakEntity<Workspace>, menu: &Entity<MenuS
         .cursor_pointer()
         .control(accesskit::Role::Button, "New terminal or task", &t)
         .aria_expanded(pressed)
-        .map(|button| if pressed { button.bg(t.veil(0x14)) } else { button.hover(|style| style.bg(t.veil(0x0f))) })
+        .map(|button| if pressed { button.bg(t.surface_active) } else { button.hover(|style| style.bg(t.surface_hover)) })
         .child(menus::probe(menu, MENU_NEW, cx))
         .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary))
         .on_click(move |_, window, cx| {
@@ -493,8 +493,8 @@ fn maximize_button(key: usize, maximized: bool, workspace: &WeakEntity<Workspace
                 .justify_center()
                 .size(px(24.))
                 .rounded(px(5.))
-                .when(maximized, |this| this.bg(t.veil(0x1f)))
-                .hover(|this| this.bg(t.veil(0x14)))
+                .when(maximized, |this| this.bg(t.surface_active))
+                .hover(|this| this.bg(t.surface_hover))
                 .child(
                     Icon::new(if maximized { IconName::Minimize2 } else { IconName::Maximize2 }).size(px(17.)).text_color(if maximized {
                         t.text
@@ -559,8 +559,8 @@ pub(super) fn render_cover(group: &TabGroupContext, workspace: &WeakEntity<Works
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(5.))
-                            .bg(t.veil(0x0f))
-                            .hover(|chip| chip.bg(t.veil(0x1a)))
+                            .bg(t.surface_subtle)
+                            .hover(|chip| chip.bg(t.surface_hover))
                             .cursor_pointer()
                             .control(accesskit::Role::Button, format!("Run again: {command}"), &t)
                             .font_family(t.mono_font.clone())

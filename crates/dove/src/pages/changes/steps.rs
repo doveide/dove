@@ -61,9 +61,9 @@ impl ChangesPage {
                     .py(px(3.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(t.veil(0x24))
+                    .border_color(t.border_strong)
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x0a)))
+                    .hover(|this| this.bg(t.surface_hover))
                     .control(accesskit::Role::Button, "Back to the files", &t)
                     .on_click(cx.listener(|_, _, _, cx| {
                         set_on_diff(cx.entity_id(), false, cx);

@@ -55,7 +55,7 @@ fn fold_placeholder(_line: usize) -> AnyElement {
         |bounds, _, window, cx| {
             let t = tokens(cx);
             let pill = Bounds::new(point(bounds.left() + MARGIN, bounds.top()), gpui_kit::size(PILL_WIDTH, PILL_HEIGHT));
-            window.paint_quad(fill(pill, t.veil(0x1f)).corner_radii(px(4.)));
+            window.paint_quad(fill(pill, t.border_default).corner_radii(px(4.)));
             let middle = pill.center();
             for step in [-4., 0., 4.] {
                 let dot = Bounds::new(point(middle.x + px(step) - DOT / 2., middle.y - DOT / 2.), gpui_kit::size(DOT, DOT));
@@ -72,7 +72,7 @@ fn fold_placeholder(_line: usize) -> AnyElement {
 /// are painted under it by the editor.
 fn scrollbar(context: EditorScrollbarContext, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
-    let (track, thumb, hover, active) = (t.veil(0x08), t.veil(0x14), t.veil(0x24), t.veil(0x33));
+    let (track, thumb, hover, active) = (t.surface_subtle, t.border_subtle, t.border_strong, t.surface_step(0.2));
     // The bar sits on the bounds it is given, not on its element: the
     // editor's viewport, less the room on the right.
     let viewport = context.viewport_bounds();

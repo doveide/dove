@@ -370,7 +370,7 @@ impl FilePanel {
         let mut ruler = Vec::new();
         for hunk in &self.agent_changes.hunks {
             // Gutter bars and ruler marks are solid: the vivid hue in both themes.
-            let color = crate::theme::vivid(hunk.role.color(&t));
+            let color = crate::theme::derive_vivid(hunk.role.color(&t));
             if !hunk.placed.lines.is_empty() {
                 let range = range_of(&hunk.placed.lines);
                 gutter.push(GutterDecoration::new(range.clone()).with_color(color));
@@ -643,7 +643,7 @@ fn render_hunk_gap(
                     .h(line_height)
                     .bg(with_alpha(t.red, 0x12))
                     .child(div().flex_none().w(px(44.)))
-                    .child(div().flex_none().w(px(3.)).h_full().bg(crate::theme::vivid(t.red)))
+                    .child(div().flex_none().w(px(3.)).h_full().bg(crate::theme::derive_vivid(t.red)))
                     .child(div().flex_none().w(px(10.)))
                     .child(
                         div()
@@ -685,7 +685,7 @@ pub(super) fn removed_line(line: &str, line_height: Pixels, t: &Tokens) -> Div {
         .h(line_height)
         .bg(with_alpha(t.red, 0x12))
         .child(div().flex_none().w(px(44.)))
-        .child(div().flex_none().w(px(3.)).h_full().bg(crate::theme::vivid(t.red)))
+        .child(div().flex_none().w(px(3.)).h_full().bg(crate::theme::derive_vivid(t.red)))
         .child(div().flex_none().w(px(10.)))
         .child(
             div()

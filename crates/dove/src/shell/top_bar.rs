@@ -153,16 +153,11 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
                 .p_0()
                 .tooltip("Menu")
                 .accessibility_label("Dove menu")
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(20.))
-                        .rounded(px(6.))
-                        .bg(t.mark_bg)
-                        .child(kit::dove_mark(13.36, kit::Ground::Light)),
-                )
+                .child(div().flex().items_center().justify_center().size(px(20.)).rounded(px(6.)).bg(t.mark_bg).child(kit::dove_mark(
+                    13.36,
+                    kit::Ground::Light,
+                    t,
+                )))
                 .dropdown_menu(move |menu, window, cx| {
                     let focused = before.read(cx).clone();
                     app_menu::mark_menu(menu, focused, &button, window, cx)
@@ -178,7 +173,7 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
 /// The project chip: its tile, name and a chevron ("No project" without
 /// one); it opens the project picker (lighter while it is open).
 fn project_chip(project: Option<(SharedString, SharedString, Hsla)>, open: bool, slot: Slot, t: &Tokens) -> impl IntoElement {
-    let hover = t.veil(0x14);
+    let hover = t.surface_hover;
     let name = match &project {
         Some((name, _, _)) => format!("Project: {name}"),
         None => "No project".to_string(),
@@ -195,7 +190,7 @@ fn project_chip(project: Option<(SharedString, SharedString, Hsla)>, open: bool,
         .pl(px(5.))
         .pr(px(8.))
         .rounded(px(7.))
-        .bg(if open { t.veil(0x1f) } else { t.veil(0x0d) })
+        .bg(if open { t.border_default } else { t.surface_subtle })
         .cursor_pointer()
         .when(!open, |this| this.hover(move |this| this.bg(hover)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -228,7 +223,7 @@ fn command_field(
     t: &Tokens,
 ) -> impl IntoElement {
     let open = input.is_some();
-    let hover = t.veil(0x12);
+    let hover = t.surface_hover;
     let (compact, button) = (compact && !open, button && !open);
     kit::field(t)
         .id("top-bar-field")
@@ -285,7 +280,7 @@ fn command_field(
 
 /// The branch chip: the checked-out branch; it opens the branch menu.
 fn branch_chip(branch: SharedString, slot: Slot, t: &Tokens) -> impl IntoElement {
-    let hover = t.veil(0x14);
+    let hover = t.surface_hover;
     div()
         .id("top-bar-branch")
         .relative()
@@ -301,7 +296,7 @@ fn branch_chip(branch: SharedString, slot: Slot, t: &Tokens) -> impl IntoElement
         .pl(px(9.))
         .pr(px(10.))
         .rounded(px(7.))
-        .bg(t.veil(0x0d))
+        .bg(t.surface_subtle)
         .cursor_pointer()
         .hover(move |this| this.bg(hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -344,7 +339,7 @@ impl Spin {
 /// yellow count says how many things need you; a blue dot that others are
 /// unread. Paused, it says so ("Paused for 1 hour").
 fn bell_button(popups: WeakEntity<ShellPopups>, open: bool, slot: Slot, t: &Tokens, cx: &App) -> impl IntoElement {
-    let lifted = t.veil(0x1f);
+    let lifted = t.border_default;
     let needs = crate::notify::needs_count(cx);
     let unread = crate::notify::unread_count(cx);
     let now = chrono::Local::now();
@@ -448,7 +443,7 @@ fn settings_button(
     cx: &mut App,
 ) -> impl IntoElement {
     // Hovered, open, or on the Settings page alike: the design's lifted gear.
-    let lifted = t.veil(0x1f);
+    let lifted = t.border_default;
     let spin = window.use_keyed_state("top-bar-settings-spin", cx, |_, _| Spin::default());
     let duration = if lean::is_on(cx) { Duration::ZERO } else { motion::duration(SPIN, cx) };
     let angle = if duration.is_zero() { 0. } else { spin.read(cx).angle(duration) };

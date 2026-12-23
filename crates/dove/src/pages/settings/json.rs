@@ -156,7 +156,7 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
             .py(px(8.))
             .bg(with_alpha(hue, 0x14))
             .border_b_1()
-            .border_color(t.veil(0x0f))
+            .border_color(t.border_subtle)
             .child(Icon::new(if has_warning { IconName::TriangleAlert } else { IconName::Settings }).size(px(19.)).text_color(hue))
             .child(div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(text))
             .child(

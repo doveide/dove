@@ -1405,7 +1405,7 @@ impl SearchView {
                     .pr(px(8.))
                     .gap(px(6.))
                     .cursor_pointer()
-                    .when(hovered, |this| this.bg(t.veil(0x0a)))
+                    .when(hovered, |this| this.bg(t.surface_subtle))
                     .on_hover(self.hover_listener(ix, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.folded.remove(&file_ix) {
@@ -1530,7 +1530,7 @@ impl SearchView {
                     .cursor_pointer()
                     .overflow_hidden()
                     .when(left_out, |this| this.opacity(0.45))
-                    .when(selected || hovered, |this| this.bg(t.veil(0x0d)))
+                    .when(selected || hovered, |this| this.bg(t.surface_subtle))
                     .on_hover(self.hover_listener(ix, cx))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_hit(file_ix, hit_ix, window, cx)))
                     .child(
@@ -1552,7 +1552,7 @@ impl SearchView {
                                 .p(px(2.))
                                 .rounded(px(4.))
                                 .bg(t.chrome_bg)
-                                .hover(|this| this.bg(t.veil(0x14)))
+                                .hover(|this| this.bg(t.surface_hover))
                                 .child(
                                     Icon::new(if left_out { IconName::Plus } else { IconName::Minus })
                                         .size(px(13.))
@@ -1612,9 +1612,9 @@ impl SearchView {
                     .py(px(6.))
                     .px(px(10.))
                     .border_b_1()
-                    .border_color(t.veil(0x0f))
+                    .border_color(t.border_subtle)
                     .cursor_pointer()
-                    .when(hovered || self.selected == Some((file_ix, hit_ix)), |this| this.bg(t.veil(0x0a)))
+                    .when(hovered || self.selected == Some((file_ix, hit_ix)), |this| this.bg(t.surface_subtle))
                     .on_hover(self.hover_listener(ix, cx))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_hit(file_ix, hit_ix, window, cx)))
                     .child(
@@ -1659,7 +1659,7 @@ impl SearchView {
             .rounded(px(4.))
             .cursor_pointer()
             .when(on, |this| this.bg(with_alpha(t.blue, 0x4d)))
-            .when(!on, |this| this.hover(|this| this.bg(t.veil(0x0d))))
+            .when(!on, |this| this.hover(|this| this.bg(t.surface_hover)))
             .font_family(t.mono_font.clone())
             .text_size(px(10.5))
             .text_color(if on { t.text } else { t.text_muted })
@@ -1699,7 +1699,7 @@ impl SearchView {
         let query_border = match (&self.pattern_error, query_focused) {
             (Some(_), _) => (t.red, true),
             (None, true) => (t.blue, true),
-            (None, false) => (t.veil(0x1a), false),
+            (None, false) => (t.border_default, false),
         };
         let can_ai = !meaning && self.matcher.is_some() && !self.results.is_empty() && self.run.as_ref().is_some_and(|run| run.done);
         v_flex()
@@ -1742,7 +1742,7 @@ impl SearchView {
             })
             .when(!meaning, |this| {
                 this.child(
-                    self.field(&self.replace, false, if replace_focused { t.blue } else { t.veil(0x1a) }, replace_focused, t)
+                    self.field(&self.replace, false, if replace_focused { t.blue } else { t.border_default }, replace_focused, t)
                         .child(
                             div()
                                 .id("search-replace-ai")
@@ -1755,7 +1755,7 @@ impl SearchView {
                                 .w(px(22.))
                                 .h(px(20.))
                                 .rounded(px(4.))
-                                .when(can_ai, |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
+                                .when(can_ai, |this| this.cursor_pointer().hover(|this| this.bg(t.surface_hover)))
                                 .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(if can_ai { t.purple } else { t.text_faint }))
                                 .managed_tooltip(|window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new("Replace with AI").build(window, cx)
@@ -1774,7 +1774,7 @@ impl SearchView {
                                 .h(px(20.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
-                                .hover(|this| this.bg(t.veil(0x0d)))
+                                .hover(|this| this.bg(t.surface_hover))
                                 .child(Icon::new(IconName::Replace).size(px(13.)).text_color(t.text_secondary))
                                 .managed_tooltip(|window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new("Replace preview").build(window, cx)
@@ -1793,7 +1793,7 @@ impl SearchView {
                             .p(px(2.))
                             .gap(px(2.))
                             .rounded(px(7.))
-                            .bg(t.veil(0x0f))
+                            .bg(t.surface_subtle)
                             .child(mode_button("search-exact", "Exact text", !meaning, t).on_click(cx.listener(|this, _, window, cx| {
                                 this.mode = Mode::Exact;
                                 this.meaning = None;
@@ -1831,7 +1831,7 @@ impl SearchView {
                         .w_full()
                         .gap(px(6.))
                         .child(div().flex_none().w(px(25.)).text_size(px(11.5)).text_color(t.text_muted).child(label))
-                        .child(self.field(input, false, t.veil(0x1a), false, t))
+                        .child(self.field(input, false, t.border_default, false, t))
                 };
                 let ignored = self.include_ignored;
                 this.child(
@@ -1880,8 +1880,8 @@ impl SearchView {
                 .px(px(8.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(self.recent_ix == Some(ix), |this| this.bg(t.veil(0x14)))
-                .hover(|this| this.bg(t.veil(0x0d)))
+                .when(self.recent_ix == Some(ix), |this| this.bg(t.surface_active))
+                .hover(|this| this.bg(t.surface_hover))
                 .child(svg().path("icons/lucide/history.svg").flex_none().size(px(15.)).text_color(t.text_muted))
                 .child(
                     div()
@@ -1914,7 +1914,7 @@ impl SearchView {
                         .rounded(px(10.))
                         .bg(t.raised_bg)
                         .border_1()
-                        .border_color(t.veil(0x1f))
+                        .border_color(t.border_default)
                         .shadow(vec![Tokens::drop_shadow(t, 14., 36., 0xb0)])
                         .occlude()
                         .child(
@@ -1965,7 +1965,7 @@ impl SearchView {
                 .py(px(6.))
                 .px(px(10.))
                 .border_t_1()
-                .border_color(t.veil(0x12))
+                .border_color(t.border_subtle)
                 .child(div().flex_shrink(1.).min_w_0().truncate().text_size(px(11.5)).text_color(t.text_secondary).child(text))
                 .child(div().flex_1())
         };
@@ -2212,7 +2212,7 @@ impl SearchView {
             .px(px(10.))
             .pb(px(12.))
             .border_t_1()
-            .border_color(t.veil(0x12))
+            .border_color(t.border_subtle)
             .child(
                 h_flex()
                     .id("search-replace-files")
@@ -2268,8 +2268,8 @@ fn mode_button(id: &'static str, label: &'static str, selected: bool, t: &Tokens
         .px(px(10.))
         .rounded(px(5.))
         .cursor_pointer()
-        .when(selected, |this| this.bg(t.veil(0x24)))
-        .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0d))))
+        .when(selected, |this| this.bg(t.surface_active))
+        .when(!selected, |this| this.hover(|this| this.bg(t.surface_hover)))
         .child(
             div()
                 .text_size(px(12.))

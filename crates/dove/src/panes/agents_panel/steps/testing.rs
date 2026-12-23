@@ -122,7 +122,7 @@ fn failure_row(failure: &TestFailure, body: &Body, n: usize, cx: &mut Context<Ta
         });
     match failure.location.clone() {
         Some(place) => {
-            let hover = t.veil(0x0d);
+            let hover = t.surface_hover;
             row.control(accesskit::Role::Button, format!("{} failed: open {}", failure.name, detail), t)
                 .cursor_pointer()
                 .hover(move |this| this.bg(hover))
@@ -218,7 +218,7 @@ pub(super) fn foot(left: Vec<AnyElement>, right: Vec<AnyElement>, t: &Tokens) ->
         .py(px(6.))
         .bg(t.shade(0x24))
         .border_t_1()
-        .border_color(t.veil(0x0f))
+        .border_color(t.border_subtle)
         .children(left)
         .child(div().flex_1())
         .children(right)

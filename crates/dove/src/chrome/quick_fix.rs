@@ -376,7 +376,7 @@ impl QuickFix {
             .gap(px(9.))
             .rounded(px(6.))
             .cursor_pointer()
-            .when(highlighted, |this| this.bg(t.veil(0x17)))
+            .when(highlighted, |this| this.bg(t.surface_active))
             .child(match icon {
                 Some(icon) => Icon::new(icon).flex_none().size(px(icon_size)).text_color(icon_color).into_any_element(),
                 None => div().flex_none().w(px(14.)).into_any_element(),
@@ -437,7 +437,7 @@ impl Render for QuickFix {
                         .px(px(6.))
                         .flex()
                         .items_center()
-                        .child(div().w_full().h(px(1.)).bg(t.veil(0x14)))
+                        .child(div().w_full().h(px(1.)).bg(t.surface_active))
                         .into_any_element(),
                 );
             }
@@ -468,7 +468,7 @@ impl Render for QuickFix {
             .rounded(px(10.))
             .bg(t.raised_bg)
             .border_1()
-            .border_color(t.veil(0x1f))
+            .border_color(t.border_default)
             .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
             .font_family(t.ui_font.clone())
             .text_color(t.text)
