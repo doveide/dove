@@ -805,6 +805,24 @@ pub(super) fn header(steps: &[Step], items: &[Item], live: bool, open: bool, too
     (title, rest.into_iter().map(|part| format!(" · {part}")).collect())
 }
 
+/// What follows the time of a log at work with no steps yet, whose own
+/// `items` so far are given: " · waiting for the model to reply · 794k tokens
+/// of context" (a long context the provider reads anew takes it half a
+/// minute). `None` once there is a step to show, or while a call that is no
+/// step runs (work handed out).
+pub(super) fn waiting_for_reply(steps: &[Step], items: &[Item], context_tokens: Option<u64>) -> Option<String> {
+    let calling =
+        items.iter().any(|item| matches!(item, Item::Tool(call) if matches!(call.status, ToolStatus::Pending | ToolStatus::Running)));
+    if !steps.is_empty() || calling {
+        return None;
+    }
+    let context = context_tokens
+        .filter(|tokens| *tokens > 0)
+        .map(|tokens| format!(" · {} tokens of context", super::chat::format_tokens(tokens)))
+        .unwrap_or_default();
+    Some(format!(" · waiting for the model to reply{context}"))
+}
+
 /// When the work of `range` started and how long it took: from the
 /// message that set it off (else its first item) to the item after it
 /// (else its last item's end, or now while it is at work).

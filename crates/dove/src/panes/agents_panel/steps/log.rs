@@ -21,9 +21,10 @@ use gpui_kit::*;
 
 use super::{
     At, Badge, Body, End, Facts, GroupLine, LONG, Object, Step, Tone, agents, console, group_line, groups, guard, header, icon_size, kind,
-    paused_header, span_until, steps, thought, took_label,
+    paused_header, span_until, steps, thought, took_label, waiting_for_reply,
 };
 use crate::{
+    agents::AgentSession,
     kit::{Btn, Control as _, role_icon},
     panes::{
         PaneDeps,
@@ -258,6 +259,29 @@ pub(in crate::panes::agents_panel) fn expand_log_rows(
     }
 }
 
+/// The header's title and rest for the log over item `range` of `session`:
+/// [`paused_header`] or [`header`], and before the first step what it waits
+/// for ([`waiting_for_reply`]; a compaction has its own banner).
+fn head_text(
+    session: &AgentSession,
+    steps: &[Step],
+    range: Range<usize>,
+    live: bool,
+    open: bool,
+    paused: bool,
+    took: Duration,
+) -> (String, String) {
+    let items = session.items();
+    if paused {
+        return paused_header(steps, items, open, took);
+    }
+    let (title, rest) = header(steps, items, live, open, took);
+    let waiting = (live && session.compacting().is_none())
+        .then(|| waiting_for_reply(steps, items.get(range).unwrap_or_default(), session.usage().context_tokens))
+        .flatten();
+    (title, waiting.unwrap_or(rest))
+}
+
 impl TaskView {
     /// When the log at `from` is paused by the user (#349): its clock stops at
     /// the pause and the lead's log shows Resume.
@@ -316,8 +340,7 @@ impl TaskView {
         let failed_only = open && wants_failed_only && failed_count > 0;
         let turn_end = range.end.checked_sub(1).and_then(|last| items.get(last)).and_then(|item| session.turn_end(item.id()));
         let took = span_until(items, session.times(), range.clone(), live, paused_since.unwrap_or_else(SystemTime::now), turn_end);
-        let (title, rest) =
-            if paused_since.is_some() { paused_header(&steps, items, open, took) } else { header(&steps, items, live, open, took) };
+        let (title, rest) = head_text(session, &steps, range.clone(), live, open, paused_since.is_some(), took);
         let folded = (open && steps.len() >= LONG && !all && !failed_only).then(|| {
             groups(&steps, items)
                 .into_iter()
@@ -409,11 +432,7 @@ impl TaskView {
         let turn_end = cached.range.end.checked_sub(1).and_then(|last| items.get(last)).and_then(|item| session.turn_end(item.id()));
         let took =
             span_until(items, session.times(), cached.range.clone(), cached.live, paused_since.unwrap_or_else(SystemTime::now), turn_end);
-        if paused_since.is_some() {
-            paused_header(&cached.steps, items, cached.open, took)
-        } else {
-            header(&cached.steps, items, cached.live, cached.open, took)
-        }
+        head_text(session, &cached.steps, cached.range.clone(), cached.live, cached.open, paused_since.is_some(), took)
     }
 
     /// Build the clickable header line shared by folded and open work logs.

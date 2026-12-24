@@ -3266,6 +3266,31 @@ mod tests {
         assert_eq!(took_label(Duration::from_secs(100)), "1m 40s");
     }
 
+    /// #727: a model reading a long conversation takes half a minute to its
+    /// first words; the log says so rather than only counting up.
+    #[test]
+    fn a_log_without_steps_says_it_waits_for_the_model() {
+        let waiting = |items: &[Item], context| {
+            let times = vec![at(0); items.len()];
+            steps::waiting_for_reply(&steps_of(items, &times, true, &[]), items, context)
+        };
+        let says = |text: &str| Some(text.to_string());
+        assert_eq!(waiting(&[], Some(793_945)), says(" · waiting for the model to reply · 794k tokens of context"));
+        // A new chat, or an agent that doesn't report its context.
+        assert_eq!(waiting(&[], Some(0)), says(" · waiting for the model to reply"));
+        assert_eq!(waiting(&[], None), says(" · waiting for the model to reply"));
+        // Blank thinking is nothing to see yet; its first words are.
+        let think = |text: &str| Item::Thinking { id: "t".into(), text: text.into() };
+        assert_eq!(waiting(&[think("")], None), says(" · waiting for the model to reply"));
+        assert_eq!(waiting(&[think("hmm")], None), None);
+        // A call at work that is no step (work handed out): not the model.
+        assert_eq!(waiting(&[Item::Tool(call(ToolKind::Task, "task", None, ToolStatus::Running))], None), None);
+        assert_eq!(
+            waiting(&[Item::Tool(call(ToolKind::Task, "task", None, ToolStatus::Done))], None),
+            says(" · waiting for the model to reply")
+        );
+    }
+
     /// #349: a log at work that you paused says so, and its time stops at
     /// the pause.
     #[test]
