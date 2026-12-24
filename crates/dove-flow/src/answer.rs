@@ -38,6 +38,57 @@ pub fn compact(flow: &Flow) -> String {
     out
 }
 
+/// Layout-free semantic view of `flow` for `FlowOp` AI editing: strips `[x, y]`
+/// canvas coordinates (`at`), wire waypoints (`via`), `comments`, `rev`, and
+/// inferable `wire.kind` so the model spends tokens on topology and logic, not
+/// pixels.
+pub fn compact_semantic(flow: &Flow) -> String {
+    let mut value = serde_json::to_value(flow).expect("a flow serializes");
+    strip_layout(&mut value);
+    let mut out = String::new();
+    write_object(&value, 0, false, &mut out);
+    out
+}
+
+fn strip_layout(value: &mut Json) {
+    let Some(map) = value.as_object_mut() else { return };
+    map.remove("rev");
+    map.remove("template");
+    if let Some(graph) = map.get_mut("graph") {
+        strip_graph_layout(graph);
+    }
+    if let Some(swarms) = map.get_mut("swarms").and_then(Json::as_object_mut) {
+        for swarm in swarms.values_mut() {
+            if let Some(graph) = swarm.get_mut("graph") {
+                strip_graph_layout(graph);
+            }
+        }
+    }
+}
+
+fn strip_graph_layout(graph: &mut Json) {
+    let Some(map) = graph.as_object_mut() else { return };
+    map.remove("comments");
+    if let Some(nodes) = map.get_mut("nodes").and_then(Json::as_array_mut) {
+        for node in nodes {
+            if let Some(obj) = node.as_object_mut() {
+                obj.remove("at");
+                if obj.get("name").and_then(Json::as_str) == Some("") {
+                    obj.remove("name");
+                }
+            }
+        }
+    }
+    if let Some(wires) = map.get_mut("wires").and_then(Json::as_array_mut) {
+        for wire in wires {
+            if let Some(obj) = wire.as_object_mut() {
+                obj.remove("via");
+                obj.remove("kind");
+            }
+        }
+    }
+}
+
 /// `value` one key a line; a graph, the swarms and each swarm likewise,
 /// nodes and wires one a line, the rest on one line.
 fn write_object(value: &Json, depth: usize, swarms: bool, out: &mut String) {

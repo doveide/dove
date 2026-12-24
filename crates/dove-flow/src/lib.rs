@@ -10,12 +10,16 @@
 //! default flow ([`default`]), the templates ([`templates`]) and the files
 //! ([`store`]). No GPUI, no LLM.
 
+pub mod ai_session;
 pub mod answer;
 pub mod default;
 pub mod diff;
 pub mod gallery;
+pub mod layout;
+pub mod live_scene;
 pub mod merge;
 pub mod model;
+pub mod ops;
 pub mod ports;
 pub mod project;
 pub mod runs;
@@ -23,6 +27,7 @@ pub mod saves;
 pub mod store;
 pub mod templates;
 pub mod validate;
+pub mod verify;
 pub mod versions;
 
 use serde::{Deserialize, Serialize};
