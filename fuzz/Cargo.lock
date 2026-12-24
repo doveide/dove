@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "dove-agent"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "dove-agent-model"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "dove-build"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "dove-os",
  "serde",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "dove-config"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dove-home",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "dove-dap"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dove-build",
@@ -1267,14 +1267,14 @@ dependencies = [
 
 [[package]]
 name = "dove-diff"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "imara-diff",
 ]
 
 [[package]]
 name = "dove-flow"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "dove-os",
  "serde",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "dove-git"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dove-diff",
@@ -1312,14 +1312,14 @@ dependencies = [
 
 [[package]]
 name = "dove-home"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "dirs",
 ]
 
 [[package]]
 name = "dove-llm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "dove-lsp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dove-build",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "dove-os"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "block2",
  "core-foundation 0.10.1",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "dove-remote"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dove-home",
@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "dove-share"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dove-os",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "dove-tests"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "dove-build",
  "dove-os",
