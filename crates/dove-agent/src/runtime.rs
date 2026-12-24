@@ -341,6 +341,12 @@ impl Shared {
                 if name == "task" {
                     return task.clone();
                 }
+                if name == "graph"
+                    && crate::tools::graph::enabled()
+                    && allowed.is_none_or(|allowed| allowed.iter().any(|t| t == "graph" || t == "read" || t == "search"))
+                {
+                    return Some(tool);
+                }
                 if allowed.is_some_and(|allowed| !allowed.contains(&name)) {
                     return None;
                 }

@@ -13,7 +13,7 @@
 
 use std::{
     collections::HashMap,
-    io::{BufRead, Write},
+    io::{BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -1233,8 +1233,11 @@ fn run(cli: Cli) -> anyhow::Result<bool> {
     let events = session.events();
     let mut out = Transcript::new(cli.json);
     // What a paused guard nobody answers takes: --approve, else the config's.
-    let mode = cli.approve.or_else(|| native::agent_dir().map(|dir| dove_agent::load_defaults(&dir).approval));
-    let mut answers = Answers::new(std::io::stdin().lock(), mode.unwrap_or(ApprovalMode::Yolo));
+    let mode =
+        cli.approve.or_else(|| native::agent_dir().map(|dir| dove_agent::load_defaults(&dir).approval)).unwrap_or(ApprovalMode::Yolo);
+    // Under `--approve yolo` with a non-interactive stdin (CI / subprocess pipes),
+    // never block waiting for terminal input on a paused guard.
+    let mut answers = Answers::new(std::io::stdin().lock(), mode).unattended(mode == ApprovalMode::Yolo && !std::io::stdin().is_terminal());
     let mut outcome = drive(&session, &cli.prompt, true, strict_flow, &mut out, &mut answers)?;
     for (pause, prompt) in &cli.then {
         if !matches!(outcome, Some(Ok(()))) {
@@ -1429,6 +1432,11 @@ struct Answers<R> {
 impl<R: BufRead> Answers<R> {
     fn new(input: R, mode: ApprovalMode) -> Self {
         Self { input, closed: false, mode }
+    }
+
+    fn unattended(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
     }
 
     /// The chosen option's id; never blocks once the input is closed.

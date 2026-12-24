@@ -62,7 +62,7 @@ impl Payload {
             from: Some(node.clone()),
             text: result.output.clone(),
             data: result.structured_output.clone(),
-            files: Vec::new(),
+            files: result.files.clone(),
             ok: Some(result.exit_code == 0),
         }
     }
@@ -228,6 +228,10 @@ struct State {
     /// The session it is saved with, and its end once it finished.
     session: Option<String>,
     saved_end: Option<(i64, String, f64)>,
+    /// Pre-merge base file snapshots and isolated worker patches captured for
+    /// zero-token `p-ddmin` fault localization when a downstream `RunTests` fails.
+    patch_base: BTreeMap<String, Vec<u8>>,
+    worker_patches: BTreeMap<String, crate::tools::graph::patch::Patch>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -354,6 +358,7 @@ impl FlowRun {
         let _ = self.spawner.set(spawner);
         self.connect_reviver();
         self.begin_record();
+        crate::flow::trace::emit_flow_header(&self.compiled.flow, &self.id, &self.payload.text);
         self.event(FlowEvent::RunStarted {
             run: self.id.clone(),
             trigger: self.trigger.clone(),
@@ -825,6 +830,54 @@ impl FlowRun {
         }
         self.set_node(&hop.to, NodeState::Running, Some(format!("retry {used} of {allowed}")));
         (self.cx.wake)();
+    }
+
+    /// Record a cleanly merged isolated worker's modified files (and first-seen base bytes)
+    /// so a downstream `RunTests`/`Build` failure can run zero-token `p-ddmin` localization.
+    pub(crate) fn record_worker_patch(&self, worker_id: &str, base: BTreeMap<String, Vec<u8>>, files: BTreeMap<String, Vec<u8>>) {
+        if files.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        for (rel, bytes) in base {
+            state.patch_base.entry(rel).or_insert(bytes);
+        }
+        state
+            .worker_patches
+            .insert(worker_id.to_owned(), crate::tools::graph::patch::Patch { id: worker_id.to_owned(), deps: Default::default(), files });
+    }
+
+    /// Run zero-token `p-ddmin` localization over merged parallel worker patches when
+    /// a `RunTests` or `Build` node fails after >= 2 isolated workers merged.
+    pub(crate) fn localize_test_failure(&self, node: &NodePath, cwd: &Path, kind: &NodeKind) -> Option<String> {
+        if !super::localize::pddmin_enabled() {
+            return None;
+        }
+        let (base, patches) = {
+            let state = self.lock();
+            if state.worker_patches.len() < 2 {
+                return None;
+            }
+            (state.patch_base.clone(), state.worker_patches.values().cloned().collect::<Vec<_>>())
+        };
+        let command = match kind {
+            NodeKind::RunTests { command: Some(cmd), .. } if !cmd.trim().is_empty() => cmd.trim().to_owned(),
+            NodeKind::RunTests { filter, .. } if cwd.join("Cargo.toml").exists() => match filter.as_deref().map(str::trim) {
+                Some(f) if !f.is_empty() => format!("cargo test {f}"),
+                _ => "cargo test".to_owned(),
+            },
+            NodeKind::Build { check_only, .. } if cwd.join("Cargo.toml").exists() => {
+                if *check_only {
+                    "cargo check".to_owned()
+                } else {
+                    "cargo build".to_owned()
+                }
+            }
+            _ => return None,
+        };
+        let res = super::localize::localize_in_temp_workspace(cwd, base, patches, &command, 12)?;
+        super::trace::emit_pddmin(Some(node), &res.culprits, res.probes, res.total_workers, res.elapsed_ms);
+        Some(res.diagnostic_block)
     }
 
     /// The entry agent's next instruction from a retry back-edge, once.

@@ -1550,18 +1550,7 @@ impl Agent {
             }
             return;
         };
-        let spec = TaskSpec {
-            name: None,
-            agent: Some(agent.clone()),
-            task: policy::review_brief(change),
-            role: None,
-            model: None,
-            effort: None,
-            output_schema: None,
-            resume: None,
-            isolated: false,
-            merge: None,
-        };
+        let spec = TaskSpec { agent: Some(agent.clone()), task: policy::review_brief(change), ..TaskSpec::default() };
         self.saved_notice(NoticeLevel::Info, policy::review_notice(change));
         let started = spawner.spawn_batch("dove-review", "", vec![spec]);
         if let Some(error) = started.into_iter().find_map(|started| started.error) {
@@ -3695,6 +3684,18 @@ impl Agent {
                     if shown {
                         self.reconcile(&blocks, &message);
                     }
+                    let tc_count = message.content.iter().filter(|b| matches!(b, Content::ToolCall { .. })).count();
+                    let agent_label = self.agent_name.as_deref().or_else(|| self.flock.as_ref().map(|m| m.name())).or(Some("lead"));
+                    crate::flow::trace::emit_llm_turn(
+                        self.node.as_deref(),
+                        agent_label,
+                        &model.provider,
+                        &model.id,
+                        &message.usage,
+                        &format!("{:?}", message.stop_reason).to_lowercase(),
+                        gate.elapsed().as_millis() as u64,
+                        tc_count,
+                    );
                     return if message.stop_reason == StopReason::Aborted {
                         Streamed::Aborted(message)
                     } else {
@@ -4045,20 +4046,26 @@ impl Agent {
         let messages = summarized.count();
         (self.emit)(Event::Compaction(CompactionEvent::Started { turns }));
         (self.emit)(Event::Compaction(CompactionEvent::Progress { messages, written: 0, expected: NOTES_TOKENS }));
-        let auth = match self.auth(model) {
-            Ok(auth) => auth,
-            Err(error) => return failed(self, error),
-        };
-        let in_place = if fits { self.notes_in_place(&plan, model, &auth, &settings, messages) } else { Ok(None) };
-        let summary = match in_place {
-            Ok(Some(notes)) => Ok(assemble_summary(&plan, Some(&notes), None)),
-            Ok(None) => {
-                if fits {
-                    log::debug!("compaction in-place notes unavailable; falling back to retold summary");
+        let summary = if crate::session::compaction::choose_compaction_tier(&plan, manual)
+            == crate::session::compaction::CompactionTier::AlgebraicFast
+        {
+            Ok(crate::session::compaction::algebraic_summary(&plan))
+        } else {
+            let auth = match self.auth(model) {
+                Ok(auth) => auth,
+                Err(error) => return failed(self, error),
+            };
+            let in_place = if fits { self.notes_in_place(&plan, model, &auth, &settings, messages) } else { Ok(None) };
+            match in_place {
+                Ok(Some(notes)) => Ok(assemble_summary(&plan, Some(&notes), None)),
+                Ok(None) => {
+                    if fits {
+                        log::debug!("compaction in-place notes unavailable; falling back to retold summary");
+                    }
+                    self.notes_retold(&plan, model, &auth, &settings, messages)
                 }
-                self.notes_retold(&plan, model, &auth, &settings, messages)
+                Err(stopped) => Err(stopped),
             }
-            Err(stopped) => Err(stopped),
         };
         let summary = match summary {
             Ok(summary) => summary,

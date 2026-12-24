@@ -63,7 +63,10 @@ pub(crate) const MAILBOX_CAP: usize = 100;
 pub(crate) const BRIEFING_CHARS: usize = 6000;
 /// One message's excerpt in a briefing.
 const BRIEFING_ITEM_CHARS: usize = 700;
-/// A result's summary in a briefing (the report itself is never cut).
+/// A result's inline budget in a briefing when it fits cleanly (eliminates an
+/// extra `inbox` round-trip while staying well inside [`BRIEFING_CHARS`]).
+const RESULT_INLINE_BRIEFING_CHARS: usize = 2_800;
+/// A result's short summary when many results compete for the briefing budget.
 const RESULT_SUMMARY_CHARS: usize = 300;
 /// The channel of everyone in a run.
 pub(crate) const FLOCK_CHANNEL: &str = "#flock";
@@ -977,6 +980,8 @@ struct Seat {
     told_to_stop: Arc<AtomicBool>,
     /// A teammate's agent (Live Share): mail goes to its relay.
     proxy: Option<Proxy>,
+    /// Highest `ContractLedger` sequence already shown to this seat.
+    last_contract_seq: u64,
 }
 
 struct Run {
@@ -1010,6 +1015,8 @@ struct Run {
     /// A team run whose store is a stand-in until the first local run's
     /// comes.
     adopt: bool,
+    /// Monotone contract-superseding ledger for bounded A2A contract digests.
+    contracts: super::mailbox_policy::ContractLedger,
 }
 
 #[derive(Default)]
@@ -1115,6 +1122,7 @@ impl Hub {
             asked: HashMap::new(),
             team: false,
             adopt: false,
+            contracts: Default::default(),
         };
         // A team run waiting for a store takes this one: ids must be common.
         for team in st.runs.values_mut().filter(|run| run.adopt) {
@@ -1301,6 +1309,7 @@ impl Hub {
             asked: HashMap::new(),
             team: true,
             adopt,
+            contracts: Default::default(),
         };
         st.runs.insert(key, run);
         key
@@ -1440,6 +1449,7 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         node: None,
         alias: None,
         proxy: None,
+        last_contract_seq: 0,
     }
 }
 
@@ -1909,6 +1919,11 @@ impl Drop for Member {
 }
 
 impl Member {
+    /// This member's bus name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// A worker of this agent joins, before it starts: a copy of flow node
     /// `node` when it is one.
     pub fn join_child(&self, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Arc<Member> {
@@ -2415,25 +2430,47 @@ impl Member {
         });
         let mut text = format!(
             "<flock-briefing>\nNew messages for @{}. Reply with `message` (`to`, or `reply_to` to keep a thread); `inbox` \
-             has them in full.\n",
+             has any clipped messages in full.\n",
             self.name
         );
         let mut shown = Vec::new();
+        let mut fully_inlined = Vec::new();
+        let inline_results = rows.iter().filter(|r| r.kind == MessageKind::Result).count() <= 2;
         for row in &rows {
-            let line = briefing_line(row);
+            let (line, full) = briefing_line_ex(row, inline_results);
             if text.len() + line.len() > BRIEFING_CHARS && !shown.is_empty() {
                 break;
             }
             text.push_str(&line);
             shown.push(row.id);
+            if full {
+                fully_inlined.push(row.id);
+            }
         }
         let more = rows.len() - shown.len();
         if more > 0 {
             text.push_str(&format!("+{more} more unread: call `inbox`.\n"));
         }
+        let last_seq = st.seats.get(&self.key).map_or(0, |s| s.last_contract_seq);
+        let (contract_digest, included_seq) = run.contracts.render_digest_with_seq(last_seq);
+        let mut advanced_contract_seq = None;
+        if included_seq > last_seq && contract_digest.lines().count() > 1 && text.len() + contract_digest.len() <= BRIEFING_CHARS + 1_600 {
+            text.push_str(&contract_digest);
+            advanced_contract_seq = Some(included_seq);
+        }
         text.push_str("</flock-briefing>");
         if let Err(error) = run.store.mark(&run.session, &self.name, &shown, Mark::Delivered, now_ms()) {
             log::warn!("flock: can't mark messages delivered: {error:#}");
+        }
+        if !fully_inlined.is_empty()
+            && let Err(error) = run.store.mark(&run.session, &self.name, &fully_inlined, Mark::Read, now_ms())
+        {
+            log::warn!("flock: can't mark inlined messages read: {error:#}");
+        }
+        if let Some(seq) = advanced_contract_seq
+            && let Some(seat) = st.seats.get_mut(&self.key)
+        {
+            seat.last_contract_seq = seq;
         }
         Some(text)
     }
@@ -2469,6 +2506,10 @@ impl Member {
         if body.trim().is_empty() {
             return Err("The message is empty.".into());
         }
+        if filtered && super::mailbox_policy::zero_ack_enabled() && super::mailbox_policy::is_low_signal_ack(body) {
+            crate::flow::trace::emit_mail_suppressed(&self.name, to.unwrap_or("thread"), "zero_ack", body.len());
+            return Ok(Sent { id: 0, channel: None, receipts: Vec::new() });
+        }
         let mut st = self.hub.lock();
         let target = match (to.map(str::trim).filter(|to| !to.is_empty()), reply_to) {
             (Some(to), _) => st.resolve(self.key, to, members, filtered)?,
@@ -2481,7 +2522,23 @@ impl Member {
                 return Err(format!("There is no message #{parent} to reply to."));
             }
         }
-        self.post(&mut st, target, MessageKind::Message, body, reply_to, requires_ack)
+        let mut contract_meta: Option<(&'static str, String, u64)> = None;
+        if let Some((intent, topic)) = super::mailbox_policy::parse_structured_intent(body) {
+            let run_key = st.seats.get(&self.key).map(|s| s.run);
+            if let Some(run) = run_key.and_then(|rk| st.runs.get_mut(&rk))
+                && let Ok(seq) = run.contracts.post(self.name.as_ref(), intent, topic.clone(), body)
+            {
+                contract_meta = Some((intent.label(), topic, seq));
+            }
+        }
+        let sent = self.post(&mut st, target, MessageKind::Message, body, reply_to, requires_ack)?;
+        let woken = sent.receipts.iter().filter(|(_, r)| *r == Receipt::Woken).count();
+        let (intent, topic, seq) = match &contract_meta {
+            Some((i, t, s)) => (Some(*i), Some(t.as_str()), Some(*s)),
+            None => (None, None, None),
+        };
+        crate::flow::trace::emit_mail(&self.name, to.unwrap_or("thread"), "message", intent, topic, seq, woken, body.len());
+        Ok(sent)
     }
 
     /// Where a reply to `parent` goes: its channel, or everyone else in its
@@ -2865,6 +2922,12 @@ impl Member {
         if body.trim().is_empty() {
             return Err("The message is empty.".into());
         }
+        if super::mailbox_policy::zero_ack_enabled() && super::mailbox_policy::is_low_signal_ack(body) {
+            return Err(
+                "Zero-Ack Law: low-signal acknowledgement suppressed; send only substantive CONTRACT, QUERY, ANSWER, or BLOCKER updates."
+                    .into(),
+            );
+        }
         let mut st = self.hub.lock();
         let keys = st.local_target(to)?;
         let (_, run) = st.run_of(self.key)?;
@@ -3196,29 +3259,48 @@ fn parse_entries(rows: &[String]) -> Vec<Entry> {
     rows.iter().filter_map(|row| crate::session::store::worker_entry(row)).collect()
 }
 
-fn briefing_line(row: &Stored) -> String {
+fn briefing_line_ex(row: &Stored, inline_results: bool) -> (String, bool) {
     let body = excerpt(&row.body, BRIEFING_ITEM_CHARS);
     let thread = row.reply_to.map(|parent| format!(" (reply to #{parent})")).unwrap_or_default();
     let place = if row.is_channel() { format!(" in {}", row.conversation) } else { String::new() };
     let ack = if row.requires_ack { format!(" [ack requested: `ack` {}]", row.id) } else { String::new() };
     match row.kind {
         MessageKind::Question => {
-            format!("- Question #{} from @{}: they wait for your `answer` (question_id {}): {body}\n", row.id, row.from, row.id)
+            (format!("- Question #{} from @{}: they wait for your `answer` (question_id {}): {body}\n", row.id, row.from, row.id), false)
         }
-        MessageKind::Answer => format!("- Answer #{} from @{}{thread}: {body}\n", row.id, row.from),
-        MessageKind::Handoff => format!("- Handoff #{} from @{}{ack}: {body}\n", row.id, row.from),
-        MessageKind::Message => format!("- Message #{} from @{}{place}{thread}{ack}: {body}\n", row.id, row.from),
+        MessageKind::Answer => (format!("- Answer #{} from @{}{thread}: {body}\n", row.id, row.from), false),
+        MessageKind::Handoff => (format!("- Handoff #{} from @{}{ack}: {body}\n", row.id, row.from), false),
+        MessageKind::Message => (format!("- Message #{} from @{}{place}{thread}{ack}: {body}\n", row.id, row.from), false),
         MessageKind::Result => {
-            format!("- Result #{} from @{}: {}. Its full report: `wait_agents` or `inbox`.\n", row.id, row.from, result_summary(&row.body))
+            if inline_results && row.body.len() <= RESULT_INLINE_BRIEFING_CHARS {
+                (format!("- Result #{} from @{}: {}\n{}\n", row.id, row.from, result_summary(&row.body), row.body.trim()), true)
+            } else {
+                (
+                    format!(
+                        "- Result #{} from @{}: {}. Its full report: `wait_agents` or `inbox`.\n",
+                        row.id,
+                        row.from,
+                        result_summary(&row.body)
+                    ),
+                    false,
+                )
+            }
         }
     }
 }
 
-/// `done: <the report's opening>` from a result envelope.
+/// `done: <the report's opening>` from a result envelope (including ground-truth `files="…"` when present).
 fn result_summary(envelope: &str) -> String {
     let status = envelope.split("status=\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or("finished");
+    let files = envelope
+        .split("files=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .filter(|f| !f.is_empty())
+        .map(|f| format!(" [files: {f}]"))
+        .unwrap_or_default();
     let output = envelope.split_once("<output>").map_or(envelope, |(_, rest)| rest.split("</output>").next().unwrap_or(rest));
-    format!("{status}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
+    format!("{status}{files}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
 }
 
 /// `text` on one line, at most `max` chars, `…` when cut.

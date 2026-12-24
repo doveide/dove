@@ -452,6 +452,9 @@ fn ref_arg(args: &Json, key: &str) -> Result<Option<i64>, String> {
 }
 
 fn render_sent(verb: &str, sent: &Sent) -> String {
+    if sent.id == 0 && sent.receipts.is_empty() {
+        return "Suppressed low-signal acknowledgement (Zero-Ack Law); no peer woken — continue working.".to_owned();
+    }
     let receipts: Vec<String> = sent.receipts.iter().map(|(name, receipt)| format!("@{name} ({})", receipt.describe())).collect();
     match &sent.channel {
         Some(channel) => format!("{verb} #{} to {channel}: {}.", sent.id, receipts.join(", ")),

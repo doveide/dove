@@ -151,6 +151,133 @@ pub fn pack_prompt_context(cwd: &Path, prompt: &str) -> Option<String> {
     pack_prompt_context_inner(cwd, prompt, MIN_AUTO_FILES)
 }
 
+/// Deterministically pack compact `<code-graph-ir>` context for a delegated subagent's Turn-0
+/// user prompt (works down to `min_files = 1` so greenfield projects benefit too).
+/// Combines symbol-level Code Graph IR with compact public-API file outlines for any existing
+/// files named in `files`, `context`, or `task` (bounded to ~3,200 chars / ~800 tokens).
+pub fn pack_task_context(cwd: &Path, context: &str, task: &str, files: &[String]) -> Option<String> {
+    if !super::enabled() {
+        return None;
+    }
+    const MAX_TASK_PACK_CHARS: usize = 3_200;
+    let combined = if context.trim().is_empty() { task.to_owned() } else { format!("{context}\n{task}") };
+
+    let mut out = String::new();
+    let mut outlined_files: HashSet<String> = HashSet::new();
+
+    // 1. Existing file API outlines from explicit `files` plus paths mentioned in `context`/`task`.
+    let mut paths: Vec<String> = Vec::new();
+    for p in files {
+        let clean = p.replace('\\', "/").trim_start_matches("./").to_owned();
+        if !clean.is_empty()
+            && !Path::new(&clean).is_absolute()
+            && !clean.split('/').any(|seg| seg == "..")
+            && cwd.join(&clean).is_file()
+            && outlined_files.insert(clean.clone())
+        {
+            paths.push(clean);
+        }
+    }
+    for p in extract_existing_paths(cwd, &combined) {
+        if cwd.join(&p).is_file() && outlined_files.insert(p.clone()) {
+            paths.push(p);
+        }
+    }
+    paths.truncate(8);
+
+    if !paths.is_empty() {
+        let mut outlines = String::new();
+        for rel in &paths {
+            if outlines.len() > 2_000 {
+                break;
+            }
+            if let Some(summary) = compact_file_outline(&cwd.join(rel), rel) {
+                outlines.push_str(&summary);
+            }
+        }
+        if !outlines.is_empty() {
+            out.push_str("## Referenced File APIs (auto-packed)\n");
+            out.push_str(&outlines);
+        }
+    }
+
+    // 2. Symbol-level Code Graph IR (callers, callees, definitions) with `min_files = 1`.
+    if let Some(sym_pack) = pack_prompt_context_inner(cwd, &combined, 1) {
+        let inner_body = if out.is_empty() {
+            sym_pack.as_str()
+        } else {
+            let trimmed_sym = sym_pack.trim();
+            let after_open = if trimmed_sym.starts_with("<code-graph-ir") {
+                trimmed_sym.split_once('\n').map_or(trimmed_sym, |(_, rest)| rest)
+            } else {
+                trimmed_sym
+            };
+            after_open.trim().strip_suffix("</code-graph-ir>").unwrap_or(after_open).trim()
+        };
+        let remaining = MAX_TASK_PACK_CHARS.saturating_sub(out.len());
+        if remaining > 240 && !inner_body.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            if inner_body.len() <= remaining {
+                out.push_str(inner_body);
+            } else {
+                let cut = inner_body.char_indices().take_while(|(i, _)| *i < remaining).last().map_or(0, |(i, _)| i);
+                out.push_str(&inner_body[..cut]);
+                if out.starts_with("<code-graph-ir") {
+                    out.push_str("\n</code-graph-ir>");
+                }
+            }
+        }
+    }
+
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("<code-graph-ir") {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("<code-graph-ir source=\"task-pack\">\n{trimmed}\n</code-graph-ir>"))
+    }
+}
+
+/// Compact deterministic signature outline of a source file (Rust / TS / JS / Python / C++ / Go):
+/// keeps `pub` / exported types, traits, structs, enums, functions, and module/import lines.
+fn compact_file_outline(path: &Path, rel: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut lines = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
+            continue;
+        }
+        let interesting = t.starts_with("pub ")
+            || t.starts_with("struct ")
+            || t.starts_with("enum ")
+            || t.starts_with("trait ")
+            || t.starts_with("fn ")
+            || t.starts_with("impl ")
+            || t.starts_with("mod ")
+            || t.starts_with("export ")
+            || t.starts_with("class ")
+            || t.starts_with("def ")
+            || t.starts_with("interface ")
+            || t.starts_with("type ");
+        if interesting {
+            let clipped: String = t.chars().take(110).collect();
+            lines.push(format!("  L{}: {clipped}", idx + 1));
+            if lines.len() >= 18 {
+                break;
+            }
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!("- `{rel}` ({} lines):\n{}\n", raw.lines().count(), lines.join("\n")))
+}
+
 pub(crate) fn pack_prompt_context_inner(cwd: &Path, prompt: &str, min_files: usize) -> Option<String> {
     if prompt.trim().is_empty() || !has_min_source_files(cwd, min_files) {
         return None;

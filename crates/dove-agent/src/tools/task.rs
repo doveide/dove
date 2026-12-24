@@ -106,7 +106,9 @@ fn description(agents: &[AgentDef], pick_models: bool, flow: bool) -> String {
          - `isolated`: work in its own copy of the project with its own build directory; its changes merge back \
          when it finishes (a conflict leaves your tree untouched and names the files). For 4+ agents building at \
          once, or overlapping files. `merge`: `\"markers\"` merges a conflict with markers, `\"review\"` leaves it \
-         for the user.\n\n\
+         for the user.\n\
+         - `files`: optional file paths whose public API outlines are auto-packed into the agent's first turn.\n\
+         - `owns`: optional file paths/prefixes this agent exclusively edits (overlaps auto-enable `isolated`).\n\n\
          {heading}",
     );
     for agent in agents {
@@ -228,13 +230,20 @@ fn report_text(result: &TaskResult) -> String {
 /// text back (the Flock bus's briefing, the agent pane, review replies).
 fn envelope(result: &TaskResult, output: &str) -> String {
     let model = result.model.as_deref().map(|model| format!(" model=\"{}\"", attribute(model))).unwrap_or_default();
+    let files = if result.files.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<&str> = result.files.iter().take(12).map(String::as_str).collect();
+        let more = if result.files.len() > 12 { format!(" (+{} more)", result.files.len() - 12) } else { String::new() };
+        format!(" files=\"{}{more}\"", attribute(&shown.join(", ")))
+    };
     let status = match (result.exit_code, result.stopped) {
         (0, _) => "done",
         (_, true) => "stopped",
         _ => "failed",
     };
     format!(
-        "<{REPORT_TAG} from=\"{}\" agent=\"{}\"{model} status=\"{status}\" took=\"{}\">\n<output>\n{output}\n</output>\n</{REPORT_TAG}>",
+        "<{REPORT_TAG} from=\"{}\" agent=\"{}\"{model}{files} status=\"{status}\" took=\"{}\">\n<output>\n{output}\n</output>\n</{REPORT_TAG}>",
         attribute(&result.id),
         attribute(&result.agent),
         format_duration(result.duration),
@@ -285,6 +294,34 @@ fn parse_tasks(args: &Json) -> Result<(String, Vec<(TaskSpec, bool)>), String> {
     Ok((context, specs))
 }
 
+/// Auto-enable `isolated = true` on concurrent tasks whose declared `owns` paths overlap.
+fn auto_isolate_overlaps(specs: &mut [TaskSpec]) {
+    let overlaps = |a: &str, b: &str| {
+        let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+        a == "." || b == "." || a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+    };
+    let mut mark = vec![false; specs.len()];
+    for i in 0..specs.len() {
+        if specs[i].owns.is_empty() {
+            continue;
+        }
+        for j in (i + 1)..specs.len() {
+            if specs[j].owns.is_empty() {
+                continue;
+            }
+            if specs[i].owns.iter().any(|a| specs[j].owns.iter().any(|b| overlaps(a, b))) {
+                mark[i] = true;
+                mark[j] = true;
+            }
+        }
+    }
+    for (spec, isolated) in specs.iter_mut().zip(mark) {
+        if isolated {
+            spec.isolated = true;
+        }
+    }
+}
+
 /// `tasks[index]`, and whether it blocks the call (`all_blocking`: the
 /// call's own `blocking`).
 fn parse_item(index: usize, task: &Json, all_blocking: bool) -> Result<(TaskSpec, bool), String> {
@@ -301,6 +338,23 @@ fn parse_item(index: usize, task: &Json, all_blocking: bool) -> Result<(TaskSpec
     // A revived agent keeps its name; others are named by position in
     // the whole call, whichever group runs them.
     let name = resume.clone().or(name).unwrap_or_else(|| default_name(agent.as_deref().unwrap_or(DEFAULT_AGENT), index));
+    let string_list = |key: &str| -> Vec<String> {
+        task.get(key)
+            .and_then(Json::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(|v| {
+                        let norm = v.trim().replace('\\', "/");
+                        let stripped = norm.trim_start_matches("./").trim_end_matches('/');
+                        if stripped.is_empty() && !norm.is_empty() { ".".to_owned() } else { stripped.to_owned() }
+                    })
+                    .filter(|v| !v.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let blocking = all_blocking || task.get("blocking").and_then(Json::as_bool).unwrap_or(false);
     Ok((
         TaskSpec {
@@ -326,6 +380,8 @@ fn parse_item(index: usize, task: &Json, all_blocking: bool) -> Result<(TaskSpec
                         .ok_or_else(|| format!("tasks[{index}].merge `{name}` isn't a merge mode; use patch, markers or review"))?,
                 ),
             },
+            files: string_list("files"),
+            owns: string_list("owns"),
         },
         blocking,
     ))
@@ -492,7 +548,9 @@ impl Tool for TaskTool {
                                 "blocking": { "type": "boolean" },
                                 "resume": { "type": "string" },
                                 "isolated": { "type": "boolean" },
-                                "merge": { "type": "string", "enum": ["patch", "markers", "review"] }
+                                "merge": { "type": "string", "enum": ["patch", "markers", "review"] },
+                                "files": { "type": "array", "items": { "type": "string" } },
+                                "owns": { "type": "array", "items": { "type": "string" } }
                             },
                             "required": ["task"]
                         }
@@ -519,7 +577,9 @@ impl Tool for TaskTool {
             Ok(parsed) => parsed,
             Err(message) => return util::err(message),
         };
-        let (specs, blocks): (Vec<TaskSpec>, Vec<bool>) = specs.into_iter().unzip();
+        let (mut specs, blocks): (Vec<TaskSpec>, Vec<bool>) = specs.into_iter().unzip();
+        // Auto-isolate any concurrent siblings whose declared `owns` paths overlap.
+        auto_isolate_overlaps(&mut specs);
         // A `resume` without `agent` continues whichever agent that was.
         if let Some(roster) = &self.roster
             && let Some(error) = specs.iter().enumerate().find_map(|(index, spec)| {
@@ -624,6 +684,7 @@ mod tests {
                     stopped: false,
                     output: self.output.clone(),
                     structured_output: None,
+                    files: Vec::new(),
                     usage: Usage::default(),
                     duration: Duration::from_millis(1500),
                 })
@@ -817,6 +878,7 @@ mod tests {
             stopped: false,
             output: "  \n".into(),
             structured_output: None,
+            files: Vec::new(),
             usage: Usage::default(),
             duration: Duration::from_secs(185),
         };

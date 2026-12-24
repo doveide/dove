@@ -466,18 +466,7 @@ mod tests {
     use super::*;
 
     fn spec(name: &str, agent: Option<&str>) -> TaskSpec {
-        TaskSpec {
-            name: Some(name.into()),
-            agent: agent.map(Into::into),
-            task: "t".into(),
-            role: None,
-            model: None,
-            effort: None,
-            output_schema: None,
-            resume: None,
-            isolated: false,
-            merge: None,
-        }
+        TaskSpec { name: Some(name.into()), agent: agent.map(Into::into), task: "t".into(), ..TaskSpec::default() }
     }
 
     #[test]

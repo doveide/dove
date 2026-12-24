@@ -239,6 +239,16 @@ impl Gateway {
         if self.refused.contains(&spec.name) {
             return Ok((tool, spec.name, inner));
         }
+        // Unwrap accidental double-enveloping where a model nests
+        // `{"name": "<same>", "args": {...}}` inside `args` (observed on DeepSeek V4.1 Flash).
+        let mut inner = inner;
+        while let Some((nested_name, nested_args)) = gateway_call(RUN, &inner)
+            && current_name(nested_name.trim()) == spec.name
+            && nested_args.is_object()
+            && nested_args != inner
+        {
+            inner = nested_args;
+        }
         if !inner.is_object() {
             return Err(format!("`args` must be an object of `{}`'s arguments. Its parameters: {}", spec.name, compact(&spec.parameters)));
         }
@@ -542,6 +552,13 @@ mod tests {
         assert_eq!(gateway.resolve(&wrapped).unwrap().1, "read");
         let read = harness.run(run.as_ref(), wrapped);
         assert!(!read.is_error && harness.text(&read).contains("alpha"), "{}", harness.text(&read));
+        // Double-wrapped same-tool envelope (`{"name":"read","args":{"name":"read","args":{...}}}`) unwraps cleanly too.
+        let double_same = json!({ "name": "read", "args": { "name": "read", "args": { "path": "a.txt" } } });
+        let (_, resolved_name, resolved_args) = gateway.resolve(&double_same).unwrap();
+        assert_eq!(resolved_name, "read");
+        assert_eq!(resolved_args, json!({ "path": "a.txt" }));
+        let read2 = harness.run(run.as_ref(), double_same);
+        assert!(!read2.is_error && harness.text(&read2).contains("alpha"), "{}", harness.text(&read2));
         let empty = harness.run(run.as_ref(), json!({ "name": "tool", "args": {} }));
         assert!(empty.is_error && harness.text(&empty).starts_with("`tool` needs `name`"), "{}", harness.text(&empty));
     }

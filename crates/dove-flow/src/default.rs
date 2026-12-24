@@ -37,19 +37,19 @@ pub fn bundled() -> Vec<Definition> {
         (
             "worker",
             "Makes changes in the project: implements features, fixes bugs, refactors, writes tests. Reads, edits, builds and tests; the default agent.",
-            list(&["read", "write", "edit", "bash", "search", "files", "lsp", "build", "service", "web"]),
+            list(&["read", "write", "edit", "bash", "search", "files", "graph", "lsp", "build", "service", "web"]),
             true,
         ),
         (
             "runner",
             "Reads the code to answer a question about it: where something is, how it works, what uses it. Read-only and quick.",
-            list(&["read", "search", "files"]),
+            list(&["read", "search", "files", "graph"]),
             false,
         ),
         (
             "reviewer",
             "Reviews a diff, a set of files or a worker's report and returns a verdict with concrete issues, each with its location and fix.",
-            list(&["read", "search", "files", "bash"]),
+            list(&["read", "search", "files", "graph", "bash"]),
             false,
         ),
     ]

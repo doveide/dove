@@ -53,6 +53,31 @@ pub(crate) const TARGET_DIR: &str = ".flock-target";
 
 /// Merges into a tree happen one at a time.
 static MERGE: Mutex<()> = Mutex::new(());
+/// Serializes `git worktree add` on the shared repository metadata when many parallel workers spawn at once.
+static WORKTREE_ADD: Mutex<()> = Mutex::new(());
+
+/// Untracked build directories that should never be copied or indexed into isolated worktrees.
+fn is_untracked_build_dir(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or("");
+    matches!(first, TARGET_DIR | "target" | "node_modules" | ".worktrees")
+}
+
+/// Stage all changes in `copy` while excluding local build directories without tripping
+/// Git's exit-1 error when a `:(exclude)` pathspec is already matched by `.gitignore`.
+fn stage_worktree(copy: &Path) -> Result<(), String> {
+    let mut owned: Vec<String> = Vec::new();
+    for dir in [TARGET_DIR, "target"] {
+        if copy.join(dir).exists() && git(copy, &["check-ignore", "-q", dir]).is_err() {
+            owned.push(format!(":(exclude){dir}"));
+        }
+    }
+    let mut args: Vec<&str> = vec!["add", "-A", "--", "."];
+    for ex in &owned {
+        args.push(ex.as_str());
+    }
+    git(copy, &args)?;
+    Ok(())
+}
 
 /// What to do with a finished agent's changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -402,12 +427,52 @@ impl Isolation {
     /// `RUSTUP_TOOLCHAIN`. One the copy runs by itself isn't pinned, so
     /// toolchain files inside the tree keep their say there.
     fn env_with(&self, active: impl Fn(&Path) -> Option<String>) -> Vec<(String, String)> {
-        let mut env = vec![("CARGO_TARGET_DIR".to_owned(), self.map.copy.join(TARGET_DIR).to_string_lossy().into_owned())];
+        // When `DOVE_SHARED_CARGO_TARGET_DIR` is set (e.g. a warmed shared cache for
+        // large Rust/Bevy workspaces), reuse compiled `.rlib`s across isolated worktrees;
+        // otherwise default to each worker's own `.flock-target` inside its copy.
+        let target_dir = std::env::var("DOVE_SHARED_CARGO_TARGET_DIR")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.map.copy.join(TARGET_DIR).to_string_lossy().into_owned());
+        let mut env = vec![("CARGO_TARGET_DIR".to_owned(), target_dir)];
         let lead = active(&self.map.to_main(&self.cwd));
         if let Some(toolchain) = lead.filter(|lead| active(&self.cwd).as_ref() != Some(lead)) {
             env.push(("RUSTUP_TOOLCHAIN".to_owned(), toolchain));
         }
         env
+    }
+
+    /// Snapshot the pre-merge base bytes and worker-modified bytes for changed files
+    /// before `finish` merges and removes the worktree, enabling zero-token `p-ddmin`
+    /// fault localization if downstream tests fail.
+    pub fn snapshot_for_localization(&self) -> Option<(BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>)> {
+        let (changes, _) = self.changes().ok()?;
+        if changes.is_empty() {
+            return None;
+        }
+        let mut base = BTreeMap::new();
+        let mut theirs = BTreeMap::new();
+        let is_git = matches!(self.kind, Kind::Git { .. });
+        for ch in changes {
+            // In Git mode, `ch.base` is already exact (`None` means the worker created a brand-new
+            // file, so never read `main` which may contain another parallel worker's just-merged file).
+            // In Copy mode, read `main` only when `base_hash` confirms the file existed before.
+            let pre_base = if is_git {
+                ch.base
+            } else if ch.base_hash.is_some() {
+                fs::read(self.map.main.join(&ch.rel)).ok()
+            } else {
+                None
+            };
+            if let Some(b) = pre_base {
+                base.insert(ch.rel.clone(), b);
+            }
+            if let Some(t) = ch.theirs {
+                theirs.insert(ch.rel, t);
+            }
+        }
+        (!theirs.is_empty()).then_some((base, theirs))
     }
 
     /// Merge the worker's changes back (`finished`), hold them for review,
@@ -510,7 +575,7 @@ impl Isolation {
         let copy = &self.map.copy;
         match &self.kind {
             Kind::Git { base } => {
-                git(copy, &["add", "-A", "--", ".", &format!(":(exclude){TARGET_DIR}")])?;
+                stage_worktree(copy)?;
                 let names = git_bytes(copy, &["diff", "--cached", "--name-only", "--no-renames", "-z", base])?;
                 let patch = git_bytes(copy, &["diff", "--cached", "--binary", "--no-renames", base])?;
                 let changes = split_z(&names)
@@ -860,14 +925,17 @@ enum Resolution {
 /// A worktree of `root`'s `HEAD` at `copy`, with the lead's uncommitted
 /// changes committed on top; returns that commit.
 fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
-    if copy.exists() {
-        worktree::remove(root, copy);
+    {
+        let _guard = WORKTREE_ADD.lock().unwrap_or_else(PoisonError::into_inner);
+        if copy.exists() {
+            worktree::remove(root, copy);
+        }
+        worktree::add_detached(root, copy, "HEAD", false).map_err(|error| format!("{error:#}"))?;
     }
-    worktree::add_detached(root, copy, "HEAD", false).map_err(|error| format!("{error:#}"))?;
     git(copy, &[NO_HOOKS[0], NO_HOOKS[1], "reset", "--hard", "-q"])?;
     let changed = git_bytes(root, &["diff", "HEAD", "--name-only", "--no-renames", "-z"])?;
     let untracked = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    for rel in split_z(&changed).into_iter().chain(split_z(&untracked)) {
+    for rel in split_z(&changed).into_iter().chain(split_z(&untracked).into_iter().filter(|r| !is_untracked_build_dir(r))) {
         let (from, to) = (root.join(&rel), copy.join(&rel));
         if from.is_file() {
             if let Some(parent) = to.parent() {
@@ -878,7 +946,7 @@ fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
             let _ = fs::remove_file(&to);
         }
     }
-    git(copy, &["add", "-A", "--", ".", &format!(":(exclude){TARGET_DIR}")])?;
+    stage_worktree(copy)?;
     let identity = ["-c", "user.name=Flock", "-c", "user.email=flock@dove.invalid", "-c", "commit.gpgsign=false"];
     let mut commit: Vec<&str> = NO_HOOKS.to_vec();
     commit.extend(identity);
@@ -1085,6 +1153,7 @@ pub(crate) fn git_env(dir: &Path, env: &[(&str, &OsStr)], args: &[&str]) -> Resu
     let output = command("git")
         .arg("-C")
         .arg(dir)
+        .args(["-c", "core.longpaths=true"])
         .args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::null())
