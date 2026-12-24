@@ -26,6 +26,17 @@ use gpui_kit::*;
 /// How long a launch waits for the running instance to say it took over.
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Options for the `dove update` CLI subcommand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateCliArgs {
+    pub help: bool,
+    pub check: bool,
+    pub force_release: bool,
+    pub force_source: bool,
+    pub source_dir: Option<PathBuf>,
+    pub relaunch: bool,
+}
+
 /// What the command line asks for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
@@ -34,6 +45,8 @@ pub struct Args {
     pub new_instance: bool,
     /// The folder argument as given (resolved by the caller).
     pub folder: Option<PathBuf>,
+    /// `dove update [...]`: check for and install Dove updates from the CLI.
+    pub update: Option<UpdateCliArgs>,
     /// `--cwd=DIR`: the directory the launch came from. The elevated relaunch
     /// and the `dove` command's background start pass it on, since those
     /// processes start elsewhere.
@@ -46,6 +59,44 @@ pub struct Args {
     pub profile: Option<String>,
     /// Repeatable `--config <file>` one-shot JSONC overlays (never persisted).
     pub configs: Vec<PathBuf>,
+}
+
+fn parse_update_args(iter: impl IntoIterator<Item = OsString>) -> Result<UpdateCliArgs, String> {
+    let mut parsed = UpdateCliArgs::default();
+    let mut iter = iter.into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => parsed.help = true,
+            Some("-c" | "--check") => parsed.check = true,
+            Some("--release") => parsed.force_release = true,
+            Some("--relaunch") => parsed.relaunch = true,
+            Some("--source") => {
+                parsed.force_source = true;
+                if let Some(next) = iter.peek()
+                    && !next.to_string_lossy().starts_with('-')
+                {
+                    let dir = iter.next().unwrap();
+                    if dir.to_string_lossy().trim().is_empty() {
+                        return Err("--source needs a directory path".to_owned());
+                    }
+                    parsed.source_dir = Some(PathBuf::from(dir));
+                }
+            }
+            Some(flag) if flag.starts_with("--source=") => {
+                let value = &flag["--source=".len()..];
+                if value.trim().is_empty() {
+                    return Err("--source needs a directory path".to_owned());
+                }
+                parsed.force_source = true;
+                parsed.source_dir = Some(PathBuf::from(value));
+            }
+            _ => return Err(format!("unknown option for `dove update`: {}", arg.to_string_lossy())),
+        }
+    }
+    if parsed.force_release && parsed.force_source {
+        return Err("cannot combine --release and --source".to_owned());
+    }
+    Ok(parsed)
 }
 
 /// Read the command line (without the program name).
@@ -81,6 +132,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Stri
                 parsed.configs.push(PathBuf::from(value));
             }
             Some(flag) if flag.starts_with("--cwd=") => parsed.cwd = Some(PathBuf::from(&flag["--cwd=".len()..])),
+            Some("update") if parsed.folder.is_none() => {
+                parsed.update = Some(parse_update_args(iter)?);
+                break;
+            }
             _ if parsed.folder.is_none() => parsed.folder = Some(PathBuf::from(arg)),
             _ => {}
         }
@@ -201,6 +256,11 @@ pub fn hand_off(request: &Request) -> bool {
     });
     // Delivered unless writing failed; a slow answer still counts.
     wait.recv_timeout(ACK_TIMEOUT).unwrap_or(true)
+}
+
+/// Whether a main Dove instance is currently serving the instance endpoint.
+pub fn is_running() -> bool {
+    endpoint().connect(Duration::from_millis(150)).is_ok()
 }
 
 /// The running instance, when there is one. Every pipe instance serving
@@ -342,6 +402,54 @@ mod tests {
 
     fn args(list: &[&str]) -> Args {
         parse_args(list.iter().map(OsString::from)).unwrap()
+    }
+
+    #[test]
+    fn parses_update_subcommand_and_leaves_relative_update_folder_alone() {
+        let parsed = args(&["update"]);
+        assert_eq!(parsed.update, Some(UpdateCliArgs::default()));
+        assert_eq!(parsed.folder, None);
+
+        let parsed = args(&["update", "--check", "--release"]);
+        assert_eq!(parsed.update, Some(UpdateCliArgs { check: true, force_release: true, ..UpdateCliArgs::default() }));
+
+        let parsed = args(&["update", "--source", "/src/dove", "--relaunch"]);
+        assert_eq!(
+            parsed.update,
+            Some(UpdateCliArgs {
+                force_source: true,
+                source_dir: Some(PathBuf::from("/src/dove")),
+                relaunch: true,
+                ..UpdateCliArgs::default()
+            })
+        );
+
+        let parsed = args(&["update", "--source=/src/dove", "-c"]);
+        assert_eq!(
+            parsed.update,
+            Some(UpdateCliArgs {
+                check: true,
+                force_source: true,
+                source_dir: Some(PathBuf::from("/src/dove")),
+                ..UpdateCliArgs::default()
+            })
+        );
+
+        let parsed = args(&["update", "--source", "--check"]);
+        assert_eq!(parsed.update, Some(UpdateCliArgs { check: true, force_source: true, source_dir: None, ..UpdateCliArgs::default() }));
+
+        let parsed = args(&["update", "--help"]);
+        assert_eq!(parsed.update, Some(UpdateCliArgs { help: true, ..UpdateCliArgs::default() }));
+
+        // Explicit path `./update` opens the folder rather than invoking the subcommand.
+        let parsed = args(&["./update"]);
+        assert_eq!(parsed.update, None);
+        assert_eq!(parsed.folder, Some(PathBuf::from("./update")));
+
+        // Conflicting or unknown flags fail cleanly.
+        assert!(parse_args(["update", "--release", "--source"].into_iter().map(OsString::from)).is_err());
+        assert!(parse_args(["update", "--source="].into_iter().map(OsString::from)).is_err());
+        assert!(parse_args(["update", "--bogus"].into_iter().map(OsString::from)).is_err());
     }
 
     #[test]

@@ -1115,17 +1115,23 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     asking.
   - **About Dove:** version with build commit and date, What's new and Check now, GitHub and Discord, Report a bug (an issue with the
     version and system filled in), Suggest an idea, Contribute, Docs and the licenses of every
-    dependency. When a newer GitHub release is found, an **Update** pill appears in the top bar
-    and a dot on the settings gear; clicking it (or Check for updates in the gear popover) opens
-    the release notes inside Dove with **Update now** to download, SHA-256 verify, and install the
-    matching package for your OS and architecture (or explains why manual update via GitHub is
-    needed, such as a local Cargo build or read-only folder). On the first launch after an upgrade
-    or rebuild, a dismissible **Updated to Dove** corner banner lets you open **What's new**
-    directly.
+    dependency. When a newer GitHub release is found, a live **Update** pill appears in the top bar
+    (showing download progress, **Restart to update** / **Close & run installer** once staged, or
+    retry status on failure), a dot lights up on the settings gear, and the gear popover's row turns
+    into an accented **Update to Dove …** / **Restart to update** action; clicking it (or **Help ›
+    Check for Updates…**, **dove › Check for Updates…** on macOS, or **Check for updates** in
+    `Ctrl+K`) opens the release notes inside Dove with **Update now** to download, SHA-256 verify,
+    and install the matching package for your OS and architecture (or explains why manual update via
+    GitHub is needed, such as a local Cargo build or read-only folder). You can also update from any
+    terminal with `dove update` (`--check`, `--release`, `--source [DIR]`, `--relaunch`), which
+    downloads and verifies published GitHub Releases or pulls and rebuilds a `make install` source
+    checkout automatically. On the first launch after an upgrade or rebuild, a dismissible
+    **Updated to Dove** corner banner lets you open **What's new** directly (also reachable from the
+    Help/App menu and `Ctrl+K`).
 - **Gear popover** (the gear in the top bar; it turns a little on hover) — theme, text size (also
   Ctrl++ / Ctrl+− / Ctrl+0 anywhere: every project window and file window scales), Layout ›, model for new tasks ›
   (search, starred, recent), what new tasks start in, this month's spend, All settings,
-  Keyboard shortcuts, Tools and MCP servers, Check for updates, Docs, GitHub, Discord and Quit.
+  Keyboard shortcuts, Tools and MCP servers, Check for updates (or live Update / Restart to update action), Docs, GitHub, Discord and Quit.
   - **Add a provider** lists every provider of the catalog's sign-in roster (ChatGPT, Claude,
     Z.AI, Kimi, OpenRouter, GitHub Copilot, Cursor, Gemini CLI, … ~100) with a dedicated
     **Subscriptions** category, top subscriptions surfaced in **Popular**, and direct switches

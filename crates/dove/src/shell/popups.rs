@@ -196,6 +196,8 @@ struct Row {
     target: Option<Target>,
     /// An external link's arrow at the right.
     external: bool,
+    /// Optional semantic accent color (e.g. an available or ready update CTA).
+    accent: Option<updates::UpdatePillTone>,
 }
 
 impl Row {
@@ -211,6 +213,7 @@ impl Row {
             trailing: None,
             target: Some(target),
             external: false,
+            accent: None,
         }
     }
 
@@ -243,6 +246,11 @@ impl Row {
 
     fn external(mut self) -> Self {
         self.external = true;
+        self
+    }
+
+    fn accent(mut self, accent: Option<updates::UpdatePillTone>) -> Self {
+        self.accent = accent;
         self
     }
 }
@@ -917,14 +925,29 @@ impl ShellPopups {
         match target {
             Target::Sub(sub) => self.set_sub(Some(sub), 0, window, cx),
             Target::PickModel => self.pick_model(window, cx),
-            // The row says what the check found; the popover stays. Once a
-            // newer release is found, the row opens the in-app release notes.
+            // The row says what the check found; the popover stays while
+            // checking. Once an update is staged it applies directly; when an
+            // update is available, downloading, or failed it opens the modal.
             Target::CheckUpdates => {
-                if matches!(updates::state(cx), updates::UpdateState::Newer { .. }) {
-                    self.close(window, cx);
-                    updates::open_available_update(window, cx);
-                } else {
-                    updates::check_now(cx);
+                match updates::install_state(cx) {
+                    updates::InstallState::Ready(_) => {
+                        self.close(window, cx);
+                        updates::apply_staged(cx);
+                    }
+                    updates::InstallState::Downloading { .. }
+                    | updates::InstallState::Applying { .. }
+                    | updates::InstallState::Failed { .. } => {
+                        self.close(window, cx);
+                        updates::open_available_update(window, cx);
+                    }
+                    updates::InstallState::Idle => {
+                        if matches!(updates::state(cx), updates::UpdateState::Newer { .. }) {
+                            self.close(window, cx);
+                            updates::open_available_update(window, cx);
+                        } else {
+                            updates::check_now(cx);
+                        }
+                    }
                 }
                 cx.notify();
             }

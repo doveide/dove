@@ -3983,6 +3983,8 @@ impl Render for Workspace {
                 }
             }))
             .on_action(|_: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
+            .on_action(|_: &CheckForUpdates, window, cx| crate::shell::updates::check_now_interactive(window, cx))
+            .on_action(|_: &WhatsNew, window, cx| crate::shell::updates::open_whats_new(window, cx))
             .on_action(|_: &SendFeedback, _, cx| cx.open_url(FEEDBACK_URL))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder(window, cx)))
             .on_action(cx.listener(|this, _: &ShowKeys, window, cx| this.show_keys(window, cx)))

@@ -90,6 +90,7 @@ impl ShellPopups {
     pub(super) fn gear_lines(&self, cx: &App) -> Vec<Line> {
         let keys = |action: &dyn Action| binding(action, cx);
         let layout = self.workspace.upgrade().map(|workspace| workspace.read(cx).code_layout()).unwrap_or_default();
+        let update_row = updates::gear_row(cx);
         vec![
             Line::Row(Row::new(Glyph::None, "Layout", Target::Sub(Sub::Layout)).detail(layout_name(layout)).sub()),
             Line::Row(Row::new(Glyph::None, "Model for new tasks", Target::PickModel).sub()),
@@ -105,7 +106,9 @@ impl ShellPopups {
                     .detail(format!("{} on", ai::tool_servers_on(cx))),
             ),
             Line::Row(
-                Row::new(Glyph::Icon(IconName::RefreshCw, 15.), "Check for updates", Target::CheckUpdates).detail(updates::summary(cx)),
+                Row::new(Glyph::Icon(update_row.icon, 15.), update_row.label, Target::CheckUpdates)
+                    .detail(update_row.detail)
+                    .accent(update_row.tone),
             ),
             Line::Row(Row::new(Glyph::Icon(IconName::FileText, 13.), "Docs", Target::action(OpenDocs)).external()),
             Line::Row(Row::new(Glyph::Logo(GITHUB_LOGO, 14.), "GitHub", Target::Url(GITHUB_URL)).detail("issues and releases").external()),
@@ -436,6 +439,16 @@ impl ShellPopups {
     fn gear_item(&self, slot: usize, row: Row, t: &Tokens) -> AnyElement {
         let this = self.this.clone();
         let target = row.target.clone();
+        let accent_color = row.accent.map(|tone| match tone {
+            updates::UpdatePillTone::Accent => t.blue,
+            updates::UpdatePillTone::Ready => t.green,
+            updates::UpdatePillTone::Warning => t.yellow,
+        });
+        let label_color = accent_color.unwrap_or(t.text);
+        let glyph_el = match (row.glyph, accent_color) {
+            (Glyph::Icon(icon, size), Some(color)) => Icon::new(icon).size(px(size)).text_color(color).into_any_element(),
+            (glyph, _) => glyph_element(glyph, t),
+        };
         div()
             .id(("gear-item", slot))
             .role(accesskit::Role::MenuItem)
@@ -458,8 +471,16 @@ impl ShellPopups {
                     let _ = this.update(cx, |this, cx| this.run(target, window, cx));
                 })
             })
-            .child(glyph_element(row.glyph, t))
-            .child(div().flex_none().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(row.label.clone()))
+            .child(glyph_el)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .when(accent_color.is_some(), |this| this.font_weight(FontWeight::MEDIUM))
+                    .text_color(label_color)
+                    .whitespace_nowrap()
+                    .child(row.label.clone()),
+            )
             .when_some(row.detail.clone(), |this, detail| {
                 this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(detail))
             })
