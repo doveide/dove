@@ -3726,6 +3726,9 @@ impl Agent {
                             launching.insert(index, (id.clone(), TaskStream::default(), 0));
                         }
                         if shown {
+                            if let Some(old) = blocks.remove(&index) {
+                                self.clear_replaced_block(old);
+                            }
                             let item = self.item_id("tool");
                             let mut call = self.tool_item(&name, &Json::Null);
                             call.id = item.clone();
@@ -3818,14 +3821,33 @@ impl Agent {
         }
     }
 
+    fn clear_replaced_block(&mut self, block: Block) {
+        match block {
+            Block::Text { item, text } if !text.is_empty() => {
+                (self.emit)(Event::ItemUpdated(Item::Assistant { id: item, text: String::new() }));
+            }
+            Block::Thinking { item, text } if !text.is_empty() => {
+                (self.emit)(Event::ItemUpdated(Item::Thinking { id: item, text: String::new() }));
+            }
+            _ => {}
+        }
+    }
+
     fn on_delta(&mut self, blocks: &mut BTreeMap<usize, Block>, index: usize, delta: String, thinking: bool) {
         match blocks.get_mut(&index) {
-            Some(Block::Text { item, text } | Block::Thinking { item, text }) => {
+            Some(Block::Text { item, text }) if !thinking => {
+                text.push_str(&delta);
+                (self.emit)(Event::TextDelta { id: item.clone(), delta });
+            }
+            Some(Block::Thinking { item, text }) if thinking => {
                 text.push_str(&delta);
                 (self.emit)(Event::TextDelta { id: item.clone(), delta });
             }
             Some(Block::Tool { .. }) => {}
-            None => {
+            _ => {
+                if let Some(old) = blocks.remove(&index) {
+                    self.clear_replaced_block(old);
+                }
                 let item = self.item_id(if thinking { "t" } else { "a" });
                 let added = if thinking {
                     Item::Thinking { id: item.clone(), text: delta.clone() }
@@ -3884,14 +3906,22 @@ impl Agent {
                 _ => {}
             }
         }
-        // Clear any streamed text block that was removed from the final message
-        // (for instance when leaked tool-call markup was salvaged into a tool call).
+        // Clear any streamed text or thinking block that was removed from the final message
+        // (for instance when leaked tool-call markup was salvaged into a tool call, or an
+        // in-provider mid-reasoning retry replaced an earlier thinking block).
         for (&index, block) in blocks {
-            if let Block::Text { item, text: shown } = block
-                && !shown.is_empty()
-                && !matches!(message.content.get(index), Some(Content::Text { .. }))
-            {
-                (self.emit)(Event::ItemUpdated(Item::Assistant { id: item.clone(), text: String::new() }));
+            match block {
+                Block::Text { item, text: shown }
+                    if !shown.is_empty() && !matches!(message.content.get(index), Some(Content::Text { .. })) =>
+                {
+                    (self.emit)(Event::ItemUpdated(Item::Assistant { id: item.clone(), text: String::new() }));
+                }
+                Block::Thinking { item, text: shown }
+                    if !shown.is_empty() && !matches!(message.content.get(index), Some(Content::Thinking { .. })) =>
+                {
+                    (self.emit)(Event::ItemUpdated(Item::Thinking { id: item.clone(), text: String::new() }));
+                }
+                _ => {}
             }
         }
     }

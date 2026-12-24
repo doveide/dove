@@ -728,25 +728,37 @@ fn bundled_family_fallback<'a>(id: &str, bundled: &'a [Model]) -> Option<&'a Mod
     pick(target.family).or_else(|| (target.family == "openai-o").then(|| pick("gpt")).flatten())
 }
 
-/// A model list's `pricing` in US dollars per 1M tokens, as CoralBricks
-/// lists it: `{"currency": "USD", "unit": "per_1m_tokens", "input": "0.19",
-/// "output": "0.60", "cached_input": "0.008", "cache_write": "0.00"}`
-/// (numbers or strings). A cache write of 0 means written tokens pay the
-/// input price ("There is no cache write"). Another unit or currency, or no
-/// input and output price, is no price.
+/// A model list's `pricing` in US dollars per 1M tokens, either as CoralBricks
+/// lists it (`{"currency": "USD", "unit": "per_1m_tokens", "input": "0.19",
+/// "output": "0.60", "cached_input": "0.008", "cache_write": "0.00"}`) or as
+/// Venice lists it under `model_spec.pricing` (`{"input": {"usd": 0.15},
+/// "output": {"usd": 0.6}, "cache_input": {"usd": 0.0075}}`). A cache write of
+/// 0 means written tokens pay the input price ("There is no cache write").
 fn list_pricing(entry: &Json) -> Option<Pricing> {
-    let pricing = entry.get("pricing")?;
-    let text = |key: &str| pricing.get(key).and_then(Json::as_str);
-    if text("unit") != Some("per_1m_tokens") || text("currency").is_some_and(|currency| !currency.eq_ignore_ascii_case("usd")) {
-        return None;
+    if let Some(pricing) = entry.get("pricing") {
+        let text = |key: &str| pricing.get(key).and_then(Json::as_str);
+        if text("unit") == Some("per_1m_tokens") && !text("currency").is_some_and(|currency| !currency.eq_ignore_ascii_case("usd")) {
+            let rate = |key: &str| {
+                let value = pricing.get(key)?;
+                value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|rate: &f64| rate.is_finite() && *rate >= 0.)
+            };
+            if let (Some(input), Some(output)) = (rate("input"), rate("output")) {
+                let cache_read = rate("cached_input").or_else(|| rate("cache_read")).unwrap_or(input);
+                let cache_write = rate("cache_write").filter(|rate| *rate > 0.).unwrap_or(input);
+                return Some(Pricing { input, output, cache_read, cache_write });
+            }
+        }
     }
-    let rate = |key: &str| {
-        let value = pricing.get(key)?;
-        value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|rate: &f64| rate.is_finite() && *rate >= 0.)
+    let venice = entry.get("model_spec")?.get("pricing")?;
+    let parse_rate =
+        |value: &Json| value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|rate: &f64| rate.is_finite() && *rate >= 0.);
+    let usd = |key: &str| {
+        let value = venice.get(key)?;
+        value.get("usd").and_then(parse_rate).or_else(|| parse_rate(value))
     };
-    let (input, output) = (rate("input")?, rate("output")?);
-    let cache_read = rate("cached_input").or_else(|| rate("cache_read")).unwrap_or(input);
-    let cache_write = rate("cache_write").filter(|rate| *rate > 0.).unwrap_or(input);
+    let (input, output) = (usd("input")?, usd("output")?);
+    let cache_read = usd("cache_input").or_else(|| usd("cached_input")).or_else(|| usd("cache_read")).unwrap_or(input);
+    let cache_write = usd("cache_write").filter(|rate| *rate > 0.).unwrap_or(input);
     Some(Pricing { input, output, cache_read, cache_write })
 }
 
@@ -1090,6 +1102,41 @@ pub(super) mod tests {
         for unpriced in ["per-token", "euros", "bare"] {
             assert_eq!(price(unpriced), Pricing::default(), "{unpriced}");
         }
+    }
+
+    #[test]
+    fn venice_model_spec_pricing_is_parsed_into_discovered_models() {
+        let list = r#"{"data":[
+            {"id":"venice-deepseek-next","model_spec":{"name":"DeepSeek Next","pricing":{"input":{"usd":0.15},"output":{"usd":0.6},"cache_input":{"usd":0.0075}}}},
+            {"id":"venice-with-write","model_spec":{"pricing":{"input":{"usd":"0.5"},"output":{"usd":"2.0"},"cache_read":{"usd":"0.05"},"cache_write":{"usd":"0.625"}}}},
+            {"id":"venice-no-cache","model_spec":{"pricing":{"input":{"usd":1.0},"output":{"usd":3.0},"cache_write":{"usd":0}}}},
+            {"id":"venice-negative","model_spec":{"pricing":{"input":{"usd":-0.1},"output":{"usd":1.0}}}},
+            {"id":"venice-diem-only","model_spec":{"pricing":{"input":{"diem":0.15},"output":{"diem":0.6}}}}
+        ]}"#;
+        let base = serve(vec![("GET /v1/models", list.to_owned())]);
+        let server = Server::new("scratch-venice", Kind::ModelsList, &base, Api::OpenAiChat, None, None);
+        let models = discover(&server, &|_| None).unwrap();
+        let price = |id: &str| models.iter().find(|model| model.id.as_ref() == id).unwrap().pricing.clone();
+        assert_eq!(
+            price("venice-deepseek-next"),
+            Pricing { input: 0.15, output: 0.6, cache_read: 0.0075, cache_write: 0.15 },
+            "Venice cache_input maps to cache_read and omitted cache_write bills at input"
+        );
+        assert_eq!(price("venice-with-write"), Pricing { input: 0.5, output: 2.0, cache_read: 0.05, cache_write: 0.625 });
+        assert_eq!(price("venice-no-cache"), Pricing { input: 1.0, output: 3.0, cache_read: 1.0, cache_write: 1.0 });
+        for unpriced in ["venice-negative", "venice-diem-only"] {
+            assert_eq!(price(unpriced), Pricing::default(), "{unpriced}");
+        }
+
+        // Bundled venice/deepseek-v4-1-flash-1214 row carries exact rates too.
+        let bundled = spec::provider("venice")
+            .unwrap()
+            .chat_models()
+            .into_iter()
+            .find(|m| m.id.as_ref() == "deepseek-v4-1-flash-1214")
+            .expect("deepseek-v4-1-flash-1214 bundled under venice");
+        assert_eq!(bundled.pricing, Pricing { input: 0.15, output: 0.6, cache_read: 0.0075, cache_write: 0.0 });
+        assert_eq!((bundled.context_window, bundled.max_tokens), (1_000_000, 262_144));
     }
 
     #[test]

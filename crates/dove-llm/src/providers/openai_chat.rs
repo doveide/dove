@@ -16,11 +16,11 @@ use super::{
     demote_thinking, effort_str, endpoint, merge_headers, normalize_tool_id, prepare_messages, resolve_effort, result_text, same_model,
 };
 use crate::{
-    http::{self, Failure},
+    http::{self, Failure, FailureKind},
     sse::SseReader,
     types::{
-        Api, AuthKind, Content, Context, Effort, MaxTokensField, Message, Model, ReasoningFormat, ResolvedAuth, StopReason, StreamEvent,
-        StreamOptions,
+        Api, AuthKind, Content, Context, Effort, ErrorClass, MaxTokensField, Message, Model, ReasoningFormat, ResolvedAuth, StopReason,
+        StreamEvent, StreamOptions,
     },
 };
 
@@ -74,7 +74,25 @@ impl Provider for ChatProvider {
                     }
                     Err(failure) => return Err(failure.into()),
                 };
-                let outcome = read_stream(turn, response.into_reader(), model, reported_cost)?;
+                let outcome = match read_stream(turn, response.into_reader(), model, reported_cost) {
+                    Ok(outcome) => outcome,
+                    Err(Ending::Error(msg))
+                        if is_venice(model)
+                            && is_deepseek(model)
+                            && has_reasoning_only(&turn.msg.content)
+                            && is_recoverable_stream_drop(&msg)
+                            && let Some(lower) = lower_effort(model, effort) =>
+                    {
+                        log::warn!(
+                            "Venice DeepSeek stream interrupted during reasoning ({msg}); stepping effort down to {lower:?} and retrying"
+                        );
+                        effort = Some(lower);
+                        turn.reset_for_retry(model);
+                        *reported_cost = None;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
                 // A clean `stop` with nothing in it is the known empty-completion failure: retry.
                 if outcome == StopReason::Stop
                     && !turn.has_visible_content()
@@ -82,8 +100,7 @@ impl Provider for ChatProvider {
                     && empty_retries < MAX_EMPTY_RETRIES
                 {
                     empty_retries += 1;
-                    turn.msg.content.clear();
-                    turn.msg.usage = Default::default();
+                    turn.reset_for_retry(model);
                     *reported_cost = None;
                     if !http::sleep_abortable(EMPTY_RETRY_BASE_DELAY * 2u32.pow(empty_retries - 1), &opts.abort) {
                         return Err(Ending::Aborted);
@@ -99,6 +116,39 @@ impl Provider for ChatProvider {
 fn is_effort_rejection(body: &str) -> bool {
     let lower = body.to_lowercase();
     lower.contains("reasoning_effort") || (lower.contains("reasoning") && lower.contains("effort"))
+}
+
+/// True when the assistant has streamed reasoning blocks and has not yet
+/// emitted any visible reply text, tool calls, or images.
+fn has_reasoning_only(content: &[Content]) -> bool {
+    let mut saw_reasoning = false;
+    for block in content {
+        match block {
+            Content::Text { text, .. } if !text.trim().is_empty() => return false,
+            Content::ToolCall { .. } | Content::Image { .. } => return false,
+            Content::Thinking { thinking, .. } if !thinking.is_empty() => saw_reasoning = true,
+            Content::RedactedThinking { data } if !data.is_empty() => saw_reasoning = true,
+            Content::Text { .. } | Content::Thinking { .. } | Content::RedactedThinking { .. } => {}
+        }
+    }
+    saw_reasoning
+}
+
+/// True when a mid-reasoning stream error looks like a dropped/timed-out/looped
+/// stream rather than a deterministic failure (`content_filter`, auth, overflow).
+fn is_recoverable_stream_drop(msg: &str) -> bool {
+    match http::classify_error(None, msg) {
+        ErrorClass::Retryable => true,
+        ErrorClass::Auth | ErrorClass::Overflow | ErrorClass::ImageTooLarge { .. } => false,
+        ErrorClass::Fatal => matches!(http::failure_kind(msg), FailureKind::Cut | FailureKind::TimedOut(_) | FailureKind::Loop),
+    }
+}
+
+/// Next lower effort rung on `model`'s ladder, if any.
+fn lower_effort(model: &Model, effort: Option<Effort>) -> Option<Effort> {
+    let current = effort?;
+    let spec = model.thinking.as_ref()?;
+    spec.efforts.iter().copied().filter(|candidate| *candidate < current).max()
 }
 
 fn headers(model: &Model, ctx: &Context, auth: &ResolvedAuth) -> Vec<(String, String)> {
@@ -197,7 +247,13 @@ fn build_body(model: &Model, ctx: &Context, opts: &StreamOptions, effort: Option
                 .collect(),
         );
     }
-    if let Some(max) = opts.max_tokens {
+    let effective_max = opts.max_tokens.or_else(|| {
+        // Venice DeepSeek models advertise 131k-262k maxTokens; uncapped reasoning
+        // turns can exceed Venice's ~290s SSE proxy timeout. Default uncapped turns
+        // to 32,768 tokens without affecting explicit callers or other providers.
+        (is_venice(model) && is_deepseek(model) && model.max_tokens > 32_768).then_some(32_768)
+    });
+    if let Some(max) = effective_max {
         let cap = if model.max_tokens > 0 { max.min(model.max_tokens) } else { max };
         let field = match compat.max_tokens_field {
             MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
@@ -1303,5 +1359,171 @@ mod tests {
         let other = chat("https://api.openai.com/v1", "openai", "gpt-5", Compat::default());
         let other_body = build_body(&other, &ctx, &StreamOptions::default(), None, false);
         assert!(other_body.get("venice_parameters").is_none());
+    }
+
+    #[test]
+    fn venice_deepseek_caps_default_completion_and_leaves_frontier_models_untouched() {
+        let ctx = Context { system: vec!["sys".into()], messages: vec![user("plan")], tools: vec![] };
+        let mut ds = chat(
+            "https://api.venice.ai/api/v1",
+            "venice",
+            "deepseek-v4-1-flash-1214",
+            Compat { max_tokens_field: MaxTokensField::MaxCompletionTokens, reasoning_effort: true, ..Default::default() },
+        );
+        ds.max_tokens = 262_144;
+        ds.thinking =
+            Some(ThinkingSpec { mode: ThinkingMode::Effort, efforts: vec![Effort::Low, Effort::High, Effort::Max], budgets: None });
+
+        let default_body = build_body(&ds, &ctx, &StreamOptions::default(), Some(Effort::High), false);
+        assert_eq!(default_body["max_completion_tokens"], json!(32_768), "Venice DeepSeek uncapped turn gets safe 32k cap");
+        assert_eq!(default_body["reasoning_effort"], json!("high"), "explicit effort is preserved");
+
+        let explicit = StreamOptions { max_tokens: Some(8192), ..Default::default() };
+        let explicit_body = build_body(&ds, &ctx, &explicit, Some(Effort::Low), false);
+        assert_eq!(explicit_body["max_completion_tokens"], json!(8192), "explicit max_tokens overrides default cap");
+
+        assert_eq!(lower_effort(&ds, Some(Effort::High)), Some(Effort::Low));
+        assert_eq!(lower_effort(&ds, Some(Effort::Max)), Some(Effort::High));
+        assert_eq!(lower_effort(&ds, Some(Effort::Low)), None);
+
+        // Frontier OpenAI / OpenRouter models must remain 100% byte-identical.
+        let mut gpt = chat(
+            "https://api.openai.com/v1",
+            "openai",
+            "gpt-6.1-sol",
+            Compat { max_tokens_field: MaxTokensField::MaxCompletionTokens, ..Default::default() },
+        );
+        gpt.max_tokens = 128_000;
+        let gpt_body = build_body(&gpt, &ctx, &StreamOptions::default(), Some(Effort::High), false);
+        assert!(gpt_body.get("max_completion_tokens").is_none(), "frontier models must not be capped by Venice guard");
+    }
+
+    #[test]
+    fn venice_deepseek_steps_effort_down_on_mid_reasoning_stream_error() {
+        let ctx = Context { system: vec![], messages: vec![user("solve")], tools: vec![] };
+        // Attempt 1 (High): emits thinking delta then provider stream error (simulating Venice 290s drop).
+        let dropped = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Deep thinking...\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"upstream stream timeout\"}}\n\n",
+        );
+        // Attempt 2 (Low): succeeds cleanly.
+        let ok = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Solved.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, requests) = serve(vec![sse(dropped), sse(ok)]);
+        let mut ds = chat(
+            &base,
+            "venice",
+            "deepseek-v4-1-flash-1214",
+            Compat {
+                max_tokens_field: MaxTokensField::MaxCompletionTokens,
+                usage_in_streaming: true,
+                reasoning_effort: true,
+                ..Default::default()
+            },
+        );
+        ds.max_tokens = 262_144;
+        ds.thinking =
+            Some(ThinkingSpec { mode: ThinkingMode::Effort, efforts: vec![Effort::Low, Effort::High, Effort::Max], budgets: None });
+        let opts = StreamOptions { effort: Some(Effort::High), ..Default::default() };
+        let (events, msg) = collect(&ChatProvider, &ds, &ctx, &opts, &api_key("v-key"));
+        assert_eq!(msg.stop_reason, StopReason::Stop);
+        assert_eq!(text_of(&events), "Solved.");
+        let r1 = requests.recv().unwrap().body;
+        let r2 = requests.recv().unwrap().body;
+        assert_eq!(r1["reasoning_effort"], json!("high"));
+        assert_eq!(r2["reasoning_effort"], json!("low"));
+    }
+
+    #[test]
+    fn venice_deepseek_resets_loop_guard_and_response_id_when_stepping_effort_down() {
+        let ctx = Context { system: vec![], messages: vec![user("solve")], tools: vec![] };
+        let sentence = "Wait, I should double-check the config file before editing anything. ";
+        let mut looped = String::new();
+        for _ in 0..400 {
+            looped += &format!("data: {}\n\n", json!({ "id": "resp-loop", "choices": [{ "delta": { "reasoning_content": sentence } }] }));
+        }
+        let ok = concat!(
+            "data: {\"id\":\"resp-ok\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Concise plan.\"}}]}\n\n",
+            "data: {\"id\":\"resp-ok\",\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\n",
+            "data: {\"id\":\"resp-ok\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, requests) = serve(vec![sse(&looped), sse(ok)]);
+        let mut ds = chat(
+            &base,
+            "venice",
+            "deepseek-v4-1-flash-1214",
+            Compat {
+                max_tokens_field: MaxTokensField::MaxCompletionTokens,
+                usage_in_streaming: true,
+                reasoning_effort: true,
+                ..Default::default()
+            },
+        );
+        ds.max_tokens = 262_144;
+        ds.thinking =
+            Some(ThinkingSpec { mode: ThinkingMode::Effort, efforts: vec![Effort::Low, Effort::High, Effort::Max], budgets: None });
+        let opts = StreamOptions { effort: Some(Effort::High), ..Default::default() };
+        let (events, msg) = collect(&ChatProvider, &ds, &ctx, &opts, &api_key("v-key"));
+        assert_eq!(msg.stop_reason, StopReason::Stop, "looped High attempt recovers cleanly on Low: {:?}", msg.error_message);
+        assert_eq!(msg.response_id.as_deref(), Some("resp-ok"), "stale response_id from failed attempt is cleared");
+        assert_eq!(text_of(&events), "Done.");
+        let r1 = requests.recv().unwrap().body;
+        let r2 = requests.recv().unwrap().body;
+        assert_eq!(r1["reasoning_effort"], json!("high"));
+        assert_eq!(r2["reasoning_effort"], json!("low"));
+    }
+
+    #[test]
+    fn venice_deepseek_does_not_step_effort_down_on_non_recoverable_or_pre_reasoning_errors() {
+        let ctx = Context { system: vec![], messages: vec![user("solve")], tools: vec![] };
+        let make_model = |base: &str| {
+            let mut ds = chat(
+                base,
+                "venice",
+                "deepseek-v4-1-flash-1214",
+                Compat {
+                    max_tokens_field: MaxTokensField::MaxCompletionTokens,
+                    usage_in_streaming: true,
+                    reasoning_effort: true,
+                    ..Default::default()
+                },
+            );
+            ds.max_tokens = 262_144;
+            ds.thinking =
+                Some(ThinkingSpec { mode: ThinkingMode::Effort, efforts: vec![Effort::Low, Effort::High, Effort::Max], budgets: None });
+            ds
+        };
+        let opts = StreamOptions { effort: Some(Effort::High), ..Default::default() };
+
+        // 1. Immediate stream error before any reasoning: do not retry with lower effort.
+        let immediate_err = "data: {\"error\":{\"message\":\"upstream stream timeout\"}}\n\n";
+        let (base, requests) = serve(vec![sse(immediate_err)]);
+        let (_, msg) = collect(&ChatProvider, &make_model(&base), &ctx, &opts, &api_key("v-key"));
+        assert_eq!(msg.stop_reason, StopReason::Error);
+        assert_eq!(requests.try_iter().count(), 1, "pre-reasoning error must not step effort down");
+
+        // 2. Non-recoverable finish_reason (content_filter) after reasoning: do not retry.
+        let filtered = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Thinking...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+        );
+        let (base, requests) = serve(vec![sse(filtered)]);
+        let (_, msg) = collect(&ChatProvider, &make_model(&base), &ctx, &opts, &api_key("v-key"));
+        assert_eq!(msg.stop_reason, StopReason::Error);
+        assert_eq!(requests.try_iter().count(), 1, "content_filter must not step effort down");
+
+        // 3. Context overflow stream error after reasoning: do not retry.
+        let overflow = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Thinking...\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"context_length_exceeded\"}}\n\n",
+        );
+        let (base, requests) = serve(vec![sse(overflow)]);
+        let (_, msg) = collect(&ChatProvider, &make_model(&base), &ctx, &opts, &api_key("v-key"));
+        assert_eq!(msg.stop_reason, StopReason::Error);
+        assert_eq!(requests.try_iter().count(), 1, "overflow error must not step effort down");
     }
 }

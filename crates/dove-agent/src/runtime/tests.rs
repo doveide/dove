@@ -6756,3 +6756,47 @@ fn reopening_mid_turn_btw_fork_before_its_first_turn_stays_idle() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// When an in-provider retry discards an earlier thinking block and emits a
+/// text reply at the same index 0, the live transcript clears the stale
+/// thinking item instead of appending reply text into it.
+#[test]
+fn in_provider_retry_replaces_thinking_block_with_text_cleanly() {
+    let mut h = Harness::start(Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let _ = sink(StreamEvent::ThinkingDelta { index: 0, delta: "Long high-effort thought".into() });
+        let _ = sink(StreamEvent::TextDelta { index: 0, delta: "Clean low-effort answer.".into() });
+        let _ = sink(StreamEvent::Done(message(vec![text("Clean low-effort answer.")], StopReason::Stop, None)));
+    }));
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "solve".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    let thinking_id = h
+        .seen
+        .iter()
+        .find_map(|event| match event {
+            Event::ItemAdded(Item::Thinking { id, .. }) => Some(id.clone()),
+            _ => None,
+        })
+        .expect("initial thinking item emitted");
+    assert!(
+        h.seen
+            .iter()
+            .any(|event| matches!(event, Event::ItemUpdated(Item::Thinking { id, text }) if *id == thinking_id && text.is_empty())),
+        "stale thinking item must be cleared when replaced by text: {:#?}",
+        h.seen
+    );
+    assert!(
+        !h.seen.iter().any(|event| matches!(event, Event::TextDelta { id, delta } if *id == thinking_id && delta.contains("Clean"))),
+        "assistant text delta must never be appended into the thinking item: {:#?}",
+        h.seen
+    );
+    assert!(
+        h.seen.iter().any(|event| matches!(event, Event::ItemAdded(Item::Assistant { text, .. }) if text == "Clean low-effort answer.")),
+        "assistant text item must contain the final answer: {:#?}",
+        h.seen
+    );
+}
