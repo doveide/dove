@@ -32,6 +32,7 @@ struct Options {
     debug: bool,
     native: bool,
     with_cli: bool,
+    keep_existing: bool,
     dry_run: bool,
 }
 
@@ -77,6 +78,7 @@ Options:
   --debug            Build the debug profile instead of --release
   --native           Build transcribe.cpp with GGML_NATIVE=ON for this CPU
   --with-cli         Also build and install dove-ctl and flock
+  --keep-existing    Do not uninstall or remove older shadowing Dove installs
   --dry-run          Print what would happen without modifying files
 
 Environment overrides:
@@ -108,6 +110,7 @@ fn parse_args(args: &[String]) -> Result<(Action, Options), String> {
             "--debug" => opts.debug = true,
             "--native" => opts.native = true,
             "--with-cli" => opts.with_cli = true,
+            "--keep-existing" => opts.keep_existing = true,
             "--dry-run" => opts.dry_run = true,
             "--prefix" => {
                 let value = iter.next().ok_or("--prefix requires a path")?;
@@ -196,6 +199,141 @@ fn read_manifest(path: &Path) -> Vec<String> {
     fs::read_to_string(path)
         .map(|text| text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect())
         .unwrap_or_default()
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn should_record_source(root: &Path, opts: &Options) -> bool {
+    opts.binary.is_none() && root.join("Cargo.toml").is_file() && root.join("crates/xtask/Cargo.toml").is_file()
+}
+
+fn write_source_marker(path: &Path, root: &Path, record: bool) -> Result<(), String> {
+    if !record {
+        let _ = remove_file_if_exists(path);
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("mkdir {}: {err}", parent.display()))?;
+    }
+    let resolved = fs::canonicalize(root).map(|p| strip_verbatim_prefix(&p)).unwrap_or_else(|_| normalize_lexical(root));
+    let mut body = resolved.to_string_lossy().into_owned();
+    body.push('\n');
+    fs::write(path, body).map_err(|err| format!("writing {}: {err}", path.display()))
+}
+
+fn is_cargo_target_exe(path: &Path) -> bool {
+    let parts: Vec<&str> = path.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    parts.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case("target")
+            && (pair[1].eq_ignore_ascii_case("debug")
+                || pair[1].eq_ignore_ascii_case("release")
+                || pair[1].eq_ignore_ascii_case("profiling"))
+    })
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let na = normalize_lexical(a);
+    let nb = normalize_lexical(b);
+    if na == nb {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if na.to_string_lossy().eq_ignore_ascii_case(&nb.to_string_lossy()) {
+        return true;
+    }
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
+}
+
+fn cargo_bin_dir() -> Option<PathBuf> {
+    env_path("CARGO_HOME").map(|dir| dir.join("bin")).or_else(|| home_dir().ok().map(|home| home.join(".cargo").join("bin")))
+}
+
+fn is_in_cargo_bin(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    cargo_bin_dir().is_some_and(|cargo_bin| same_dir(parent, &cargo_bin))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Return any `dove` executables appearing earlier on `path_entries` than
+/// `installed_exe` (or anywhere on `path_entries` if `installed_exe` isn't
+/// found there).
+fn find_shadowing_bins_in(installed_exe: &Path, path_entries: &[PathBuf], bin_names: &[&str]) -> Vec<PathBuf> {
+    let mut shadows: Vec<PathBuf> = Vec::new();
+    for dir in path_entries {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in bin_names {
+            let candidate = dir.join(name);
+            if !is_executable_file(&candidate) {
+                continue;
+            }
+            if same_existing_file(&candidate, installed_exe) {
+                return shadows;
+            }
+            if !shadows.iter().any(|existing| same_existing_file(existing, &candidate)) {
+                shadows.push(candidate);
+            }
+        }
+    }
+    shadows
+}
+
+fn print_shadowing_warnings(installed_exe: &Path, shadows: &[PathBuf]) {
+    if shadows.is_empty() {
+        return;
+    }
+    println!();
+    println!("Warning: another `dove` comes earlier on PATH and will shadow {}:", installed_exe.display());
+    for shadow in shadows {
+        println!("  - {}", shadow.display());
+        #[cfg(target_os = "windows")]
+        if let Some(parent) = shadow.parent()
+            && let Some(unins) = find_dove_inno_uninstaller_in_dir(parent)
+        {
+            println!("    Uninstall the older installer build by running: \"{}\"", unins.display());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if is_homebrew_dove_installed() {
+                println!("    If installed via Homebrew, run: brew uninstall --cask dove");
+            } else {
+                println!("    Remove it with: sudo rm \"{}\"", shadow.display());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            println!("    Remove it via your package manager or run: sudo rm \"{}\"", shadow.display());
+        }
+    }
+    if let Some(dir) = installed_exe.parent() {
+        println!("Running `dove .` will launch the older copy until it is removed or {} is placed ahead of it on PATH.", dir.display());
+    }
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<bool, String> {
@@ -303,6 +441,9 @@ fn install_args(opts: &Options) -> Vec<OsString> {
     }
     if opts.with_cli {
         args.push(OsString::from("--with-cli"));
+    }
+    if opts.keep_existing {
+        args.push(OsString::from("--keep-existing"));
     }
     if opts.dry_run {
         args.push(OsString::from("--dry-run"));
@@ -704,7 +845,19 @@ fn install_macos_with_sign(
         if artifacts.dove_ctl.is_some() {
             println!("[dry-run] install dove-ctl and flock into {}", bin_dir.display());
         }
+        if !opts.keep_existing {
+            println!("[dry-run] check for and remove older shadowing Dove installs (Homebrew cask, duplicate .app, PATH links)");
+        }
         return Ok(());
+    }
+
+    if !force_adhoc && !opts.keep_existing && is_homebrew_dove_installed() {
+        println!("Found Homebrew Dove cask; running `brew uninstall --cask dove`...");
+        match Command::new("brew").args(["uninstall", "--cask", "dove"]).status() {
+            Ok(status) if status.success() => println!("Removed Homebrew Dove cask."),
+            Ok(status) => println!("Warning: `brew uninstall --cask dove` exited with {status}; continuing."),
+            Err(err) => println!("Warning: could not run `brew uninstall --cask dove` ({err}); continuing."),
+        }
     }
 
     fs::create_dir_all(&app_dir).map_err(|err| format!("mkdir {}: {err}", app_dir.display()))?;
@@ -740,6 +893,7 @@ fn install_macos_with_sign(
         installed_cli.push("flock");
     }
     write_manifest(&resources_dir.join(".xtask-manifest"), &installed_cli)?;
+    write_source_marker(&resources_dir.join(".xtask-source"), root, should_record_source(root, opts))?;
 
     let entitlements = root.join("tools/release/macos/dove.entitlements");
     if let Err(err) = sign_macos_app(&staged, &entitlements, force_adhoc) {
@@ -778,15 +932,92 @@ fn install_macos_with_sign(
         atomic_copy_executable(flock, &bin_dir.join("flock"))?;
     }
 
+    if !force_adhoc {
+        cleanup_macos_older_installs(&app_dest, &cli_link, opts);
+        let _ = Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+            .arg("-f")
+            .arg(&app_dest)
+            .status();
+    }
+
     println!("Installed dove {version} -> {}", app_dest.display());
     println!("CLI link: {}", cli_link.display());
     if !dir_on_path(&bin_dir) {
         println!("Note: {} is not on your PATH. Add:\n  export PATH=\"{}:$PATH\"", bin_dir.display(), bin_dir.display());
     }
+    if !force_adhoc && let Some(path) = env::var_os("PATH") {
+        let entries: Vec<PathBuf> = env::split_paths(&path).collect();
+        let shadows = find_shadowing_bins_in(&cli_link, &entries, &["dove"]);
+        print_shadowing_warnings(&cli_link, &shadows);
+    }
     if is_dove_running() {
         println!("{}", running_dove_restart_note());
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_dove_app_symlink_target(target: &Path) -> bool {
+    let lower = target.to_string_lossy().to_ascii_lowercase();
+    !lower.contains("caskroom") && lower.contains("dove.app") && lower.ends_with("/contents/macos/dove")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_dove_macos_bundle(bundle: &Path) -> bool {
+    if bundle.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return false;
+    }
+    fs::read_to_string(bundle.join("Contents/Info.plist")).is_ok_and(|plist| plist.contains("io.github.doveide.dove"))
+}
+
+#[cfg(target_os = "macos")]
+fn is_homebrew_dove_installed() -> bool {
+    Path::new("/opt/homebrew/Caskroom/dove").exists() || Path::new("/usr/local/Caskroom/dove").exists()
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_macos_older_installs(app_dest: &Path, cli_link: &Path, opts: &Options) {
+    if opts.keep_existing {
+        return;
+    }
+    let mut candidate_dirs = vec![PathBuf::from("/Applications")];
+    if let Ok(home) = home_dir() {
+        candidate_dirs.push(home.join("Applications"));
+    }
+    for dir in candidate_dirs {
+        for bundle_name in ["dove.app", "Dove.app"] {
+            let other_app = dir.join(bundle_name);
+            if !other_app.exists() || same_dir(&other_app, app_dest) || !is_dove_macos_bundle(&other_app) {
+                continue;
+            }
+            if fs::remove_dir_all(&other_app).is_ok() {
+                println!("Removed previous Dove app bundle: {}", other_app.display());
+            } else {
+                println!("Warning: another Dove app bundle exists at {} and could not be removed.", other_app.display());
+                if is_homebrew_dove_installed() {
+                    println!("  If installed via Homebrew, run: brew uninstall --cask dove");
+                } else {
+                    println!("  Remove it with: sudo rm -rf \"{}\"", other_app.display());
+                }
+            }
+        }
+    }
+
+    let Some(path) = env::var_os("PATH") else {
+        return;
+    };
+    let entries: Vec<PathBuf> = env::split_paths(&path).collect();
+    for shadow in find_shadowing_bins_in(cli_link, &entries, &["dove"]) {
+        if is_cargo_target_exe(&shadow) {
+            continue;
+        }
+        let is_cargo = is_in_cargo_bin(&shadow);
+        let is_dove_symlink = shadow.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink())
+            && fs::read_link(&shadow).ok().is_some_and(|target| is_macos_dove_app_symlink_target(&target));
+        if (is_cargo || is_dove_symlink) && fs::remove_file(&shadow).is_ok() {
+            println!("Removed older shadowing binary: {}", shadow.display());
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1031,10 +1262,15 @@ fn install_linux(root: &Path, version: &str, artifacts: &BuiltArtifacts, opts: &
     if opts.dry_run {
         println!("[dry-run] install {} -> {}", artifacts.dove.display(), bin_path.display());
         println!("[dry-run] install desktop entry, metainfo, and icons under {}", share.display());
+        if !opts.keep_existing {
+            println!("[dry-run] check for and remove older shadowing Dove installs");
+        }
         return Ok(());
     }
 
     atomic_copy_executable(&artifacts.dove, &bin_path)?;
+    // Remove any stale `dove.debug` left over from a prior `install.sh` release install.
+    let _ = fs::remove_file(bin_dir.join("dove.debug"));
     let mut installed_cli = Vec::new();
     if let Some(ctl) = &artifacts.dove_ctl {
         atomic_copy_executable(ctl, &bin_dir.join("dove-ctl"))?;
@@ -1045,6 +1281,7 @@ fn install_linux(root: &Path, version: &str, artifacts: &BuiltArtifacts, opts: &
         installed_cli.push("flock");
     }
     write_manifest(&share.join("dove/.xtask-manifest"), &installed_cli)?;
+    write_source_marker(&share.join("dove/.xtask-source"), root, should_record_source(root, opts))?;
 
     // Desktop entry, metainfo, license, and icons — matching install.sh layout.
     let apps_dir = share.join("applications");
@@ -1078,14 +1315,84 @@ fn install_linux(root: &Path, version: &str, artifacts: &BuiltArtifacts, opts: &
     let _ = Command::new("update-desktop-database").arg("-q").arg(&apps_dir).status();
     let _ = Command::new("gtk-update-icon-cache").args(["-q", "-t"]).arg(share.join("icons/hicolor")).status();
 
+    cleanup_linux_older_installs(&bin_path, opts);
+
     println!("Installed dove {version} -> {}", bin_path.display());
     if !dir_on_path(&bin_dir) {
         println!("Note: {} is not on your PATH. Add:\n  export PATH=\"{}:$PATH\"", bin_dir.display(), bin_dir.display());
+    }
+    if let Some(path) = env::var_os("PATH") {
+        let entries: Vec<PathBuf> = env::split_paths(&path).collect();
+        let shadows = find_shadowing_bins_in(&bin_path, &entries, &["dove"]);
+        print_shadowing_warnings(&bin_path, &shadows);
     }
     if is_dove_running() {
         println!("{}", running_dove_restart_note());
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_dove_prefix_root(bin: &Path) -> Option<PathBuf> {
+    let bin_dir = bin.parent()?;
+    if !bin_dir.file_name().is_some_and(|name| name == "bin") {
+        return None;
+    }
+    let prefix = bin_dir.parent()?;
+    let share = prefix.join("share");
+    let has_dove_metadata = share.join("dove/.xtask-manifest").is_file()
+        || share.join("metainfo/io.github.doveide.dove.metainfo.xml").is_file()
+        || share.join("applications/dove.desktop").is_file();
+    has_dove_metadata.then(|| prefix.to_path_buf())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_dove_appimage_target(target: &Path) -> bool {
+    target.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.starts_with("dove") && lower.ends_with(".appimage")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_linux_older_installs(bin_path: &Path, opts: &Options) {
+    if opts.keep_existing {
+        return;
+    }
+    let Some(path) = env::var_os("PATH") else {
+        return;
+    };
+    let entries: Vec<PathBuf> = env::split_paths(&path).collect();
+    for shadow in find_shadowing_bins_in(bin_path, &entries, &["dove"]) {
+        if is_cargo_target_exe(&shadow) {
+            continue;
+        }
+        if let Some(old_prefix) = linux_dove_prefix_root(&shadow) {
+            if fs::remove_file(&shadow).is_ok() {
+                let old_bin = old_prefix.join("bin");
+                let old_share = old_prefix.join("share");
+                let _ = fs::remove_file(old_bin.join("dove.debug"));
+                let _ = fs::remove_file(old_share.join("dove/.xtask-manifest"));
+                let _ = fs::remove_file(old_share.join("dove/.xtask-source"));
+                let _ = fs::remove_dir(old_share.join("dove"));
+                let _ = fs::remove_file(old_share.join("applications/dove.desktop"));
+                let _ = fs::remove_file(old_share.join("metainfo/io.github.doveide.dove.metainfo.xml"));
+                for size in ICON_SIZES {
+                    let _ = fs::remove_file(old_share.join(format!("icons/hicolor/{size}x{size}/apps/dove.png")));
+                }
+                let _ = fs::remove_dir_all(old_share.join("licenses/dove"));
+                println!("Removed older shadowing Dove install: {}", shadow.display());
+            }
+        } else if shadow.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink())
+            && fs::read_link(&shadow).ok().is_some_and(|target| is_dove_appimage_target(&target))
+        {
+            if fs::remove_file(&shadow).is_ok() {
+                println!("Removed older shadowing AppImage symlink: {}", shadow.display());
+            }
+        } else if is_in_cargo_bin(&shadow) && fs::remove_file(&shadow).is_ok() {
+            println!("Removed older shadowing binary: {}", shadow.display());
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1110,6 +1417,7 @@ fn uninstall_linux(opts: &Options) -> Result<(), String> {
         }
     }
     let _ = fs::remove_file(&manifest_path);
+    let _ = fs::remove_file(share.join("dove/.xtask-source"));
     let _ = fs::remove_dir(share.join("dove"));
     let _ = fs::remove_file(share.join("applications/dove.desktop"));
     let _ = fs::remove_file(share.join("metainfo/io.github.doveide.dove.metainfo.xml"));
@@ -1142,7 +1450,7 @@ fn windows_shortcut_path() -> Option<PathBuf> {
     env_path("APPDATA").map(|dir| dir.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Dove.lnk"))
 }
 
-#[cfg(all(unix, test))]
+#[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = fs::metadata(path).ok()?;
@@ -1188,7 +1496,6 @@ fn file_identity(path: &Path) -> Option<(u32, u32, u32)> {
     Some((info.volume_serial_number, info.file_index_high, info.file_index_low))
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn same_existing_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -1196,7 +1503,11 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
     if matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb) {
         return true;
     }
-    matches!((file_identity(a), file_identity(b)), (Some(ia), Some(ib)) if ia == ib)
+    #[cfg(any(unix, target_os = "windows"))]
+    if matches!((file_identity(a), file_identity(b)), (Some(ia), Some(ib)) if ia == ib) {
+        return true;
+    }
+    false
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1365,6 +1676,138 @@ fn ps_quote(value: &str) -> String {
 const PS_BROADCAST_ENV: &str = r#"Add-Type -Namespace DoveXtask -Name Native -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue; $res = [UIntPtr]::Zero; [void][DoveXtask.Native]::SendMessageTimeoutW([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res)"#;
 
 #[cfg(any(target_os = "windows", test))]
+const WINDOWS_INNO_APP_ID: &str = "{6A1F4B8E-7D2C-4E55-9B0A-3C5D1E8F2A47}_is1";
+
+#[cfg(any(target_os = "windows", test))]
+fn find_inno_uninstaller_in_dir(dir: &Path) -> Option<PathBuf> {
+    for name in ["unins000.exe", "unins001.exe", "unins002.exe"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Only match a directory-based Inno Setup uninstaller (outside the exact
+/// `WINDOWS_INNO_APP_ID` registry lookup) when the folder itself is named `dove`,
+/// so a shared `PATH` directory containing another app's `unins000.exe` is never
+/// uninstalled by mistake.
+#[cfg(any(target_os = "windows", test))]
+fn find_dove_inno_uninstaller_in_dir(dir: &Path) -> Option<PathBuf> {
+    dir.file_name().and_then(|name| name.to_str()).filter(|name| name.eq_ignore_ascii_case("dove"))?;
+    find_inno_uninstaller_in_dir(dir)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_uninstall_exe(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        return (!exe.is_empty()).then(|| PathBuf::from(exe));
+    }
+    if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        return Some(PathBuf::from(trimmed));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find(".exe") {
+        let exe = trimmed[..idx + 4].trim();
+        return (!exe.is_empty()).then(|| PathBuf::from(exe));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_inno_install_lines(output: &str) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((raw_dir, raw_unins)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(unins) = parse_uninstall_exe(raw_unins) else {
+            continue;
+        };
+        let dir = if raw_dir.trim().is_empty() {
+            let unins_str = unins.to_string_lossy();
+            match unins_str.rsplit_once(['\\', '/']) {
+                Some((parent, _)) if !parent.is_empty() => PathBuf::from(parent),
+                _ => continue,
+            }
+        } else {
+            PathBuf::from(raw_dir.trim().trim_end_matches(['\\', '/']))
+        };
+        out.push((dir, unins));
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_find_inno_installs_script() -> String {
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'; \
+         $paths = @( \
+           'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{WINDOWS_INNO_APP_ID}', \
+           'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{WINDOWS_INNO_APP_ID}', \
+           'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{WINDOWS_INNO_APP_ID}' \
+         ); \
+         foreach ($p in $paths) {{ \
+           if (Test-Path $p) {{ \
+             $props = Get-ItemProperty -Path $p; \
+             $unins = [string]$props.UninstallString; \
+             if (-not [string]::IsNullOrWhiteSpace($unins)) {{ \
+               $loc = [string]$props.InstallLocation; \
+               Write-Output (\"$loc`t$unins\") \
+             }} \
+           }} \
+         }}"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_run_uninstaller_script(uninstaller: &Path) -> String {
+    let exe_str = ps_quote(&uninstaller.to_string_lossy());
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $exe = '{exe_str}'; \
+         $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'); \
+         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+         if ($isAdmin) {{ \
+           $p = Start-Process -FilePath $exe -ArgumentList $args -Wait -PassThru \
+         }} else {{ \
+           $p = Start-Process -FilePath $exe -ArgumentList $args -Verb RunAs -Wait -PassThru \
+         }}; \
+         exit $p.ExitCode"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_effective_path_script() -> String {
+    "$ErrorActionPreference = 'SilentlyContinue'; \
+     $entries = @(); \
+     $m = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'); \
+     if ($null -ne $m) { \
+       try { $raw = [string]$m.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($raw) { $entries += ($raw -split ';') } } finally { $m.Close() } \
+     }; \
+     $u = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); \
+     if ($null -ne $u) { \
+       try { $raw = [string]$u.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($raw) { $entries += ($raw -split ';') } } finally { $u.Close() } \
+     }; \
+     foreach ($e in $entries) { \
+       $t = $e.Trim(); \
+       if ($t) { Write-Output ([System.Environment]::ExpandEnvironmentVariables($t)) } \
+     }"
+    .to_owned()
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn windows_add_path_script(dir: &Path) -> String {
     let dir_str = ps_quote(&dir.to_string_lossy());
     format!(
@@ -1377,13 +1820,30 @@ fn windows_add_path_script(dir: &Path) -> String {
            $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
            $kind = try {{ $key.GetValueKind('Path') }} catch {{ [Microsoft.Win32.RegistryValueKind]::ExpandString }}; \
            if ($kind -ne [Microsoft.Win32.RegistryValueKind]::String) {{ $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }}; \
-           $parts = if ($raw) {{ $raw -split ';' }} else {{ @() }}; \
-           $exists = $false; \
-           foreach ($p in $parts) {{ if ($p.Trim().TrimEnd('\\', '/') -ieq $norm) {{ $exists = $true; break }} }}; \
-           if (-not $exists) {{ \
-             if ([string]::IsNullOrEmpty($raw)) {{ $next = $dir }} \
-             elseif ($raw.EndsWith(';')) {{ $next = $raw + $dir }} \
-             else {{ $next = $raw + ';' + $dir }}; \
+           $parts = @(); \
+           if ($raw) {{ foreach ($p in ($raw -split ';')) {{ if (-not [string]::IsNullOrWhiteSpace($p)) {{ $parts += $p }} }} }}; \
+           $idx = -1; \
+           for ($i = 0; $i -lt $parts.Count; $i++) {{ \
+             if ($parts[$i].Trim().TrimEnd('\\', '/') -ieq $norm) {{ $idx = $i; break }} \
+           }}; \
+           $shadowedEarlier = $false; \
+           if ($idx -gt 0) {{ \
+             for ($i = 0; $i -lt $idx; $i++) {{ \
+               $exp = [System.Environment]::ExpandEnvironmentVariables($parts[$i].Trim().Trim('\"')); \
+               if ($exp) {{ \
+                 $hasDove = try {{ [System.IO.File]::Exists([System.IO.Path]::Combine($exp, 'dove.exe')) }} catch {{ $false }}; \
+                 if ($hasDove) {{ $shadowedEarlier = $true; break }} \
+               }} \
+             }} \
+           }}; \
+           if ($idx -lt 0) {{ \
+             $next = if ($parts.Count -eq 0) {{ $dir }} else {{ (@($dir) + $parts) -join ';' }}; \
+             $key.SetValue('Path', $next, $kind); \
+             $changed = $true \
+           }} elseif ($shadowedEarlier) {{ \
+             $kept = @(); \
+             foreach ($p in $parts) {{ if ($p.Trim().TrimEnd('\\', '/') -ine $norm) {{ $kept += $p }} }}; \
+             $next = (@($dir) + $kept) -join ';'; \
              $key.SetValue('Path', $next, $kind); \
              $changed = $true \
            }} \
@@ -1442,6 +1902,12 @@ fn windows_shortcut_script(shortcut: &Path, target: &Path, working_dir: &Path) -
 
 #[cfg(target_os = "windows")]
 fn run_powershell(script: &str, label: &str) -> Result<(), String> {
+    let _ = run_powershell_output(script, label)?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn run_powershell_output(script: &str, label: &str) -> Result<String, String> {
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
@@ -1450,17 +1916,124 @@ fn run_powershell(script: &str, label: &str) -> Result<(), String> {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if stderr.is_empty() { format!("{label} exited with {}", output.status) } else { format!("{label}: {stderr}") });
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(target_os = "windows")]
-fn install_windows(_root: &Path, version: &str, artifacts: &BuiltArtifacts, opts: &Options) -> Result<(), String> {
+fn windows_effective_path_entries() -> Vec<PathBuf> {
+    if let Ok(stdout) = run_powershell_output(&windows_effective_path_script(), "reading Windows PATH") {
+        let entries: Vec<PathBuf> = stdout.lines().map(str::trim).filter(|line| !line.is_empty()).map(PathBuf::from).collect();
+        if !entries.is_empty() {
+            return entries;
+        }
+    }
+    env::var_os("PATH").map(|path| env::split_paths(&path).collect()).unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_windows_older_installs(target_dir: &Path, dest_exe: &Path) -> bool {
+    let mut removed_any = false;
+    let mut inno_installs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut push_inno = |dir: PathBuf, unins: PathBuf| {
+        if same_dir(&dir, target_dir) || !unins.is_file() {
+            return;
+        }
+        if !inno_installs.iter().any(|(existing, _)| same_dir(existing, &dir)) {
+            inno_installs.push((dir, unins));
+        }
+    };
+
+    if let Ok(stdout) = run_powershell_output(&windows_find_inno_installs_script(), "checking previous Dove installers") {
+        for (dir, unins) in parse_inno_install_lines(&stdout) {
+            push_inno(dir, unins);
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = env_path(var) {
+            let candidate_dir = pf.join("dove");
+            if let Some(unins) = find_inno_uninstaller_in_dir(&candidate_dir) {
+                push_inno(candidate_dir, unins);
+            }
+        }
+    }
+    let initial_path = windows_effective_path_entries();
+    for shadow in find_shadowing_bins_in(dest_exe, &initial_path, &["dove.exe", "dove.cmd", "dove.bat"]) {
+        if let Some(parent) = shadow.parent()
+            && let Some(unins) = find_dove_inno_uninstaller_in_dir(parent)
+        {
+            push_inno(parent.to_path_buf(), unins);
+        }
+    }
+
+    for (old_dir, unins) in inno_installs {
+        println!("Found previous Dove installer build in {}; running its uninstaller...", old_dir.display());
+        match run_powershell(&windows_run_uninstaller_script(&unins), "running previous Dove uninstaller") {
+            Ok(()) => {
+                if !old_dir.join("dove.exe").exists() {
+                    println!("Removed previous Dove installer build in {}.", old_dir.display());
+                    removed_any = true;
+                } else {
+                    println!("Warning: previous Dove uninstaller exited cleanly, but {} still exists.", old_dir.join("dove.exe").display());
+                }
+            }
+            Err(err) => {
+                println!("Warning: could not uninstall previous Dove build in {} ({err}).", old_dir.display());
+            }
+        }
+    }
+
+    let updated_path = windows_effective_path_entries();
+    for shadow in find_shadowing_bins_in(dest_exe, &updated_path, &["dove.exe", "dove.cmd", "dove.bat"]) {
+        if is_cargo_target_exe(&shadow) {
+            continue;
+        }
+        let Some(parent) = shadow.parent() else {
+            continue;
+        };
+        if same_dir(parent, target_dir) {
+            continue;
+        }
+        if parent.join(".xtask-manifest").is_file() {
+            let old_manifest = read_manifest(&parent.join(".xtask-manifest"));
+            sweep_old_exes(parent, "dove.exe");
+            if remove_file_if_exists(&shadow).is_ok() {
+                let _ = remove_file_if_exists(&parent.join("dove.pdb"));
+                for name in ["dove-ctl.exe", "flock.exe"] {
+                    if old_manifest.iter().any(|entry| entry == name) {
+                        sweep_old_exes(parent, name);
+                        let _ = remove_file_if_exists(&parent.join(name));
+                    }
+                }
+                let _ = remove_file_if_exists(&parent.join(".xtask-manifest"));
+                let _ = remove_file_if_exists(&parent.join(".xtask-source"));
+                let _ = fs::remove_dir(parent);
+                let _ = run_powershell(&windows_remove_path_script(parent), "removing older Dove install dir from user PATH");
+                println!("Removed older shadowing xtask install: {}", shadow.display());
+                removed_any = true;
+            }
+        } else if is_in_cargo_bin(&shadow)
+            && shadow.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("dove.exe"))
+            && remove_file_if_exists(&shadow).is_ok()
+        {
+            println!("Removed older shadowing binary: {}", shadow.display());
+            removed_any = true;
+        }
+    }
+
+    removed_any
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows(root: &Path, version: &str, artifacts: &BuiltArtifacts, opts: &Options) -> Result<(), String> {
     let dir = windows_install_dir(opts)?;
     let dest = dir.join("dove.exe");
 
     if opts.dry_run {
         println!("[dry-run] install {} -> {}", artifacts.dove.display(), dest.display());
         println!("[dry-run] ensure {} is on user PATH and create Start Menu shortcut", dir.display());
+        if !opts.keep_existing {
+            println!("[dry-run] check for and remove older shadowing Dove installs");
+        }
         return Ok(());
     }
 
@@ -1480,6 +2053,9 @@ fn install_windows(_root: &Path, version: &str, artifacts: &BuiltArtifacts, opts
         installed_cli.push("flock.exe");
     }
     write_manifest(&dir.join(".xtask-manifest"), &installed_cli)?;
+    write_source_marker(&dir.join(".xtask-source"), root, should_record_source(root, opts))?;
+
+    let cleaned_older = if opts.keep_existing { false } else { cleanup_windows_older_installs(&dir, &dest) };
 
     run_powershell(&windows_add_path_script(&dir), "updating user PATH")?;
 
@@ -1491,9 +2067,22 @@ fn install_windows(_root: &Path, version: &str, artifacts: &BuiltArtifacts, opts
         run_powershell(&windows_shortcut_script(&shortcut, &dest, &work_dir), "creating Start Menu shortcut")?;
     }
 
+    let effective_path = windows_effective_path_entries();
+    let remaining_shadows = find_shadowing_bins_in(&dest, &effective_path, &["dove.exe", "dove.cmd", "dove.bat"]);
+
     println!("Installed dove {version} -> {}", dest.display());
-    println!("Open a new terminal to run: dove .");
-    if replaced_running_exe || is_dove_running() {
+    print_shadowing_warnings(&dest, &remaining_shadows);
+
+    let current_path_entries: Vec<PathBuf> = env::var_os("PATH").map(|path| env::split_paths(&path).collect()).unwrap_or_default();
+    let current_shell_has_dir = current_path_entries.iter().any(|entry| same_dir(entry, &dir));
+    let current_shell_shadowed = !find_shadowing_bins_in(&dest, &current_path_entries, &["dove.exe", "dove.cmd", "dove.bat"]).is_empty();
+    if remaining_shadows.is_empty() && current_shell_has_dir && !current_shell_shadowed && !cleaned_older {
+        println!("Run: dove .");
+    } else {
+        println!("Open a new terminal to run: dove .");
+    }
+    let suppress_exe_lock_note = env::var_os("DOVE_UPDATE_SELF").is_some_and(|v| v == "1");
+    if (!suppress_exe_lock_note && replaced_running_exe) || is_dove_running() {
         println!("{}", running_dove_restart_note());
     }
     Ok(())
@@ -1522,6 +2111,7 @@ fn uninstall_windows(opts: &Options) -> Result<(), String> {
         }
     }
     let _ = fs::remove_file(&manifest_path);
+    let _ = fs::remove_file(dir.join(".xtask-source"));
     let _ = fs::remove_dir(&dir);
 
     run_powershell(&windows_remove_path_script(&dir), "removing install dir from user PATH")?;
@@ -1547,9 +2137,10 @@ mod tests {
 
     #[test]
     fn parses_install_update_uninstall_and_flags() {
-        let (action, opts) = parse_args(&vec_s(&["install", "--native", "--with-cli", "--prefix", "./local", "--dry-run"])).unwrap();
+        let (action, opts) =
+            parse_args(&vec_s(&["install", "--native", "--with-cli", "--keep-existing", "--prefix", "./local", "--dry-run"])).unwrap();
         assert_eq!(action, Action::Install);
-        assert!(opts.native && opts.with_cli && opts.dry_run && !opts.debug);
+        assert!(opts.native && opts.with_cli && opts.keep_existing && opts.dry_run && !opts.debug);
         let prefix = opts.prefix.unwrap();
         assert!(prefix.is_absolute(), "relative --prefix must be absolutized: {}", prefix.display());
         assert!(prefix.ends_with("local"), "unexpected prefix: {}", prefix.display());
@@ -1737,6 +2328,7 @@ mod tests {
             debug: true,
             native: true,
             with_cli: true,
+            keep_existing: true,
             dry_run: true,
         };
         let forwarded: Vec<String> = install_args(&opts).into_iter().map(|s| s.to_string_lossy().into_owned()).collect();
@@ -1825,6 +2417,171 @@ mod tests {
     }
 
     #[test]
+    fn finds_shadowing_binaries_before_installed_copy_and_stops_at_installed() {
+        let tmp = env::temp_dir().join(format!("dove-xtask-shadow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir_old = tmp.join("old");
+        let dir_new = tmp.join("new");
+        let dir_after = tmp.join("after");
+        fs::create_dir_all(&dir_old).unwrap();
+        fs::create_dir_all(&dir_new).unwrap();
+        fs::create_dir_all(&dir_after).unwrap();
+
+        let bin_name = if cfg!(windows) { "dove.exe" } else { "dove" };
+        let old_bin = dir_old.join(bin_name);
+        let new_bin = dir_new.join(bin_name);
+        let after_bin = dir_after.join(bin_name);
+        for bin in [&old_bin, &new_bin, &after_bin] {
+            fs::write(bin, b"bin").unwrap();
+            #[cfg(unix)]
+            set_executable(bin).unwrap();
+        }
+
+        // `dir_old` appears before `dir_new` -> shadows; `dir_after` comes after -> ignored.
+        let path_entries = vec![dir_old.clone(), dir_old.clone(), dir_new.clone(), dir_after.clone()];
+        let shadows = find_shadowing_bins_in(&new_bin, &path_entries, &[bin_name]);
+        assert_eq!(shadows.len(), 1, "duplicates must be deduped and later entries ignored: {shadows:?}");
+        assert!(same_existing_file(&shadows[0], &old_bin));
+
+        // When `dir_new` comes first -> nothing shadows it.
+        let ordered = vec![dir_new.clone(), dir_old.clone(), dir_after.clone()];
+        assert!(find_shadowing_bins_in(&new_bin, &ordered, &[bin_name]).is_empty());
+
+        // When `dir_new` is missing from PATH -> every copy on PATH shadows it.
+        let missing = vec![dir_old.clone(), dir_after.clone()];
+        let all_shadows = find_shadowing_bins_in(&new_bin, &missing, &[bin_name]);
+        assert_eq!(all_shadows.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_inno_setup_uninstall_entries_and_scripts() {
+        assert_eq!(
+            parse_uninstall_exe(r#""C:\Program Files\dove\unins000.exe""#),
+            Some(PathBuf::from(r"C:\Program Files\dove\unins000.exe"))
+        );
+        assert_eq!(
+            parse_uninstall_exe(r#""C:\Program Files\dove\unins000.exe" /SILENT"#),
+            Some(PathBuf::from(r"C:\Program Files\dove\unins000.exe"))
+        );
+        assert_eq!(parse_uninstall_exe(r"C:\Program Files\dove\unins000.exe"), Some(PathBuf::from(r"C:\Program Files\dove\unins000.exe")));
+        assert_eq!(parse_uninstall_exe("   "), None);
+
+        let raw = "C:\\Program Files\\dove\\\t\"C:\\Program Files\\dove\\unins000.exe\"\n\tC:\\Alt\\dove\\unins001.exe\n";
+        let parsed = parse_inno_install_lines(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, PathBuf::from(r"C:\Program Files\dove"));
+        assert_eq!(parsed[0].1, PathBuf::from(r"C:\Program Files\dove\unins000.exe"));
+        assert_eq!(parsed[1].0, PathBuf::from(r"C:\Alt\dove"));
+        assert_eq!(parsed[1].1, PathBuf::from(r"C:\Alt\dove\unins001.exe"));
+
+        let find_script = windows_find_inno_installs_script();
+        assert!(find_script.contains(WINDOWS_INNO_APP_ID), "{find_script}");
+
+        let run_script = windows_run_uninstaller_script(Path::new(r"C:\Program Files\dove\unins000.exe"));
+        assert!(run_script.contains("/VERYSILENT"), "{run_script}");
+        assert!(run_script.contains("/NORESTART"), "{run_script}");
+        assert!(run_script.contains("-Verb RunAs"), "{run_script}");
+
+        let path_script = windows_effective_path_script();
+        assert!(path_script.contains("LocalMachine"), "{path_script}");
+        assert!(path_script.contains("CurrentUser"), "{path_script}");
+        assert!(path_script.contains("ExpandEnvironmentVariables"), "{path_script}");
+
+        let tmp = env::temp_dir().join(format!("dove-xtask-inno-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let shared_dir = tmp.join("tools");
+        let dove_dir = tmp.join("dove");
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&dove_dir).unwrap();
+        assert_eq!(find_inno_uninstaller_in_dir(&dove_dir), None);
+        fs::write(shared_dir.join("unins000.exe"), b"other-app-unins").unwrap();
+        fs::write(dove_dir.join("unins000.exe"), b"dove-unins").unwrap();
+        assert_eq!(find_inno_uninstaller_in_dir(&dove_dir), Some(dove_dir.join("unins000.exe")));
+        assert_eq!(find_dove_inno_uninstaller_in_dir(&dove_dir), Some(dove_dir.join("unins000.exe")));
+        assert_eq!(
+            find_dove_inno_uninstaller_in_dir(&shared_dir),
+            None,
+            "unrelated Inno Setup uninstaller in a shared PATH directory must not be matched"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn records_and_clears_source_marker_and_protects_cargo_targets() {
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\Users\me\dove")), PathBuf::from(r"C:\Users\me\dove"));
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dove")), PathBuf::from(r"\\server\share\dove"));
+        assert_eq!(strip_verbatim_prefix(Path::new("/home/me/dove")), PathBuf::from("/home/me/dove"));
+
+        assert!(is_cargo_target_exe(&PathBuf::from("repo").join("target").join("debug").join("dove")));
+        assert!(is_cargo_target_exe(&PathBuf::from("repo").join("target").join("release").join("dove.exe")));
+        assert!(is_cargo_target_exe(&PathBuf::from("repo").join("target").join("profiling").join("dove")));
+        assert!(!is_cargo_target_exe(&PathBuf::from("Programs").join("dove").join("dove.exe")));
+
+        let root = repo_root().unwrap();
+        assert!(should_record_source(&root, &Options::default()));
+        assert!(!should_record_source(&root, &Options { binary: Some(PathBuf::from("/tmp/dove")), ..Options::default() }));
+
+        let tmp = env::temp_dir().join(format!("dove-xtask-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let marker = tmp.join(".xtask-source");
+        write_source_marker(&marker, &root, true).unwrap();
+        let recorded = fs::read_to_string(&marker).unwrap();
+        let recorded_path = PathBuf::from(recorded.trim());
+        assert!(!recorded.trim().starts_with(r"\\?\"), "verbatim prefix should be stripped: {recorded}");
+        assert!(same_dir(&recorded_path, &root));
+
+        // Passing record=false removes any stale marker (e.g. --binary install).
+        write_source_marker(&marker, &root, false).unwrap();
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn classifies_macos_and_linux_shadowing_installs() {
+        assert!(is_macos_dove_app_symlink_target(Path::new("/Applications/dove.app/Contents/MacOS/dove")));
+        assert!(is_macos_dove_app_symlink_target(Path::new("/Users/me/Applications/Dove.app/Contents/MacOS/dove")));
+        assert!(!is_macos_dove_app_symlink_target(Path::new("/opt/homebrew/Caskroom/dove/0.1.4/dove.app/Contents/MacOS/dove")));
+        assert!(!is_macos_dove_app_symlink_target(Path::new("/usr/local/bin/other")));
+
+        assert!(is_dove_appimage_target(Path::new("/home/me/Applications/dove-0.1.4-linux-x86_64.AppImage")));
+        assert!(is_dove_appimage_target(Path::new("/home/me/Dove.appimage")));
+        assert!(!is_dove_appimage_target(Path::new("/home/me/other.AppImage")));
+
+        let tmp = env::temp_dir().join(format!("dove-xtask-linux-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mac_dove = tmp.join("dove.app");
+        let mac_other = tmp.join("other.app");
+        fs::create_dir_all(mac_dove.join("Contents")).unwrap();
+        fs::create_dir_all(mac_other.join("Contents")).unwrap();
+        fs::write(mac_dove.join("Contents/Info.plist"), "<string>io.github.doveide.dove</string>").unwrap();
+        fs::write(mac_other.join("Contents/Info.plist"), "<string>com.example.other</string>").unwrap();
+        assert!(is_dove_macos_bundle(&mac_dove));
+        assert!(!is_dove_macos_bundle(&mac_other));
+
+        let bin = tmp.join("prefix/bin/dove");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"bin").unwrap();
+        // Plain binary without Dove share metadata is not misclassified.
+        assert_eq!(linux_dove_prefix_root(&bin), None);
+
+        // `install.sh` layout (desktop entry) is detected.
+        fs::create_dir_all(tmp.join("prefix/share/applications")).unwrap();
+        fs::write(tmp.join("prefix/share/applications/dove.desktop"), "[Desktop Entry]\n").unwrap();
+        assert_eq!(linux_dove_prefix_root(&bin), Some(tmp.join("prefix")));
+
+        // `xtask` layout (`.xtask-manifest`) is detected too.
+        fs::remove_file(tmp.join("prefix/share/applications/dove.desktop")).unwrap();
+        assert_eq!(linux_dove_prefix_root(&bin), None);
+        fs::create_dir_all(tmp.join("prefix/share/dove")).unwrap();
+        fs::write(tmp.join("prefix/share/dove/.xtask-manifest"), "").unwrap();
+        assert_eq!(linux_dove_prefix_root(&bin), Some(tmp.join("prefix")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn dry_run_install_and_uninstall_succeed_without_touching_disk() {
         let root = repo_root().unwrap();
         let tmp = env::temp_dir().join(format!("dove-xtask-dry-{}", std::process::id()));
@@ -1859,6 +2616,7 @@ mod tests {
             prefix: Some(tmp.join("prefix")),
             app_dir: Some(tmp.join("Applications")),
             binary: Some(stub.clone()),
+            keep_existing: true,
             ..Options::default()
         };
         assert!(
@@ -1925,7 +2683,7 @@ mod tests {
         let unrelated_flock = tmp.join("prefix/bin/flock");
         fs::write(&unrelated_flock, "#!/bin/sh\necho util-linux-flock\n").unwrap();
 
-        let opts = Options { prefix: Some(tmp.join("prefix")), binary: Some(stub), ..Options::default() };
+        let opts = Options { prefix: Some(tmp.join("prefix")), binary: Some(stub), keep_existing: true, ..Options::default() };
         install(&root, &opts).unwrap();
         assert!(tmp.join("prefix/bin/dove").is_file());
         let desktop = fs::read_to_string(tmp.join("prefix/share/applications/dove.desktop")).unwrap();

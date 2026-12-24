@@ -64,9 +64,7 @@ make update           # git pull --ff-only && install (or: cargo xtask update)
 make uninstall        # remove the local install, keeping user data (or: cargo xtask uninstall)
 ```
 
-Release installs from a Git checkout record the revision so Dove can show what's new when
-`make update` installs a different commit of the same version. Debug installs and ordinary Cargo
-builds don't read Git history.
+Release installs from a Git checkout record the revision and checkout path so Dove can show what's new when `make update` installs a different commit of the same version. `make install` also removes older shadowing installs (such as a previous Windows installer copy in `C:\Program Files\dove`, unless `--keep-existing` / `KEEP_EXISTING=1` is passed) and warns if another `dove` still comes earlier on `PATH`. Debug installs and ordinary Cargo builds don't read Git history.
 
 transcribe.cpp (ggml) is built for any CPU of your architecture, not tuned to yours, so a build you
 hand to someone else runs on their machine too (`TRANSCRIBE_CMAKE_ARGS` pins `-DGGML_NATIVE=OFF` in

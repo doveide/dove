@@ -203,6 +203,8 @@ make update           # or: cargo xtask update
 - **Linux:** atomically installs `dove`, `dove.desktop`, icons, and metainfo under `~/.local` (or `--prefix`).
 - **Windows:** installs `dove.exe` (and `dove.pdb`) under `%LOCALAPPDATA%\Programs\dove`, adds it to user `PATH`, and creates a Start Menu shortcut.
 
+When an older Dove install would shadow the new one on `PATH` (for example, a Windows installer copy in `C:\Program Files\dove`, a macOS Homebrew cask or duplicate `dove.app`, a Linux `install.sh` / AppImage symlink, or an older `cargo install` binary), `make install` removes it automatically (pass `--keep-existing` / `KEEP_EXISTING=1` to skip cleanup) and warns if anything else still shadows `PATH`.
+
 Pass `--native` (`make install NATIVE=1`) to tune `transcribe.cpp` for your CPU, `--with-cli` (`WITH_CLI=1`) to also install `dove-ctl` and `flock`, or run `make uninstall` (`cargo xtask uninstall`) to remove it while keeping your settings and sessions.
 
 <details>
