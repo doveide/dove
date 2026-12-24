@@ -25,6 +25,9 @@ endif
 ifneq ($(filter $(TRUTHY),$(WITH_CLI)),)
 XTASK_FLAGS += --with-cli
 endif
+ifneq ($(filter $(TRUTHY),$(KEEP_EXISTING)),)
+XTASK_FLAGS += --keep-existing
+endif
 ifneq ($(filter $(TRUTHY),$(DRY_RUN)),)
 XTASK_FLAGS += --dry-run
 endif
