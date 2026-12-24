@@ -116,7 +116,7 @@ impl InstallEnv {
         // Canonicalize so a PATH symlink (for example Homebrew's `/opt/homebrew/bin/dove`
         // pointing into `/Applications/dove.app/Contents/MacOS/dove`) resolves to the real
         // executable and bundle on macOS and Linux.
-        let current_exe = std::env::current_exe().map(|path| path.canonicalize().unwrap_or(path)).unwrap_or_default();
+        let current_exe = std::env::current_exe().map(|path| crate::workspace::dunce_canonical(&path)).unwrap_or_default();
         // `dove_os::process::leave_appimage_env()` removes `$APPIMAGE` at startup after caching
         // the verified image path in `dove_os::process::appimage()`, so read it from there.
         let appimage = if os == TargetOs::Linux { dove_os::process::appimage().map(Path::to_path_buf) } else { None };
@@ -183,6 +183,80 @@ pub struct StagedUpdate {
     pub version: String,
     pub kind: InstallKind,
     pub staged_file: PathBuf,
+}
+
+/// Whether `dir` looks like a Dove source repository checkout (`Cargo.toml` +
+/// `crates/xtask/Cargo.toml`).
+pub fn is_dove_source_checkout(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("Cargo.toml").is_file() && dir.join("crates/xtask/Cargo.toml").is_file()
+}
+
+/// Locate the source repository recorded by `cargo xtask install` / `make install`
+/// in `.xtask-source` alongside `exe` (Windows flat dir, macOS `.app` Resources,
+/// or Linux `<prefix>/share/dove`).
+pub fn find_xtask_source_for(exe: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.parent() {
+        candidates.push(dir.join(".xtask-source"));
+        if let Some(prefix) = dir.parent() {
+            candidates.push(prefix.join("share").join("dove").join(".xtask-source"));
+        }
+    }
+    if let Some(bundle) = enclosing_app_bundle(exe) {
+        candidates.push(bundle.join("Contents").join("Resources").join(".xtask-source"));
+    }
+    for marker in candidates {
+        let Ok(text) = fs::read_to_string(&marker) else {
+            continue;
+        };
+        let path = PathBuf::from(text.trim());
+        if is_dove_source_checkout(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// When `exe` lives inside a Cargo `target/{debug,release,profiling}` directory,
+/// walk up to locate its Dove repository root.
+pub fn find_cargo_repo_root_for(exe: &Path) -> Option<PathBuf> {
+    if !is_cargo_target_exe(exe) {
+        return None;
+    }
+    for ancestor in exe.ancestors().skip(1) {
+        if is_dove_source_checkout(ancestor) {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Outcome of applying a verified [`StagedUpdate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// The Dove executable or app bundle was replaced in place on disk.
+    ReplacedInPlace,
+    /// An external installer (Windows Inno Setup) was launched.
+    LaunchedInstaller,
+}
+
+/// Remove any `.xtask-source` marker beside `exe` (called after replacing a
+/// `make install` binary with a published GitHub Release so future `dove update`
+/// runs stay on GitHub Releases).
+pub fn remove_xtask_source_for(exe: &Path) {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.parent() {
+        candidates.push(dir.join(".xtask-source"));
+        if let Some(prefix) = dir.parent() {
+            candidates.push(prefix.join("share").join("dove").join(".xtask-source"));
+        }
+    }
+    if let Some(bundle) = enclosing_app_bundle(exe) {
+        candidates.push(bundle.join("Contents").join("Resources").join(".xtask-source"));
+    }
+    for marker in candidates {
+        let _ = fs::remove_file(marker);
+    }
 }
 
 /// Whether `exe` lives inside a Cargo `target/{debug,release,profiling}` tree.
@@ -466,7 +540,7 @@ pub fn download_and_stage(
     download_and_stage_into(&dir, version, kind, checksums, cancel, on_progress)
 }
 
-fn download_and_stage_into(
+pub(crate) fn download_and_stage_into(
     dir: &Path,
     version: &str,
     kind: &InstallKind,
@@ -734,13 +808,13 @@ pub fn cleanup_old_backups_beside(exe: &Path) {
     }
 }
 
-/// Apply `staged` and spawn the updated app (or installer). The caller should
-/// quit the current Dove instance immediately upon `Ok(())`.
-pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
+/// Apply `staged` and optionally spawn the updated app (or installer).
+pub fn apply_staged_package(staged: &StagedUpdate, relaunch: bool) -> Result<ApplyOutcome, String> {
     match &staged.kind {
         InstallKind::WindowsSetup { .. } => {
             let args = [OsString::from("/CLOSEAPPLICATIONS"), OsString::from("/NORESTART")];
-            dove_os::process::launch_installer(&staged.staged_file, &args).map_err(|err| format!("Couldn't launch installer: {err}"))
+            dove_os::process::launch_installer(&staged.staged_file, &args).map_err(|err| format!("Couldn't launch installer: {err}"))?;
+            Ok(ApplyOutcome::LaunchedInstaller)
         }
         InstallKind::WindowsZip { target_exe, .. } => {
             let parent = target_exe.parent().ok_or_else(|| "Couldn't locate install folder.".to_owned())?;
@@ -753,9 +827,16 @@ pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
             }
-            relaunch_executable(target_exe)
+            remove_xtask_source_for(target_exe);
+            if relaunch {
+                relaunch_executable(target_exe)?;
+            }
+            Ok(ApplyOutcome::ReplacedInPlace)
         }
-        InstallKind::MacAppZip { app_bundle, .. } => apply_macos_bundle(&staged.staged_file, app_bundle),
+        InstallKind::MacAppZip { app_bundle, .. } => {
+            apply_macos_bundle(&staged.staged_file, app_bundle, relaunch)?;
+            Ok(ApplyOutcome::ReplacedInPlace)
+        }
         InstallKind::LinuxAppImage { target, .. } => {
             let parent = target.parent().ok_or_else(|| "Couldn't locate AppImage folder.".to_owned())?;
             let temp = parent.join(format!(".dove-update-{}-{}.AppImage", std::process::id(), next_nonce()));
@@ -767,7 +848,11 @@ pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
             }
-            relaunch_executable(target)
+            remove_xtask_source_for(target);
+            if relaunch {
+                relaunch_executable(target)?;
+            }
+            Ok(ApplyOutcome::ReplacedInPlace)
         }
         InstallKind::LinuxTarball { target_exe, .. } => {
             let parent = target_exe.parent().ok_or_else(|| "Couldn't locate install folder.".to_owned())?;
@@ -780,9 +865,29 @@ pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
             }
-            relaunch_executable(target_exe)
+            // Keep sibling `dove.debug` in sync with the updated binary so crash logs
+            // keep resolving symbols (optional: ignore if the tarball doesn't carry one).
+            let temp_debug = parent.join(format!(".dove-update-debug-{}-{}", std::process::id(), next_nonce()));
+            if extract_tarball_binary(&staged.staged_file, "dove.debug", &temp_debug).is_ok() {
+                if fs::rename(&temp_debug, parent.join("dove.debug")).is_err() {
+                    let _ = fs::remove_file(&temp_debug);
+                }
+            } else {
+                let _ = fs::remove_file(&temp_debug);
+            }
+            remove_xtask_source_for(target_exe);
+            if relaunch {
+                relaunch_executable(target_exe)?;
+            }
+            Ok(ApplyOutcome::ReplacedInPlace)
         }
     }
+}
+
+/// Apply `staged` and spawn the updated app (or installer). The caller should
+/// quit the current Dove instance immediately upon `Ok(())`.
+pub fn apply_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
+    apply_staged_package(staged, true).map(|_| ())
 }
 
 #[cfg(target_os = "macos")]
@@ -831,13 +936,30 @@ fn replace_macos_bundle(zip_path: &Path, app_bundle: &Path) -> Result<(), String
     }
     let _ = fs::remove_dir_all(&backup);
     let _ = fs::remove_dir_all(&staging);
+    // Refresh LaunchServices so Finder/Spotlight/Dock immediately see the updated bundle metadata.
+    let _ = std::process::Command::new(
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+    )
+    .arg("-f")
+    .arg(app_bundle)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .status();
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_bundle(zip_path: &Path, app_bundle: &Path) -> Result<(), String> {
+fn apply_macos_bundle(zip_path: &Path, app_bundle: &Path, relaunch: bool) -> Result<(), String> {
     replace_macos_bundle(zip_path, app_bundle)?;
+    if !relaunch {
+        return Ok(());
+    }
+    relaunch_macos_bundle(app_bundle)
+}
 
+#[cfg(target_os = "macos")]
+pub fn relaunch_macos_bundle(app_bundle: &Path) -> Result<(), String> {
     let pid = std::process::id().to_string();
     let mut command = std::process::Command::new("/bin/sh");
     command
@@ -871,11 +993,11 @@ fn find_app_bundle(dir: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apply_macos_bundle(_zip_path: &Path, _app_bundle: &Path) -> Result<(), String> {
+fn apply_macos_bundle(_zip_path: &Path, _app_bundle: &Path, _relaunch: bool) -> Result<(), String> {
     Err("macOS bundle installation is only available on macOS.".to_owned())
 }
 
-fn relaunch_executable(exe: &Path) -> Result<(), String> {
+pub fn relaunch_executable(exe: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         let pid = std::process::id().to_string();
@@ -1076,6 +1198,59 @@ mod tests {
             plan_install("0.2.0", &assets, &root_owned),
             InstallPlan::Manual { ref reason } if reason.contains("package manager")
         ));
+    }
+
+    #[test]
+    fn finds_xtask_source_across_windows_macos_and_linux_layouts() {
+        let dir = std::env::temp_dir().join(format!("dove-xtask-source-test-{}-{}", std::process::id(), next_nonce()));
+        let _ = fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("crates/xtask")).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(repo.join("crates/xtask/Cargo.toml"), "[package]\n").unwrap();
+
+        // 1. Windows flat install dir
+        let win_exe = dir.join("win-install/dove.exe");
+        fs::create_dir_all(win_exe.parent().unwrap()).unwrap();
+        fs::write(&win_exe, b"exe").unwrap();
+        fs::write(win_exe.parent().unwrap().join(".xtask-source"), format!("{}\n", repo.display())).unwrap();
+        assert_eq!(find_xtask_source_for(&win_exe), Some(repo.clone()));
+
+        // 2. macOS .app bundle layout
+        let mac_exe = dir.join("Apps/dove.app/Contents/MacOS/dove");
+        fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(dir.join("Apps/dove.app/Contents/Resources")).unwrap();
+        fs::write(&mac_exe, b"bin").unwrap();
+        fs::write(dir.join("Apps/dove.app/Contents/Resources/.xtask-source"), format!("{}\n", repo.display())).unwrap();
+        assert_eq!(find_xtask_source_for(&mac_exe), Some(repo.clone()));
+
+        // 3. Linux prefix layout (<prefix>/bin/dove + <prefix>/share/dove/.xtask-source)
+        let linux_exe = dir.join("prefix/bin/dove");
+        fs::create_dir_all(linux_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(dir.join("prefix/share/dove")).unwrap();
+        fs::write(&linux_exe, b"bin").unwrap();
+        fs::write(dir.join("prefix/share/dove/.xtask-source"), format!("{}\n", repo.display())).unwrap();
+        assert_eq!(find_xtask_source_for(&linux_exe), Some(repo.clone()));
+
+        // 4. `remove_xtask_source_for` removes markers across all three layouts.
+        remove_xtask_source_for(&win_exe);
+        assert_eq!(find_xtask_source_for(&win_exe), None);
+        remove_xtask_source_for(&mac_exe);
+        assert_eq!(find_xtask_source_for(&mac_exe), None);
+        remove_xtask_source_for(&linux_exe);
+        assert_eq!(find_xtask_source_for(&linux_exe), None);
+
+        // 5. Stale / moved repo path is ignored cleanly.
+        fs::write(win_exe.parent().unwrap().join(".xtask-source"), dir.join("deleted-repo").to_string_lossy().as_ref()).unwrap();
+        assert_eq!(find_xtask_source_for(&win_exe), None);
+
+        // 6. Cargo target build detects enclosing repo root.
+        let target_exe = repo.join("target/release/dove");
+        fs::create_dir_all(target_exe.parent().unwrap()).unwrap();
+        fs::write(&target_exe, b"bin").unwrap();
+        assert_eq!(find_cargo_repo_root_for(&target_exe), Some(repo.clone()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1522,7 +1697,7 @@ mod tests {
         extract_zip_binary(&zip_path, "dove.exe", &extracted_zip).unwrap();
         assert_eq!(fs::read(&extracted_zip).unwrap(), b"good-exe");
 
-        // 2. Tarball extraction skips directories and extracts regular `dove` file.
+        // 2. Tarball extraction skips directories and extracts regular `dove` file and `dove.debug`.
         let tar_path = dir.join("release.tar.gz");
         {
             let file = File::create(&tar_path).unwrap();
@@ -1534,11 +1709,21 @@ mod tests {
             header.set_mode(0o755);
             header.set_cksum();
             builder.append_data(&mut header, "dove-0.2.0/bin/dove", &data[..]).unwrap();
+
+            let debug_data = b"good-linux-debug";
+            let mut debug_header = tar::Header::new_gnu();
+            debug_header.set_size(debug_data.len() as u64);
+            debug_header.set_mode(0o644);
+            debug_header.set_cksum();
+            builder.append_data(&mut debug_header, "dove-0.2.0/bin/dove.debug", &debug_data[..]).unwrap();
             builder.finish().unwrap();
         }
         let extracted_tar = dir.join("extracted-dove");
         extract_tarball_binary(&tar_path, "dove", &extracted_tar).unwrap();
         assert_eq!(fs::read(&extracted_tar).unwrap(), b"good-linux-bin");
+        let extracted_debug = dir.join("extracted-dove.debug");
+        extract_tarball_binary(&tar_path, "dove.debug", &extracted_debug).unwrap();
+        assert_eq!(fs::read(&extracted_debug).unwrap(), b"good-linux-debug");
 
         // 3. Atomic swap replaces target and cleanup removes leftover `.old.*` backups.
         let target = dir.join("dove.exe");

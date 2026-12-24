@@ -135,6 +135,11 @@ actions!(
         AllowSelectedRequest,
         /// dove's documentation, in the browser.
         OpenDocs,
+        /// Check GitHub Releases for a newer Dove version (or open an available
+        /// or in-progress update).
+        CheckForUpdates,
+        /// Open the in-app What's new dialog for the running Dove build.
+        WhatsNew,
         /// Tell dove's makers something: a new GitHub issue, in the browser.
         SendFeedback,
         /// The settings sheet, on Guards (packs, guard files, stats, the
@@ -783,6 +788,8 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<Rerun>(),
         TypeId::of::<SignInToGitHub>(),
         TypeId::of::<OpenDocs>(),
+        TypeId::of::<CheckForUpdates>(),
+        TypeId::of::<WhatsNew>(),
         TypeId::of::<SendFeedback>(),
         TypeId::of::<OpenGuardsSettings>(),
         TypeId::of::<OpenToolchainsSettings>(),
@@ -934,6 +941,14 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
             OpenToolchainsSettings,
         ),
         spec(View, "Show welcome / first run", Some("agents, languages, theme, pace and keys"), IconName::Sparkles, ShowFirstRun),
+        spec(
+            View,
+            "Check for updates",
+            Some("check for a newer Dove release or install an available update"),
+            IconName::CircleArrowUp,
+            CheckForUpdates,
+        ),
+        spec(View, "What's new in Dove", Some("release notes and build details for this version"), IconName::Sparkles, WhatsNew),
     ]);
     if nest {
         commands.push(spec(View, "All panes", Some("every open pane as a card"), IconName::LayoutGrid, NestOverview));

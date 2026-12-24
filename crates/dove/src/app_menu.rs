@@ -45,6 +45,12 @@ pub fn install(cx: &mut App) {
         })
     });
     cx.on_action(|_: &InstallCommand, cx| install_command(cx));
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        cx.defer(|cx| with_target_window(cx, |window, cx| crate::shell::updates::check_now_interactive(window, cx)));
+    });
+    cx.on_action(|_: &WhatsNew, cx| {
+        cx.defer(|cx| with_target_window(cx, |window, cx| crate::shell::updates::open_whats_new(window, cx)));
+    });
     #[cfg(target_os = "macos")]
     macos::bind(cx);
     // The dove mark's menu reads them from gpui-component.
@@ -64,7 +70,12 @@ fn menus() -> Vec<Menu> {
         Item::action("Reload from Disk", ReloadFromDisk),
         Item::action("Close File", CloseFile),
     ];
-    let mut help = vec![Item::action("Welcome", ShowFirstRun)];
+    let mut help = vec![
+        Item::action("Welcome", ShowFirstRun),
+        Item::separator(),
+        Item::action("Check for Updates…", CheckForUpdates),
+        Item::action("What's New", WhatsNew),
+    ];
     // macOS keeps these in the application menu.
     if in_window() {
         file.extend([
@@ -308,6 +319,18 @@ fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
     }
 }
 
+/// Run `f` on the focused project window, else the first project window, else
+/// any active window (so app-menu clicks when no project window has focus still
+/// open update dialogs).
+fn with_target_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
+    let projects = crate::projects::project_windows(cx);
+    let target =
+        cx.active_window().filter(|window| projects.contains(window)).or_else(|| projects.first().copied()).or_else(|| cx.active_window());
+    if let Some(window) = target {
+        window.update(cx, |_, window, cx| f(window, cx)).ok();
+    }
+}
+
 /// What only macOS has: the application menu (About, Settings, Install
 /// "dove" Command, Services, Hide, Quit), the Window menu, and the
 /// shortcuts an app gets through them (Cmd+Q, Cmd+H, Cmd+M).
@@ -316,7 +339,7 @@ mod macos {
     use gpui_kit::*;
 
     use super::{About, InstallCommand, Quit, with_active_window};
-    use crate::actions::{CloseWindow, OpenSettings};
+    use crate::actions::{CheckForUpdates, CloseWindow, OpenSettings, WhatsNew};
 
     actions!(dove, [Hide, HideOthers, ShowAll, Minimize, Zoom]);
 
@@ -337,6 +360,8 @@ mod macos {
     pub fn app_menu() -> Menu {
         Menu::new("dove").items([
             MenuItem::action("About dove", About),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::action("What's New", WhatsNew),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Install \"dove\" Command…", InstallCommand),

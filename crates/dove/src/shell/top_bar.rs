@@ -405,9 +405,15 @@ fn bell_button(popups: WeakEntity<ShellPopups>, open: bool, slot: Slot, t: &Toke
         })
 }
 
-/// Compact top-bar pill shown when a newer Dove release is available.
-fn update_pill(version: String, t: &Tokens) -> impl IntoElement {
-    let label = format!("Update {version}");
+/// Compact top-bar pill shown when a newer Dove release is available,
+/// downloading, staged to restart, or failed.
+fn update_pill(pill: super::updates::UpdatePillView, t: &Tokens) -> impl IntoElement {
+    let color = match pill.tone {
+        super::updates::UpdatePillTone::Accent => t.blue,
+        super::updates::UpdatePillTone::Ready => t.green,
+        super::updates::UpdatePillTone::Warning => t.yellow,
+    };
+    let applies_directly = pill.applies_directly;
     div()
         .id("top-bar-update")
         .flex()
@@ -417,16 +423,22 @@ fn update_pill(version: String, t: &Tokens) -> impl IntoElement {
         .h(px(24.))
         .px(px(9.))
         .rounded(px(12.))
-        .bg(with_alpha(t.blue, 0x1f))
+        .bg(with_alpha(color, 0x1f))
         .border_1()
-        .border_color(with_alpha(t.blue, 0x4d))
+        .border_color(with_alpha(color, 0x4d))
         .cursor_pointer()
-        .control(accesskit::Role::Button, format!("Dove {version} is available"), t)
-        .hover(|this| this.bg(with_alpha(t.blue, 0x2e)))
+        .control(accesskit::Role::Button, pill.a11y, t)
+        .hover(move |this| this.bg(with_alpha(color, 0x2e)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, window, cx| super::updates::open_available_update(window, cx))
-        .child(Icon::new(IconName::CircleArrowUp).size(px(13.)).text_color(t.blue))
-        .child(div().text_size(px(11.5)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.blue).child(label))
+        .on_click(move |_, window, cx| {
+            if applies_directly {
+                super::updates::apply_staged(cx);
+            } else {
+                super::updates::open_available_update(window, cx);
+            }
+        })
+        .child(Icon::new(pill.icon).size(px(13.)).text_color(color))
+        .child(div().text_size(px(11.5)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).text_color(color).child(pill.label))
 }
 
 /// The settings gear: it opens the quick settings popover. Hovered, it
@@ -601,9 +613,7 @@ impl RenderOnce for TopBar {
                 ))
                 .child(div().flex_1().min_w(px(0.)))
                 .when_some(branch.filter(|_| !fit.compact_bar), |this, branch| this.child(branch_chip(branch, anchors.branch.clone(), &t)))
-                .when_some(super::updates::newer_version(cx).filter(|_| !fit.compact_bar), |this, version| {
-                    this.child(update_pill(version, &t))
-                })
+                .when_some(super::updates::top_bar_pill(cx).filter(|_| !fit.compact_bar), |this, pill| this.child(update_pill(pill, &t)))
                 .child(bell_button(popups.clone(), open == Some(Popup::Notifications), anchors.bell.clone(), &t, cx))
                 .child(settings_button(popups, open == Some(Popup::Settings), settings_page, anchors.settings.clone(), &t, window, cx))
                 .when(captions.is_none(), |this| this.pr(px(14.))),

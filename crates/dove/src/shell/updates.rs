@@ -5,6 +5,7 @@
 //! "Updated" banner and in-app "What's new" dialog can tell the user what
 //! landed.
 
+pub mod cli;
 pub mod install;
 
 use std::{
@@ -27,7 +28,7 @@ use crate::{
 };
 
 /// Where dove's releases are published, on GitHub.
-const REPOSITORY: &str = "doveide/dove";
+pub(crate) const REPOSITORY: &str = "doveide/dove";
 const REPO_URL_PREFIX: &str = "https://github.com/doveide/dove/";
 const DOWNLOAD_URL_PREFIX: &str = "https://github.com/doveide/dove/releases/download/";
 pub const RELEASES: &str = "https://github.com/doveide/dove/releases";
@@ -56,8 +57,13 @@ fn parse(tag: &str) -> Option<((u64, u64, u64), bool)> {
     parts.next().is_none().then_some((numbers, release))
 }
 
+/// Compare two semantic version tags (`"0.1.4"` vs `"v0.1.10"`).
+pub(crate) fn compare_version(current: &str, candidate: &str) -> Option<std::cmp::Ordering> {
+    Some(parse(current)?.cmp(&parse(candidate)?))
+}
+
 /// Whether `commit` is a real git revision (not empty or the `build.rs` fallback).
-fn valid_commit(commit: &str) -> Option<&str> {
+pub(crate) fn valid_commit(commit: &str) -> Option<&str> {
     let commit = commit.trim();
     (!commit.is_empty() && !commit.contains(' ') && commit != "unknown").then_some(commit)
 }
@@ -80,7 +86,7 @@ pub fn build_meta() -> Option<String> {
     build_meta_of(COMMIT, COMMIT_DATE)
 }
 
-fn display_commit(commit: &str) -> &str {
+pub(crate) fn display_commit(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
 }
 
@@ -104,11 +110,11 @@ fn split_build(id: &str) -> (&str, Option<&str>) {
 
 /// Parsed fields of a GitHub release payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ReleaseInfo {
-    version: String,
-    notes: Option<String>,
-    url: Option<String>,
-    assets: Vec<install::ReleaseAsset>,
+pub(crate) struct ReleaseInfo {
+    pub(crate) version: String,
+    pub(crate) notes: Option<String>,
+    pub(crate) url: Option<String>,
+    pub(crate) assets: Vec<install::ReleaseAsset>,
 }
 
 fn allowed_download_url(url: &str) -> bool {
@@ -132,7 +138,7 @@ fn allowed_download_url(url: &str) -> bool {
 
 /// Read version, release notes body, HTML URL, and downloadable assets from
 /// GitHub's release JSON.
-fn parse_release(release: &str) -> Option<ReleaseInfo> {
+pub(crate) fn parse_release(release: &str) -> Option<ReleaseInfo> {
     let release: serde_json::Value = serde_json::from_str(release).ok()?;
     let tag = release.get("tag_name")?.as_str()?;
     let version = tag.trim().trim_start_matches('v').to_owned();
@@ -336,6 +342,9 @@ pub struct Updates {
     /// Generation counter incremented on every start/cancel so late messages
     /// from a cancelled download can never clobber a newer download.
     download_id: u64,
+    /// Preferred window awaiting interactive feedback (modal or toast) from an
+    /// in-flight update check triggered via the Help/App menu or Command Palette.
+    interactive_check: Option<AnyWindowHandle>,
 }
 
 impl Global for Updates {}
@@ -374,13 +383,155 @@ pub fn just_updated(cx: &App) -> Option<JustUpdated> {
     cx.try_global::<Updates>()?.just_updated.clone()
 }
 
+/// Accent tone for update pills and menu rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdatePillTone {
+    Accent,
+    Ready,
+    Warning,
+}
+
+/// Live presentation model for the top-bar update pill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdatePillView {
+    pub icon: IconName,
+    pub label: String,
+    pub a11y: String,
+    pub tone: UpdatePillTone,
+    /// When true, clicking applies the staged update directly rather than
+    /// opening the release-notes dialog.
+    pub applies_directly: bool,
+}
+
+/// Live presentation model for the update row in the Settings gear popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GearUpdateRow {
+    pub icon: IconName,
+    pub label: String,
+    pub detail: String,
+    pub tone: Option<UpdatePillTone>,
+}
+
+fn download_progress_short(downloaded: u64, total: Option<u64>) -> String {
+    match total.filter(|&n| n > 0) {
+        Some(total) => format!("{:.0}%", (downloaded as f64 / total as f64).clamp(0.0, 1.0) * 100.0),
+        None => install::format_bytes_progress(downloaded, None),
+    }
+}
+
+fn top_bar_pill_of(state: &UpdateState, install: &InstallState) -> Option<UpdatePillView> {
+    match install {
+        InstallState::Downloading { version, downloaded, total } => {
+            let short = download_progress_short(*downloaded, *total);
+            Some(UpdatePillView {
+                icon: IconName::RefreshCw,
+                label: format!("Updating {short}"),
+                a11y: format!("Downloading Dove {version} ({short})"),
+                tone: UpdatePillTone::Accent,
+                applies_directly: false,
+            })
+        }
+        InstallState::Ready(staged) => Some(UpdatePillView {
+            icon: IconName::CircleCheck,
+            label: staged.kind.restart_label().to_owned(),
+            a11y: format!("Dove {} is ready — {}", staged.version, staged.kind.restart_label()),
+            tone: UpdatePillTone::Ready,
+            applies_directly: true,
+        }),
+        InstallState::Applying { version } => Some(UpdatePillView {
+            icon: IconName::RefreshCw,
+            label: "Installing\u{2026}".to_owned(),
+            a11y: format!("Installing Dove {version}"),
+            tone: UpdatePillTone::Accent,
+            applies_directly: false,
+        }),
+        InstallState::Failed { version, .. } => Some(UpdatePillView {
+            icon: IconName::TriangleAlert,
+            label: "Update failed".to_owned(),
+            a11y: format!("Updating to Dove {version} failed — click to retry"),
+            tone: UpdatePillTone::Warning,
+            applies_directly: false,
+        }),
+        InstallState::Idle => match state {
+            UpdateState::Newer { version, .. } => Some(UpdatePillView {
+                icon: IconName::CircleArrowUp,
+                label: format!("Update {version}"),
+                a11y: format!("Dove {version} is available"),
+                tone: UpdatePillTone::Accent,
+                applies_directly: false,
+            }),
+            _ => None,
+        },
+    }
+}
+
+/// Compact top-bar pill state, reflecting available, downloading, ready,
+/// applying, and failed updates.
+pub fn top_bar_pill(cx: &App) -> Option<UpdatePillView> {
+    top_bar_pill_of(&state(cx), &install_state(cx))
+}
+
+fn gear_row_of(state: &UpdateState, install: &InstallState, can_install: bool) -> GearUpdateRow {
+    match install {
+        InstallState::Ready(staged) => GearUpdateRow {
+            icon: IconName::CircleCheck,
+            label: staged.kind.restart_label().to_owned(),
+            detail: format!("Dove {}", staged.version),
+            tone: Some(UpdatePillTone::Ready),
+        },
+        InstallState::Downloading { version, downloaded, total } => GearUpdateRow {
+            icon: IconName::RefreshCw,
+            label: format!("Updating to {version}\u{2026}"),
+            detail: download_progress_short(*downloaded, *total),
+            tone: Some(UpdatePillTone::Accent),
+        },
+        InstallState::Applying { version } => GearUpdateRow {
+            icon: IconName::RefreshCw,
+            label: "Installing update\u{2026}".to_owned(),
+            detail: format!("Dove {version}"),
+            tone: Some(UpdatePillTone::Accent),
+        },
+        InstallState::Failed { version, .. } => GearUpdateRow {
+            icon: IconName::TriangleAlert,
+            label: "Update failed".to_owned(),
+            detail: format!("retry Dove {version}"),
+            tone: Some(UpdatePillTone::Warning),
+        },
+        InstallState::Idle => match state {
+            UpdateState::Newer { version, .. } => GearUpdateRow {
+                icon: IconName::CircleArrowUp,
+                label: format!("Update to Dove {version}"),
+                detail: if can_install { "ready to install".to_owned() } else { "available".to_owned() },
+                tone: Some(UpdatePillTone::Accent),
+            },
+            _ => GearUpdateRow { icon: IconName::RefreshCw, label: "Check for updates".to_owned(), detail: summary_of(state), tone: None },
+        },
+    }
+}
+
+/// Presentation of the update row inside the Settings gear popover.
+pub fn gear_row(cx: &App) -> GearUpdateRow {
+    gear_row_of(&state(cx), &install_state(cx), can_install_in_app(cx))
+}
+
 /// Whether the top-bar gear should show an update indicator dot.
 pub fn has_attention(cx: &App) -> bool {
-    newer_version(cx).is_some() || just_updated(cx).is_some()
+    !matches!(install_state(cx), InstallState::Idle) || newer_version(cx).is_some() || just_updated(cx).is_some()
 }
 
 /// Short tooltip note for the top-bar Settings gear when an update needs attention.
 pub fn gear_note(cx: &App) -> Option<String> {
+    match install_state(cx) {
+        InstallState::Downloading { version, downloaded, total } => {
+            return Some(format!("Downloading Dove {version} ({})", download_progress_short(downloaded, total)));
+        }
+        InstallState::Ready(staged) => {
+            return Some(format!("Dove {} is ready — {}", staged.version, staged.kind.restart_label()));
+        }
+        InstallState::Applying { version } => return Some(format!("Installing Dove {version}\u{2026}")),
+        InstallState::Failed { version, .. } => return Some(format!("Update to Dove {version} failed")),
+        InstallState::Idle => {}
+    }
     if let Some(version) = newer_version(cx) {
         return Some(format!("Dove {version} is out"));
     }
@@ -422,11 +573,16 @@ fn mutate<R>(cx: &mut App, f: impl FnOnce(&mut Updates) -> R) -> R {
     out
 }
 
+#[cfg(test)]
 fn remember_state(state: UpdateState, cx: &mut App) {
     let plan = match &state {
         UpdateState::Newer { version, assets, .. } => Some(install::plan_install(version, assets, &install::InstallEnv::current())),
         _ => None,
     };
+    remember_state_with_plan(state, plan, cx);
+}
+
+fn remember_state_with_plan(state: UpdateState, plan: Option<install::InstallPlan>, cx: &mut App) {
     mutate(cx, |updates| {
         if matches!(state, UpdateState::Checking) {
             updates.state = state;
@@ -641,9 +797,18 @@ pub fn close_dialog(cx: &mut App) {
 
 /// Open the in-app modal for a newly available GitHub release in `window`.
 pub fn open_available_update(window: &Window, cx: &mut App) {
-    let UpdateState::Newer { version, notes, url, .. } = state(cx) else {
-        open_whats_new(window, cx);
-        return;
+    let (version, notes, url) = match state(cx) {
+        UpdateState::Newer { version, notes, url, .. } => (version, notes, url),
+        _ => match install_state(cx) {
+            InstallState::Downloading { version, .. } | InstallState::Applying { version } | InstallState::Failed { version, .. } => {
+                (version, None, None)
+            }
+            InstallState::Ready(staged) => (staged.version, None, None),
+            InstallState::Idle => {
+                open_whats_new(window, cx);
+                return;
+            }
+        },
     };
     let current = match build_meta() {
         Some(meta) => format!("You're running Dove {VERSION} ({meta})"),
@@ -834,21 +999,87 @@ fn fetch_installed_release_notes(cx: &mut App) {
 /// Check quietly, off the UI thread: the state says "checking…", then what
 /// was found.
 pub fn check_now(cx: &mut App) {
-    if state(cx) == UpdateState::Checking {
+    start_check(None, cx);
+}
+
+/// Interactive check invoked from the Help/App menu or Command Palette:
+/// opens the update dialog immediately when an update is already available or
+/// in progress; otherwise checks GitHub and either opens the update dialog or
+/// shows a confirmation toast.
+pub fn check_now_interactive(window: &Window, cx: &mut App) {
+    if !matches!(install_state(cx), InstallState::Idle) || matches!(state(cx), UpdateState::Newer { .. }) {
+        open_available_update(window, cx);
         return;
     }
-    remember_state(UpdateState::Checking, cx);
+    start_check(Some(window.window_handle()), cx);
+}
+
+fn start_check(interactive: Option<AnyWindowHandle>, cx: &mut App) {
+    if state(cx) == UpdateState::Checking {
+        if let Some(handle) = interactive {
+            mutate(cx, |updates| updates.interactive_check = Some(handle));
+        }
+        return;
+    }
+    mutate(cx, |updates| {
+        updates.state = UpdateState::Checking;
+        if let Some(handle) = interactive {
+            updates.interactive_check = Some(handle);
+        }
+    });
     let url = format!("{}/repos/{REPOSITORY}/releases/latest", github_api());
     // Gives up after `fetch_text`'s timeout, so "checking…" always ends.
-    let work = cx.background_executor().spawn(async move { fetch_text(&url) });
-    cx.spawn(async move |cx| {
-        let state = match work.await {
+    // Compute `InstallEnv` off the UI thread so `dir_is_writable` / `canonicalize`
+    // never block the GPUI main thread.
+    let work = cx.background_executor().spawn(async move {
+        let next = match fetch_text(&url) {
             Ok(out) => found(VERSION, &out, SystemTime::now()),
             Err(err) => UpdateState::Failed(format!("Couldn't check for updates: {err}")),
         };
-        cx.update(|cx| remember_state(state, cx));
+        let plan = match &next {
+            UpdateState::Newer { version, assets, .. } => Some(install::plan_install(version, assets, &install::InstallEnv::current())),
+            _ => None,
+        };
+        (next, plan)
+    });
+    cx.spawn(async move |cx| {
+        let (next, plan) = work.await;
+        cx.update(|cx| {
+            remember_state_with_plan(next.clone(), plan, cx);
+            let Some(handle) = mutate(cx, |updates| updates.interactive_check.take()) else {
+                return;
+            };
+            match next {
+                UpdateState::Newer { .. } => {
+                    if handle.update(cx, |_, window, cx| open_available_update(window, cx)).is_err()
+                        && let Some(fallback) = cx.active_window().or_else(|| crate::projects::project_windows(cx).into_iter().next())
+                    {
+                        let _ = fallback.update(cx, |_, window, cx| open_available_update(window, cx));
+                    }
+                }
+                UpdateState::UpToDate { .. } => {
+                    notify_update_toast(handle, crate::project::NoticeLevel::Info, format!("Dove {VERSION} is up to date"), cx);
+                }
+                UpdateState::Failed(err) => {
+                    notify_update_toast(handle, crate::project::NoticeLevel::Error, err, cx);
+                }
+                UpdateState::Unknown | UpdateState::Checking => {}
+            }
+        });
     })
     .detach();
+}
+
+fn notify_update_toast(preferred: AnyWindowHandle, level: crate::project::NoticeLevel, text: String, cx: &mut App) {
+    let projects = crate::projects::project_windows(cx);
+    let target = if projects.contains(&preferred) {
+        Some(preferred)
+    } else {
+        cx.active_window().filter(|w| projects.contains(w)).or_else(|| projects.first().copied())
+    };
+    if let Some(window) = target {
+        let _ = window.update(cx, |_, window, cx| crate::workspace::notify(window, cx, level, text));
+    }
 }
 
 /// The state in a few words, after this build's version: "0.1.4 · up to
@@ -1598,6 +1829,69 @@ mod tests {
     }
 
     #[test]
+    fn top_bar_pill_and_gear_row_reflect_full_update_lifecycle() {
+        let now = SystemTime::now();
+        let asset = install::ReleaseAsset {
+            name: "dove-0.2.0-x64.zip".into(),
+            url: "https://github.com/doveide/dove/releases/download/v0.2.0/dove-0.2.0-x64.zip".into(),
+            size: 10_000_000,
+            digest: None,
+        };
+        let newer = UpdateState::Newer { version: "0.2.0".into(), checked: now, notes: None, url: None, assets: vec![asset.clone()] };
+        let up_to_date = UpdateState::UpToDate { checked: now };
+
+        // Up to date -> no pill, gear shows standard check row.
+        assert_eq!(top_bar_pill_of(&up_to_date, &InstallState::Idle), None);
+        let row = gear_row_of(&up_to_date, &InstallState::Idle, false);
+        assert_eq!(row.label, "Check for updates");
+        assert_eq!(row.tone, None);
+
+        // Newer release available -> blue pill and highlighted gear CTA.
+        let pill = top_bar_pill_of(&newer, &InstallState::Idle).unwrap();
+        assert_eq!(pill.label, "Update 0.2.0");
+        assert_eq!(pill.tone, UpdatePillTone::Accent);
+        assert!(!pill.applies_directly);
+        let row = gear_row_of(&newer, &InstallState::Idle, true);
+        assert_eq!(row.label, "Update to Dove 0.2.0");
+        assert_eq!(row.detail, "ready to install");
+        assert_eq!(row.tone, Some(UpdatePillTone::Accent));
+
+        // Downloading -> percentage progress in pill and gear.
+        let dl = InstallState::Downloading { version: "0.2.0".into(), downloaded: 4_200_000, total: Some(10_000_000) };
+        let pill = top_bar_pill_of(&newer, &dl).unwrap();
+        assert_eq!(pill.label, "Updating 42%");
+        assert!(!pill.applies_directly);
+        let row = gear_row_of(&newer, &dl, true);
+        assert_eq!(row.detail, "42%");
+        assert_eq!(row.tone, Some(UpdatePillTone::Accent));
+
+        // Staged & ready -> green pill applying directly on click.
+        let staged = install::StagedUpdate {
+            version: "0.2.0".into(),
+            kind: install::InstallKind::WindowsZip { asset, target_exe: std::path::PathBuf::from("dove.exe") },
+            staged_file: std::path::PathBuf::from("staged.zip"),
+        };
+        let ready = InstallState::Ready(staged);
+        let pill = top_bar_pill_of(&newer, &ready).unwrap();
+        assert_eq!(pill.label, "Restart to update");
+        assert_eq!(pill.tone, UpdatePillTone::Ready);
+        assert!(pill.applies_directly);
+        let row = gear_row_of(&newer, &ready, true);
+        assert_eq!(row.label, "Restart to update");
+        assert_eq!(row.tone, Some(UpdatePillTone::Ready));
+
+        // Failed -> warning pill and retry row.
+        let failed = InstallState::Failed { version: "0.2.0".into(), error: "network reset".into() };
+        let pill = top_bar_pill_of(&newer, &failed).unwrap();
+        assert_eq!(pill.label, "Update failed");
+        assert_eq!(pill.tone, UpdatePillTone::Warning);
+        let row = gear_row_of(&newer, &failed, true);
+        assert_eq!(row.label, "Update failed");
+        assert_eq!(row.detail, "retry Dove 0.2.0");
+        assert_eq!(row.tone, Some(UpdatePillTone::Warning));
+    }
+
+    #[test]
     fn rechecking_for_updates_preserves_ready_install_state() {
         let cx = gpui_test::TestAppContext::single();
         let staged = install::StagedUpdate {
@@ -1904,6 +2198,46 @@ mod tests {
             dismiss_just_updated(cx);
             assert!(just_updated(cx).is_none());
             window_a.update(cx, |_, window, cx| assert!(!dialog_open(window, cx))).unwrap();
+
+            // 5. `check_now_interactive` opens the available-update modal immediately when a newer release is already known.
+            window_a
+                .update(cx, |_, window, cx| {
+                    check_now_interactive(window, cx);
+                    assert!(dialog_open(window, cx));
+                })
+                .unwrap();
+            assert_eq!(cx.global::<Updates>().dialog.as_ref().unwrap().title, "Dove 0.2.0 is available");
+            close_dialog(cx);
+
+            // 6. Clicking an in-progress download pill while a background re-check sets `Checking`
+            //    must still open the available-update modal (not fall back to "What's new").
+            mutate(cx, |updates| {
+                updates.state = UpdateState::Checking;
+                updates.install_state = InstallState::Downloading { version: "0.2.0".into(), downloaded: 1024, total: Some(4096) };
+            });
+            window_a
+                .update(cx, |_, window, cx| {
+                    open_available_update(window, cx);
+                    assert!(dialog_open(window, cx));
+                })
+                .unwrap();
+            let dialog = cx.global::<Updates>().dialog.as_ref().unwrap();
+            assert_eq!(dialog.kind, WhatsNewKind::Available);
+            assert_eq!(dialog.title, "Dove 0.2.0 is available");
+            close_dialog(cx);
+
+            // 7. Interactive check while already `Checking` attaches the target window instead of spawning a duplicate request.
+            mutate(cx, |updates| {
+                updates.state = UpdateState::Checking;
+                updates.install_state = InstallState::Idle;
+                updates.interactive_check = None;
+            });
+            window_a
+                .update(cx, |_, window, cx| {
+                    check_now_interactive(window, cx);
+                })
+                .unwrap();
+            assert_eq!(cx.global::<Updates>().interactive_check, Some(window_a));
         });
     }
 }

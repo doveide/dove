@@ -117,12 +117,15 @@ impl StartupTimer {
 /// dove's version (`dove --version`).
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn usage_text() -> String {
+    format!(
+        "dove {VERSION}\n\nUsage: dove [--new-instance] [--foreground] [--profile NAME] [--config FILE]... [FOLDER]\n       dove update [--check] [--release] [--source [DIR]] [--relaunch]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, and leave its open and recent projects as they are\n  --foreground    start dove in this terminal and wait for it\n  --profile NAME  use an isolated profile (config, state, sessions, and credentials under profiles/NAME)\n  --config FILE   apply a one-shot JSONC settings overlay (repeatable; never persisted to disk)\n\nCommands:\n  update          check for and install a newer Dove release (or rebuild a `make install` source checkout)"
+    )
+}
+
 fn usage() -> ! {
     dove_os::process::attach_parent_console();
-    println!(
-        "dove {}\n\nUsage: dove [--new-instance] [--foreground] [--profile NAME] [--config FILE]... [FOLDER]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, and leave its open and recent projects as they are\n  --foreground    start dove in this terminal and wait for it\n  --profile NAME  use an isolated profile (config, state, sessions, and credentials under profiles/NAME)\n  --config FILE   apply a one-shot JSONC settings overlay (repeatable; never persisted to disk)",
-        VERSION
-    );
+    println!("{}", usage_text());
     std::process::exit(0);
 }
 
@@ -178,6 +181,9 @@ fn main() {
         dove_os::process::attach_parent_console();
         println!("dove {VERSION}");
         std::process::exit(0);
+    }
+    if let Some(update_args) = args.update {
+        std::process::exit(shell::updates::cli::run(update_args));
     }
     if let Some(profile) = &args.profile {
         if let Err(err) = dove_home::set_profile(profile) {
@@ -505,5 +511,17 @@ fn env_logger_init() {
     let logger = LOGGER.get_or_init(|| StderrLogger(level));
     if log::set_logger(logger).is_ok() {
         log::set_max_level(level);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usage_text;
+
+    #[test]
+    fn usage_keeps_smoke_test_prefix_and_documents_update_command() {
+        let text = usage_text();
+        assert!(text.contains("Usage: dove "), "windows smoke-test checks for `Usage: dove`: {text}");
+        assert!(text.contains("dove update"), "usage should document `dove update`: {text}");
     }
 }

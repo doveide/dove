@@ -103,8 +103,11 @@ fn checked_ago(checked: SystemTime) -> String {
     crate::projects::model::ago(now - secs, now)
 }
 
-/// The update line under the version: what the last check found.
-fn update_line(state: &UpdateState, t: &Tokens) -> (Option<(IconName, Hsla)>, String) {
+/// The update line under the version: what the last check or install attempt found.
+fn update_line(state: &UpdateState, install: &InstallState, t: &Tokens) -> (Option<(IconName, Hsla)>, String) {
+    if let InstallState::Failed { error, .. } = install {
+        return (Some((IconName::TriangleAlert, t.yellow)), error.clone());
+    }
     match state {
         UpdateState::Unknown => (None, "Not checked yet".to_string()),
         UpdateState::Checking => (Some((IconName::RefreshCw, t.text_muted)), "Checking for updates\u{2026}".to_string()),
@@ -121,7 +124,8 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let state = updates::state(cx);
     let install = updates::install_state(cx);
     let can_install = updates::can_install_in_app(cx);
-    let (icon, line) = update_line(&state, &t);
+    let (icon, line) = update_line(&state, &install, &t);
+    let checking = matches!(state, UpdateState::Checking);
     let newer_version = match &state {
         UpdateState::Newer { version, .. } => Some(version.clone()),
         _ => None,
@@ -149,14 +153,21 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
             })
             .into_any_element(),
         ),
-        InstallState::Idle | InstallState::Failed { .. } => newer_version.filter(|_| can_install).map(|version| {
-            let label =
-                if matches!(install, InstallState::Failed { .. }) { "Retry update".to_owned() } else { format!("Update to {version}") };
-            kit::primary_button("about-update-now", label, &t, |window, cx| {
-                updates::open_available_update(window, cx);
-                updates::start_update(cx);
-            })
-            .into_any_element()
+        InstallState::Idle | InstallState::Failed { .. } => newer_version.map(|version| {
+            if can_install {
+                let label =
+                    if matches!(install, InstallState::Failed { .. }) { "Retry update".to_owned() } else { format!("Update to {version}") };
+                kit::primary_button("about-update-now", label, &t, |window, cx| {
+                    updates::open_available_update(window, cx);
+                    updates::start_update(cx);
+                })
+                .into_any_element()
+            } else {
+                kit::outline_button("about-view-update", format!("View {version}"), &t, |window, cx| {
+                    updates::open_available_update(window, cx);
+                })
+                .into_any_element()
+            }
         }),
     };
     div()
@@ -242,7 +253,9 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .gap(px(8.))
                 .children(update_action)
                 .child(kit::outline_button("about-whats-new", "What's new", &t, |window, cx| updates::open_whats_new(window, cx)))
-                .child(kit::outline_button("check-now", "Check now", &t, |_, cx| updates::check_now(cx))),
+                .child(kit::outline_button("check-now", if checking { "Checking\u{2026}" } else { "Check now" }, &t, |_, cx| {
+                    updates::check_now(cx)
+                })),
         )
         .into_any_element()
 }
