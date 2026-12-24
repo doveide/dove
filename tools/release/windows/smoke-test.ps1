@@ -259,6 +259,50 @@ public static class Suspension {
     [DllImport("ntdll.dll")]
     public static extern int NtResumeProcess(IntPtr process);
 }
+
+public static class PdbDiag {
+    const uint SYMOPT_DEBUG = 0x80000000;
+    const uint SYMOPT_LOAD_LINES = 0x00000010;
+    const uint CBA_DEBUG_INFO = 0x10000000;
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate bool SymCallback64(IntPtr hProcess, uint ActionCode, ulong CallbackData, ulong UserContext);
+
+    [DllImport("dbghelp.dll", SetLastError = true)]
+    static extern uint SymSetOptions(uint SymOptions);
+    [DllImport("dbghelp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SymInitializeW(IntPtr hProcess, string UserSearchPath, bool fInvadeProcess);
+    [DllImport("dbghelp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SymRegisterCallbackW64(IntPtr hProcess, SymCallback64 CallbackFunction, ulong UserContext);
+    [DllImport("dbghelp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern ulong SymLoadModuleExW(IntPtr hProcess, IntPtr hFile, string ImageName, string ModuleName, ulong BaseOfDll, uint DllSize, IntPtr Data, uint Flags);
+    [DllImport("dbghelp.dll", SetLastError = true)]
+    static extern bool SymCleanup(IntPtr hProcess);
+
+    public static string Probe(string exePath, string searchPath) {
+        var sb = new StringBuilder();
+        IntPtr h = (IntPtr)0x12345678;
+        SymSetOptions(SYMOPT_DEBUG | SYMOPT_LOAD_LINES);
+        if (!SymInitializeW(h, searchPath, false)) {
+            return "SymInitializeW failed: " + Marshal.GetLastWin32Error();
+        }
+        SymCallback64 cb = (proc, action, data, ctx) => {
+            if (action == CBA_DEBUG_INFO && data != 0) {
+                sb.Append(Marshal.PtrToStringUni((IntPtr)data));
+                return true;
+            }
+            return false;
+        };
+        SymRegisterCallbackW64(h, cb, 0);
+        ulong mod = SymLoadModuleExW(h, IntPtr.Zero, exePath, null, 0x140000000UL, 0, IntPtr.Zero, 0);
+        int err = Marshal.GetLastWin32Error();
+        GC.KeepAlive(cb);
+        SymCleanup(h);
+        sb.AppendLine();
+        sb.AppendLine("SymLoadModuleExW=0x" + mod.ToString("X") + " lastErr=" + err);
+        return sb.ToString();
+    }
+}
 '@
 
 # Set an environment variable of this process, or with no value remove it. (PowerShell
@@ -446,6 +490,33 @@ try {
         Write-Host '--- crash log ---'
         Write-Host $crash
         Write-Host '--- end crash log ---'
+        Write-Host '--- pdb diagnostics ---'
+        $pExe = Join-Path $portable 'dove.exe'
+        $pPdb = Join-Path $portable 'dove.pdb'
+        Write-Host "portable exe=$((Get-Item $pExe).Length) pdb=$((Get-Item $pPdb).Length)"
+        Write-Host "dbghelp.dll=$((Get-Item "$env:SystemRoot\System32\dbghelp.dll").VersionInfo.FileVersion)"
+        Write-Host "pdb users: $([RestartManager]::Users($pPdb) -join ', ')"
+        Write-Host "_NT_SYMBOL_PATH=$($env:_NT_SYMBOL_PATH) _NT_ALT_SYMBOL_PATH=$($env:_NT_ALT_SYMBOL_PATH)"
+        $os = Get-CimInstance Win32_OperatingSystem
+        Write-Host "FreePhysicalMemory=$([Math]::Round($os.FreePhysicalMemory/1024))MB FreeVirtualMemory=$([Math]::Round($os.FreeVirtualMemory/1024))MB"
+        & $dumpbin /headers $pExe | Select-String -Pattern 'Debug Directories|Format: RSDS' -Context 0,3 | Out-String | Write-Host
+        Write-Host ([PdbDiag]::Probe($pExe, $portable))
+        $errLog = Join-Path $dove.Home 'stderr.log'
+        if (Test-Path $errLog) { Write-Host "stderr.log: $((Get-Content $errLog -Raw))" }
+        Write-Host '--- retry panic on same unpacked exe+pdb ---'
+        $dove2 = Start-Dove $pExe
+        Send-Dove $dove2 '{"cmd":"panic"}' | Out-Null
+        $crashes2 = Join-Path $dove2.Home 'AppData\Roaming\dove\crashes\*.txt'
+        $deadline2 = (Get-Date).AddSeconds(30)
+        while (-not (Test-Path $crashes2) -and (Get-Date) -lt $deadline2) { Start-Sleep -Milliseconds 250 }
+        if (-not $dove2.Process.WaitForExit(15000)) { $dove2.Process.Kill() }
+        if (Test-Path $crashes2) {
+            $crash2 = (Get-Content $crashes2 -Raw) -join "`n"
+            $frame2 = [regex]::Match($crash2, '(?m)^\s*\d+: (dove::\S+)\s*\r?\n\s+at (\S.*:\d+)')
+            Write-Host "retry matched=$($frame2.Success) frame=$($frame2.Groups[1].Value) at $($frame2.Groups[2].Value)"
+            if (-not $frame2.Success) { Write-Host ($crash2.Substring(0, [Math]::Min(1200, $crash2.Length))) }
+        }
+        Write-Host '--- end pdb diagnostics ---'
     }
     Assert $frame.Success "with dove.pdb beside the exe its backtrace names dove's functions and lines: $($frame.Groups[1].Value) at $($frame.Groups[2].Value)"
 
