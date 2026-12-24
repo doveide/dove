@@ -205,12 +205,11 @@ jobs:
       - name: Fetch every package
         run: cargo fetch --locked
 
+      # Link with MSVC's native link.exe rather than rust-lld.exe (#187): under lto = "thin" and
+      # debug = "line-tables-only", rust-lld.exe emits PDBs that Windows Server 2022's dbghelp.dll
+      # intermittently rejects with `<unknown>` frames (#724). The smoke test verifies both zero
+      # runtime DLL imports and dove.pdb line-table symbolization.
       - name: Build dove.exe
-        env:
-          # LLVM's linker, which ships with Rust, instead of MSVC's link.exe. dove's link is in the
-          # last 7 min of the build, when nothing else compiles beside it (#187). The smoke test
-          # checks what this could change: no runtime DLL imports, and dove.pdb's line tables.
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
         run: tools/release/build-windows.ps1
 
       - name: Pack the setup and the zips

@@ -53,7 +53,9 @@ pub fn install(marks_crash: bool) {
 }
 
 // Keep a dedicated `dove::crash::log_panic` frame in release backtraces so
-// thin LTO does not inline it into the boxed panic-hook closure.
+// thin LTO does not inline it into the boxed panic-hook closure. Windows
+// release builds also link with MSVC `link.exe` rather than `rust-lld.exe` so
+// `dove.pdb` stays readable by `dbghelp.dll` under `lto = "thin"` (#724).
 #[inline(never)]
 fn log_panic(info: &PanicHookInfo<'_>, marks_crash: bool) {
     // This process's log: named after its first panic.
