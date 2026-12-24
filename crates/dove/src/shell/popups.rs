@@ -271,6 +271,14 @@ const GAP_UNDER_TOP_BAR: f32 = -4.;
 const GAP_OVER_STATUS_BAR: f32 = 6.;
 /// How close to the window's edge a popup may come.
 const EDGE: f32 = 8.;
+/// How tall a popup under the top bar may be in a window `window` high whose
+/// popup layer starts at `layer_top`: it ends above the status bar.
+fn room_under_top_bar(window: f32, layer_top: f32) -> f32 {
+    let top = f32::from(top_bar::HEIGHT) + GAP_UNDER_TOP_BAR;
+    let bottom = f32::from(status_bar::HEIGHT) + GAP_OVER_STATUS_BAR;
+    (window - layer_top - top - bottom).max(0.)
+}
+
 /// The selection before a key moves it: nothing picked.
 const NONE: usize = usize::MAX;
 /// The agents popup draws at most this many agent rows.
@@ -300,6 +308,11 @@ pub struct ShellPopups {
     /// The field of the picker, go to line, the language picker and the
     /// shortcuts sheet.
     input: Entity<InputState>,
+    /// The project picker's list, and whether the next draw scrolls the
+    /// selected row into view (it was opened, or a key moved the selection;
+    /// not the mouse, whose row is in view).
+    picker_scroll: ScrollHandle,
+    picker_reveal: bool,
     /// The branch menu and branch popup's data, once read.
     branches: Option<Branches>,
     branches_task: Task<()>,
@@ -345,6 +358,8 @@ impl ShellPopups {
             sub: None,
             sub_bounds: Rc::default(),
             input,
+            picker_scroll: ScrollHandle::new(),
+            picker_reveal: false,
             branches: None,
             branches_task: Task::ready(()),
             blocked: None,
@@ -448,6 +463,8 @@ impl ShellPopups {
             }
             Popup::ProjectPicker => {
                 // Start on the project shown.
+                self.picker_scroll = ScrollHandle::new();
+                self.picker_reveal = true;
                 let listing = picker::listing("", window, cx);
                 self.selected = listing
                     .picks()
@@ -524,6 +541,7 @@ impl ShellPopups {
                     *selected = 0;
                 } else if self.open != Some(Popup::GoToLine) {
                     self.selected = 0;
+                    self.picker_reveal = true;
                 }
                 cx.notify();
             }
@@ -858,6 +876,7 @@ impl ShellPopups {
             let count = self.targets(window, cx).len();
             if count > 0 {
                 self.selected = next_selection(self.selected, delta, count);
+                self.picker_reveal = true;
             }
         }
         cx.notify();
@@ -1455,8 +1474,22 @@ impl ShellPopups {
         }
     }
 
-    fn render_picker(&self, window: &Window, cx: &App) -> AnyElement {
+    fn render_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let listing = picker::listing(&self.query(cx), window, cx);
+        if self.picker_reveal {
+            match listing.list_row(self.selected) {
+                // Just opened: the list scrolls only once it was laid out.
+                Some(_) if self.picker_scroll.bounds() == Bounds::default() => cx.on_next_frame(window, |_, _, cx| cx.notify()),
+                row => {
+                    self.picker_reveal = false;
+                    if let Some(row) = row {
+                        self.picker_scroll.scroll_to_item(row);
+                    }
+                }
+            }
+        }
+        let layer_top = self.layer.get().map_or(0., |layer| f32::from(layer.top()));
+        let room = room_under_top_bar(f32::from(window.viewport_size().height), layer_top);
         let (pick, hover) = (self.this.clone(), self.this.clone());
         let on_pick: Rc<dyn Fn(picker::Pick, &mut Window, &mut App)> = Rc::new(move |pick_target, window, cx| {
             let _ = pick.update(cx, |this, cx| this.run(Target::Pick(pick_target), window, cx));
@@ -1469,7 +1502,8 @@ impl ShellPopups {
                 }
             });
         });
-        picker::render(&listing, self.field(12.5, cx), self.selected, on_pick, on_hover, cx)
+        picker::render(&listing, self.field(12.5, cx), self.selected, &self.picker_scroll, on_pick, on_hover, cx)
+            .max_h(px(room))
             .key_context(picker::KEY_CONTEXT)
             .into_any_element()
     }
@@ -2211,6 +2245,14 @@ mod tests {
         assert_eq!(pause_label(false, "tetris-wasm"), "Pause all in tetris-wasm");
         assert_eq!(pause_label(true, "tetris-wasm"), "Resume all in tetris-wasm");
         assert_eq!(pause_label(false, ""), "Pause all", "no project open: every task");
+    }
+
+    #[test]
+    fn a_popup_under_the_top_bar_ends_above_the_status_bar() {
+        // dove's smallest window: 40 from the top, 34 left at the bottom.
+        assert_eq!(room_under_top_bar(480., 0.), 406.);
+        assert_eq!(room_under_top_bar(480., 10.), 396.);
+        assert_eq!(room_under_top_bar(50., 0.), 0.);
     }
 
     #[test]

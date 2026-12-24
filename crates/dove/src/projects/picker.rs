@@ -110,6 +110,26 @@ impl Listing {
         picks.extend([Pick::OpenFolder, Pick::CloneRepository, Pick::NewProject, Pick::StartScreen]);
         picks
     }
+
+    /// Where the pick `selected` sits among the scrolling list's children
+    /// (its labels and clones count too), to scroll it into view: the first
+    /// row brings the label over it along. `None` for the items under the
+    /// list, which are always in view.
+    pub fn list_row(&self, selected: usize) -> Option<usize> {
+        let typed = usize::from(self.clone_url.is_some()) + usize::from(self.typed_path.is_some());
+        let recent = typed + self.open.len();
+        let open_label = usize::from(!self.open.is_empty() || !self.cloning.is_empty());
+        let row = if selected < typed {
+            selected
+        } else if selected < recent {
+            selected + open_label
+        } else if selected < recent + self.recent.len() {
+            selected + open_label + self.cloning.len() + 1
+        } else {
+            return None;
+        };
+        Some(if row == 1 { 0 } else { row })
+    }
 }
 
 /// What a project row says: what its agents need first, open or not (a
@@ -282,10 +302,13 @@ pub fn run(pick: Pick, window: &mut Window, cx: &mut App) {
 
 /// Draw the picker. `field` is the search input; `selected` indexes
 /// [`Listing::picks`]; `on_pick` runs a row, `on_hover` moves the selection.
+/// Under a `max_h` the projects scroll (`scroll`), between the field and the
+/// items under them.
 pub fn render(
     listing: &Listing,
     field: AnyElement,
     selected: usize,
+    scroll: &ScrollHandle,
     on_pick: Rc<dyn Fn(Pick, &mut Window, &mut App)>,
     on_hover: Rc<dyn Fn(usize, &mut Window, &mut App)>,
     cx: &App,
@@ -296,7 +319,7 @@ pub fn render(
         slot += 1;
         slot - 1
     };
-    let mut body = div()
+    let body = div()
         .flex()
         .flex_col()
         .w(WIDTH)
@@ -322,9 +345,12 @@ pub fn render(
                 .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                 .child(div().flex_1().min_w_0().child(field)),
         );
+    // Its children are counted by [`Listing::list_row`].
+    let mut list =
+        div().id("project-picker-list").flex().flex_col().gap(px(2.)).flex_shrink(1.).min_h_0().overflow_y_scroll().track_scroll(scroll);
     if let Some(url) = &listing.clone_url {
         let ix = next();
-        body = body.child(item_row(
+        list = list.child(item_row(
             ix,
             super::ui::mark(super::ui::GITHUB_MARK, 14., t.text_secondary).into_any_element(),
             format!("Clone {}", model::repo_name(url).unwrap_or_else(|| url.clone())),
@@ -339,7 +365,7 @@ pub fn render(
     if let Some(path) = &listing.typed_path {
         let ix = next();
         let name = crate::pages::settings::rows::project_name(path);
-        body = body.child(item_row(
+        list = list.child(item_row(
             ix,
             Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary).into_any_element(),
             format!("Open {name}"),
@@ -361,23 +387,23 @@ pub fn render(
         ));
     }
     if !listing.open.is_empty() || !listing.cloning.is_empty() {
-        body = body.child(label("Open now", &t));
+        list = list.child(label("Open now", &t));
         for entry in &listing.open {
             let ix = next();
-            body = body.child(project_row(ix, entry, ix == selected, &on_pick, &on_hover, &t));
+            list = list.child(project_row(ix, entry, ix == selected, &on_pick, &on_hover, &t));
         }
         for (name, phase) in &listing.cloning {
-            body = body.child(cloning_row(name.clone(), phase.clone(), &t));
+            list = list.child(cloning_row(name.clone(), phase.clone(), &t));
         }
     }
     if !listing.recent.is_empty() {
-        body = body.child(label("Recent", &t));
+        list = list.child(label("Recent", &t));
         for entry in &listing.recent {
             let ix = next();
-            body = body.child(project_row(ix, entry, ix == selected, &on_pick, &on_hover, &t));
+            list = list.child(project_row(ix, entry, ix == selected, &on_pick, &on_hover, &t));
         }
     }
-    body = body.child(div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.surface_active)));
+    let body = body.child(list).child(div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.surface_active)));
     let open_folder = next();
     let clone = next();
     let new_project = next();
@@ -688,6 +714,97 @@ mod tests {
         let listing = filter(entries, "https://github.com/doveide/dove.git", Vec::new());
         assert!(matches!(listing.picks()[0], Pick::Clone(_)));
         assert_eq!(listing.open.len(), 2);
+    }
+
+    #[test]
+    fn a_pick_is_found_among_the_lists_labels_and_clones() {
+        let mut listing = filter(vec![entry("a", Some(0)), entry("b", Some(1)), entry("c", None), entry("d", None)], "", Vec::new());
+        // Open now, a, b, Recent, c, d; then the items under the list.
+        let rows: Vec<_> = (0..5).map(|ix| listing.list_row(ix)).collect();
+        assert_eq!(rows, [Some(0), Some(2), Some(4), Some(5), None], "the first row brings its label along");
+        listing.cloning = vec![("e".into(), "Receiving".into())];
+        assert_eq!(listing.list_row(2), Some(5), "a clone is a row nothing picks");
+        listing.typed_path = Some(PathBuf::from("/code/f"));
+        assert_eq!((listing.list_row(0), listing.list_row(1)), (Some(0), Some(2)));
+        assert_eq!(Listing::default().list_row(0), None);
+    }
+
+    /// #726: with many projects the picker ran off the window's bottom.
+    #[test]
+    fn many_projects_scroll_between_the_field_and_the_items_under_them() {
+        use gpui_test::VisualTestContext;
+        use std::cell::Cell;
+
+        /// The room under the top bar in dove's smallest window.
+        const ROOM: Pixels = px(406.);
+
+        struct Picker {
+            listing: Listing,
+            scroll: ScrollHandle,
+            card: Rc<Cell<Bounds<Pixels>>>,
+        }
+        impl Render for Picker {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let card = self.card.clone();
+                let picker =
+                    render(&self.listing, Empty.into_any_element(), 0, &self.scroll, Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}), cx);
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .top(px(40.))
+                        .left_0()
+                        .child(picker.max_h(ROOM))
+                        .child(canvas(move |bounds, _, _| card.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full()),
+                )
+            }
+        }
+
+        let cx = gpui_test::TestAppContext::single();
+        let mut picker = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            cx.open_window(WindowOptions::default(), |_, cx| {
+                let entries = (0..31).map(|n| entry(&format!("p{n}"), (n < 7).then_some(n))).collect();
+                let view =
+                    cx.new(|_| Picker { listing: filter(entries, "", Vec::new()), scroll: ScrollHandle::new(), card: Rc::default() });
+                picker = Some(view.clone());
+                view
+            })
+            .expect("the test platform opens windows")
+        });
+        let picker = picker.expect("the window was built");
+        let mut cx = VisualTestContext::from_window(window.into(), &cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (scroll, card) = cx.update(|_, cx| (picker.read(cx).scroll.clone(), picker.read(cx).card.clone()));
+        assert_eq!(card.get().size.height, ROOM, "the card stops at the room it has");
+        assert!(scroll.max_offset().y > px(0.), "the projects scroll");
+        // The four items stay under the list, inside the card.
+        assert!(scroll.bounds().size.height > px(100.));
+        assert!(scroll.bounds().bottom() < card.get().bottom() - px(80.));
+
+        // The last project comes into view when the keys reach it.
+        let last = cx.update(|_, cx| picker.read(cx).listing.list_row(30)).expect("a project's row");
+        scroll.scroll_to_item(last);
+        cx.update(|window, cx| {
+            picker.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+        });
+        let row = scroll.bounds_for_item(last).expect("the row was laid out");
+        assert!(row.bottom() + scroll.offset().y <= scroll.bounds().bottom());
+        assert!(row.top() + scroll.offset().y >= scroll.bounds().top());
+
+        // A few projects take only the height they need.
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.listing.open.truncate(2);
+                picker.listing.recent.clear();
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        assert!(card.get().size.height < ROOM);
+        assert_eq!(scroll.max_offset().y, px(0.));
     }
 
     #[test]
