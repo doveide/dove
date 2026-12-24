@@ -2,7 +2,7 @@
 name: reviewer
 description: "Reviews a diff, a set of files or a worker's report and returns a verdict with concrete issues, each with its location and fix."
 role: reviewer
-tools: [read, search, files, bash]
+tools: [read, search, files, graph, bash]
 mcp: false
 output:
   properties:

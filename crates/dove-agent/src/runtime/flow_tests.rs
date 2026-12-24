@@ -1589,3 +1589,165 @@ fn the_report_counts_the_new_files_the_run_wrote() {
     let report = notices(&h).into_iter().find(|text| text.starts_with("Report · Wiki")).expect("the chat's report");
     assert!(report.contains("\n• Changes: 2 files changed, 5 insertions(+)\n"), "{report}");
 }
+
+/// End-to-end runtime stress test of `FlowOp::AddFleet` scaling from 2 to 60 teams
+/// (9 to 241 real agent activations through `FlowRun`, hierarchical 8-way `Parallel`/`WaitForAll`,
+/// nested `Swarm` scopes, `Seats` concurrency throttling, `bus::Hub`, and `ReportToYou`).
+#[test]
+fn stress_test_2_to_60_teams_end_to_end_runtime() {
+    use dove_flow::{
+        FORMAT, Flow, FlowFile, VERSION,
+        model::{Builtin, FlowId, FlowLimits, Graph, Node, NodeId, NodeKind, TalkMode},
+        ops::{self, FlowOp, SquadSpec, StepSpec},
+        verify::{VerifyPolicy, verify_flow},
+    };
+
+    for teams in [2usize, 4, 8, 16, 32, 60] {
+        let dir = scratch();
+        allow_everything(&dir);
+
+        let mut flow = Flow {
+            id: FlowId::new(format!("fleet-{teams}")),
+            name: format!("Fleet {teams}"),
+            summary: String::new(),
+            template: None,
+            rev: 1,
+            limits: FlowLimits { budget: None, max_agents: 16, max_depth: 4, ..FlowLimits::default() },
+            talk: TalkMode::Wired,
+            guards: Default::default(),
+            origin: None,
+            graph: Graph {
+                nodes: vec![Node::new(NodeId::new("p"), [0.0, 0.0], NodeKind::OnPrompt)],
+                wires: Vec::new(),
+                comments: Vec::new(),
+            },
+            swarms: Default::default(),
+        };
+
+        let squads: Vec<SquadSpec> = (1..=teams)
+            .map(|t| SquadSpec {
+                name: format!("Squad{t}"),
+                architect: StepSpec::Agent {
+                    id: Some("arch".into()),
+                    role: format!("Arch{t}"),
+                    purpose: "Plan".into(),
+                    instructions: "Plan cleanly.".into(),
+                    builtin: Vec::new(),
+                    own_worktree: false,
+                    model: "fake/m1".into(),
+                    effort: None,
+                    copies: None,
+                    budget_per_task: None,
+                    merge: None,
+                    mcp: Default::default(),
+                },
+                builders: vec![
+                    StepSpec::Agent {
+                        id: Some("b1".into()),
+                        role: format!("Core{t}"),
+                        purpose: "Build core".into(),
+                        instructions: "Build core.".into(),
+                        builtin: vec![Builtin::EditFiles],
+                        own_worktree: true,
+                        model: "fake/m1".into(),
+                        effort: None,
+                        copies: None,
+                        budget_per_task: None,
+                        merge: None,
+                        mcp: Default::default(),
+                    },
+                    StepSpec::Agent {
+                        id: Some("b2".into()),
+                        role: format!("Ui{t}"),
+                        purpose: "Build ui".into(),
+                        instructions: "Build ui.".into(),
+                        builtin: vec![Builtin::EditFiles],
+                        own_worktree: true,
+                        model: "fake/m1".into(),
+                        effort: None,
+                        copies: None,
+                        budget_per_task: None,
+                        merge: None,
+                        mcp: Default::default(),
+                    },
+                ],
+                integrator: StepSpec::Agent {
+                    id: Some("int".into()),
+                    role: format!("Int{t}"),
+                    purpose: "Integrate".into(),
+                    instructions: "Integrate.".into(),
+                    builtin: vec![Builtin::EditFiles],
+                    own_worktree: true,
+                    model: "fake/m1".into(),
+                    effort: None,
+                    copies: None,
+                    budget_per_task: None,
+                    merge: None,
+                    mcp: Default::default(),
+                },
+                verify_gate: None,
+                max_retries: 1,
+            })
+            .collect();
+
+        let synthesizer = StepSpec::Agent {
+            id: Some("synth".into()),
+            role: "Synthesizer".into(),
+            purpose: "Combine fleet outputs".into(),
+            instructions: "Synthesize.".into(),
+            builtin: Vec::new(),
+            own_worktree: false,
+            model: "fake/m1".into(),
+            effort: None,
+            copies: None,
+            budget_per_task: None,
+            merge: None,
+            mcp: Default::default(),
+        };
+
+        ops::apply_ops(&mut flow, &[FlowOp::AddFleet { after: Some("p".into()), squads, synthesizer, report: true }])
+            .expect("fleet lowers");
+        // Verify formal safety BEFORE capping concurrent runtime seats to 16.
+        let proof = verify_flow(&flow, VerifyPolicy::default());
+        assert!(proof.is_safe(), "teams={teams} failed verify_flow: {:?}", proof.violations);
+        // Cap live concurrent seats to 16 so 60 teams (241 agents) stress-tests `Seats` throttling!
+        flow.limits.max_agents = 16;
+
+        let path = dir.join(format!("fleet-{teams}.dove-flow"));
+        let file = FlowFile { format: FORMAT.to_owned(), version: VERSION, flow };
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+
+        let started = Instant::now();
+        let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, |ctx| {
+            if me(ctx).starts_with("Flock") { say("ok") } else { tool("yield", json!({ "result": "ok" })) }
+        });
+        h.until_idle();
+        h.prompt(&format!("run {teams}-team fleet"));
+        let fin = h.until("fleet RunFinished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+        let elapsed_ms = started.elapsed().as_millis();
+        let all_reqs = h.provider.requests.lock().unwrap();
+        let reqs = all_reqs.len();
+        let unique_agents: std::collections::BTreeSet<String> =
+            all_reqs.iter().map(me).filter(|n| !n.is_empty() && !n.starts_with("Flock")).collect();
+        let flow_reqs = all_reqs
+            .iter()
+            .filter(|ctx| {
+                let n = me(ctx);
+                !n.is_empty() && !n.starts_with("Flock")
+            })
+            .count();
+        drop(all_reqs);
+        let div_summarizers = if teams <= 8 { 0 } else { teams.div_ceil(8).clamp(2, 8) };
+        let expected_agents = teams * 4 + div_summarizers + 1;
+        eprintln!(
+            "[RUNTIME E2E STRESS] teams={teams:>2} divs={div_summarizers} expected_agents={expected_agents:>3} unique_agents={:>3} flow_reqs={flow_reqs:>3} total_reqs={reqs:>3} seats=16 elapsed_ms={elapsed_ms}",
+            unique_agents.len()
+        );
+        assert!(
+            matches!(fin, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Success, .. })),
+            "teams={teams} did not finish with Success: {fin:?}"
+        );
+        assert_eq!(unique_agents.len(), expected_agents, "teams={teams}: agents={unique_agents:?}");
+        assert_eq!(flow_reqs, expected_agents, "teams={teams}: zero duplicate activations (exactly 1 req per flow agent)");
+    }
+}

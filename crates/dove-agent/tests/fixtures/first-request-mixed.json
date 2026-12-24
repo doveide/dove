@@ -493,7 +493,7 @@
     },
     {
       "name": "task",
-      "description": "Start agents that work alongside you, one per entry of `tasks`. An agent sees only the batch's `context` and its own `task`, never this conversation.\n\nThey run in the background: `task` returns their names at once; each result reaches you as a message, and `wait_agents` waits for them. `blocking: true` (for the call or one item) waits inside the call and returns the results instead. Write `context` first and the longest task first: an agent starts as soon as its entry is written.\n\n# Fields\n- `context`: what every agent needs once: the goal, shared interfaces, who owns which files.\n- `task`: a self-contained assignment: the files it may touch, the change, how to tell it is done.\n- `agent`: which definition runs it (below); omit for `worker`.\n- `role` / `model`: the model that runs it: `role` is `lead`, `worker`, `runner` or `reviewer`; `model` is `@role` or `provider/id`. Omitted: the agent's own.\n- `effort`: `low` for lookups and fully specified edits, `medium` for ordinary changes, `high` for subtle logic; `xhigh`/`max` for the hardest. Omitted: the definition's, else yours.\n- `name`: a CamelCase id (≤ 32 characters); generated when omitted.\n- `outputSchema`: a JSON schema its result must match.\n- `resume`: the name of a finished or stopped agent of this session, to continue its transcript with `task` as the new instruction (send a failed check back to whoever made the change).\n- `isolated`: work in its own copy of the project with its own build directory; its changes merge back when it finishes (a conflict leaves your tree untouched and names the files). For 4+ agents building at once, or overlapping files. `merge`: `\"markers\"` merges a conflict with markers, `\"review\"` leaves it for the user.\n\n# Agents\n- `worker` (role `worker`): Makes changes in the project: implements features, fixes bugs, refactors, writes tests. Reads, edits, builds and tests; the default agent.\n- `runner` (role `runner`, read-only, structured result): Reads the code to answer a question about it: where something is, how it works, what uses it. Read-only and quick.\n- `reviewer` (role `reviewer`, read-only, structured result): Reviews a diff, a set of files or a worker's report and returns a verdict with concrete issues, each with its location and fix.",
+      "description": "Start agents that work alongside you, one per entry of `tasks`. An agent sees only the batch's `context` and its own `task`, never this conversation.\n\nThey run in the background: `task` returns their names at once; each result reaches you as a message, and `wait_agents` waits for them. `blocking: true` (for the call or one item) waits inside the call and returns the results instead. Write `context` first and the longest task first: an agent starts as soon as its entry is written.\n\n# Fields\n- `context`: what every agent needs once: the goal, shared interfaces, who owns which files.\n- `task`: a self-contained assignment: the files it may touch, the change, how to tell it is done.\n- `agent`: which definition runs it (below); omit for `worker`.\n- `role` / `model`: the model that runs it: `role` is `lead`, `worker`, `runner` or `reviewer`; `model` is `@role` or `provider/id`. Omitted: the agent's own.\n- `effort`: `low` for lookups and fully specified edits, `medium` for ordinary changes, `high` for subtle logic; `xhigh`/`max` for the hardest. Omitted: the definition's, else yours.\n- `name`: a CamelCase id (≤ 32 characters); generated when omitted.\n- `outputSchema`: a JSON schema its result must match.\n- `resume`: the name of a finished or stopped agent of this session, to continue its transcript with `task` as the new instruction (send a failed check back to whoever made the change).\n- `isolated`: work in its own copy of the project with its own build directory; its changes merge back when it finishes (a conflict leaves your tree untouched and names the files). For 4+ agents building at once, or overlapping files. `merge`: `\"markers\"` merges a conflict with markers, `\"review\"` leaves it for the user.\n- `files`: optional file paths whose public API outlines are auto-packed into the agent's first turn.\n- `owns`: optional file paths/prefixes this agent exclusively edits (overlaps auto-enable `isolated`).\n\n# Agents\n- `worker` (role `worker`): Makes changes in the project: implements features, fixes bugs, refactors, writes tests. Reads, edits, builds and tests; the default agent.\n- `runner` (role `runner`, read-only, structured result): Reads the code to answer a question about it: where something is, how it works, what uses it. Read-only and quick.\n- `reviewer` (role `reviewer`, read-only, structured result): Reviews a diff, a set of files or a worker's report and returns a verdict with concrete issues, each with its location and fix.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -563,6 +563,18 @@
                     "markers",
                     "review"
                   ]
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "owns": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               },
               "required": [

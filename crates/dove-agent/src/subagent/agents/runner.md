@@ -2,7 +2,7 @@
 name: runner
 description: "Reads the code to answer a question about it: where something is, how it works, what uses it. Read-only and quick."
 role: runner
-tools: [read, search, files]
+tools: [read, search, files, graph]
 mcp: false
 thinking: low
 output:

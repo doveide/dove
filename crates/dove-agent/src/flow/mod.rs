@@ -16,11 +16,14 @@ pub(crate) mod budget;
 pub(crate) mod check;
 pub(crate) mod compile;
 mod control;
+pub(crate) mod localize;
 pub(crate) mod record;
 mod report;
 pub(crate) mod run;
+pub(crate) mod sim;
 pub(crate) mod talk;
 mod tool_nodes;
+pub(crate) mod trace;
 
 pub(crate) use budget::{Admission, Budget, Gates};
 pub(crate) use compile::{Compiled, CompiledAgent, McpAllow, RunMode};

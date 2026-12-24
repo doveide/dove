@@ -4,6 +4,7 @@
 pub(crate) mod bus;
 pub mod defs;
 pub(crate) mod isolation;
+pub mod mailbox_policy;
 pub(crate) mod policy;
 pub mod registry;
 pub(crate) mod watch;
@@ -66,7 +67,7 @@ pub struct Started {
 }
 
 /// One entry of `task`'s `tasks`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TaskSpec {
     pub name: Option<String>,
     /// Agent definition name; `None` is [`DEFAULT_AGENT`].
@@ -92,6 +93,12 @@ pub struct TaskSpec {
     /// What an isolated agent's finished changes do; `None` is the
     /// session's `isolation.merge` setting.
     pub merge: Option<MergeMode>,
+    /// Project-relative files to auto-pack as compact `<code-graph-ir>`
+    /// API outlines into the subagent's Turn-0 prompt (0 LLM tokens).
+    pub files: Vec<String>,
+    /// Project-relative files/prefixes this agent exclusively owns; overlaps
+    /// across siblings automatically promote the overlapping agents to `isolated: true`.
+    pub owns: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +114,8 @@ pub struct TaskResult {
     /// Text output (the yielded data rendered, or the last assistant turn).
     pub output: String,
     pub structured_output: Option<Json>,
+    /// Ground-truth project-relative paths edited/created/merged by this agent.
+    pub files: Vec<String>,
     pub usage: Usage,
     pub duration: Duration,
 }

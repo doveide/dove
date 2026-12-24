@@ -50,7 +50,7 @@ pub(super) fn run(
     let input = run.latest(path, "input").unwrap_or_else(|| token.clone());
     let title = run.title(path);
     run.set_node(path, NodeState::Running, None);
-    let (ok, text, data) = match kind {
+    let (ok, mut text, data) = match kind {
         NodeKind::RunCommand { command, timeout_secs, .. } => {
             match report::render_command(command, &report::Vars::of_input(run, &input), crate::tools::bash::shell().kind) {
                 Ok(command) => {
@@ -84,6 +84,12 @@ pub(super) fn run(
         }
         _ => (false, format!("{title} isn't a tool node"), None),
     };
+    if !ok
+        && matches!(kind, NodeKind::RunTests { .. } | NodeKind::Build { .. })
+        && let Some(pddmin_diag) = run.localize_test_failure(path, cwd, kind)
+    {
+        text = format!("{pddmin_diag}\n\n{text}");
+    }
     let detail = outcome_line(&text, ok);
     if ok {
         run.set_node(path, NodeState::Done, Some(detail.clone()));

@@ -839,18 +839,7 @@ impl Spawner {
             .into_iter()
             .map(|(agent, below)| {
                 // The rest of how it was started comes from its saved row.
-                let spec = TaskSpec {
-                    name: None,
-                    agent: None,
-                    task: agent.task,
-                    role: None,
-                    model: None,
-                    effort: None,
-                    output_schema: None,
-                    resume: Some(agent.name),
-                    isolated: false,
-                    merge: None,
-                };
+                let spec = TaskSpec { task: agent.task, resume: Some(agent.name), ..TaskSpec::default() };
                 (spec, Some(below))
             })
             .collect();
@@ -877,18 +866,7 @@ impl Spawner {
         let name = name.trim_start_matches('@');
         // Its list row keeps the assignment it was started with.
         let assignment = self.registry.get(name).map(|agent| agent.task);
-        let spec = TaskSpec {
-            name: None,
-            agent: None,
-            task: text,
-            role: None,
-            model: None,
-            effort: None,
-            output_schema: None,
-            resume: Some(name.to_owned()),
-            isolated: false,
-            merge: None,
-        };
+        let spec = TaskSpec { task: text, resume: Some(name.to_owned()), ..TaskSpec::default() };
         let mut jobs = self.prepare_items(vec![(spec, None)], node);
         for job in &mut jobs {
             if let Some(revival) = &mut job.revival {
@@ -988,6 +966,7 @@ impl Spawner {
             stopped: false,
             output: why,
             structured_output: None,
+            files: Vec::new(),
             usage: Usage::default(),
             duration: Duration::ZERO,
         };
@@ -1007,17 +986,10 @@ impl Spawner {
     /// (the conductor's, a continuation's sibling).
     pub fn run_node(&self, node: &NodePath, task: String, context: &str, abort: &AbortSignal) -> TaskResult {
         let spec = TaskSpec {
-            name: None,
-            agent: None,
             task,
-            role: None,
             // A "run again from a step" may pick this step's model, this run only.
             model: self.run.as_ref().and_then(|run| run.model_override(node)),
-            effort: None,
-            output_schema: None,
-            resume: None,
-            isolated: false,
-            merge: None,
+            ..TaskSpec::default()
         };
         let jobs = self.prepare_with(vec![spec], Some(node));
         self.run_jobs(&jobs, context, &Arc::default(), 0, abort, true).pop().expect("one job ran")
@@ -1028,18 +1000,7 @@ impl Spawner {
     /// on the bus (or its result does), its result goes to nobody else and
     /// nothing after its node runs again. Blocking.
     pub fn answer_finished(&self, revive: Revive) {
-        let spec = TaskSpec {
-            name: None,
-            agent: None,
-            task: answer_prompt(&revive),
-            role: None,
-            model: None,
-            effort: None,
-            output_schema: None,
-            resume: Some(revive.name.to_string()),
-            isolated: false,
-            merge: None,
-        };
+        let spec = TaskSpec { task: answer_prompt(&revive), resume: Some(revive.name.to_string()), ..TaskSpec::default() };
         let Some(mut job) = self.prepare_items(vec![(spec, None)], Some(&revive.node)).pop() else { return };
         job.answers = Some(revive.question);
         let abort = self.background_abort.clone();
@@ -1092,6 +1053,7 @@ impl Spawner {
                     stopped: false,
                     output: error.clone(),
                     structured_output: None,
+                    files: Vec::new(),
                     usage: Usage::default(),
                     duration: started.elapsed(),
                 };
@@ -1115,6 +1077,7 @@ impl Spawner {
                 stopped: false,
                 output: "Aborted.".to_owned(),
                 structured_output: None,
+                files: Vec::new(),
                 usage: Usage::default(),
                 duration: started.elapsed(),
             };
@@ -1160,6 +1123,7 @@ impl Spawner {
                         stopped: false,
                         output: format!("{failure}: {error}"),
                         structured_output: None,
+                        files: Vec::new(),
                         usage: Usage::default(),
                         duration: started.elapsed(),
                     };
@@ -1196,6 +1160,10 @@ impl Spawner {
         let child_id = id.clone();
         let recorder = seat.clone();
         let last_activity = Mutex::new(String::new());
+        let touched_files: Arc<Mutex<std::collections::BTreeSet<String>>> = Arc::default();
+        let touched_record = touched_files.clone();
+        let trace_node_str = plan.node.to_string();
+        let trace_agent_str = id.to_string();
         // A revived agent counts from nothing again: what it used before
         // stays in its total.
         let earlier = self.registry.usage_of(id);
@@ -1241,6 +1209,20 @@ impl Spawner {
                             }
                             _ => Vec::new(),
                         };
+                        if !files.is_empty() {
+                            let mut set = touched_record.lock().unwrap_or_else(PoisonError::into_inner);
+                            set.extend(files.iter().cloned());
+                        }
+                        if matches!(call.status, ToolStatus::Done | ToolStatus::Failed) {
+                            crate::flow::trace::emit_tool_call(
+                                Some(&trace_node_str),
+                                Some(&trace_agent_str),
+                                &call.title,
+                                call.status == ToolStatus::Failed,
+                                call.duration.map_or(0, |d| d.as_millis() as u64),
+                                &files,
+                            );
+                        }
                         seat.record_activity(&call.title, &files);
                     }
                     // A worker's file changes join the session's changes
@@ -1326,8 +1308,27 @@ impl Spawner {
             // Its saved preamble has the context of its first batch; this
             // batch's comes with the instruction.
             (Some(revival), None) => revive_prompt(revival.finished, &spec.task, if revival.preamble.is_some() { context } else { "" }),
-            (None, _) => user_prompt(&spec.task),
+            (None, _) => {
+                let mut base = user_prompt(&spec.task);
+                // Inject compact deterministic `<code-graph-ir>` context into Turn-0 user message
+                // (never into `role_block` so sibling system prompts keep 100% shared KV-cache prefix).
+                let mut hints = spec.files.clone();
+                hints.extend(spec.owns.iter().cloned());
+                let pack_t0 = Instant::now();
+                if let Some(pack) = crate::tools::graph::pack::pack_task_context(&cwd, context, &spec.task, &hints) {
+                    crate::flow::trace::emit_context_pack(
+                        Some(&plan.node),
+                        Some(id),
+                        pack.len(),
+                        hints.len(),
+                        pack_t0.elapsed().as_millis() as u64,
+                    );
+                    base = format!("{pack}\n\n{base}");
+                }
+                base
+            }
         };
+        let collect_files = || -> Vec<String> { touched_files.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect() };
         let result_of = |outcome: &ChildOutcome| TaskResult {
             id: id.to_string(),
             agent: agent_name.clone(),
@@ -1336,6 +1337,7 @@ impl Spawner {
             stopped: outcome.stopped_by_user,
             output: outcome.output.clone(),
             structured_output: outcome.structured.clone(),
+            files: collect_files(),
             usage: outcome.usage.clone(),
             duration: started.elapsed(),
         };
@@ -1389,7 +1391,30 @@ impl Spawner {
                 isolation.left()
             } else {
                 let finished = result.exit_code == 0 && !aborted;
+                let loc_snapshot = if finished && self.run.is_some() { isolation.snapshot_for_localization() } else { None };
                 let merged = isolation.finish(merge, finished);
+                if let (Some(run), Some((base, worker_files))) = (self.run.as_ref(), loc_snapshot)
+                    && matches!(merged, Merged::Clean { .. })
+                {
+                    run.record_worker_patch(id, base, worker_files);
+                }
+                match &merged {
+                    Merged::Clean { files, .. } | Merged::Held { files, .. } => {
+                        for f in files {
+                            if !result.files.contains(f) {
+                                result.files.push(f.clone());
+                            }
+                        }
+                    }
+                    Merged::Conflict { files, .. } => {
+                        for f in files {
+                            if !result.files.contains(f) {
+                                result.files.push(f.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 let in_tree = matches!(merged, Merged::Nothing | Merged::Clean { .. } | Merged::Conflict { markers: true, .. });
                 if !in_tree {
                     self.registry.forward(Event::WorkerUnmerged { agent: id.clone() });
@@ -1679,18 +1704,7 @@ mod tests {
             spec,
             updated_at: 0,
         };
-        let spec = TaskSpec {
-            name: None,
-            agent: None,
-            task: "t".into(),
-            role: None,
-            model: None,
-            effort: None,
-            output_schema: None,
-            resume: None,
-            isolated: false,
-            merge: None,
-        };
+        let spec = TaskSpec { task: "t".into(), ..TaskSpec::default() };
         // A definition that gives its agents a copy counts, not only the item.
         let how = serde_json::to_string(&StartedAs::of(&spec, true, MergeMode::Patch)).unwrap();
         assert!(restored(saved(Some(how))).isolated);

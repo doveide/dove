@@ -606,3 +606,23 @@ fn workers_stopped_together_each_save_their_change() {
     let saved: Vec<String> = saved_changes(&s.dir, "session-1").into_iter().map(|saved| saved.worker).collect();
     assert_eq!(saved, ["Worker1", "Worker2", "Worker3"]);
 }
+
+/// Regression test for repos whose `.gitignore` lists `.flock-target` and `target`:
+/// staging must NOT fail with git's `The following paths are ignored by one of your .gitignore files`.
+#[test]
+fn worktree_merges_cleanly_when_gitignore_ignores_target_and_flock_target() {
+    let s = Scratch::repo();
+    fs::write(s.project().join(".gitignore"), "/target\n/.flock-target\n").unwrap();
+    run_git(&s.project(), &["add", ".gitignore"]);
+    run_git(&s.project(), &["commit", "-q", "-m", "ignore target"]);
+
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Builder1").unwrap();
+    // Simulate cargo building inside `.flock-target` AND editing a real source file.
+    fs::create_dir_all(worker.cwd().join(TARGET_DIR).join("debug")).unwrap();
+    fs::write(worker.cwd().join(TARGET_DIR).join("debug/artifact"), "bin").unwrap();
+    edit(&worker, "src_clean.rs", "pub fn ok() -> bool { true }\n");
+
+    let merged = worker.finish(MergeMode::Patch, true);
+    assert!(matches!(&merged, Merged::Clean { files, .. } if files == &["src_clean.rs"]), "{merged:?}");
+    assert_eq!(s.read("src_clean.rs"), "pub fn ok() -> bool { true }\n");
+}
