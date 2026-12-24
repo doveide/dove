@@ -2,12 +2,13 @@
 //! hasn't picked one in `config.json` `roles`.
 //!
 //! An unassigned role is derived from the models that have a credential, by
-//! family and tier: within a family (Claude, GPT, Gemini) every model is
-//! strong, mid or light, and a role takes the newest model of its tier.
-//! Claude: `lead`/`reviewer` → the newest Opus, `worker` → the newest
+//! family and tier: within a family (Claude, GPT, Gemini, DeepSeek) every
+//! model is strong, mid or light, and a role takes the newest model of its
+//! tier. Claude: `lead`/`reviewer` → the newest Opus, `worker` → the newest
 //! Sonnet, `runner` → the newest Haiku. GPT: base or `-sol` models are
 //! strong, `-terra`/`-mini` mid, `-luna`/`-nano` light. Gemini: `pro`
-//! strong, `flash` mid, `flash-lite` light.
+//! strong, `flash` mid, `flash-lite` light. DeepSeek: `pro`/`reasoner`/`r1`
+//! strong, `flash`/`chat`/versioned mid.
 
 use crate::types::Model;
 
@@ -32,10 +33,11 @@ pub enum Family {
     Claude,
     Gpt,
     Gemini,
+    DeepSeek,
 }
 
 /// Families in the order an unanchored derivation tries them.
-const FAMILIES: [Family; 3] = [Family::Claude, Family::Gpt, Family::Gemini];
+const FAMILIES: [Family; 4] = [Family::Claude, Family::Gpt, Family::Gemini, Family::DeepSeek];
 
 /// The tier a built-in role wants; `None` for an unknown role.
 pub fn role_tier(role: &str) -> Option<Tier> {
@@ -58,15 +60,19 @@ pub struct Class {
     pub pinned: bool,
 }
 
-/// `None` for models outside the three families, or ones that aren't
+/// `None` for models outside the known families, or ones that aren't
 /// general chat models (realtime, image, `-pro` reasoning tiers, ...).
 pub fn classify(model: &Model) -> Option<Class> {
+    // Skip OpenRouter tilde aliases (`~deepseek/...`).
+    if model.id.starts_with('~') {
+        return None;
+    }
     // OpenRouter ids carry the vendor: `anthropic/claude-opus-4.5`.
     let id = model.id.rsplit('/').next().unwrap_or(&model.id).to_ascii_lowercase();
     let tokens: Vec<&str> = id.split(['-', '.', '_', ':', '@']).filter(|token| !token.is_empty()).collect();
     let has = |word: &str| tokens.contains(&word);
     let dated = tokens.iter().any(|token| token.len() >= 6 && token.bytes().all(|b| b.is_ascii_digit()));
-    let version: Vec<u32> = tokens
+    let mut version: Vec<u32> = tokens
         .iter()
         .filter(|token| token.len() <= 3)
         .filter_map(|token| {
@@ -118,6 +124,50 @@ pub fn classify(model: &Model) -> Option<Class> {
             };
             (Family::Gemini, tier, dated || has("preview") || has("exp"))
         }
+        "deepseek" => {
+            const EXCLUDED: [&str; 17] = [
+                "distill",
+                "abliterated",
+                "uncensored",
+                "unrestricted",
+                "heretic",
+                "chimera",
+                "prover",
+                "math",
+                "vision",
+                "coder",
+                "latest",
+                "free",
+                "cheaper",
+                "tee",
+                "community",
+                "fast",
+                "ultrafast",
+            ];
+            if EXCLUDED.iter().any(|word| has(word)) {
+                return None;
+            }
+            // Parse DeepSeek `v4`, `v4.1`, `v3.2`, `r1`, `v4p1` tokens properly.
+            version = tokens
+                .iter()
+                .skip(1)
+                .flat_map(|token| {
+                    let body = token.strip_prefix('v').or_else(|| token.strip_prefix('r')).unwrap_or(token);
+                    body.split('p').collect::<Vec<_>>()
+                })
+                .filter(|part| !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit()))
+                .filter_map(|part| part.parse::<u32>().ok())
+                .collect();
+            let mmdd = tokens.iter().any(|token| token.len() == 4 && token.bytes().all(|b| b.is_ascii_digit()));
+            let tier = if has("pro") || has("reasoner") || has("r1") {
+                Tier::Strong
+            } else if has("flash") || has("chat") || !version.is_empty() {
+                Tier::Mid
+            } else {
+                return None;
+            };
+            (Family::DeepSeek, tier, dated || mmdd || has("exp") || has("preview"))
+        }
         _ => return None,
     };
     Some(Class { family, tier, version, pinned })
@@ -128,7 +178,7 @@ pub fn classify(model: &Model) -> Option<Class> {
 fn provider_rank(provider: &str) -> usize {
     match provider {
         "anthropic" | "openai-codex" | "google" => 0,
-        "openai" | "anthropic-api" => 1,
+        "openai" | "anthropic-api" | "deepseek" => 1,
         "openrouter" => 3,
         _ => 2,
     }
@@ -289,5 +339,26 @@ mod tests {
         assert_eq!(derived("runner", &haikus, None), "anthropic/claude-haiku-4-5");
         let class = classify(&model("anthropic", "claude-opus-4-5-20251101")).unwrap();
         assert_eq!((class.tier, class.version, class.pinned), (Tier::Strong, vec![4, 5], true));
+    }
+
+    #[test]
+    fn deepseek_family_derives_tiers_and_parses_v_versions() {
+        let ds = vec![
+            model("venice", "deepseek-v3.2"),
+            model("venice", "deepseek-v4-pro"),
+            model("venice", "deepseek-v4-1-flash-1017"),
+            model("venice", "deepseek-v4-1-flash-1214"),
+            model("venice", "deepseek-v4-1-flash"),
+            model("venice", "deepseek-v4-1-flash-1017-ultrafast"),
+            model("openrouter", "~deepseek/deepseek-pro-latest"),
+        ];
+        assert_eq!(derived("lead", &ds, None), "venice/deepseek-v4-pro");
+        assert_eq!(derived("reviewer", &ds, None), "venice/deepseek-v4-pro");
+        assert_eq!(derived("worker", &ds, None), "venice/deepseek-v4-1-flash");
+        assert_eq!(derived("runner", &ds, None), "venice/deepseek-v4-1-flash");
+        let c1214 = classify(&model("venice", "deepseek-v4-1-flash-1214")).unwrap();
+        assert_eq!((c1214.family, c1214.tier, c1214.version, c1214.pinned), (Family::DeepSeek, Tier::Mid, vec![4, 1], true));
+        assert!(classify(&model("openrouter", "~deepseek/deepseek-pro-latest")).is_none());
+        assert!(classify(&model("venice", "deepseek-v4-1-flash-1017-ultrafast")).is_none());
     }
 }

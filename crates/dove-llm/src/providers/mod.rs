@@ -244,8 +244,8 @@ struct StreamGuard {
 }
 
 impl<'a> Turn<'a> {
-    pub fn new(model: &Model, abort: &'a AbortSignal, sink: &'a mut dyn FnMut(StreamEvent) -> ControlFlow<()>) -> Self {
-        let guard = match loop_guard::loop_guard_level(model) {
+    fn new_guard(model: &Model) -> Option<StreamGuard> {
+        match loop_guard::loop_guard_level(model) {
             loop_guard::LoopGuardLevel::Off => None,
             level => {
                 let semantic = level == loop_guard::LoopGuardLevel::Semantic;
@@ -257,7 +257,10 @@ impl<'a> Turn<'a> {
                     text_started: false,
                 })
             }
-        };
+        }
+    }
+
+    pub fn new(model: &Model, abort: &'a AbortSignal, sink: &'a mut dyn FnMut(StreamEvent) -> ControlFlow<()>) -> Self {
         Self {
             msg: AssistantMessage {
                 content: Vec::new(),
@@ -274,10 +277,22 @@ impl<'a> Turn<'a> {
             sink,
             abort,
             broken: false,
-            guard,
+            guard: Self::new_guard(model),
             looped: None,
             streamed: 0,
         }
+    }
+
+    /// Clear accumulated content, usage, response metadata, and loop-guard
+    /// state before retrying a failed or empty stream attempt in-place.
+    pub fn reset_for_retry(&mut self, model: &Model) {
+        self.msg.content.clear();
+        self.msg.usage = Usage::default();
+        self.msg.response_id = None;
+        self.partial_args.clear();
+        self.guard = Self::new_guard(model);
+        self.looped = None;
+        self.streamed = 0;
     }
 
     /// Run `body` and emit the single terminal `Done` from its outcome.
