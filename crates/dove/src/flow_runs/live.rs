@@ -23,8 +23,9 @@ use std::{
 
 use dove_agents::{Approval, ApprovalKind, BudgetState, Item, MessageKind, NodeState, RunOutcome, Status, Subagent, ToolKind, ToolStatus};
 use dove_flow::{
-    Flow, Node, NodeId, NodeKind,
-    runs::{self, Ev, Mark, Moment, MomentKind, RunRecord},
+    Flow, Node, NodeId, NodeKind, WireKind,
+    model::{CommitMessage, ReportWhen},
+    runs::{self, Ev, Mark, Moment, MomentKind, Outcome, RunRecord},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -180,6 +181,546 @@ pub(crate) fn live_segments(record: Option<&RunRecord>, running_nodes: &[String]
         }
     }
     out.sort_by_key(|(_, from, _)| *from);
+    out
+}
+
+/// Breakdown of a flow's steps between required pipeline steps (reachable from
+/// triggers without crossing an on-demand `can ask` delegation wire) and
+/// on-demand team steps (only reachable behind `can ask`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepProgress {
+    pub main_ids: HashSet<String>,
+    pub main_done: usize,
+    pub main_total: usize,
+    pub team_done: usize,
+    pub team_total: usize,
+    pub active: usize,
+}
+
+impl StepProgress {
+    /// Header label for the left `Steps` pane:
+    /// - `"2 of 2 done"` when there are no on-demand team steps,
+    /// - `"2 of 2 done · 0 of 9 team"` when on-demand team members exist.
+    pub fn label(&self) -> String {
+        if self.team_total == 0 {
+            if self.active > 1 {
+                format!("{} active · {} of {}", self.active, self.main_done, self.main_total)
+            } else {
+                format!("{} of {} done", self.main_done, self.main_total)
+            }
+        } else if self.active > 1 {
+            format!("{} active · {}/{} · {}/{} team", self.active, self.main_done, self.main_total, self.team_done, self.team_total)
+        } else {
+            format!("{} of {} done · {} of {} team", self.main_done, self.main_total, self.team_done, self.team_total)
+        }
+    }
+}
+
+/// Nodes reachable from `flow`'s triggers along activating wires without
+/// crossing an on-demand `can ask` (`HandsWorkTo` from `hands`) delegation
+/// wire, plus every top-level `ReportToYou` node (which always runs on settle).
+pub(crate) fn main_pipeline_nodes(flow: &Flow) -> HashSet<String> {
+    let graph = &flow.graph;
+    let mut seen: Vec<&NodeId> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind.is_trigger() || matches!(node.kind, NodeKind::ReportToYou(_)))
+        .map(|node| &node.id)
+        .collect();
+    let mut at = 0;
+    while at < seen.len() {
+        let from = seen[at];
+        at += 1;
+        for wire in &graph.wires {
+            let is_ask = wire.kind == WireKind::HandsWorkTo && wire.from.port.as_str() == "hands";
+            let activates_to = graph.node(&wire.to.node).is_some_and(|to| dove_flow::validate::activates(&to.kind, wire.to.port.as_str()));
+            if &wire.from.node == from
+                && wire.retry.is_none()
+                && wire.kind != WireKind::CanTalk
+                && !is_ask
+                && activates_to
+                && !seen.contains(&&wire.to.node)
+            {
+                seen.push(&wire.to.node);
+            }
+        }
+    }
+    seen.into_iter().map(|id| id.as_str().to_owned()).collect()
+}
+
+/// Whether `node_path` (top-level or inside a swarm) is an on-demand agent
+/// only reachable in its own scope graph across a `hands` delegation wire.
+fn is_on_demand_agent(flow: &Flow, node_path: &str, node: &Node) -> bool {
+    if node.kind.agent().is_none() {
+        return false;
+    }
+    let (prefix, local_id) = match node_path.rfind('/') {
+        Some(at) => (&node_path[..at], &node_path[at + 1..]),
+        None => ("", node_path),
+    };
+    let mut graph = &flow.graph;
+    if !prefix.is_empty() {
+        for step in prefix.split('/') {
+            let Some(sw_node) = graph.node(&NodeId::new(step)) else { return false };
+            let NodeKind::Swarm { swarm } = &sw_node.kind else { return false };
+            let Some(sub) = flow.swarms.get(swarm) else { return false };
+            graph = &sub.graph;
+        }
+    }
+    let mut seen: Vec<&NodeId> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind.is_trigger() || matches!(n.kind, NodeKind::SwarmInput | NodeKind::ReportToYou(_)))
+        .map(|n| &n.id)
+        .collect();
+    let mut at = 0;
+    while at < seen.len() {
+        let from = seen[at];
+        at += 1;
+        for wire in &graph.wires {
+            let is_ask = wire.kind == WireKind::HandsWorkTo && wire.from.port.as_str() == "hands";
+            let activates_to = graph.node(&wire.to.node).is_some_and(|to| dove_flow::validate::activates(&to.kind, wire.to.port.as_str()));
+            if &wire.from.node == from
+                && wire.retry.is_none()
+                && wire.kind != WireKind::CanTalk
+                && !is_ask
+                && activates_to
+                && !seen.contains(&&wire.to.node)
+            {
+                seen.push(&wire.to.node);
+            }
+        }
+    }
+    !seen.iter().any(|id| id.as_str() == local_id)
+}
+
+/// Compute step completion counts separating required pipeline steps from
+/// on-demand `can ask` team steps.
+pub(crate) fn step_progress(flow: &Flow, steps: &[String], states: &HashMap<String, NodeState>) -> StepProgress {
+    let main_ids = main_pipeline_nodes(flow);
+    let mut main_done = 0;
+    let mut main_total = 0;
+    let mut team_done = 0;
+    let mut team_total = 0;
+    let mut active = 0;
+
+    for id in steps {
+        let state = states.get(id.as_str());
+        let is_done = matches!(state, Some(NodeState::Done));
+        let is_active = matches!(state, Some(NodeState::Running | NodeState::NeedsYou | NodeState::Waiting));
+        if is_active {
+            active += 1;
+        }
+        if main_ids.contains(id.as_str()) {
+            main_total += 1;
+            if is_done {
+                main_done += 1;
+            }
+        } else {
+            team_total += 1;
+            if is_done {
+                team_done += 1;
+            }
+        }
+    }
+    StepProgress { main_ids, main_done, main_total, team_done, team_total, active }
+}
+
+/// One label/value row inside a non-agent node's live inspector summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DetailRow {
+    pub label: String,
+    pub value: String,
+}
+
+/// Pure, GPUI-free inspector content for skipped nodes and non-agent nodes
+/// (`ReportToYou`, `Branch`, tools, joins, loops, approvals), plus fallback
+/// wire output for completed nodes without a live transcript.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NodeInspectorDetails {
+    pub skip_reason: Option<String>,
+    pub summary_heading: Option<String>,
+    pub rows: Vec<DetailRow>,
+    /// `(destination, ok, preview, detail)` delivery records for `ReportToYou`.
+    pub deliveries: Vec<(String, bool, bool, String)>,
+    pub output_heading: Option<String>,
+    pub output_text: Option<String>,
+}
+
+fn find_wire<'a>(flow: &'a Flow, path: &str) -> Option<&'a dove_flow::Wire> {
+    let mut parts = path.split('/');
+    let id = parts.next_back()?;
+    let mut graph = &flow.graph;
+    for step in parts {
+        let node = graph.node(&NodeId::new(step))?;
+        let NodeKind::Swarm { swarm } = &node.kind else { return None };
+        graph = &flow.swarms.get(swarm)?.graph;
+    }
+    graph.wire(&dove_flow::WireId::new(id))
+}
+
+fn latest_outgoing_wire_text_on(flow: &Flow, record: &RunRecord, node_path: &str, allow_port: impl Fn(&str) -> bool) -> Option<String> {
+    record.events.iter().rev().find_map(|stamped| match &stamped.ev {
+        Ev::Wire { wire, text, .. } if !text.trim().is_empty() && runs::wire_from(flow, wire).as_deref() == Some(node_path) => {
+            let port_ok = find_wire(flow, wire).is_none_or(|w| allow_port(w.from.port.as_str()));
+            port_ok.then(|| text.trim().to_owned())
+        }
+        _ => None,
+    })
+}
+
+fn latest_outgoing_wire_text(flow: &Flow, record: &RunRecord, node_path: &str) -> Option<String> {
+    latest_outgoing_wire_text_on(flow, record, node_path, |_| true)
+}
+
+fn latest_incoming_wire_text(flow: &Flow, record: &RunRecord, node_path: &str) -> Option<String> {
+    record.events.iter().rev().find_map(|stamped| match &stamped.ev {
+        Ev::Wire { wire, text, .. } if !text.trim().is_empty() && runs::wire_to(flow, wire).as_deref() == Some(node_path) => {
+            Some(text.trim().to_owned())
+        }
+        _ => None,
+    })
+}
+
+fn mark_matches_state(mark: Mark, state: &NodeState) -> bool {
+    matches!(
+        (mark, state),
+        (Mark::Running, NodeState::Running)
+            | (Mark::Waiting, NodeState::Waiting)
+            | (Mark::NeedsYou, NodeState::NeedsYou)
+            | (Mark::Done, NodeState::Done)
+            | (Mark::Failed, NodeState::Failed(_))
+            | (Mark::Skipped, NodeState::Skipped)
+    )
+}
+
+fn resolved_node_detail(state: &NodeState, live_detail: Option<&str>, rec_mark: Option<&(Mark, Option<String>)>) -> Option<String> {
+    let rec_detail = rec_mark
+        .filter(|(m, _)| mark_matches_state(*m, state))
+        .and_then(|(_, d)| d.as_deref())
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned);
+    let live_clean = live_detail.map(str::trim).filter(|d| !d.is_empty());
+    // Prefer `rec_detail` when it matches the live state and carries a richer explanation
+    // (e.g. Judge Branch `"no: missing test"` over brief live `"no"`).
+    match (live_clean, rec_detail) {
+        (Some(live), Some(rec)) if rec.len() > live.len() && rec.starts_with(live) => Some(rec),
+        (Some(live), _) => Some(live.to_owned()),
+        (None, rec) => rec,
+    }
+}
+
+/// Inputs for [`inspect_node_details`] gathered from the live run state and record.
+pub(crate) struct InspectContext<'a> {
+    pub state: &'a NodeState,
+    pub live_detail: Option<&'a str>,
+    pub record: Option<&'a RunRecord>,
+    pub deliveries: &'a [(String, bool, bool, String)],
+    pub lead_reply: Option<&'a str>,
+    pub run_outcome: Option<&'a RunOutcome>,
+}
+
+/// Build structured inspector details for any flow node from the live run state
+/// and persisted [`RunRecord`] so non-agent and skipped nodes always explain
+/// what happened instead of showing a blank panel.
+pub(crate) fn inspect_node_details(flow: &Flow, node_path: &str, node: &Node, cx: &InspectContext<'_>) -> NodeInspectorDetails {
+    let InspectContext { state, live_detail, record, deliveries, lead_reply, run_outcome } = *cx;
+    let mut out = NodeInspectorDetails::default();
+    let rec_mark = record.and_then(|r| r.marks().get(node_path).cloned());
+    let detail = resolved_node_detail(state, live_detail, rec_mark.as_ref());
+
+    let is_skipped = matches!(state, NodeState::Skipped);
+    if is_skipped {
+        let on_demand = is_on_demand_agent(flow, node_path, node);
+        out.skip_reason = Some(detail.clone().unwrap_or_else(|| {
+            if on_demand {
+                "This on-demand team member was not called during this run.".to_owned()
+            } else {
+                "This step was skipped during this run.".to_owned()
+            }
+        }));
+    }
+    let duplicate_failure = matches!(state, NodeState::Failed(why) if detail.as_deref() == Some(why.as_ref()));
+    let active_detail = (!is_skipped && !duplicate_failure).then_some(detail.as_deref()).flatten();
+    let finished_record = matches!(state, NodeState::Done | NodeState::Failed(_)).then_some(record).flatten();
+
+    let push = |rows: &mut Vec<DetailRow>, label: &str, value: String| {
+        if !value.trim().is_empty() {
+            rows.push(DetailRow { label: label.to_owned(), value });
+        }
+    };
+
+    match &node.kind {
+        NodeKind::ReportToYou(report) => {
+            out.summary_heading = Some(if matches!(state, NodeState::Done) { "Report delivered" } else { "Report" }.to_owned());
+            let mut places = Vec::new();
+            if report.chat {
+                places.push("In the task's chat".to_owned());
+            }
+            for dest in report.destinations.iter().filter(|d| d.enabled) {
+                places.push(geometry::title_case(&dest.server));
+            }
+            if places.is_empty() {
+                places.push("No destination enabled".to_owned());
+            }
+            push(&mut out.rows, "Where", places.join(" · "));
+            let when = match report.when {
+                ReportWhen::Always => "Always",
+                ReportWhen::OnSuccess => "Only on success",
+                ReportWhen::OnFailure => "Only on failure",
+            };
+            push(&mut out.rows, "When", when.to_owned());
+            let outcome_label = record
+                .and_then(|rec| {
+                    rec.events.iter().rev().find_map(|s| match &s.ev {
+                        Ev::End { outcome, .. } => Some(match outcome {
+                            Outcome::Success => "Finished".to_owned(),
+                            Outcome::Failure { why } if !why.trim().is_empty() => format!("Failed · {why}"),
+                            Outcome::Failure { .. } => "Failed".to_owned(),
+                            Outcome::Stopped => "Stopped".to_owned(),
+                        }),
+                        _ => None,
+                    })
+                })
+                .or_else(|| {
+                    run_outcome.map(|outcome| match outcome {
+                        RunOutcome::Success => "Finished".to_owned(),
+                        RunOutcome::Failure(why) if !why.trim().is_empty() => format!("Failed · {why}"),
+                        RunOutcome::Failure(_) => "Failed".to_owned(),
+                        RunOutcome::Stopped => "Stopped".to_owned(),
+                    })
+                });
+            if let Some(label) = outcome_label {
+                push(&mut out.rows, "Run outcome", label);
+            }
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Status", d.to_owned());
+            }
+            if matches!(state, NodeState::Done | NodeState::Running) {
+                if report.destinations.iter().any(|d| d.enabled) {
+                    out.deliveries = deliveries.to_vec();
+                }
+                let text = record.and_then(|r| latest_incoming_wire_text(flow, r, node_path)).or_else(|| {
+                    matches!(state, NodeState::Done)
+                        .then_some(lead_reply)
+                        .flatten()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+                if let Some(text) = text {
+                    out.output_heading = Some("Reported summary".to_owned());
+                    out.output_text = Some(text);
+                }
+            }
+        }
+        NodeKind::Branch { condition } => {
+            out.summary_heading = Some("Condition check".to_owned());
+            push(&mut out.rows, "Condition", geometry::condition_text(condition));
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Outcome", d.to_owned());
+            } else if let Some(rec) = finished_record
+                && let Some(branch) = rec.events.iter().rev().find_map(|s| match &s.ev {
+                    Ev::Wire { wire, .. } if runs::wire_from(flow, wire).as_deref() == Some(node_path) => {
+                        find_wire(flow, wire).and_then(|w| {
+                            let port = w.from.port.as_str();
+                            matches!(port, "yes" | "no").then(|| port.to_owned())
+                        })
+                    }
+                    _ => None,
+                })
+            {
+                push(&mut out.rows, "Outcome", branch);
+            }
+        }
+        NodeKind::RunTests { command, filter, .. } => {
+            out.summary_heading = Some("Test run".to_owned());
+            let cmd = command.as_deref().map(str::trim).filter(|c| !c.is_empty()).unwrap_or("Auto-detected test runner");
+            push(&mut out.rows, "Command", cmd.to_owned());
+            if let Some(f) = filter.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+                push(&mut out.rows, "Filter", f.to_owned());
+            }
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Result", d.to_owned());
+            }
+            if let Some(text) = finished_record.and_then(|r| latest_outgoing_wire_text_on(flow, r, node_path, |p| p != "passed")) {
+                out.output_heading = Some("Test output".to_owned());
+                out.output_text = Some(text);
+            }
+        }
+        NodeKind::RunCommand { command, timeout_secs, .. } => {
+            out.summary_heading = Some("Command".to_owned());
+            let cmd = if command.trim().is_empty() { "(no command set)" } else { command.trim() };
+            push(&mut out.rows, "Command", cmd.to_owned());
+            if let Some(secs) = timeout_secs {
+                push(&mut out.rows, "Timeout", format!("{secs}s"));
+            }
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Result", d.to_owned());
+            }
+            if let Some(text) = finished_record.and_then(|r| latest_outgoing_wire_text(flow, r, node_path)) {
+                out.output_heading = Some("Command output".to_owned());
+                out.output_text = Some(text);
+            }
+        }
+        NodeKind::Build { check_only, .. } => {
+            out.summary_heading = Some("Build".to_owned());
+            push(&mut out.rows, "Mode", if *check_only { "Check only" } else { "Full build" }.to_owned());
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Result", d.to_owned());
+            }
+            if let Some(text) = finished_record.and_then(|r| latest_outgoing_wire_text_on(flow, r, node_path, |p| p != "passed")) {
+                out.output_heading = Some("Build output".to_owned());
+                out.output_text = Some(text);
+            }
+        }
+        NodeKind::Commit { message, push: do_push } => {
+            out.summary_heading = Some("Git commit".to_owned());
+            let msg = match message {
+                CommitMessage::Written => "Written from changes".to_owned(),
+                CommitMessage::Template { text } => text.clone(),
+            };
+            push(&mut out.rows, "Message", msg);
+            push(&mut out.rows, "Push", if *do_push { "Yes" } else { "No" }.to_owned());
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Result", d.to_owned());
+            }
+            if let Some(text) = finished_record.and_then(|r| latest_outgoing_wire_text(flow, r, node_path)) {
+                out.output_heading = Some("Commit output".to_owned());
+                out.output_text = Some(text);
+            }
+        }
+        NodeKind::OpenPullRequest { title, draft } => {
+            out.summary_heading = Some("Pull request".to_owned());
+            let title_text = if title.trim().is_empty() { "Title from changes" } else { title.trim() };
+            push(&mut out.rows, "Title", title_text.to_owned());
+            push(&mut out.rows, "Draft", if *draft { "Yes" } else { "No" }.to_owned());
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Result", d.to_owned());
+            }
+            if let Some(text) = finished_record.and_then(|r| {
+                latest_outgoing_wire_text_on(flow, r, node_path, |p| p == "url").or_else(|| latest_outgoing_wire_text(flow, r, node_path))
+            }) {
+                out.output_heading = Some("Pull request output".to_owned());
+                out.output_text = Some(text);
+            }
+        }
+        NodeKind::McpTool { server, tool, .. } => {
+            out.summary_heading = Some("MCP tool".to_owned());
+            if !server.trim().is_empty() {
+                push(&mut out.rows, "Server", geometry::title_case(server));
+            }
+            if !tool.trim().is_empty() {
+                push(&mut out.rows, "Tool", tool.clone());
+            }
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Result", d.to_owned());
+            }
+            if let Some(text) = finished_record.and_then(|r| latest_outgoing_wire_text(flow, r, node_path)) {
+                out.output_heading = Some("Tool output".to_owned());
+                out.output_text = Some(text);
+            }
+        }
+        NodeKind::AskMeFirst { question, .. } => {
+            out.summary_heading = Some("Approval gate".to_owned());
+            let q = if question.trim().is_empty() { "Ask before going on" } else { question.trim() };
+            push(&mut out.rows, "Question", q.to_owned());
+            // When currently waiting on the user (`NeedsYou`) or a newer `AskedYou` occurred after
+            // an earlier round's `Answered` (e.g. after "Change…"), don't show the stale answer.
+            let latest_answer = (!matches!(state, NodeState::NeedsYou)).then_some(record).flatten().and_then(|rec| {
+                for s in rec.events.iter().rev() {
+                    match &s.ev {
+                        Ev::AskedYou { node, .. } if node == node_path => return None,
+                        Ev::Answered { node, answer, note } if node == node_path => return Some((answer.clone(), note.clone())),
+                        _ => {}
+                    }
+                }
+                None
+            });
+            if let Some((answer, note)) = latest_answer {
+                push(&mut out.rows, "Your answer", answer);
+                if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+                    push(&mut out.rows, "Note", note);
+                }
+            } else if matches!(state, NodeState::NeedsYou) {
+                push(&mut out.rows, "Status", active_detail.unwrap_or("Waiting for your answer").to_owned());
+            } else if let Some(d) = active_detail {
+                push(&mut out.rows, "Status", d.to_owned());
+            }
+        }
+        NodeKind::WaitForAll { inputs } => {
+            out.summary_heading = Some("Join".to_owned());
+            push(&mut out.rows, "Waiting for", format!("{inputs} branches"));
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Progress", d.to_owned());
+            }
+        }
+        NodeKind::Parallel { lanes } => {
+            out.summary_heading = Some("Parallel fan-out".to_owned());
+            push(&mut out.rows, "Lanes", format!("{lanes} at once"));
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Status", d.to_owned());
+            }
+        }
+        NodeKind::LoopUntil { condition, max_rounds } => {
+            out.summary_heading = Some("Loop".to_owned());
+            push(&mut out.rows, "Until", geometry::condition_text(condition));
+            push(&mut out.rows, "Max rounds", max_rounds.to_string());
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Progress", d.to_owned());
+            }
+        }
+        NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => {
+            if let Some(d) = active_detail {
+                out.summary_heading = Some("Status".to_owned());
+                push(&mut out.rows, "Status", d.to_owned());
+            }
+            if matches!(state, NodeState::Done)
+                && let Some(text) = record.and_then(|r| latest_outgoing_wire_text(flow, r, node_path))
+            {
+                out.output_heading = Some("Handed off".to_owned());
+                out.output_text = Some(text);
+            }
+        }
+        NodeKind::SwarmInput => {
+            out.summary_heading = Some("Team input".to_owned());
+            push(&mut out.rows, "Status", active_detail.unwrap_or("Hands work into the team").to_owned());
+        }
+        NodeKind::SwarmOutput { outputs } => {
+            out.summary_heading = Some("Team output".to_owned());
+            if !outputs.is_empty() {
+                push(&mut out.rows, "Outputs", outputs.join(", "));
+            }
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Status", d.to_owned());
+            }
+            if matches!(state, NodeState::Done)
+                && let Some(text) = record.and_then(|r| latest_incoming_wire_text(flow, r, node_path))
+            {
+                out.output_heading = Some("Collected output".to_owned());
+                out.output_text = Some(text);
+            }
+        }
+        k if k.is_trigger() => {
+            out.summary_heading = Some("Trigger".to_owned());
+            push(&mut out.rows, "Kind", geometry::node_title(&flow.swarms, node));
+            if let Some(d) = active_detail {
+                push(&mut out.rows, "Status", d.to_owned());
+            }
+            if let Some(asked) = record.map(|r| r.head.asked.trim()).filter(|s| !s.is_empty()) {
+                out.output_heading = Some("Request".to_owned());
+                out.output_text = Some(asked.to_owned());
+            }
+        }
+        _ => {
+            if let Some(d) = active_detail {
+                out.summary_heading = Some("Status".to_owned());
+                push(&mut out.rows, "Detail", d.to_owned());
+            }
+        }
+    }
+
     out
 }
 
@@ -832,33 +1373,32 @@ impl LiveRun {
         let session_act = live_session_activity(session);
         let needs_title = session.approvals().next().map(|a| a.title.clone());
 
-        let mut done_count = 0usize;
-        let mut active_count = 0usize;
+        let rec_marks = record.map(RunRecord::marks).unwrap_or_default();
+        let mut state_map: HashMap<String, NodeState> = HashMap::with_capacity(steps.len());
         let step_rows: Vec<(String, String, NodeState, Option<String>, Option<String>)> = steps
             .iter()
             .map(|id| {
                 let node_run = run.and_then(|r| r.nodes.get(id.as_str()));
                 let state = node_run.map(|n| n.state.clone()).unwrap_or(NodeState::Queued);
-                if matches!(state, NodeState::Done) {
-                    done_count += 1;
-                }
-                if matches!(state, NodeState::Running | NodeState::NeedsYou | NodeState::Waiting) {
-                    active_count += 1;
-                }
+                state_map.insert(id.clone(), state.clone());
+                let detail = resolved_node_detail(&state, node_run.and_then(|nr| nr.detail.as_deref()), rec_marks.get(id.as_str()));
                 let node = super::find(Some(&self.flow), id);
                 let title = node.map(|n| dove_flow::validate::node_title(n, &self.flow.swarms)).unwrap_or_else(|| id.clone());
-                let activity = node.and_then(|n| {
+                let mut activity = node.and_then(|n| {
                     node_live_activity(
                         n,
                         id,
                         &state,
-                        node_run.and_then(|nr| nr.detail.as_deref()),
+                        detail.as_deref(),
                         node_run.map(|nr| nr.copies.as_slice()).unwrap_or(&[]),
                         session.subagents(),
                         session_act.as_deref(),
                         needs_title.as_deref(),
                     )
                 });
+                if activity.is_none() && matches!(state, NodeState::Skipped) {
+                    activity = Some("Skipped".to_owned());
+                }
                 let is_active = matches!(state, NodeState::Running | NodeState::Waiting | NodeState::NeedsYou);
                 let live_ms = self
                     .node_times
@@ -876,15 +1416,11 @@ impl LiveRun {
             })
             .collect();
 
-        let total = steps.len().max(1);
-        let progress_label = if active_count > 1 {
-            format!("{active_count} active · {done_count} of {}", steps.len())
-        } else {
-            format!("{done_count} of {} done", steps.len())
-        };
+        let progress = step_progress(&self.flow, &steps, &state_map);
+        let progress_label = progress.label();
 
-        // Segmented step bar.
-        let bar = h_flex().w_full().h(px(4.)).gap(px(2.)).children(step_rows.iter().map(|(id, _, state, _, _)| {
+        // Segmented step bar (separates required pipeline steps from on-demand team steps when both exist).
+        let bar_seg = |(id, _, state, _, _): &(String, String, NodeState, Option<String>, Option<String>)| {
             let hue = node_hue(Some(&self.flow), id, t);
             let color = match state {
                 NodeState::Done => t.green,
@@ -894,7 +1430,16 @@ impl LiveRun {
                 NodeState::Idle | NodeState::Queued | NodeState::Skipped => t.surface_active,
             };
             div().flex_1().h_full().rounded(px(2.)).bg(color)
-        }));
+        };
+        let main_bar: Vec<_> = step_rows.iter().filter(|(id, ..)| progress.main_ids.contains(id.as_str())).map(bar_seg).collect();
+        let team_bar: Vec<_> = step_rows.iter().filter(|(id, ..)| !progress.main_ids.contains(id.as_str())).map(bar_seg).collect();
+        let bar = h_flex()
+            .w_full()
+            .h(px(4.))
+            .gap(px(2.))
+            .children(main_bar)
+            .when(progress.main_total > 0 && progress.team_total > 0, |row| row.child(div().w(px(4.)).flex_none()))
+            .children(team_bar);
 
         let steps_list = v_flex().w_full().gap(px(2.)).py(px(6.)).px(px(6.)).children(step_rows.into_iter().enumerate().map(
             |(ix, (id, title, state, activity, metrics))| {
@@ -1099,7 +1644,6 @@ impl LiveRun {
                 }))
         });
 
-        let _ = total;
         v_flex()
             .w(px(268.))
             .h_full()
@@ -1414,7 +1958,12 @@ impl LiveRun {
                 .as_ref()
                 .filter(|(name, ..)| sub.as_ref().is_some_and(|s| s.name.as_str() == name.as_ref()))
                 .map(|(_, worker, _)| worker.read(cx))
-                .or_else(|| node.is_some_and(|n| matches!(n.kind, NodeKind::TeamLead(_))).then_some(session_ref));
+                .or_else(|| {
+                    (!node_path.contains('/')
+                        && !matches!(state, NodeState::Idle | NodeState::Queued | NodeState::Skipped)
+                        && dove_flow::validate::entry_agent(&self.flow).as_ref().map(|id| id.as_str()) == Some(node_path.as_str()))
+                    .then_some(session_ref)
+                });
             if let Some(src) = source_session {
                 let items = src.items();
                 let (tools, files) = summarize_tools(items, 8);
@@ -1455,6 +2004,36 @@ impl LiveRun {
         let sub_activity = sub.as_ref().and_then(|s| s.activity.clone()).filter(|a| !a.is_empty() && a != "yield");
         let sub_task_excerpt = sub.as_ref().map(|s| s.task.clone());
         let sub_name = sub.as_ref().map(|s| s.name.clone());
+        let entry_done = dove_flow::validate::entry_agent(&self.flow)
+            .is_some_and(|entry| run.and_then(|r| r.nodes.get(entry.as_str())).is_some_and(|nr| matches!(nr.state, NodeState::Done)));
+        let lead_reply = entry_done
+            .then(|| {
+                let items = session_ref.items();
+                let turn_start = items.iter().rposition(|item| matches!(item, Item::User { .. })).map_or(0, |i| i + 1);
+                items[turn_start..].iter().rev().find_map(|item| match item {
+                    Item::Assistant { text, .. } if !text.trim().is_empty() => Some(text.trim().to_owned()),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let deliveries: Vec<(String, bool, bool, String)> = run
+            .map(|r| r.reports.iter().map(|rep| (rep.destination.clone(), rep.ok, rep.preview, rep.detail.clone())).collect())
+            .unwrap_or_default();
+        let node_details = node.map(|n| {
+            inspect_node_details(
+                &self.flow,
+                &node_path,
+                n,
+                &InspectContext {
+                    state: &state,
+                    live_detail: node_run.and_then(|nr| nr.detail.as_deref()),
+                    record,
+                    deliveries: &deliveries,
+                    lead_reply: lead_reply.as_deref(),
+                    run_outcome: run.and_then(|r| r.finished.as_ref()).map(|f| &f.outcome),
+                },
+            )
+        });
 
         // Drop immutable read before rendering interactive approval cards that need `&mut App`.
         let _ = session_ref;
@@ -1513,6 +2092,67 @@ impl LiveRun {
                         el.child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text).child(why.to_string()))
                     }),
             );
+        }
+
+        // 2b. Skipped explanation banner.
+        if let Some(reason) = node_details.as_ref().and_then(|d| d.skip_reason.as_ref()) {
+            body =
+                body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(5.))
+                        .p(px(12.))
+                        .bg(t.surface_subtle)
+                        .border_b_1()
+                        .border_color(t.border_subtle)
+                        .child(h_flex().gap(px(6.)).child(dot(t.text_muted).size(px(6.))).child(
+                            div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Skipped"),
+                        ))
+                        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text).child(reason.clone())),
+                );
+        }
+
+        // 2c. Structured details for non-agent nodes (Report to you, Branch, RunTests, Build, Command, Commit, PR, MCP, Ask me, Parallel/Join/Loop).
+        if let Some(details) = &node_details
+            && (!details.rows.is_empty() || !details.deliveries.is_empty())
+        {
+            let heading = details.summary_heading.clone().unwrap_or_else(|| "Details".to_owned());
+            let mut sec = v_flex()
+                .w_full()
+                .gap(px(7.))
+                .p(px(12.))
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(heading));
+            for row in &details.rows {
+                sec = sec.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.))
+                        .child(div().text_size(px(10.5)).text_color(t.text_muted).child(row.label.clone()))
+                        .child(div().w_full().text_size(px(12.)).line_height(px(16.)).text_color(t.text).child(row.value.clone())),
+                );
+            }
+            if !details.deliveries.is_empty() {
+                let mut deliv =
+                    v_flex().w_full().gap(px(4.)).pt(px(2.)).child(div().text_size(px(10.5)).text_color(t.text_muted).child("Deliveries"));
+                for (dest, ok, preview, detail_text) in &details.deliveries {
+                    let (icon, color) = if *ok { (IconName::Check, t.green) } else { (IconName::TriangleAlert, t.red) };
+                    let suffix = if *preview { " (preview)" } else { "" };
+                    let line =
+                        if detail_text.trim().is_empty() { format!("{dest}{suffix}") } else { format!("{dest}{suffix} · {detail_text}") };
+                    deliv = deliv.child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(div().pt(px(2.)).child(Icon::new(icon).size(px(11.)).text_color(color)))
+                            .child(div().flex_1().min_w_0().text_size(px(11.5)).line_height(px(15.)).text_color(t.text).child(line)),
+                    );
+                }
+                sec = sec.child(deliv);
+            }
+            body = body.child(sec);
         }
 
         // 3. Live activity & recent tool calls.
@@ -1748,11 +2388,15 @@ impl LiveRun {
             body = body.child(talk_sec);
         }
 
-        // 7. Handed-off result or latest live response / thinking.
+        // 7. Handed-off result, latest live response / thinking, or non-agent output.
+        let detail_output = node_details.as_ref().and_then(|d| {
+            d.output_text.as_ref().map(|text| (d.output_heading.clone().unwrap_or_else(|| "Output".to_owned()), text.clone()))
+        });
         let output_block = handed_result
-            .map(|r| ("Handed off", r))
-            .or_else(|| latest_text.map(|r| (if is_running { "Writing now" } else { "Latest reply" }, r)))
-            .or_else(|| latest_thinking.filter(|_| is_running).map(|r| ("Thinking", r)));
+            .map(|r| ("Handed off".to_owned(), r))
+            .or_else(|| latest_text.map(|r| (if is_running { "Writing now" } else { "Latest reply" }.to_owned(), r)))
+            .or_else(|| latest_thinking.filter(|_| is_running).map(|r| ("Thinking".to_owned(), r)))
+            .or(detail_output);
         if let Some((heading, text)) = output_block {
             body = body.child(
                 v_flex()
@@ -2165,5 +2809,802 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].detail.as_deref(), Some("+2 −0"));
         assert_eq!(files, vec![PathBuf::from("src/physics.js")]);
+    }
+
+    fn empty_trigger_flow() -> (Flow, NodeId) {
+        let mut flow = dove_flow::templates::template("blank").expect("blank template");
+        let trig = flow.graph.nodes[0].id.clone();
+        flow.graph.nodes.truncate(1);
+        flow.graph.wires.clear();
+        flow.swarms.clear();
+        (flow, trig)
+    }
+
+    #[test]
+    fn step_progress_separates_required_pipeline_from_on_demand_team_steps() {
+        use dove_flow::model::{AgentNode, Ask, PortId, PortRef, ReportNode, Wire, WireId};
+        let (mut flow, trig) = empty_trigger_flow();
+        flow.graph.nodes.push(Node::new(
+            NodeId::new("lead"),
+            [200., 80.],
+            NodeKind::TeamLead(AgentNode { role: "Lead engineer".into(), ..Default::default() }),
+        ));
+        flow.graph.nodes.push(Node::new(
+            NodeId::new("report"),
+            [560., 80.],
+            NodeKind::ReportToYou(ReportNode { chat: true, destinations: Vec::new(), when: ReportWhen::Always }),
+        ));
+        flow.graph.nodes.push(Node::new(
+            NodeId::new("lead_ver"),
+            [920., 360.],
+            NodeKind::Agent(AgentNode { role: "Lead verifier".into(), ..Default::default() }),
+        ));
+        flow.graph.wires.push(Wire::new(
+            WireId::new("w1"),
+            WireKind::RunsNext,
+            PortRef { node: trig, port: PortId::new("then") },
+            PortRef { node: NodeId::new("lead"), port: PortId::new("start") },
+        ));
+        flow.graph.wires.push(Wire::new(
+            WireId::new("w2"),
+            WireKind::RunsNext,
+            PortRef { node: NodeId::new("lead"), port: PortId::new("then") },
+            PortRef { node: NodeId::new("report"), port: PortId::new("report") },
+        ));
+        let mut wid = 3usize;
+        for i in 1..=4 {
+            let eng = format!("eng{i}");
+            let ver = format!("ver{i}");
+            flow.graph.nodes.push(Node::new(
+                NodeId::new(&eng),
+                [200., 280. * i as f32],
+                NodeKind::Agent(AgentNode { role: format!("Engineer {i}"), ..Default::default() }),
+            ));
+            flow.graph.nodes.push(Node::new(
+                NodeId::new(&ver),
+                [560., 280. * i as f32],
+                NodeKind::Agent(AgentNode { role: format!("Verifier {i}"), ..Default::default() }),
+            ));
+            let mut ask_w = Wire::new(
+                WireId::new(format!("w{wid}")),
+                WireKind::HandsWorkTo,
+                PortRef { node: NodeId::new("lead"), port: PortId::new("hands") },
+                PortRef { node: NodeId::new(&eng), port: PortId::new("task") },
+            );
+            ask_w.ask = Some(Ask::default());
+            wid += 1;
+            flow.graph.wires.push(ask_w);
+            flow.graph.wires.push(Wire::new(
+                WireId::new(format!("w{wid}")),
+                WireKind::RunsNext,
+                PortRef { node: NodeId::new(&eng), port: PortId::new("then") },
+                PortRef { node: NodeId::new(&ver), port: PortId::new("start") },
+            ));
+            wid += 1;
+            flow.graph.wires.push(Wire::new(
+                WireId::new(format!("w{wid}")),
+                WireKind::RunsNext,
+                PortRef { node: NodeId::new(&ver), port: PortId::new("then") },
+                PortRef { node: NodeId::new("lead_ver"), port: PortId::new("start") },
+            ));
+            wid += 1;
+        }
+
+        let steps = runs::steps_of(&flow);
+        assert_eq!(steps.len(), 11);
+        let mut states = HashMap::new();
+        states.insert("lead".into(), NodeState::Done);
+        states.insert("report".into(), NodeState::Done);
+        for id in &steps {
+            states.entry(id.clone()).or_insert(NodeState::Skipped);
+        }
+        let progress = step_progress(&flow, &steps, &states);
+        assert_eq!(progress.main_total, 2);
+        assert_eq!(progress.main_done, 2);
+        assert_eq!(progress.team_total, 9);
+        assert_eq!(progress.team_done, 0);
+        assert_eq!(progress.label(), "2 of 2 done · 0 of 9 team");
+    }
+
+    #[test]
+    fn step_progress_keeps_simple_format_when_no_on_demand_team_exists() {
+        use dove_flow::model::{AgentNode, PortId, PortRef, ReportNode, Wire, WireId};
+        let (mut flow, trig) = empty_trigger_flow();
+        flow.graph.nodes.push(Node::new(
+            NodeId::new("coder"),
+            [200., 80.],
+            NodeKind::Agent(AgentNode { role: "Coder".into(), ..Default::default() }),
+        ));
+        flow.graph.nodes.push(Node::new(
+            NodeId::new("report"),
+            [560., 80.],
+            NodeKind::ReportToYou(ReportNode { chat: true, destinations: Vec::new(), when: ReportWhen::Always }),
+        ));
+        flow.graph.wires.push(Wire::new(
+            WireId::new("w1"),
+            WireKind::RunsNext,
+            PortRef { node: trig, port: PortId::new("then") },
+            PortRef { node: NodeId::new("coder"), port: PortId::new("start") },
+        ));
+        flow.graph.wires.push(Wire::new(
+            WireId::new("w2"),
+            WireKind::RunsNext,
+            PortRef { node: NodeId::new("coder"), port: PortId::new("then") },
+            PortRef { node: NodeId::new("report"), port: PortId::new("report") },
+        ));
+        let steps = runs::steps_of(&flow);
+        let states = HashMap::from([("coder".into(), NodeState::Done), ("report".into(), NodeState::Done)]);
+        let progress = step_progress(&flow, &steps, &states);
+        assert_eq!(progress.label(), "2 of 2 done");
+    }
+
+    #[test]
+    fn inspect_node_details_covers_report_branch_tools_control_and_skipped_nodes() {
+        use dove_flow::model::{AgentNode, Ask, Condition, Destination, PortId, PortRef, ReportContent, ReportNode, Wire, WireId};
+        let (mut flow, trig) = empty_trigger_flow();
+        let report_node = Node::new(
+            NodeId::new("report"),
+            [560., 80.],
+            NodeKind::ReportToYou(ReportNode {
+                chat: true,
+                destinations: vec![Destination {
+                    server: "slack".into(),
+                    tool: "post".into(),
+                    args: Default::default(),
+                    content: ReportContent::default(),
+                    enabled: true,
+                    when: None,
+                }],
+                when: ReportWhen::Always,
+            }),
+        );
+        let eng_node =
+            Node::new(NodeId::new("eng"), [200., 360.], NodeKind::Agent(AgentNode { role: "Engineer".into(), ..Default::default() }));
+        let branch_node = Node::new(NodeId::new("chk"), [360., 80.], NodeKind::Branch { condition: Condition::Passed });
+        let test_node = Node::new(
+            NodeId::new("tests"),
+            [200., 80.],
+            NodeKind::RunTests { title: "Tests".into(), filter: Some("flow".into()), command: Some("cargo test".into()) },
+        );
+        let wait_node = Node::new(NodeId::new("join"), [720., 80.], NodeKind::WaitForAll { inputs: 4 });
+        let ask_node = Node::new(NodeId::new("ask"), [880., 80.], NodeKind::ask_me_first("Ship it?"));
+        flow.graph.nodes.extend([
+            report_node.clone(),
+            eng_node.clone(),
+            branch_node.clone(),
+            test_node.clone(),
+            wait_node.clone(),
+            ask_node.clone(),
+        ]);
+        flow.graph.wires.push(Wire::new(
+            WireId::new("w1"),
+            WireKind::RunsNext,
+            PortRef { node: trig, port: PortId::new("then") },
+            PortRef { node: NodeId::new("tests"), port: PortId::new("start") },
+        ));
+        flow.graph.wires.push(Wire::new(
+            WireId::new("w2"),
+            WireKind::Results,
+            PortRef { node: NodeId::new("tests"), port: PortId::new("output") },
+            PortRef { node: NodeId::new("report"), port: PortId::new("summary") },
+        ));
+        let mut ask_w = Wire::new(
+            WireId::new("w3"),
+            WireKind::HandsWorkTo,
+            PortRef { node: NodeId::new("tests"), port: PortId::new("hands") },
+            PortRef { node: NodeId::new("eng"), port: PortId::new("task") },
+        );
+        ask_w.ask = Some(Ask::default());
+        flow.graph.wires.push(ask_w);
+
+        let rec = test_record(vec![
+            Stamped {
+                t: 100,
+                ev: Ev::Wire { wire: "w2".into(), label: "output".into(), text: "42 tests passed".into(), files: Vec::new() },
+            },
+            Stamped { t: 200, ev: Ev::Answered { node: "ask".into(), answer: "approved".into(), note: Some("looks good".into()) } },
+            Stamped { t: 300, ev: Ev::End { outcome: Outcome::Success, cost: 0.12 } },
+        ]);
+
+        // 1. ReportToYou shows destinations, outcome, deliveries, and reported summary.
+        let deliveries = vec![("Slack".into(), true, false, "posted to #builds".into())];
+        let rep = inspect_node_details(
+            &flow,
+            "report",
+            &report_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: Some(&rec),
+                deliveries: &deliveries,
+                lead_reply: Some("Final summary"),
+                run_outcome: None,
+            },
+        );
+        assert_eq!(rep.summary_heading.as_deref(), Some("Report delivered"));
+        assert!(rep.rows.iter().any(|r| r.label == "Where" && r.value.contains("In the task's chat") && r.value.contains("Slack")));
+        assert!(rep.rows.iter().any(|r| r.label == "Run outcome" && r.value == "Finished"));
+        assert_eq!(rep.deliveries.len(), 1);
+        assert_eq!(rep.output_text.as_deref(), Some("42 tests passed"));
+
+        // 2. ReportToYou without incoming wire text falls back to lead's final reply.
+        let rep_fallback = inspect_node_details(
+            &flow,
+            "report",
+            &report_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: None,
+                deliveries: &[],
+                lead_reply: Some("Lead final answer"),
+                run_outcome: Some(&RunOutcome::Success),
+            },
+        );
+        assert_eq!(rep_fallback.output_text.as_deref(), Some("Lead final answer"));
+        assert!(rep_fallback.rows.iter().any(|r| r.label == "Run outcome" && r.value == "Finished"));
+
+        // 3. Skipped agent explains why it was skipped (explicit detail AND on-demand fallback).
+        let skip_explicit = inspect_node_details(
+            &flow,
+            "eng",
+            &eng_node,
+            &InspectContext {
+                state: &NodeState::Skipped,
+                live_detail: Some("Lead engineer finished without delegating to ‘Engineer’."),
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert_eq!(skip_explicit.skip_reason.as_deref(), Some("Lead engineer finished without delegating to ‘Engineer’."));
+        let skip_fallback = inspect_node_details(
+            &flow,
+            "eng",
+            &eng_node,
+            &InspectContext {
+                state: &NodeState::Skipped,
+                live_detail: None,
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(skip_fallback.skip_reason.as_deref().unwrap_or_default().contains("on-demand"));
+
+        // 4. Branch, RunTests, WaitForAll, AskMeFirst all produce structured rows.
+        let br = inspect_node_details(
+            &flow,
+            "chk",
+            &branch_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: Some("yes: all checks passed"),
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(br.rows.iter().any(|r| r.label == "Condition" && r.value == "passed"));
+        assert!(br.rows.iter().any(|r| r.label == "Outcome" && r.value == "yes: all checks passed"));
+
+        let tr = inspect_node_details(
+            &flow,
+            "tests",
+            &test_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: Some("42 passed"),
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(tr.rows.iter().any(|r| r.label == "Command" && r.value == "cargo test"));
+        assert!(tr.rows.iter().any(|r| r.label == "Filter" && r.value == "flow"));
+        assert_eq!(tr.output_text.as_deref(), Some("42 tests passed"));
+
+        let jr = inspect_node_details(
+            &flow,
+            "join",
+            &wait_node,
+            &InspectContext {
+                state: &NodeState::Waiting,
+                live_detail: Some("2 of 4 arrived"),
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(jr.rows.iter().any(|r| r.label == "Waiting for" && r.value == "4 branches"));
+        assert!(jr.rows.iter().any(|r| r.label == "Progress" && r.value == "2 of 4 arrived"));
+
+        let ar = inspect_node_details(
+            &flow,
+            "ask",
+            &ask_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(ar.rows.iter().any(|r| r.label == "Question" && r.value == "Ship it?"));
+        assert!(ar.rows.iter().any(|r| r.label == "Your answer" && r.value == "approved"));
+        assert!(ar.rows.iter().any(|r| r.label == "Note" && r.value == "looks good"));
+    }
+
+    #[test]
+    fn inspect_node_details_handles_passed_wire_judge_reason_stale_ask_skipped_report_and_waiting_agents() {
+        use dove_flow::model::{AgentNode, Condition, Destination, PortId, PortRef, ReportContent, ReportNode, Wire, WireId};
+        let (mut flow, trig) = empty_trigger_flow();
+        let test_node =
+            Node::new(NodeId::new("tests"), [200., 80.], NodeKind::RunTests { title: "Tests".into(), filter: None, command: None });
+        let branch_node = Node::new(
+            NodeId::new("chk"),
+            [360., 80.],
+            NodeKind::Branch { condition: Condition::Judge { question: "Ready?".into(), model: String::new() } },
+        );
+        let ask_node = Node::new(NodeId::new("ask"), [520., 80.], NodeKind::ask_me_first("Deploy?"));
+        let report_node = Node::new(
+            NodeId::new("report"),
+            [680., 80.],
+            NodeKind::ReportToYou(ReportNode {
+                chat: true,
+                destinations: vec![Destination {
+                    server: "slack".into(),
+                    tool: "post".into(),
+                    args: Default::default(),
+                    content: ReportContent::default(),
+                    enabled: true,
+                    when: None,
+                }],
+                when: ReportWhen::OnSuccess,
+            }),
+        );
+        let join_agent = Node::new(
+            NodeId::new("join_ag"),
+            [680., 280.],
+            NodeKind::Agent(AgentNode { role: "Lead verifier".into(), ..Default::default() }),
+        );
+        let commit_node = Node::new(NodeId::new("commit"), [680., 440.], NodeKind::Commit { message: CommitMessage::Written, push: false });
+        flow.graph.nodes.extend([
+            test_node.clone(),
+            branch_node.clone(),
+            ask_node.clone(),
+            report_node.clone(),
+            join_agent.clone(),
+            commit_node.clone(),
+        ]);
+        flow.graph.wires.extend([
+            Wire::new(
+                WireId::new("w_out"),
+                WireKind::Results,
+                PortRef { node: NodeId::new("tests"), port: PortId::new("output") },
+                PortRef { node: NodeId::new("report"), port: PortId::new("results") },
+            ),
+            Wire::new(
+                WireId::new("w_pass"),
+                WireKind::Results,
+                PortRef { node: NodeId::new("tests"), port: PortId::new("passed") },
+                PortRef { node: NodeId::new("chk"), port: PortId::new("value") },
+            ),
+            Wire::new(
+                WireId::new("w_commit"),
+                WireKind::Results,
+                PortRef { node: NodeId::new("commit"), port: PortId::new("output") },
+                PortRef { node: NodeId::new("report"), port: PortId::new("results") },
+            ),
+            Wire::new(
+                WireId::new("w_res_ask"),
+                WireKind::Results,
+                PortRef { node: trig.clone(), port: PortId::new("task") },
+                PortRef { node: NodeId::new("join_ag"), port: PortId::new("inputs") },
+            ),
+        ]);
+
+        let rec = test_record(vec![
+            Stamped {
+                t: 10,
+                ev: Ev::Wire { wire: "w_out".into(), label: "output".into(), text: "14 tests pass".into(), files: Vec::new() },
+            },
+            Stamped { t: 20, ev: Ev::Wire { wire: "w_pass".into(), label: "passed".into(), text: "yes".into(), files: Vec::new() } },
+            Stamped { t: 30, ev: Ev::Node { node: "chk".into(), mark: Mark::Done, detail: Some("no: missing docs".into()) } },
+            Stamped { t: 40, ev: Ev::Answered { node: "ask".into(), answer: "change".into(), note: Some("add tests".into()) } },
+            Stamped {
+                t: 50,
+                ev: Ev::AskedYou {
+                    node: "ask".into(),
+                    question: "Deploy?".into(),
+                    approval: String::new(),
+                    shows: Vec::new(),
+                    back_to: Vec::new(),
+                    next: None,
+                    answers: Default::default(),
+                    choices: Vec::new(),
+                    wait_mins: None,
+                },
+            },
+            Stamped {
+                t: 60,
+                ev: Ev::Wire { wire: "w_commit".into(), label: "output".into(), text: "abc1234 feat: ship".into(), files: Vec::new() },
+            },
+        ]);
+
+        // 1. RunTests must show `output` ("14 tests pass"), NOT the later `passed` wire ("yes").
+        let tr = inspect_node_details(
+            &flow,
+            "tests",
+            &test_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert_eq!(tr.output_text.as_deref(), Some("14 tests pass"));
+
+        // 2. Branch (Judge) preserves richer record reason over brief live `"no"`.
+        let br = inspect_node_details(
+            &flow,
+            "chk",
+            &branch_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: Some("no"),
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(br.rows.iter().any(|r| r.label == "Outcome" && r.value == "no: missing docs"));
+
+        // 3. AskMeFirst in NeedsYou after "Change…" must NOT display the previous round's answer.
+        let ask = inspect_node_details(
+            &flow,
+            "ask",
+            &ask_node,
+            &InspectContext {
+                state: &NodeState::NeedsYou,
+                live_detail: None,
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(ask.rows.iter().all(|r| r.label != "Your answer"));
+        assert!(ask.rows.iter().any(|r| r.label == "Status"));
+
+        // 4. Skipped ReportToYou must NOT leak deliveries or Reported summary or duplicate skip_reason into Status.
+        let deliveries = vec![("Slack".into(), true, false, "posted".into())];
+        let sk_rep = inspect_node_details(
+            &flow,
+            "report",
+            &report_node,
+            &InspectContext {
+                state: &NodeState::Skipped,
+                live_detail: Some("not reported: the run failed"),
+                record: Some(&rec),
+                deliveries: &deliveries,
+                lead_reply: Some("Lead text"),
+                run_outcome: None,
+            },
+        );
+        assert!(sk_rep.deliveries.is_empty());
+        assert!(sk_rep.output_text.is_none());
+        assert!(sk_rep.rows.iter().all(|r| r.label != "Status"));
+        assert_eq!(sk_rep.skip_reason.as_deref(), Some("not reported: the run failed"));
+
+        // 5. Waiting agent surfaces its arrival detail, Commit surfaces output, Trigger shows request.
+        let wait_ag = inspect_node_details(
+            &flow,
+            "join_ag",
+            &join_agent,
+            &InspectContext {
+                state: &NodeState::Waiting,
+                live_detail: Some("2 of 4 arrived"),
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(wait_ag.rows.iter().any(|r| r.label == "Status" && r.value == "2 of 4 arrived"));
+
+        let cm = inspect_node_details(
+            &flow,
+            "commit",
+            &commit_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert_eq!(cm.output_text.as_deref(), Some("abc1234 feat: ship"));
+
+        let trig_details = inspect_node_details(
+            &flow,
+            trig.as_str(),
+            &flow.graph.nodes[0],
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert_eq!(trig_details.summary_heading.as_deref(), Some("Trigger"));
+        assert_eq!(trig_details.output_text.as_deref(), Some("create a skate game"));
+
+        // 6. main_pipeline_nodes excludes non-activating Results targets and always includes top-level ReportToYou.
+        let main = main_pipeline_nodes(&flow);
+        assert!(main.contains("report"), "top-level ReportToYou always belongs to main pipeline");
+        assert!(!main.contains("join_ag"), "non-activating Results wire must not pull agent into main pipeline");
+
+        // 7. Re-running Branch while Running in loop round 2 must not leak round 1's wire outcome.
+        let br_running = inspect_node_details(
+            &flow,
+            "chk",
+            &branch_node,
+            &InspectContext {
+                state: &NodeState::Running,
+                live_detail: None,
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(
+            br_running.rows.iter().all(|r| r.label != "Outcome"),
+            "running Branch must not show prior round outcome: {:?}",
+            br_running.rows
+        );
+
+        // 8. Re-running tool nodes while Running in loop round 2 must not leak round 1's wire output.
+        let cm_running = inspect_node_details(
+            &flow,
+            "commit",
+            &commit_node,
+            &InspectContext {
+                state: &NodeState::Running,
+                live_detail: None,
+                record: Some(&rec),
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(cm_running.output_text.is_none(), "running Commit must not show prior round output: {:?}", cm_running.output_text);
+
+        // 9. ReportToYou with chat=false and disabled destinations neither claims chat nor attaches deliveries.
+        let quiet_report = Node::new(
+            NodeId::new("quiet_rep"),
+            [0., 0.],
+            NodeKind::ReportToYou(ReportNode {
+                chat: false,
+                destinations: vec![Destination {
+                    server: "slack".into(),
+                    tool: "post".into(),
+                    args: Default::default(),
+                    content: ReportContent::Summary,
+                    enabled: false,
+                    when: None,
+                }],
+                when: ReportWhen::Always,
+            }),
+        );
+        let sample_delivery = ("slack".to_owned(), true, false, "sent".to_owned());
+        let quiet_details = inspect_node_details(
+            &flow,
+            "quiet_rep",
+            &quiet_report,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: None,
+                deliveries: &[sample_delivery],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(quiet_details.rows.iter().any(|r| r.label == "Where" && r.value == "No destination enabled"));
+        assert!(quiet_details.deliveries.is_empty());
+    }
+
+    #[test]
+    fn step_progress_active_label_and_swarm_on_demand_and_extra_non_agent_details() {
+        use dove_flow::model::{AgentNode, Ask, Condition, Graph, PortId, PortRef, Swarm, SwarmId, Wire, WireId};
+
+        // StepProgress::label when active > 1 and team_total > 0.
+        let p = StepProgress { main_ids: HashSet::new(), main_done: 1, main_total: 2, team_done: 1, team_total: 9, active: 2 };
+        assert_eq!(p.label(), "2 active · 1/2 · 1/9 team");
+
+        // is_on_demand_agent traverses into swarm subgraphs (`swarm/member`).
+        let (mut flow, _trig) = empty_trigger_flow();
+        let lead = Node::new(NodeId::new("lead"), [80., 80.], NodeKind::TeamLead(AgentNode { role: "Lead".into(), ..Default::default() }));
+        let helper =
+            Node::new(NodeId::new("helper"), [320., 80.], NodeKind::Agent(AgentNode { role: "Helper".into(), ..Default::default() }));
+        let swarm_in = Node::new(NodeId::new("sin"), [0., 80.], NodeKind::SwarmInput);
+        let mut ask = Wire::new(
+            WireId::new("sw_ask"),
+            WireKind::HandsWorkTo,
+            PortRef { node: NodeId::new("lead"), port: PortId::new("hands") },
+            PortRef { node: NodeId::new("helper"), port: PortId::new("task") },
+        );
+        ask.ask = Some(Ask::default());
+        let sw_graph = Graph {
+            nodes: vec![swarm_in, lead.clone(), helper.clone()],
+            wires: vec![
+                Wire::new(
+                    WireId::new("sw_start"),
+                    WireKind::RunsNext,
+                    PortRef { node: NodeId::new("sin"), port: PortId::new("then") },
+                    PortRef { node: NodeId::new("lead"), port: PortId::new("start") },
+                ),
+                ask,
+            ],
+            comments: Vec::new(),
+        };
+        flow.swarms.insert(
+            SwarmId::new("team"),
+            Swarm { name: "Team".into(), graph: sw_graph, members_get_request: false, questions: None, spend: None },
+        );
+        flow.graph.nodes.push(Node::new(NodeId::new("sw"), [200., 80.], NodeKind::Swarm { swarm: SwarmId::new("team") }));
+        assert!(!is_on_demand_agent(&flow, "sw/lead", &lead));
+        assert!(is_on_demand_agent(&flow, "sw/helper", &helper));
+
+        // Non-agent inspector details for RunCommand, Build, OpenPullRequest, McpTool, Parallel, LoopUntil.
+        let cmd_node = Node::new(
+            NodeId::new("cmd"),
+            [0., 0.],
+            NodeKind::RunCommand { title: "Cmd".into(), command: "cargo check".into(), timeout_secs: Some(30) },
+        );
+        let build_node = Node::new(NodeId::new("bld"), [0., 0.], NodeKind::Build { title: "Build".into(), check_only: true });
+        let pr_node = Node::new(NodeId::new("pr"), [0., 0.], NodeKind::OpenPullRequest { title: String::new(), draft: true });
+        let mcp_node = Node::new(
+            NodeId::new("mcp"),
+            [0., 0.],
+            NodeKind::McpTool { title: "MCP".into(), server: "github".into(), tool: "list_issues".into(), args: Default::default() },
+        );
+        let par_node = Node::new(NodeId::new("par"), [0., 0.], NodeKind::Parallel { lanes: 3 });
+        let loop_node = Node::new(
+            NodeId::new("lp"),
+            [0., 0.],
+            NodeKind::LoopUntil { condition: Condition::Contains { text: "PASS".into() }, max_rounds: 3 },
+        );
+
+        let cmd_d = inspect_node_details(
+            &flow,
+            "cmd",
+            &cmd_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: Some("ok"),
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(cmd_d.rows.iter().any(|r| r.label == "Command" && r.value == "cargo check"));
+        assert!(cmd_d.rows.iter().any(|r| r.label == "Timeout" && r.value == "30s"));
+
+        let bld_d = inspect_node_details(
+            &flow,
+            "bld",
+            &build_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(bld_d.rows.iter().any(|r| r.label == "Mode" && r.value == "Check only"));
+
+        let pr_d = inspect_node_details(
+            &flow,
+            "pr",
+            &pr_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(pr_d.rows.iter().any(|r| r.label == "Title" && r.value == "Title from changes"));
+        assert!(pr_d.rows.iter().any(|r| r.label == "Draft" && r.value == "Yes"));
+
+        let mcp_d = inspect_node_details(
+            &flow,
+            "mcp",
+            &mcp_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: None,
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(mcp_d.rows.iter().any(|r| r.label == "Server" && r.value == "GitHub"));
+        assert!(mcp_d.rows.iter().any(|r| r.label == "Tool" && r.value == "list_issues"));
+
+        let par_d = inspect_node_details(
+            &flow,
+            "par",
+            &par_node,
+            &InspectContext {
+                state: &NodeState::Done,
+                live_detail: Some("3 started"),
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(par_d.rows.iter().any(|r| r.label == "Lanes" && r.value == "3 at once"));
+
+        let lp_d = inspect_node_details(
+            &flow,
+            "lp",
+            &loop_node,
+            &InspectContext {
+                state: &NodeState::Running,
+                live_detail: Some("round 2 of 3"),
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(lp_d.rows.iter().any(|r| r.label == "Max rounds" && r.value == "3"));
+        assert!(lp_d.rows.iter().any(|r| r.label == "Progress" && r.value == "round 2 of 3"));
+
+        // Failed node with matching detail must not duplicate the failure banner message in a Status/Result row.
+        let failed_cmd = inspect_node_details(
+            &flow,
+            "cmd",
+            &cmd_node,
+            &InspectContext {
+                state: &NodeState::Failed("exit code 1".into()),
+                live_detail: Some("exit code 1"),
+                record: None,
+                deliveries: &[],
+                lead_reply: None,
+                run_outcome: None,
+            },
+        );
+        assert!(
+            !failed_cmd.rows.iter().any(|r| r.label == "Result" && r.value == "exit code 1"),
+            "failed tool node must not duplicate banner text in Result row: {:?}",
+            failed_cmd.rows
+        );
     }
 }

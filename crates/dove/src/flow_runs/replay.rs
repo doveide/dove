@@ -943,10 +943,53 @@ fn text_blocks(text: &str, t: &Tokens) -> Vec<AnyElement> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum ReplayNodeStatus {
+    Skipped { label: &'static str, reason: String },
+    Ran(dove_flow::runs::Step),
+    Message(String),
+}
+
+fn replay_node_status(run: &RunRecord, node: &str, at: u64) -> ReplayNodeStatus {
+    let step = run.steps().into_iter().find(|step| step.node == node);
+    let mark = run.frame(at).marks.get(node).cloned();
+    let skip_text = |detail: Option<&str>| {
+        detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "This step was skipped during this run.".to_owned())
+    };
+    if let Some((Mark::Skipped, detail)) = &mark {
+        return ReplayNodeStatus::Skipped { label: "Skipped", reason: skip_text(detail.as_deref()) };
+    }
+    // `FlowRun::settle()` emits `Mark::Skipped` after `ReportToYou` / `WaitForAll`, so `T_skip` can
+    // sit after the last clickable moment even when the node earlier entered `Queued` or `Waiting`.
+    if matches!(mark, None | Some((Mark::Queued | Mark::Waiting, _)))
+        && step.as_ref().is_none_or(|s| !matches!(s.mark, Mark::Done | Mark::Failed))
+        && let Some((Mark::Skipped, detail)) = run.marks().get(node)
+    {
+        let last_moment_t = run.moments().last().map_or(0, |m| m.t);
+        let label = if at >= last_moment_t { "Skipped" } else { "Skipped in this run" };
+        return ReplayNodeStatus::Skipped { label, reason: skip_text(detail.as_deref()) };
+    }
+    if let Some(step) = step
+        && step.from <= at
+    {
+        return ReplayNodeStatus::Ran(step);
+    }
+    let status = match mark {
+        Some((_, Some(detail))) if !detail.trim().is_empty() => detail,
+        Some((Mark::Done, _)) => "Completed.".to_owned(),
+        Some((Mark::Waiting, _)) => "Waiting for upstream inputs.".to_owned(),
+        _ => "Not reached yet at this moment.".to_owned(),
+    };
+    ReplayNodeStatus::Message(status)
+}
+
 /// A step's model, time, tokens and cost, what it got and gave back (sheet
 /// 154744 "Click a node while replaying").
 fn node_details(run: &RunRecord, flow: Option<&Flow>, node: &str, at: u64, t: &Tokens) -> Div {
-    let step = run.steps().into_iter().find(|step| step.node == node);
     let cell = |label: &str, value: String| {
         v_flex()
             .gap(px(1.))
@@ -968,22 +1011,35 @@ fn node_details(run: &RunRecord, flow: Option<&Flow>, node: &str, at: u64, t: &T
         })
         .last();
     let mut out = v_flex().w_full().gap(px(8.)).py(px(9.)).px(px(10.));
-    if let Some(step) = &step {
-        let time = format!(
-            "{}{}",
-            runs::took(step.to.saturating_sub(step.from), false),
-            if step.runs > 1 { format!(" · ran {}", runs::times(step.runs)) } else { String::new() }
-        );
-        out = out.child(
-            h_flex()
-                .w_full()
-                .gap(px(16.))
-                .child(cell("Time", time))
-                .when_some(step.tokens, |this, (input, output)| {
-                    this.child(cell("Tokens", format!("{} in · {} out", short_count(input), short_count(output))))
-                })
-                .child(cell("Cost", runs::money(step.cost))),
-        );
+    match replay_node_status(run, node, at) {
+        ReplayNodeStatus::Skipped { label, reason } => {
+            out = out.child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(div().text_size(px(10.5)).text_color(t.text_muted).child(label))
+                    .child(div().w_full().text_size(px(11.5)).line_height(px(15.)).text_color(t.text).child(reason)),
+            );
+        }
+        ReplayNodeStatus::Ran(step) => {
+            let time = format!(
+                "{}{}",
+                runs::took(step.to.saturating_sub(step.from), false),
+                if step.runs > 1 { format!(" · ran {}", runs::times(step.runs)) } else { String::new() }
+            );
+            out = out.child(
+                h_flex()
+                    .w_full()
+                    .gap(px(16.))
+                    .child(cell("Time", time))
+                    .when_some(step.tokens, |this, (input, output)| {
+                        this.child(cell("Tokens", format!("{} in · {} out", short_count(input), short_count(output))))
+                    })
+                    .child(cell("Cost", runs::money(step.cost))),
+            );
+        }
+        ReplayNodeStatus::Message(status) => {
+            out = out.child(div().text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(status));
+        }
     }
     if !got.is_empty() {
         out = out.child(v_flex().gap(px(3.)).child(div().text_size(px(10.5)).text_color(t.text_muted).child("Got")).children(
@@ -1403,5 +1459,64 @@ mod tests {
         assert_eq!(short_count(18_200), "18.2K");
         assert_eq!(message_cost(0.012), "$0.012");
         assert_eq!(message_cost(0.41), "$0.41");
+    }
+
+    #[test]
+    fn replay_node_status_handles_late_skip_marks_blank_details_and_future_steps() {
+        let run = record(vec![
+            node(100, "lead", Mark::Running),
+            node(500, "lead", Mark::Done),
+            Stamped { t: 550, ev: Ev::Node { node: "eng".into(), mark: Mark::Skipped, detail: Some("Lead did it alone.".into()) } },
+            Stamped { t: 560, ev: Ev::Node { node: "blank".into(), mark: Mark::Skipped, detail: Some("   ".into()) } },
+            Stamped { t: 600, ev: Ev::End { outcome: runs::Outcome::Success, cost: 0.01 } },
+        ]);
+        // At t=0 before `lead` started, future stats must not leak.
+        assert_eq!(replay_node_status(&run, "lead", 0), ReplayNodeStatus::Message("Not reached yet at this moment.".into()));
+        // Mid-run (t=100, before last moment t=500), an unreached node that ended Skipped says "Skipped in this run".
+        assert_eq!(
+            replay_node_status(&run, "eng", 100),
+            ReplayNodeStatus::Skipped { label: "Skipped in this run", reason: "Lead did it alone.".into() }
+        );
+        // At t=500 (the last clickable moment, before settle's T_skip=550), `lead` has run and `eng` shows "Skipped".
+        assert!(matches!(replay_node_status(&run, "lead", 500), ReplayNodeStatus::Ran(_)));
+        assert_eq!(
+            replay_node_status(&run, "eng", 500),
+            ReplayNodeStatus::Skipped { label: "Skipped", reason: "Lead did it alone.".into() }
+        );
+        // At t=600, blank detail falls back to the non-empty default sentence.
+        assert_eq!(
+            replay_node_status(&run, "blank", 600),
+            ReplayNodeStatus::Skipped { label: "Skipped", reason: "This step was skipped during this run.".into() }
+        );
+
+        // A ReportToYou or WaitForAll that entered Waiting before settle() emitted Skipped
+        // after last_moment_t must show its skip reason rather than Ran(0s) or stale Waiting text.
+        let late_wait = record(vec![
+            node(100, "lead", Mark::Running),
+            Stamped {
+                t: 200,
+                ev: Ev::Node { node: "report".into(), mark: Mark::Waiting, detail: Some("reports when the run ends".into()) },
+            },
+            Stamped { t: 250, ev: Ev::Node { node: "join".into(), mark: Mark::Waiting, detail: Some("1 of 2 arrived".into()) } },
+            node(500, "lead", Mark::Done),
+            Stamped {
+                t: 550,
+                ev: Ev::Node { node: "report".into(), mark: Mark::Skipped, detail: Some("not reported: the run finished".into()) },
+            },
+            Stamped { t: 560, ev: Ev::Node { node: "join".into(), mark: Mark::Skipped, detail: Some("Branch B never arrived.".into()) } },
+            Stamped { t: 600, ev: Ev::End { outcome: runs::Outcome::Success, cost: 0.01 } },
+        ]);
+        assert_eq!(
+            replay_node_status(&late_wait, "report", 500),
+            ReplayNodeStatus::Skipped { label: "Skipped", reason: "not reported: the run finished".into() }
+        );
+        assert_eq!(
+            replay_node_status(&late_wait, "join", 500),
+            ReplayNodeStatus::Skipped { label: "Skipped", reason: "Branch B never arrived.".into() }
+        );
+        assert_eq!(
+            replay_node_status(&late_wait, "join", 300),
+            ReplayNodeStatus::Skipped { label: "Skipped in this run", reason: "Branch B never arrived.".into() }
+        );
     }
 }
