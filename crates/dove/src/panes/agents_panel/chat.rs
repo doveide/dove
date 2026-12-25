@@ -20,6 +20,7 @@
 //! changes ([`build`], pure); streamed text only grows a reply's markdown.
 
 use std::{
+    collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -129,10 +130,22 @@ pub(super) enum Row {
         expanded: bool,
     },
     /// A finished compaction boundary: turns before item `at` were condensed
-    /// into handoff notes (`index` into `AgentSession::compactions`).
+    /// into handoff notes (`index` into `AgentSession::compactions`). When
+    /// rendered inside an expanded [`Row::CompactedGroup`], `grouped` holds
+    /// its 1-based ordinal in that run.
     Compacted {
         index: usize,
         at: usize,
+        expanded: bool,
+        grouped: Option<usize>,
+    },
+    /// A run of 2 or more consecutive finished compaction dividers collapsed
+    /// into one pill (`indices` into `AgentSession::compactions`). When
+    /// `expanded` is true, it renders as a collapse divider directly below
+    /// the individual [`Row::Compacted`] rows in `indices` so the toggle
+    /// stays in view under `ListAlignment::Bottom`.
+    CompactedGroup {
+        indices: Vec<usize>,
         expanded: bool,
     },
     /// Live progress banner while the session is compacting its context.
@@ -423,7 +436,7 @@ pub(super) fn with_compactions(mut rows: Vec<Row>, item_limit: usize, compaction
             .iter()
             .position(|row| row_item(row).is_some_and(|ix| ix >= at))
             .map_or(limit, |offset| search_from + offset);
-        rows.insert(insert_at, Row::Compacted { index, at, expanded });
+        rows.insert(insert_at, Row::Compacted { index, at, expanded, grouped: None });
         search_from = insert_at + 1;
     }
     if compacting {
@@ -465,6 +478,53 @@ fn partition_fork(rows: Vec<Row>, forked: Option<(usize, usize)>, show_inherited
     out
 }
 
+/// Collapse runs of 2 or more consecutive [`Row::Compacted`] dividers into a
+/// single [`Row::CompactedGroup`] row. Groups start collapsed unless their
+/// first compaction index is in `open_groups`; when expanded, the individual
+/// [`Row::Compacted`] rows appear above the group's collapse divider (matching
+/// [`Row::ForkDivider`]) so the toggle stays anchored under
+/// `ListAlignment::Bottom`.
+fn collapse_compactions(rows: Vec<Row>, open_groups: &HashSet<usize>) -> Vec<Row> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut iter = rows.into_iter().peekable();
+    while let Some(row) = iter.next() {
+        if !matches!(row, Row::Compacted { .. }) {
+            out.push(row);
+            continue;
+        }
+        let mut run = vec![row];
+        while matches!(iter.peek(), Some(Row::Compacted { .. })) {
+            if let Some(next) = iter.next() {
+                run.push(next);
+            }
+        }
+        if run.len() == 1 {
+            if let Some(single) = run.pop() {
+                out.push(single);
+            }
+            continue;
+        }
+        let indices: Vec<usize> = run
+            .iter()
+            .filter_map(|row| match row {
+                Row::Compacted { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        let expanded = indices.first().is_some_and(|first| open_groups.contains(first));
+        if expanded {
+            for (offset, mut row) in run.into_iter().enumerate() {
+                if let Row::Compacted { grouped, .. } = &mut row {
+                    *grouped = Some(offset + 1);
+                }
+                out.push(row);
+            }
+        }
+        out.push(Row::CompactedGroup { indices, expanded });
+    }
+    out
+}
+
 /// [`build`], partitioning inherited parent items behind a collapsible
 /// [`Row::ForkDivider`] when showing a `/btw` side thread.
 #[cfg(test)]
@@ -472,18 +532,20 @@ pub(super) fn build_with_fork(inputs: &Inputs, forked: Option<(usize, usize)>, s
     partition_fork(build(inputs), forked, show_inherited)
 }
 
-/// Full chat row list: [`build`], compaction dividers/banner, and optional
-/// `/btw` fork partitioning.
+/// Full chat row list: [`build`], compaction dividers/banner, optional `/btw`
+/// fork partitioning, and collapsing of consecutive compaction dividers.
 pub(super) fn build_chat(
     inputs: &Inputs,
     compactions: &[(usize, bool)],
+    open_compaction_groups: &HashSet<usize>,
     compacting: bool,
     forked: Option<(usize, usize)>,
     show_inherited: bool,
 ) -> Vec<Row> {
     let item_limit = inputs.rewound_from.unwrap_or(inputs.items.len()).min(inputs.items.len());
     let rows = with_compactions(build(inputs), item_limit, compactions, compacting);
-    partition_fork(rows, forked, show_inherited)
+    let rows = partition_fork(rows, forked, show_inherited);
+    collapse_compactions(rows, open_compaction_groups)
 }
 
 /// A turn's parts with each tool card joined to the work around it: a
@@ -1477,6 +1539,10 @@ impl TaskView {
         };
         let chat_ix = view_row.chat_row();
         let continuation = view_row.is_log_continuation();
+        let grouped_compaction = matches!(
+            (&view_row, self.rows.get(chat_ix)),
+            (super::steps::ViewRow::Chat(_), Some(Row::Compacted { grouped: Some(2..), .. } | Row::CompactedGroup { expanded: true, .. }))
+        );
         let t = crate::theme::tokens(cx);
         let dimmed = self.dims_row(chat_ix, cx);
         let element = match view_row {
@@ -1527,7 +1593,8 @@ impl TaskView {
                     Row::Result { item } => self.render_result(item, &t, cx),
                     Row::Card { from, item } => self.render_card(from, item, &t, cx),
                     Row::ForkDivider { messages, expanded } => self.render_fork_divider(messages, expanded, &t, cx),
-                    Row::Compacted { index, expanded, .. } => self.render_compacted(index, expanded, &t, cx),
+                    Row::Compacted { index, expanded, grouped, .. } => self.render_compacted(index, expanded, grouped, &t, cx),
+                    Row::CompactedGroup { indices, expanded } => self.render_compacted_group(&indices, expanded, &t, cx),
                     Row::Compacting => self.render_compacting(&t, cx),
                 }
             }
@@ -1540,7 +1607,7 @@ impl TaskView {
         div()
             .w_full()
             .px(px(14.))
-            .when(!continuation, |this| this.pt(px(12.)))
+            .when(!continuation, |this| this.pt(px(if grouped_compaction { 6. } else { 12. })))
             .when(ix + 1 == self.view_rows.len(), |this| this.pb(px(12.)))
             .when(dimmed, |this| this.opacity(0.3))
             .when(!dimmed && inherited, |this| this.opacity(0.75))
@@ -2591,22 +2658,21 @@ impl TaskView {
             .into_any_element()
     }
 
-    /// Finished compaction divider between two rules, with an expandable view
-    /// of the stored handoff notes.
-    fn render_compacted(&self, index: usize, expanded: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    /// Finished compaction divider between two rules (or centered inside an
+    /// expanded [`Row::CompactedGroup`]), with an expandable view of the
+    /// stored handoff notes.
+    fn render_compacted(&self, index: usize, expanded: bool, grouped: Option<usize>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(compaction) = self.shown().read(cx).compactions().get(index).cloned() else {
             return div().into_any_element();
         };
-        let label = if compaction.before > 0 && compaction.after > 0 {
-            format!("Compacted · {} → {}", format_tokens(compaction.before), format_tokens(compaction.after))
-        } else if compaction.before > 0 {
-            format!("Compacted · {} tokens", format_tokens(compaction.before))
-        } else {
-            "Compacted".to_owned()
-        };
+        let label = compacted_label(compaction.before, compaction.after, grouped);
         let summary = compaction.summary.trim().to_owned();
         let has_notes = !summary.is_empty();
         let action = if expanded { "Hide notes" } else { "Show notes" };
+        let aria = match grouped {
+            Some(ordinal) => format!("{action} for compaction #{ordinal}"),
+            None => format!("{action} for compaction"),
+        };
         let hover = t.surface_hover;
         let pill = h_flex()
             .id(SharedString::from(format!("chat-compacted-{index}")))
@@ -2624,7 +2690,7 @@ impl TaskView {
             .child(Icon::new(IconName::Minimize2).size(px(11.)).text_color(t.purple))
             .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_secondary).child(SharedString::from(label)))
             .when(has_notes, |this| {
-                this.control(gpui_kit::accesskit::Role::Button, format!("{action} for compaction"), t)
+                this.control(gpui_kit::accesskit::Role::Button, aria, t)
                     .cursor_pointer()
                     .hover(move |this| this.bg(hover))
                     .child(
@@ -2644,14 +2710,18 @@ impl TaskView {
                         cx.notify();
                     }))
             });
-        let divider = h_flex()
-            .w_full()
-            .min_w_0()
-            .gap(px(6.))
-            .items_center()
-            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border_subtle))
-            .child(pill)
-            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border_subtle));
+        let divider = if grouped.is_some() {
+            h_flex().w_full().min_w_0().justify_center().items_center().child(pill)
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.))
+                .items_center()
+                .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border_subtle))
+                .child(pill)
+                .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border_subtle))
+        };
         if !expanded || !has_notes {
             return divider.into_any_element();
         }
@@ -2675,6 +2745,97 @@ impl TaskView {
                     .child(SharedString::from(summary)),
             )
             .into_any_element()
+    }
+
+    /// Collapsible summary divider for 2 or more consecutive finished
+    /// compactions: shows a single pill when collapsed and acts as a collapse
+    /// divider directly below the individual compaction pills when expanded.
+    fn render_compacted_group(&self, indices: &[usize], expanded: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(&first) = indices.first() else {
+            return div().into_any_element();
+        };
+        let count = indices.len();
+        let label = compacted_group_label(self.shown().read(cx).compactions(), indices, expanded);
+        let action = if expanded { "Collapse" } else { "Show all" };
+        let aria = if expanded { format!("Collapse {count} compactions") } else { format!("Show all {count} compactions") };
+        let hover = t.surface_hover;
+        let pill = h_flex()
+            .id(SharedString::from(format!("chat-compacted-group-{first}")))
+            .control(gpui_kit::accesskit::Role::Button, aria, t)
+            .flex_shrink(1.)
+            .min_w_0()
+            .max_w_full()
+            .gap(px(5.))
+            .py(px(3.))
+            .px(px(8.))
+            .rounded(px(20.))
+            .bg(t.surface_subtle)
+            .border_1()
+            .border_color(t.border_subtle)
+            .cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .items_center()
+            .child(Icon::new(IconName::Minimize2).size(px(11.)).text_color(t.purple))
+            .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_secondary).child(SharedString::from(label)))
+            .child(
+                div().flex_none().whitespace_nowrap().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.blue).child(action),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.open_compaction_groups.remove(&first) {
+                    this.open_compaction_groups.insert(first);
+                }
+                this.rebuild(cx);
+                cx.notify();
+            }));
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .items_center()
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border_subtle))
+            .child(pill)
+            .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border_subtle))
+            .into_any_element()
+    }
+}
+
+/// Label for a finished compaction pill (`grouped` is its 1-based ordinal
+/// inside an expanded [`Row::CompactedGroup`]).
+fn compacted_label(before: u64, after: u64, grouped: Option<usize>) -> String {
+    let prefix = match grouped {
+        Some(ordinal) if before > 0 => format!("#{ordinal}"),
+        Some(ordinal) => return format!("Compaction #{ordinal}"),
+        None => "Compacted".to_owned(),
+    };
+    if before > 0 && after > 0 {
+        format!("{prefix} · {} → {}", format_tokens(before), format_tokens(after))
+    } else if before > 0 {
+        format!("{prefix} · {} tokens", format_tokens(before))
+    } else {
+        prefix
+    }
+}
+
+/// Summary label for a [`Row::CompactedGroup`] pill.
+fn compacted_group_label(compactions: &[crate::agents::Compaction], indices: &[usize], expanded: bool) -> String {
+    let count = indices.len();
+    if expanded {
+        return format!("Compacted {count}×");
+    }
+    let latest = indices
+        .iter()
+        .rev()
+        .filter_map(|&ix| compactions.get(ix))
+        .find(|compaction| compaction.before > 0)
+        .or_else(|| indices.last().and_then(|&ix| compactions.get(ix)));
+    match latest {
+        Some(compaction) if compaction.before > 0 && compaction.after > 0 => {
+            format!("Compacted {count}× · {} → {}", format_tokens(compaction.before), format_tokens(compaction.after))
+        }
+        Some(compaction) if compaction.before > 0 => {
+            format!("Compacted {count}× · {} tokens", format_tokens(compaction.before))
+        }
+        _ => format!("Compacted {count}×"),
     }
 }
 
@@ -3899,27 +4060,160 @@ mod tests {
             said: &[],
             now: at(20),
         };
-        let rows = super::build_chat(&inputs, &[(2, false)], true, None, false);
+        let no_groups = std::collections::HashSet::new();
+        let rows = super::build_chat(&inputs, &[(2, false)], &no_groups, true, None, false);
         assert_eq!(
             rows,
             [
                 Row::User { item: 0, user: 0 },
                 Row::Reply { item: 1 },
-                Row::Compacted { index: 0, at: 2, expanded: false },
+                Row::Compacted { index: 0, at: 2, expanded: false, grouped: None },
                 Row::User { item: 2, user: 1 },
                 Row::Reply { item: 3 },
                 Row::Compacting,
             ]
         );
         // When all turns were summarized (`at == items.len()`), the divider sits at the end.
-        let all_compacted = super::build_chat(&inputs, &[(4, true)], false, None, false);
-        assert_eq!(all_compacted.last(), Some(&Row::Compacted { index: 0, at: 4, expanded: true }));
+        let all_compacted = super::build_chat(&inputs, &[(4, true)], &no_groups, false, None, false);
+        assert_eq!(all_compacted.last(), Some(&Row::Compacted { index: 0, at: 4, expanded: true, grouped: None }));
         // On a forked side thread, the live compacting banner stays after the fork divider.
-        let forked = super::build_chat(&inputs, &[(0, false)], true, Some((2, 2)), false);
+        let forked = super::build_chat(&inputs, &[(0, false)], &no_groups, true, Some((2, 2)), false);
         assert_eq!(
             forked,
             [Row::ForkDivider { messages: 2, expanded: false }, Row::User { item: 2, user: 1 }, Row::Reply { item: 3 }, Row::Compacting,]
         );
+    }
+
+    #[test]
+    fn consecutive_compactions_collapse_by_default_and_expand_with_ordinals() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let items = [
+            Item::User { id: "u0".into(), text: "run long task".into(), attachments: Vec::new() },
+            Item::Thinking { id: "t0".into(), text: "step 1".into() },
+            Item::Thinking { id: "t1".into(), text: "step 2".into() },
+            Item::Thinking { id: "t2".into(), text: "step 3".into() },
+            Item::Notice { id: "n0".into(), level: dove_agents::NoticeLevel::Warning, text: "Switch Flock flows after this turn.".into() },
+            Item::User { id: "u1".into(), text: "continue".into(), attachments: Vec::new() },
+            Item::Assistant { id: "a1".into(), text: "done".into() },
+        ];
+        let times = [at(0), at(1), at(2), at(3), at(4), at(10), at(12)];
+        let inputs = Inputs {
+            items: &items,
+            times: &times,
+            working: false,
+            task: true,
+            agents: Vec::new(),
+            context: 0.25,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        };
+        // Three compactions inside one work log (items 1..4) land consecutively
+        // before the notice; two more at the end form an independent second run.
+        let compactions = [(2, false), (3, true), (4, false), (7, false), (7, false)];
+        let no_groups = std::collections::HashSet::new();
+        let collapsed = super::build_chat(&inputs, &compactions, &no_groups, true, None, false);
+        assert_eq!(
+            collapsed,
+            [
+                Row::User { item: 0, user: 0 },
+                Row::Log { from: From::Shown, range: 1..4, live: false },
+                Row::CompactedGroup { indices: vec![0, 1, 2], expanded: false },
+                Row::Notice(4),
+                Row::User { item: 5, user: 1 },
+                Row::Reply { item: 6 },
+                Row::CompactedGroup { indices: vec![3, 4], expanded: false },
+                Row::Compacting,
+            ]
+        );
+
+        // Expanding only the first run leaves the second run collapsed and
+        // preserves each child compaction's expanded-notes state.
+        let open_first = std::collections::HashSet::from([0usize]);
+        let expanded = super::build_chat(&inputs, &compactions, &open_first, false, None, false);
+        assert_eq!(
+            expanded,
+            [
+                Row::User { item: 0, user: 0 },
+                Row::Log { from: From::Shown, range: 1..4, live: false },
+                Row::Compacted { index: 0, at: 2, expanded: false, grouped: Some(1) },
+                Row::Compacted { index: 1, at: 3, expanded: true, grouped: Some(2) },
+                Row::Compacted { index: 2, at: 4, expanded: false, grouped: Some(3) },
+                Row::CompactedGroup { indices: vec![0, 1, 2], expanded: true },
+                Row::Notice(4),
+                Row::User { item: 5, user: 1 },
+                Row::Reply { item: 6 },
+                Row::CompactedGroup { indices: vec![3, 4], expanded: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn consecutive_compactions_split_across_fork_divider_group_independently() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let items = [
+            Item::User { id: "u0".into(), text: "parent".into(), attachments: Vec::new() },
+            Item::Assistant { id: "a0".into(), text: "parent reply".into() },
+            Item::User { id: "u1".into(), text: "side".into(), attachments: Vec::new() },
+            Item::Assistant { id: "a1".into(), text: "side reply".into() },
+        ];
+        let times = [at(0), at(1), at(10), at(12)];
+        let inputs = Inputs {
+            items: &items,
+            times: &times,
+            working: false,
+            task: true,
+            agents: Vec::new(),
+            context: 0.2,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        };
+        let compactions = [(1, false), (1, false), (2, false), (2, false)];
+        let no_groups = std::collections::HashSet::new();
+        let hidden = super::build_chat(&inputs, &compactions, &no_groups, false, Some((2, 2)), false);
+        assert_eq!(
+            hidden,
+            [
+                Row::ForkDivider { messages: 2, expanded: false },
+                Row::CompactedGroup { indices: vec![2, 3], expanded: false },
+                Row::User { item: 2, user: 1 },
+                Row::Reply { item: 3 },
+            ]
+        );
+        let shown = super::build_chat(&inputs, &compactions, &no_groups, false, Some((2, 2)), true);
+        assert_eq!(
+            shown,
+            [
+                Row::User { item: 0, user: 0 },
+                Row::CompactedGroup { indices: vec![0, 1], expanded: false },
+                Row::Reply { item: 1 },
+                Row::ForkDivider { messages: 2, expanded: true },
+                Row::CompactedGroup { indices: vec![2, 3], expanded: false },
+                Row::User { item: 2, user: 1 },
+                Row::Reply { item: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn compaction_and_group_labels_format_counts_and_fallbacks() {
+        let entry =
+            |before: u64, after: u64| crate::agents::Compaction { at: 0, turns: 1, before, after, kept_turns: 0, summary: String::new() };
+        assert_eq!(super::compacted_label(226_000, 29_000, None), "Compacted · 226k → 29k");
+        assert_eq!(super::compacted_label(226_000, 0, None), "Compacted · 226k tokens");
+        assert_eq!(super::compacted_label(0, 0, None), "Compacted");
+        assert_eq!(super::compacted_label(226_000, 29_000, Some(1)), "#1 · 226k → 29k");
+        assert_eq!(super::compacted_label(226_000, 0, Some(2)), "#2 · 226k tokens");
+        assert_eq!(super::compacted_label(0, 0, Some(3)), "Compaction #3");
+
+        let compactions = [entry(226_000, 29_000), entry(225_000, 28_000), entry(0, 0)];
+        assert_eq!(super::compacted_group_label(&compactions, &[0, 1], false), "Compacted 2× · 225k → 28k");
+        assert_eq!(super::compacted_group_label(&compactions, &[0, 1], true), "Compacted 2×");
+        assert_eq!(super::compacted_group_label(&compactions, &[0, 2], false), "Compacted 2× · 226k → 29k");
+        assert_eq!(super::compacted_group_label(&compactions, &[2, 2], false), "Compacted 2×");
     }
 
     #[test]
