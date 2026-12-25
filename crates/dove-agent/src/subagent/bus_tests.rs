@@ -337,6 +337,59 @@ fn agents_that_yielded_are_gone() {
 }
 
 #[test]
+fn agents_shows_what_each_is_doing_and_the_files_it_changed() {
+    let t = team();
+    t.lead.working_on("Add a dark theme to the settings page");
+    for (worker, task, file) in [(&t.workers[0], "write the parser", "src/parse.rs"), (&t.workers[1], "write the lexer", "src/lex.rs")] {
+        worker.record_start("worker", None, task);
+        worker.record_activity(&format!("edit: {file}"), &[file.into()]);
+    }
+    t.workers[0].record_activity("$ cargo test", &[]);
+    let roster = t.lead.roster().unwrap();
+    assert!(roster.contains("— task: \"write the parser\"; now: $ cargo test; changed: src/parse.rs\n"), "{roster}");
+    assert!(roster.contains("— task: \"write the lexer\"; now: edit: src/lex.rs; changed: src/lex.rs\n"), "{roster}");
+    // One that finished has only what it left behind.
+    t.workers[1].finish("", true, End::Done);
+    let seen = t.workers[0].roster().unwrap();
+    assert!(seen.contains("@Worker2 (sibling) — worker, done, fake/sonnet; changed: src/lex.rs\n"), "{seen}");
+    assert!(seen.contains("@Flock (your parent) — lead, working, fake/opus — task: \"Add a dark theme"), "{seen}");
+}
+
+#[test]
+fn an_agent_hears_of_peers_that_join_and_finish_and_change_its_files() {
+    let t = team();
+    let (one, two) = (&t.workers[0], &t.workers[1]);
+    assert_eq!(one.take_peers(), None, "its prompt names them first");
+    one.prompt_block();
+    assert_eq!(one.take_peers(), None);
+    let pings = pinged(one);
+    let docs = t.lead.join_child("Docs", "worker", "m", None);
+    docs.record_start("worker", None, "write the docs");
+    two.record_start("worker", None, "write the lexer");
+    two.record_activity("edit", &["src/lex.rs".into()]);
+    two.finish("", true, End::Done);
+    let _own = one.join_child("Helper", "worker", "m", None);
+    assert_eq!(
+        one.take_peers().unwrap(),
+        "<flock-briefing>\nJoined: @Docs (\"write the docs\").\nFinished: @Worker2 (changed src/lex.rs).\n</flock-briefing>"
+    );
+    assert_eq!((one.take_peers(), t.lead.take_peers()), (None, None), "once, and not to the lead");
+    docs.finish("", true, End::Failed);
+    assert!(one.take_peers().unwrap().contains("Finished: @Docs (failed)."));
+
+    // Two agents of one team on one file: the one that isn't there any more is told.
+    let file = std::env::temp_dir().join("dove-team-lap/a.rs");
+    for member in [&t.lead, one, &t.workers[2], one] {
+        member.changed(std::slice::from_ref(&file));
+    }
+    let note = one.take_overlaps().unwrap();
+    assert!(note.contains("@Worker3 changed ") && note.contains("a.rs after you did: read it again"), "{note}");
+    assert!(t.workers[2].take_overlaps().unwrap().contains("@Worker1 changed "));
+    assert_eq!(t.lead.take_overlaps(), None, "it handed the work on");
+    assert_eq!(pings.load(Ordering::SeqCst), 0, "nobody is woken for it");
+}
+
+#[test]
 fn the_board_hands_out_each_task_once() {
     let t = team();
     let (w1, w2) = (&t.workers[0], &t.workers[1]);
@@ -758,6 +811,28 @@ fn wait_agents_reads_messages_that_arrive_together_in_one_go() {
     let waited = lead.wait_agents(&[], Duration::from_secs(10), &abort).unwrap();
     assert!(started.elapsed() < LINGER, "{:?}", started.elapsed());
     assert_eq!(bodies(&waited), ["beta merged"]);
+}
+
+#[test]
+fn a_blocker_ends_the_leads_wait_at_once_and_comes_first() {
+    let t = team();
+    t.workers[1].send(Some("@parent"), "half of it is done", None, false, &[]).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    let started = Instant::now();
+    let blocked = t.workers[0].clone();
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        blocked.send(Some("@parent"), "[BLOCKER:schema] src/schema.rs doesn't build", None, false, &[]).unwrap();
+    });
+    let waited = t.lead.wait_agents(&[], Duration::from_secs(30), &AbortSignal::default()).unwrap();
+    sender.join().unwrap();
+    assert!(started.elapsed() < LINGER, "{:?}", started.elapsed());
+    assert_eq!(waited.mail.len(), 2);
+
+    t.workers[1].send(Some("@parent"), "nearly there", None, false, &[]).unwrap();
+    t.workers[0].send(Some("@parent"), "[BLOCKER:schema] still broken", None, false, &[]).unwrap();
+    let briefing = t.lead.briefing().unwrap();
+    assert!(briefing.lines().nth(2).unwrap().contains("[BLOCKER:schema]"), "{briefing}");
 }
 
 #[test]

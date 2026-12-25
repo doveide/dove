@@ -42,6 +42,10 @@ pub(crate) const NAMES: [&str; 13] = [
     "task_release",
 ];
 
+/// Those every agent has in its tool list; the rest are on demand, except
+/// in a user's flow of several agents.
+pub(crate) const LISTED: [&str; 2] = ["message", "ask_agent"];
+
 /// The coordination tools for `member`.
 pub(crate) fn flock_tools(member: &Arc<Member>) -> Vec<Arc<dyn Tool>> {
     let tool = |kind| Arc::new(FlockTool { kind, member: member.clone() }) as Arc<dyn Tool>;
@@ -90,6 +94,8 @@ struct FlockTool {
 const MESSAGE: &str = "Send a message to other agents of this Flock run. Use it when someone else's work depends on \
 what you found or changed, to hand a result to the agent who needs it, or to report to your parent. Never for \
 progress chatter.\n\n\
+- `body`: the text. Start it with `[BLOCKER:topic]` when you can't go on without the reader: it ends their \
+`wait_agents` at once.\n\
 - `to`: an agent's name (`Worker2`), several separated by commas, `@parent`, `@children` (your workers), a role \
 (`@worker`, `@runner`, `@reviewer`, `@lead`), `#flock` (everyone in the run; `@all` is the same) or a team \
 channel (`#api`), or `#brief`: a fact, rule or decision everyone must know, as `topic: fact`; agents at work read \
@@ -122,8 +128,9 @@ Don't ask your parent while it waits on you inside `task`: it only reads message
 const ANSWER: &str = "Answer a question another agent asked you with `ask_agent`; it is blocked until you do. \
 `question_id`: the question's id from your briefing or `inbox`; `text`: the answer.";
 
-const AGENTS: &str = "List the agents of this Flock run: name, role, status (working, idle, waiting, done), model and \
-the board task each holds; plus the run's channels, the board's counts and other Flock sessions.";
+const AGENTS: &str = "List the agents of this Flock run: name, role, status (working, idle, waiting, done), model, \
+the board task each holds, its assignment, what it is doing now and the files it changed; plus the run's channels, \
+the board's counts and other Flock sessions.";
 
 const HANDOFF: &str = "Pass your work to another agent of the run: your claimed board task moves to it, and it gets \
 your `summary` as a message. Use it when another agent is better placed to finish (it owns the code, or you are \

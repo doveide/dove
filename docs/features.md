@@ -914,6 +914,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   changed; `agents` shows the same at any time. When two of them change the same file, the agent
   that did and the other task's lead are told once, by name, so they can agree with `message`.
   Tasks in other projects are listed by name only.
+- **A team that keeps up with itself** — `agents` shows each agent's assignment, what it is doing
+  now and the files it changed. An agent at work is told at its next step which peers it can
+  reach joined or finished (and what those changed), and when another agent changed a file after
+  it did; nobody is woken for it. A `message` that starts with `[BLOCKER:topic]` comes first in a
+  briefing and ends the reader's `wait_agents` at once, as a question does. `message` and
+  `ask_agent` are in every agent's tool list.
 - **The team's brief** — what everyone in a task must know is said once: any of its agents records a
   rule, decision, interface or path with `message` to `#brief` (`topic: fact`, at most 400
   characters; a topic's newer entry replaces the older one). Agents at work read it at their next

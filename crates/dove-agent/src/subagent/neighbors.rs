@@ -72,14 +72,18 @@ impl Work {
         }
     }
 
-    /// `by` changed `files` (canonical paths).
-    pub fn record(&mut self, by: &Arc<str>, files: &[PathBuf]) {
+    /// `by` changed `files` (canonical paths): those another of its agents
+    /// changed last, and which.
+    pub fn record(&mut self, by: &Arc<str>, files: &[PathBuf]) -> Vec<(PathBuf, Arc<str>)> {
+        let mut others = Vec::new();
         for file in files {
             match self.changed.iter_mut().find(|(path, _)| path == file) {
-                Some((_, last)) => last.clone_from(by),
+                Some((_, last)) if last != by => others.push((file.clone(), std::mem::replace(last, by.clone()))),
+                Some(_) => {}
                 None => self.changed.push((file.clone(), by.clone())),
             }
         }
+        others
     }
 
     /// Those of `files` it changed and hasn't been told that `other` did.
@@ -97,6 +101,11 @@ impl Work {
     /// The files it changed, as [`Self::shown`].
     pub fn files(&self) -> Vec<String> {
         self.changed.iter().map(|(path, _)| self.shown(path)).collect()
+    }
+
+    /// Those its agent `name` changed last.
+    pub fn files_of(&self, name: &str) -> Vec<String> {
+        self.changed.iter().filter(|(_, by)| **by == *name).map(|(path, _)| self.shown(path)).collect()
     }
 
     /// `file` relative to its working folder, with `/`.

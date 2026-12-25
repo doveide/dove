@@ -2559,7 +2559,7 @@ fn on_demand_tools_run_through_the_gateway_as_themselves() {
     let requests = h.requests();
     let first_request = requests.iter().find(|ctx| !is_title(ctx)).unwrap();
     let names: Vec<&str> = first_request.tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, ["read", "tools", "tool"], "on-demand tools stay out of the request");
+    assert_eq!(names, ["read", "message", "ask_agent", "tools", "tool"], "on-demand tools stay out of the request");
     assert!(first_request.system[0].contains("\n- `deploy`: Start a long-running command.\n"), "the prompt lists it");
     let last = requests.last().unwrap();
     let outcomes = results(last);

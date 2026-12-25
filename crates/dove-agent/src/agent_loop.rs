@@ -3134,12 +3134,13 @@ impl Agent {
                 self.add_user_input(input);
                 continue;
             }
-            // Another task changed a file this one did, or the team's brief
-            // grew: said while it still works, not to a turn that is over.
+            // Another agent changed a file this one did, the team's brief
+            // grew, a peer joined or finished: said while it still works,
+            // not to a turn that is over.
             if ran && !closed_with_reply {
                 let flock = self.flock.as_ref();
-                let news = [flock.and_then(|flock| flock.take_overlaps()), flock.and_then(|flock| flock.take_brief())];
-                for note in news.into_iter().flatten() {
+                let news = flock.map(|flock| [flock.take_overlaps(), flock.take_peers(), flock.take_brief()]);
+                for note in news.into_iter().flatten().flatten() {
                     self.add_user(note);
                 }
             }
@@ -4462,9 +4463,9 @@ impl Agent {
         }
         // The session's list, the same for its lead and every helper (they
         // share the prompt cache): the lead's core tools fitted to this
-        // model, Flock's coordination tools in a user's flow of several
-        // agents, the lead's MCP tools. What this agent wasn't given is
-        // refused when called; everything else of its own is on demand
+        // model, `message` and `ask_agent` (all of Flock's coordination
+        // tools in a user's flow of several agents), the lead's MCP tools.
+        // What this agent wasn't given is refused when called; everything else of its own is on demand
         // behind `tool`; its `yield` ends the list.
         let compiled = self.shared.flow();
         let subagent = self.child.is_some();
@@ -4483,10 +4484,13 @@ impl Agent {
             Some(_) => !compiled.children_of(root.as_ref()).is_empty(),
             None => subagent,
         };
-        if !compiled.is_builtin() && team {
-            let flock = crate::tools::message::NAMES
-                .iter()
-                .filter_map(|name| tools.iter().find(|tool| tool.spec().name == *name).map(|tool| tool.spec()));
+        let flock = match compiled.is_builtin() {
+            true => &crate::tools::message::LISTED[..],
+            false if team => &crate::tools::message::NAMES[..],
+            false => &[],
+        };
+        if !flock.is_empty() {
+            let flock = flock.iter().filter_map(|name| tools.iter().find(|tool| tool.spec().name == *name).map(|tool| tool.spec()));
             listed.extend(flock.collect::<Vec<_>>());
         }
         let lead_grant = match root.as_deref() {

@@ -932,9 +932,15 @@ fn parse_kind(name: &str) -> MessageKind {
     }
 }
 
-/// A question or a handoff: someone is held up until it is read.
-fn is_urgent(kind: MessageKind) -> bool {
-    matches!(kind, MessageKind::Question | MessageKind::Handoff)
+/// A question, a handoff or a `[BLOCKER:topic]`: someone is held up until
+/// it is read.
+fn is_urgent(kind: MessageKind, body: &str) -> bool {
+    use super::mailbox_policy::{MailIntent, parse_structured_intent};
+    match kind {
+        MessageKind::Question | MessageKind::Handoff => true,
+        MessageKind::Message => parse_structured_intent(body).is_some_and(|(intent, _)| intent == MailIntent::Blocker),
+        _ => false,
+    }
 }
 
 fn state_name(state: TaskState) -> &'static str {
@@ -989,7 +995,7 @@ struct Seat {
     /// Messages other than results it has received: `wait_agents` returns
     /// early when this moves.
     mail: u64,
-    /// The questions and handoffs among them: those end it at once.
+    /// The urgent ones among them ([`is_urgent`]): those end it at once.
     urgent: u64,
     /// The Flock flow node it is a copy of (`None`: the conductor, or a
     /// session outside flows).
@@ -1006,8 +1012,11 @@ struct Seat {
     proxy: Option<Proxy>,
     /// Highest `ContractLedger` sequence already shown to this seat.
     last_contract_seq: u64,
-    /// Other tasks' changes to files it works on too, for its next step.
+    /// Others' changes to files it works on too, for its next step.
     overlaps: Vec<String>,
+    /// The peers it knows are live (by name), from its prompt on; `None`:
+    /// the lead, which hears of the agents it starts from `task`.
+    peers: Option<BTreeSet<Arc<str>>>,
     /// It has the team's brief: from now on it is told what is new in it.
     briefed: bool,
 }
@@ -1487,6 +1496,7 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         proxy: None,
         last_contract_seq: 0,
         overlaps: Vec::new(),
+        peers: None,
         briefed: false,
     }
 }
@@ -1614,6 +1624,21 @@ impl State {
     /// An agent of `run` is at work.
     fn at_work(&self, run: u64) -> bool {
         self.seats.values().any(|seat| seat.run == run && matches!(seat.presence, Presence::Working | Presence::Approval))
+    }
+
+    /// The live agents `key` may message, without its parent and the agents
+    /// it started itself.
+    fn peers(&self, key: u64) -> Vec<u64> {
+        let Some(me) = self.seats.get(&key) else { return Vec::new() };
+        let mut keys = self.members(me.run);
+        keys.retain(|other| {
+            *other != key
+                && Some(*other) != me.parent
+                && self.seats[other].parent != Some(key)
+                && self.live(*other)
+                && self.may_talk(key, *other)
+        });
+        keys
     }
 
     /// The other local tasks in the project of `run`, those at work first.
@@ -2098,8 +2123,8 @@ impl Member {
     /// have finished, or a message other than a result arrives, or
     /// `timeout` passes; then take the unread results and mail. The wait
     /// goes on until [`LINGER`] after the first message came, so that
-    /// messages arriving together are read together; a question, a handoff
-    /// or the last of `names` finishing ends it at once.
+    /// messages arriving together are read together; a question, a handoff,
+    /// a blocker or the last of `names` finishing ends it at once.
     pub fn wait_agents(&self, names: &[String], timeout: Duration, abort: &AbortSignal) -> Result<AgentsWaited, String> {
         let (targets, (start_mail, start_urgent), waiting) = {
             let st = self.hub.lock();
@@ -2115,14 +2140,14 @@ impl Member {
             }
             let unread = run.store.inbox(&run.session, &self.name, true, 100).map_err(db_error)?;
             // How much longer mail that waits already holds the wait: the
-            // rest of its moment, or none of it for a question or a handoff.
+            // rest of its moment, or none of it for an urgent one.
             let now = now_ms();
             let waiting = unread
                 .iter()
                 .filter(|row| row.kind != MessageKind::Result)
                 .map(|row| {
                     let waited = Duration::from_millis((now - row.created_at).max(0) as u64);
-                    if is_urgent(row.kind) { Duration::ZERO } else { LINGER.saturating_sub(waited) }
+                    if is_urgent(row.kind, &row.body) { Duration::ZERO } else { LINGER.saturating_sub(waited) }
                 })
                 .min();
             (targets, (me.mail, me.urgent), waiting)
@@ -2348,7 +2373,8 @@ impl Member {
 
     /// It changed `files` in the project itself (not in a copy of its own).
     /// Where another task at work changed one of them too, both hear of it,
-    /// once a file: this agent, and the other task's lead.
+    /// once a file: this agent, and the other task's lead. Where another
+    /// agent of its own team changed one last, that agent does.
     pub fn changed(&self, files: &[PathBuf]) {
         let mut files: Vec<PathBuf> = files.iter().map(|file| canonical_key(file)).collect();
         files.sort_unstable();
@@ -2356,7 +2382,21 @@ impl Member {
         let mut st = self.hub.lock();
         let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
         let Some(mine) = st.runs.get_mut(&run) else { return };
-        mine.work.record(&self.name, &files);
+        let before = mine.work.record(&self.name, &files);
+        for key in st.members(run) {
+            // An agent that handed the work on expects the change.
+            if !st.live(key) || st.descends_from(self.key, key) || !st.may_talk(key, self.key) {
+                continue;
+            }
+            let theirs = before.iter().filter(|(_, last)| *last == st.seats[&key].name).map(|(file, _)| st.runs[&run].work.shown(file));
+            let theirs: Vec<String> = theirs.collect();
+            if !theirs.is_empty() {
+                let note = format!("@{} changed {} after you did: read it again before you edit it.", self.name, few(&theirs));
+                if let Some(seat) = st.seats.get_mut(&key).filter(|seat| !seat.overlaps.contains(&note)) {
+                    seat.overlaps.push(note);
+                }
+            }
+        }
         for other in st.neighbors(run) {
             if !st.at_work(other) {
                 continue;
@@ -2381,6 +2421,35 @@ impl Member {
     pub fn take_overlaps(&self) -> Option<String> {
         let notes = std::mem::take(&mut self.hub.lock().seats.get_mut(&self.key)?.overlaps);
         (!notes.is_empty()).then(|| format!("<flock-briefing>\n{}\n</flock-briefing>", notes.join("\n")))
+    }
+
+    /// The peers that joined or finished since this agent last heard of them.
+    pub fn take_peers(&self) -> Option<String> {
+        let mut st = self.hub.lock();
+        let known = st.seats.get(&self.key)?.peers.as_ref()?;
+        let live = st.peers(self.key);
+        let now: BTreeSet<Arc<str>> = live.iter().map(|key| st.seats[key].name.clone()).collect();
+        if now == *known {
+            return None;
+        }
+        let (_, run) = st.run_of(self.key).ok()?;
+        let saved = run.store.saved_agents(&run.session).unwrap_or_default();
+        let saved = |name: &str| saved.iter().find(|agent| same_name(&agent.name, name));
+        let joined = now.difference(known).map(|name| match saved(name) {
+            Some(agent) => format!("@{name} (\"{}\")", clip(agent.task.trim(), 80)),
+            None => format!("@{name}"),
+        });
+        let finished = known.difference(&now).map(|name| match saved(name) {
+            Some(agent) if !matches!(&*agent.status, "done" | "running") => format!("@{name} ({})", agent.status),
+            Some(agent) if !agent.files.is_empty() => format!("@{name} (changed {})", few(&agent.files)),
+            _ => format!("@{name}"),
+        });
+        let list = |what: &str, names: Vec<String>| {
+            if names.is_empty() { String::new() } else { format!("{what}: {}.\n", few(&names)) }
+        };
+        let text = list("Joined", joined.collect()) + &list("Finished", finished.collect());
+        st.seats.get_mut(&self.key)?.peers = Some(now);
+        Some(format!("<flock-briefing>\n{text}</flock-briefing>"))
     }
 
     /// What the team's brief says that this agent hasn't read: all of it, and
@@ -2656,7 +2725,7 @@ impl Member {
         }
         // What blocks someone, asks for an answer or ends a worker comes first.
         rows.sort_by_key(|row| {
-            let urgent = matches!(row.kind, MessageKind::Question | MessageKind::Handoff | MessageKind::Result);
+            let urgent = row.kind == MessageKind::Result || is_urgent(row.kind, &row.body);
             (!(urgent || row.requires_ack), row.id)
         });
         let mut text = format!(
@@ -2878,7 +2947,7 @@ impl Member {
             if kind != MessageKind::Result {
                 seat.mail += 1;
             }
-            if is_urgent(kind) {
+            if is_urgent(kind, body) {
                 seat.urgent += 1;
             }
             let receipt = match seat.presence {
@@ -3306,6 +3375,7 @@ impl Member {
         let st = self.hub.lock();
         let (me, run) = st.run_of(self.key)?;
         let mut out = format!("You are @{}.\n", self.name);
+        let saved = run.store.saved_agents(&run.session).unwrap_or_default();
         // Only whom its flow lets it reach (everyone in the built-in flow).
         for key in st.members(me.run).into_iter().filter(|key| *key == self.key || st.may_talk(self.key, *key)) {
             let seat = &st.seats[&key];
@@ -3329,6 +3399,16 @@ impl Member {
                 && let Ok(Some(task)) = run.store.claimed_by(&run.session, &seat.name)
             {
                 out.push_str(&format!(" — holds {} \"{}\"", task.id, task.title));
+            }
+            if key != self.key {
+                let live = seat.presence != Presence::Done;
+                let given = |text: &str| (live && !text.is_empty()).then(|| text.to_owned());
+                let (task, now, files) = match saved.iter().find(|agent| same_name(&agent.name, &seat.name)) {
+                    Some(agent) => (given(&agent.task), agent.activity.as_deref().and_then(given), agent.files.clone()),
+                    None if seat.parent.is_none() => (given(&run.work.ask), given(&run.work.now), run.work.files_of(&seat.name)),
+                    None => (None, None, Vec::new()),
+                };
+                out.push_str(&doing(task.as_deref(), now.as_deref(), &files));
             }
             out.push('\n');
         }
@@ -3400,7 +3480,12 @@ impl Member {
     }
 
     fn build_prompt_block(&self, saved_peers: Option<&str>) -> String {
-        let st = self.hub.lock();
+        let mut st = self.hub.lock();
+        // From here on it is told who joins and who finishes.
+        let live = st.peers(self.key).iter().map(|key| st.seats[key].name.clone()).collect();
+        if let Some(seat) = st.seats.get_mut(&self.key).filter(|seat| seat.parent.is_some()) {
+            seat.peers = Some(live);
+        }
         let Ok((me, run)) = st.run_of(self.key) else { return String::new() };
         let brief = match run.talk {
             Some(_) => "",
@@ -3418,7 +3503,8 @@ impl Member {
                  - Their messages arrive as a `<flock-briefing>` between your steps; `inbox` has them in full. An agent \
                  that asked you with `ask_agent` can't go on until you `answer`: put its question ahead of your own work.\n\
                  - `message` reaches an agent by name, a role (`@worker`), your children (`@children`) or everyone \
-                 (`@all`). `agents` shows who is live, what each is doing and which board item it holds.\n\
+                 (`@all`). `agents` shows what each is doing, the files it changed and its board item: look there instead of \
+                 asking for a status.\n\
                  - The board (`task_add`) is for work not assigned one-to-one: a queue several agents `task_claim` \
                  from, or items found along the way.\n\
                  - An agent leaves the run when it yields, and messages to it fail after that; to give it more work, \
@@ -3430,12 +3516,7 @@ impl Member {
         let peers = match saved_peers {
             Some(peers) => peers.to_owned(),
             None => {
-                let peers: Vec<String> = st
-                    .members(me.run)
-                    .into_iter()
-                    .filter(|key| *key != self.key && *key != parent && st.live(*key) && st.may_talk(self.key, *key))
-                    .map(|key| format!("@{}", st.seats[&key].name))
-                    .collect();
+                let peers: Vec<String> = st.peers(self.key).iter().map(|key| format!("@{}", st.seats[key].name)).collect();
                 let peers = if peers.is_empty() { "nobody yet".to_owned() } else { peers.join(", ") };
                 // Kept for a revival (`revive_prompt_block`).
                 if let Err(error) = run.store.agent_prompt_part(&run.session, &self.name, "peers", &peers) {
@@ -3446,7 +3527,7 @@ impl Member {
         };
         format!(
             "You are @{name} ({role}) in a Flock run, started by @{parent_name}. Peers when you joined: {peers}. \
-             `agents` shows who is live now.\n\
+             You are told when one joins or finishes; `agents` shows what each is doing and the files it changed.\n\
              - Messages reach you as a `<flock-briefing>` between your steps; `inbox` has them in full, and `ack` \
              confirms one that asks for it. An agent that asked you with `ask_agent` can't go on until you \
              `answer`: put its question ahead of your own work.\n\
