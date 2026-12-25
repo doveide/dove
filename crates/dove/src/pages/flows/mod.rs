@@ -129,6 +129,13 @@ const SUGGESTIONS: [&str; 4] = [
     "Use IDA to pull functions out, then explain them",
 ];
 
+struct Renaming {
+    at: FlowRef,
+    original: String,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
 pub struct FlowsPage {
     deps: PaneDeps,
     focus_handle: FocusHandle,
@@ -144,6 +151,7 @@ pub struct FlowsPage {
     /// and times), to read again when git or an editor changes it.
     stamp: Vec<(PathBuf, std::time::SystemTime)>,
     menu: Option<(Entity<Menu>, Subscription)>,
+    renaming: Option<Renaming>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -209,6 +217,7 @@ impl FlowsPage {
             loading: None,
             stamp: Vec::new(),
             menu: None,
+            renaming: None,
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -224,6 +233,7 @@ impl FlowsPage {
     pub(crate) fn go(&mut self, route: Route, cx: &mut Context<Self>) {
         self.route = route;
         self.menu = None;
+        self.renaming = None;
         cx.notify();
     }
 
@@ -345,6 +355,63 @@ impl FlowsPage {
         }
     }
 
+    fn start_rename(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        if entry.at == FlowRef::Builtin || entry.flow.is_none() || entry.conflicted {
+            return;
+        }
+        self.menu = None;
+        let original = entry.name.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Flow name").default_value(original.clone()));
+        let focus_input = input.clone();
+        window.defer(cx, move |window, cx| {
+            focus_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        });
+        let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
+            _ => {}
+        });
+        self.renaming = Some(Renaming { at: entry.at.clone(), original, input, _subscription: subscription });
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(renaming) = self.renaming.take() else { return };
+        let next = renaming.input.read(cx).value().trim().to_owned();
+        if next.is_empty() || next == renaming.original {
+            cx.notify();
+            return;
+        }
+        let saved: Result<(), String> = match &renaming.at {
+            FlowRef::Builtin => Ok(()),
+            FlowRef::User(id) => match dove_agents::native::agent_dir() {
+                Some(dir) => {
+                    let store = FlowStore::open(&dir);
+                    store.load(id).map_err(|e| e.to_string()).and_then(|mut flow| {
+                        flow.name = next.clone();
+                        store.save(&mut flow).map_err(|e| e.to_string())
+                    })
+                }
+                None => Err("no configuration folder".into()),
+            },
+            FlowRef::Project(path) => project::read(path).map_err(|e| e.to_string()).and_then(|mut flow| {
+                flow.name = next.clone();
+                flow.rev = flow.rev.wrapping_add(1);
+                project::save(path, &flow).map_err(|e| e.to_string())
+            }),
+        };
+        match saved {
+            Ok(()) => {
+                crate::flow_triggers::FlowLibrary::refresh_global(cx);
+                self.reload(cx);
+            }
+            Err(error) => notify(window, cx, NoticeLevel::Error, format!("The flow couldn't be renamed: {error}")),
+        }
+        cx.notify();
+    }
+
     fn duplicate(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         let Some(flow) = entry.flow.as_deref() else { return };
         let mut copy = flow.clone();
@@ -456,6 +523,9 @@ impl FlowsPage {
         if entry.at != FlowRef::Builtin && entry.flow.is_some() {
             let at = entry.at.clone();
             items.push(MenuItem::new("Edit").icon(IconName::Pencil).on_select(move |window, cx| Self::edit(&at, window, cx)));
+            if !entry.conflicted {
+                items.push(MenuItem::new("Rename").icon(IconName::PencilLine).on_select(call(&page, &entry, Self::start_rename)));
+            }
         }
         if entry.at == FlowRef::Builtin {
             let at = entry.at.clone();
@@ -716,16 +786,33 @@ impl FlowsPage {
                                     .flex()
                                     .items_center()
                                     .gap(px(7.))
-                                    .child(
-                                        div()
+                                    .child(match self.renaming.as_ref().filter(|r| r.at == entry.at) {
+                                        Some(renaming) => div()
+                                            .id(("flow-card-rename", ix))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(24.))
+                                            .px(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .bg(t.input_bg)
+                                            .border_1()
+                                            .border_color(t.accent)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(|_, _, cx| cx.stop_propagation())
+                                            .child(Input::new(&renaming.input).appearance(false).px_0().py_0().text_size(px(13.5)))
+                                            .into_any_element(),
+                                        None => div()
                                             .min_w_0()
                                             .truncate()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.text)
-                                            .child(entry.name.clone()),
-                                    )
-                                    .when(used, |this| {
+                                            .child(entry.name.clone())
+                                            .into_any_element(),
+                                    })
+                                    .when(used && self.renaming.as_ref().is_none_or(|r| r.at != entry.at), |this| {
                                         this.child(
                                             div()
                                                 .flex()
@@ -999,10 +1086,15 @@ impl Render for FlowsPage {
             .flex_col()
             .size_full()
             .bg(t.panel_bg)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.route == Route::Templates {
-                    this.go(Route::List, cx);
-                    cx.stop_propagation();
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.renaming.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.route == Route::Templates {
+                        this.go(Route::List, cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .child(body)

@@ -42,7 +42,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    doc::{DocEvent, FlowDoc, Selection},
+    doc::{DocEvent, FlowDoc, SaveState, Selection},
     geometry::{self, Card, CardCx, Pin, Pos, Rect, Side, Viewport, WireLook, WirePath},
     node_card::{self, CardRun, CardView, OffAction},
     paint::{self, PortShape, WireShape},
@@ -52,7 +52,8 @@ use crate::{
     actions::{
         FLOW_CANVAS_CONTEXT, FlowCopy, FlowCut, FlowDelete, FlowDuplicate, FlowEnterSwarm, FlowFit, FlowFrameSelection, FlowMakeSwarm,
         FlowNextPin, FlowNudgeDown, FlowNudgeDownFar, FlowNudgeLeft, FlowNudgeLeftFar, FlowNudgeRight, FlowNudgeRightFar, FlowNudgeUp,
-        FlowNudgeUpFar, FlowPaste, FlowPrevPin, FlowQuickAdd, FlowRedo, FlowSelectAll, FlowUndo, FlowUngroup, FlowZoomIn, FlowZoomOut,
+        FlowNudgeUpFar, FlowPaste, FlowPrevPin, FlowQuickAdd, FlowRedo, FlowSave, FlowSelectAll, FlowUndo, FlowUngroup, FlowZoomIn,
+        FlowZoomOut,
     },
     motion,
     theme::{Tokens, tokens, with_alpha},
@@ -167,6 +168,8 @@ pub enum CanvasEvent {
     Comment { id: String, screen: Point<Pixels> },
     /// A turned-off node's Install: set its MCP server up.
     InstallServer,
+    /// Save the flow now (the action pill's Save or Ctrl+S).
+    Save,
     /// User manually panned or zoomed the canvas (live view disables Follow).
     UserPanned,
 }
@@ -510,6 +513,7 @@ impl FlowCanvas {
                 DocEvent::ScopeChanged => this.scope_changed(cx),
                 DocEvent::Changed => this.note_new_nodes(cx),
                 DocEvent::SelectionChanged => this.focus_pin = None,
+                DocEvent::Saved if this.editable => {}
                 DocEvent::Saved | DocEvent::Outside(_) => return,
             }
             cx.notify();
@@ -1799,6 +1803,26 @@ impl FlowCanvas {
         cx.emit(CanvasEvent::QuickAdd { screen, world, from: None, connect: false });
     }
 
+    /// Open Quick Add centered over the canvas (from the bottom action pill).
+    fn quick_add_center(&mut self, cx: &mut Context<Self>) {
+        let world = self.center_world();
+        let bounds = self.bounds.get();
+        let screen =
+            point(bounds.origin.x + (bounds.size.width - px(260.)) * 0.5, bounds.origin.y + (bounds.size.height * 0.45).max(px(120.)));
+        cx.emit(CanvasEvent::QuickAdd { screen, world, from: None, connect: false });
+    }
+
+    /// Tidy the shown graph with height-aware layout and fit it into view.
+    fn tidy(&mut self, cx: &mut Context<Self>) {
+        if !self.editable {
+            return;
+        }
+        self.doc.update(cx, |doc, cx| {
+            doc.tidy(cx);
+        });
+        self.fit(cx);
+    }
+
     fn on_drop(&mut self, drag: &PaletteDrag, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable {
             return;
@@ -2546,7 +2570,7 @@ impl Render for FlowCanvas {
                 .id("flow-keys")
                 .absolute()
                 .left(px(OVERLAY_MARGIN))
-                .bottom(px(OVERLAY_MARGIN + 7.))
+                .bottom(px(OVERLAY_MARGIN + 2.))
                 .h(px(30.))
                 .px(px(10.))
                 .gap(px(6.))
@@ -2597,6 +2621,11 @@ impl Render for FlowCanvas {
             .on_drop(cx.listener(Self::on_drop))
             .on_action(cx.listener(|this, _: &FlowUndo, _, cx| this.doc.update(cx, |doc, cx| doc.undo(cx))))
             .on_action(cx.listener(|this, _: &FlowRedo, _, cx| this.doc.update(cx, |doc, cx| doc.redo(cx))))
+            .on_action(cx.listener(|this, _: &FlowSave, _, cx| {
+                if this.editable {
+                    cx.emit(CanvasEvent::Save);
+                }
+            }))
             .on_action(cx.listener(|this, _: &FlowDelete, _, cx| {
                 if this.editable {
                     this.doc.update(cx, |doc, cx| doc.delete_selection(cx));
@@ -2673,9 +2702,7 @@ impl Render for FlowCanvas {
             .children(tips)
             .child(drag_listeners)
             .children(team)
-            .when(keys.is_none() && !self.replaying, |el| el.child(self.render_legend(&t)))
-            .children(keys)
-            .when(!self.replaying, |el| el.child(self.render_zoom(z, &t, cx)))
+            .children(self.render_bottom_bar(wide, z, keys, &t, cx))
     }
 }
 
@@ -2727,16 +2754,296 @@ fn pin_tip(hit: &Hit, doc: &FlowDoc, carried: &HashMap<WireId, String>) -> Optio
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LegendMode {
+    Full,
+    Compact,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PillAnchor {
+    /// True horizontal center of the canvas.
+    Center,
+    /// Centered in the free space between the legend and zoom pills.
+    Between,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BottomBarLayout {
+    legend: LegendMode,
+    action_pill: bool,
+    compact_actions: bool,
+    pill_anchor: PillAnchor,
+}
+
+/// Decide how the legend, bottom-center action pill, and zoom pills arrange
+/// themselves at canvas width `wide` so they never overlap.
+fn bottom_bar_layout(wide: f32, editable: bool, replaying: bool, keys_shown: bool) -> BottomBarLayout {
+    if replaying {
+        return BottomBarLayout { legend: LegendMode::Hidden, action_pill: false, compact_actions: false, pill_anchor: PillAnchor::Center };
+    }
+    // Before the first paint, `bounds.size.width` is 0; default to a normal desktop canvas width.
+    let w = if wide <= 1. { 960. } else { wide };
+    if !editable {
+        let legend = if keys_shown {
+            LegendMode::Hidden
+        } else if w >= 620. {
+            LegendMode::Full
+        } else if w >= 380. {
+            LegendMode::Compact
+        } else {
+            LegendMode::Hidden
+        };
+        return BottomBarLayout { legend, action_pill: false, compact_actions: false, pill_anchor: PillAnchor::Center };
+    }
+    if keys_shown {
+        return BottomBarLayout {
+            legend: LegendMode::Hidden,
+            action_pill: w >= 1060.,
+            compact_actions: false,
+            pill_anchor: PillAnchor::Center,
+        };
+    }
+    if w >= 1200. {
+        BottomBarLayout { legend: LegendMode::Full, action_pill: true, compact_actions: false, pill_anchor: PillAnchor::Center }
+    } else if w >= 780. {
+        BottomBarLayout { legend: LegendMode::Compact, action_pill: true, compact_actions: false, pill_anchor: PillAnchor::Center }
+    } else if w >= 680. {
+        BottomBarLayout { legend: LegendMode::Compact, action_pill: true, compact_actions: false, pill_anchor: PillAnchor::Between }
+    } else if w >= 480. {
+        BottomBarLayout { legend: LegendMode::Hidden, action_pill: true, compact_actions: false, pill_anchor: PillAnchor::Between }
+    } else {
+        BottomBarLayout { legend: LegendMode::Hidden, action_pill: true, compact_actions: true, pill_anchor: PillAnchor::Between }
+    }
+}
+
 impl FlowCanvas {
-    fn render_legend(&self, t: &Tokens) -> impl IntoElement {
+    fn render_bottom_bar(&self, wide: f32, zoom: f32, keys: Option<Stateful<Div>>, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.replaying {
+            return Vec::new();
+        }
+        let bar = bottom_bar_layout(wide, self.editable, self.replaying, keys.is_some());
+        if bar.action_pill && bar.pill_anchor == PillAnchor::Between {
+            let legend = match bar.legend {
+                LegendMode::Full => Some(self.render_legend_pill(false, t).into_any_element()),
+                LegendMode::Compact => Some(self.render_legend_pill(true, t).into_any_element()),
+                LegendMode::Hidden => None,
+            };
+            return vec![
+                h_flex()
+                    .absolute()
+                    .left(px(OVERLAY_MARGIN))
+                    .right(px(OVERLAY_MARGIN))
+                    .bottom(px(OVERLAY_MARGIN))
+                    .items_center()
+                    .gap(px(10.))
+                    .children(legend)
+                    .child(div().flex_1())
+                    .child(self.render_action_pill(bar.compact_actions, t, cx))
+                    .child(div().flex_1())
+                    .child(self.render_zoom_pill(zoom, t, cx))
+                    .into_any_element(),
+            ];
+        }
+        let mut out: Vec<AnyElement> = Vec::new();
+        if bar.action_pill {
+            out.push(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(OVERLAY_MARGIN))
+                    .flex()
+                    .justify_center()
+                    .child(self.render_action_pill(bar.compact_actions, t, cx))
+                    .into_any_element(),
+            );
+        }
+        if let Some(keys) = keys {
+            out.push(keys.into_any_element());
+        } else if bar.legend != LegendMode::Hidden {
+            out.push(
+                div()
+                    .absolute()
+                    .left(px(OVERLAY_MARGIN))
+                    .bottom(px(OVERLAY_MARGIN + 2.))
+                    .child(self.render_legend_pill(bar.legend == LegendMode::Compact, t))
+                    .into_any_element(),
+            );
+        }
+        out.push(
+            div()
+                .absolute()
+                .right(px(OVERLAY_MARGIN))
+                .bottom(px(OVERLAY_MARGIN + 2.))
+                .child(self.render_zoom_pill(zoom, t, cx))
+                .into_any_element(),
+        );
+        out
+    }
+
+    fn render_action_pill(&self, compact: bool, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = &t.flow;
+        let hover = t.hover_bg;
+        let doc = self.doc.read(cx);
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let dirty = doc.is_dirty();
+        let save_failed = matches!(doc.save_state(), SaveState::Failed(_));
+        let with_key = |label: &str, keys: Option<SharedString>| -> SharedString {
+            match keys {
+                Some(keys) if !keys.is_empty() => format!("{label} ({keys})").into(),
+                _ => label.to_owned().into(),
+            }
+        };
+        let save_key = crate::palette::keys_for(&FlowSave, cx);
+        let save_tooltip: SharedString = match (doc.place(), doc.ai().is_some(), doc.save_state()) {
+            (_, true, _) => with_key("Keep AI changes & save", save_key),
+            (None, _, _) => with_key("Save flow", save_key),
+            (_, _, SaveState::Pending | SaveState::Saving) => with_key("Save now", save_key),
+            (_, _, SaveState::Failed(err)) => format!("Not saved: {err}").into(),
+            (_, _, SaveState::Saved) => with_key("Saved", save_key),
+        };
+        let undo_tip = with_key("Undo", crate::palette::keys_for(&FlowUndo, cx));
+        let redo_tip = with_key("Redo", crate::palette::keys_for(&FlowRedo, cx));
+        let add_tip = with_key("Add a node", crate::palette::keys_for(&FlowQuickAdd, cx));
+
+        let divider = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(t.border_subtle);
+        let icon_btn = |id: &'static str, icon: IconName, enabled: bool| {
+            div()
+                .id(id)
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .when(enabled, |btn| btn.cursor_pointer().hover(move |style| style.bg(hover)))
+                .when(!enabled, |btn| btn.opacity(0.38))
+                .child(Icon::new(icon).size(px(14.)).text_color(if enabled { t.text } else { t.text_muted }))
+        };
+        let action_btn = |id: &'static str, icon: IconName, label: &'static str| {
+            h_flex()
+                .id(id)
+                .h(px(26.))
+                .px(px(if compact { 6. } else { 8. }))
+                .gap(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(Icon::new(icon).size(px(13.5)).text_color(t.text_secondary))
+                .when(!compact, |btn| {
+                    btn.child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).whitespace_nowrap().child(label))
+                })
+        };
+
+        let save_color = if save_failed {
+            t.red
+        } else if dirty {
+            t.blue
+        } else {
+            t.text_secondary
+        };
+        let save_bg = if save_failed {
+            with_alpha(t.red, 0x1c)
+        } else if dirty {
+            with_alpha(t.blue, 0x1c)
+        } else {
+            gpui_kit::transparent_black()
+        };
+        let save_hover = if save_failed {
+            with_alpha(t.red, 0x2a)
+        } else if dirty {
+            with_alpha(t.blue, 0x2a)
+        } else {
+            hover
+        };
+        let save_border = if save_failed {
+            with_alpha(t.red, 0x48)
+        } else if dirty {
+            with_alpha(t.blue, 0x48)
+        } else {
+            gpui_kit::transparent_black()
+        };
+        let save_btn = h_flex()
+            .id("flow-pill-save")
+            .h(px(26.))
+            .px(px(9.))
+            .gap(px(5.))
+            .rounded(px(6.))
+            .bg(save_bg)
+            .border_1()
+            .border_color(save_border)
+            .cursor_pointer()
+            .hover(move |style| style.bg(save_hover))
+            .tooltip(move |window, cx| Tooltip::new(save_tooltip.clone()).build(window, cx))
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(CanvasEvent::Save)))
+            .child(Icon::new(IconName::Save).size(px(13.5)).text_color(save_color))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(if dirty || save_failed { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(if dirty || save_failed { save_color } else { t.text })
+                    .whitespace_nowrap()
+                    .child("Save"),
+            )
+            .when(dirty || save_failed, |btn| btn.child(div().flex_none().size(px(5.)).rounded_full().bg(save_color)));
+
+        h_flex()
+            .id("flow-action-pill")
+            .flex_none()
+            .h(px(34.))
+            .px(px(5.))
+            .gap(px(2.))
+            .rounded(px(10.))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(f.legend_border)
+            .shadow(vec![t.drop_shadow(4., 16., 0x2e)])
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                icon_btn("flow-pill-undo", IconName::Undo2, can_undo)
+                    .tooltip(move |window, cx| Tooltip::new(undo_tip.clone()).build(window, cx))
+                    .when(can_undo, |btn| {
+                        btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.doc.update(cx, |doc, cx| doc.undo(cx))))
+                    }),
+            )
+            .child(
+                icon_btn("flow-pill-redo", IconName::Redo2, can_redo)
+                    .tooltip(move |window, cx| Tooltip::new(redo_tip.clone()).build(window, cx))
+                    .when(can_redo, |btn| {
+                        btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.doc.update(cx, |doc, cx| doc.redo(cx))))
+                    }),
+            )
+            .child(divider())
+            .child(save_btn)
+            .child(divider())
+            .child(
+                action_btn("flow-pill-add", IconName::Plus, "Add")
+                    .tooltip(move |window, cx| Tooltip::new(add_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.quick_add_center(cx))),
+            )
+            .child(
+                action_btn("flow-pill-note", IconName::FileText, "Note")
+                    .tooltip(|window, cx| Tooltip::new("Add a note around selection (C)").build(window, cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.comment_around_selection(cx))),
+            )
+            .child(
+                action_btn("flow-pill-tidy", IconName::Network, "Tidy")
+                    .tooltip(|window, cx| Tooltip::new("Tidy node layout").build(window, cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.tidy(cx))),
+            )
+    }
+
+    fn render_legend_pill(&self, compact: bool, t: &Tokens) -> impl IntoElement {
         let f = &t.flow;
         let dot = |color: Hsla, label: &'static str| h_flex().gap(px(5.)).child(div().size(px(8.)).rounded_full().bg(color)).child(label);
         h_flex()
             .id("flow-legend")
-            .absolute()
-            .left(px(OVERLAY_MARGIN))
-            .bottom(px(OVERLAY_MARGIN + 7.))
-            .h(px(27.))
+            .flex_none()
+            .h(px(30.))
             .px(px(10.))
             .gap(px(12.))
             .rounded(px(8.))
@@ -2749,23 +3056,24 @@ impl FlowCanvas {
             .child(h_flex().gap(px(5.)).child(div().w(px(16.)).h(px(2.)).bg(f.exec)).child("then"))
             .child(dot(f.pin_text, "text"))
             .child(dot(f.pin_files, "files"))
-            .child(dot(f.pin_yesno, "yes / no"))
-            .child(dot(f.pin_list, "list"))
+            .when(!compact, |row| row.child(dot(f.pin_yesno, "yes / no")).child(dot(f.pin_list, "list")))
             .child(
                 h_flex()
                     .gap(px(5.))
                     .child(h_flex().gap(px(5.)).children((0..3).map(|_| div().w(px(4.)).h(px(2.)).bg(f.ask))))
                     .child("can ask"),
             )
-            .child(
-                h_flex()
-                    .gap(px(5.))
-                    .child(h_flex().gap(px(5.)).children((0..3).map(|_| div().w(px(4.)).h(px(2.)).bg(f.talk))))
-                    .child("can talk"),
-            )
+            .when(!compact, |row| {
+                row.child(
+                    h_flex()
+                        .gap(px(5.))
+                        .child(h_flex().gap(px(5.)).children((0..3).map(|_| div().w(px(4.)).h(px(2.)).bg(f.talk))))
+                        .child("can talk"),
+                )
+            })
     }
 
-    fn render_zoom(&self, zoom: f32, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_zoom_pill(&self, zoom: f32, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
         let f = &t.flow;
         let hover = t.hover_bg;
         let button = |id: &'static str, icon: IconName, size: f32| {
@@ -2782,9 +3090,7 @@ impl FlowCanvas {
         };
         h_flex()
             .id("flow-zoom")
-            .absolute()
-            .right(px(OVERLAY_MARGIN + 18.))
-            .bottom(px(OVERLAY_MARGIN + 4.))
+            .flex_none()
             .h(px(30.))
             .px(px(4.))
             .gap(px(2.))
@@ -2819,5 +3125,43 @@ impl FlowCanvas {
                     .tooltip(|window, cx| Tooltip::new("Fit the flow").build(window, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    #[test]
+    fn bottom_bar_adapts_without_overlapping_pills() {
+        let wide = bottom_bar_layout(1360., true, false, false);
+        assert_eq!(wide.legend, LegendMode::Full);
+        assert!(wide.action_pill);
+        assert_eq!(wide.pill_anchor, PillAnchor::Center);
+
+        let laptop = bottom_bar_layout(860., true, false, false);
+        assert_eq!(laptop.legend, LegendMode::Compact);
+        assert!(laptop.action_pill);
+        assert_eq!(laptop.pill_anchor, PillAnchor::Center);
+
+        let tight = bottom_bar_layout(720., true, false, false);
+        assert_eq!(tight.legend, LegendMode::Compact);
+        assert!(tight.action_pill);
+        assert_eq!(tight.pill_anchor, PillAnchor::Between);
+
+        let narrow = bottom_bar_layout(420., true, false, false);
+        assert_eq!(narrow.legend, LegendMode::Hidden);
+        assert!(narrow.action_pill);
+        assert!(narrow.compact_actions);
+
+        let replay = bottom_bar_layout(1360., true, true, false);
+        assert!(!replay.action_pill);
+        assert_eq!(replay.legend, LegendMode::Hidden);
+
+        let readonly = bottom_bar_layout(1360., false, false, false);
+        assert!(!readonly.action_pill);
+        assert_eq!(readonly.legend, LegendMode::Full);
     }
 }

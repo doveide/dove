@@ -329,6 +329,8 @@ actions!(
         // The Flock flow editor's canvas (FLOW_CANVAS_CONTEXT).
         FlowUndo,
         FlowRedo,
+        /// Save the flow immediately (or adopt an unsaved flow).
+        FlowSave,
         FlowDelete,
         FlowDuplicate,
         FlowCopy,
@@ -564,6 +566,7 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("z"), FlowUndo, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new(secondary!("shift-z"), FlowRedo, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new(secondary!("y"), FlowRedo, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("s"), FlowSave, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("delete", FlowDelete, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("backspace", FlowDelete, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new(secondary!("d"), FlowDuplicate, Some(FLOW_CANVAS_CONTEXT)),
