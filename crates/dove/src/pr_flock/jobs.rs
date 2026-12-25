@@ -14,10 +14,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow};
 
-use crate::{
-    github::Thread,
-    panes::flow::run::{git, git_checked},
-};
+use dove_git::cli::{git_checked, git_read};
+
+use crate::github::Thread;
 
 /// What one job is at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,7 +316,7 @@ pub fn parse_numstat(out: &str) -> Vec<FileStat> {
 
 impl Remote for GitRemote {
     fn dirty(&mut self) -> Result<Vec<String>> {
-        Ok(parse_status(&git(&self.tree, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?))
+        Ok(parse_status(&git_read(&self.tree, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?))
     }
 
     fn commit(&mut self, paths: &[String], message: &str) -> Result<(String, Vec<FileStat>)> {
@@ -330,8 +329,8 @@ impl Remote for GitRemote {
         commit.extend(["commit", "-q", "-m", message, "--"]);
         commit.extend(paths.iter().map(String::as_str));
         git_checked(&self.tree, &commit)?;
-        let sha = git(&self.tree, &["rev-parse", "HEAD"])?.trim().to_owned();
-        let files = parse_numstat(&git(&self.tree, &["show", "--numstat", "--format=", "HEAD"])?);
+        let sha = git_read(&self.tree, &["rev-parse", "HEAD"])?.trim().to_owned();
+        let files = parse_numstat(&git_read(&self.tree, &["show", "--numstat", "--format=", "HEAD"])?);
         Ok((sha, files))
     }
 
@@ -374,7 +373,7 @@ pub fn relative(tree: &Path, file: &Path) -> Option<String> {
 /// repository at `root`. The user's checkout and branches stay as they are.
 pub fn checkout(root: &Path, tree: &Path, sha: &str) -> Result<()> {
     let tree_str = tree.to_string_lossy().into_owned();
-    if tree.join(".git").is_file() && git(tree, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
+    if tree.join(".git").is_file() && git_read(tree, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
         git_checked(tree, &["checkout", "-q", "--detach", "--force", sha]).context("resetting the worktree")?;
         git_checked(tree, &["clean", "-q", "-fd"]).context("cleaning the worktree")?;
         return Ok(());

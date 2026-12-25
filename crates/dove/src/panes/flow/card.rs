@@ -6,6 +6,7 @@
 use std::{rc::Rc, sync::Arc};
 
 use dove_build::Job;
+use dove_git::board::{self, Commit};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
@@ -23,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use super::{
     connect_github,
     gh::{Check, CheckState, GhStatus, PrState, ReviewDecision},
-    git::{self, Commit},
     model::{self, Card, Column, Origin},
     store::{self, Board, FlowStore, Step},
     view::{avatar, check_color, check_icon, dot, label_chip, stage_color},
@@ -474,7 +474,7 @@ impl FlowCardPanel {
                 });
             }
             InputKind::BranchName => {
-                if !git::is_valid_branch_name(&value) {
+                if !board::is_valid_branch_name(&value) {
                     notify(window, cx, NoticeLevel::Error, format!("“{value}” isn't a valid branch name"));
                     return;
                 }
@@ -1067,10 +1067,10 @@ mod tests {
     // gpui_kit's glob exports a `test` macro; this keeps the built-in one.
     use crate::panes::flow::{
         gh::{Pr, Repo},
-        git::{LocalBranch, LocalRepo},
         model::Workflow,
     };
     use core::prelude::v1::test;
+    use dove_git::board::{LocalBranch, LocalRepo};
     use std::path::PathBuf;
 
     fn board(gh: GhStatus) -> Board {

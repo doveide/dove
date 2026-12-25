@@ -248,7 +248,7 @@ impl FilePanel {
             let (Some(root), Some(relative)) = (root, relative) else {
                 return (None, None);
             };
-            let git = |args: &[&str]| crate::panes::flow::run::git(&root, args).ok();
+            let git = |args: &[&str]| dove_git::cli::git_read(&root, args).ok();
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
             let you = git(&["config", "user.name"]).map(|name| name.trim().to_string());
             // A buffer with unsaved edits has lines git can't place.
@@ -824,7 +824,7 @@ impl FilePanel {
         let line = self.editor.read(cx).cursor_position().line as usize;
         let path: PathBuf = self.path.clone();
         let job = cx.background_executor().spawn(async move {
-            let index = crate::panes::flow::run::git(&root, &["show", &format!(":{relative}")]).unwrap_or_default();
+            let index = dove_git::cli::git_read(&root, &["show", &format!(":{relative}")]).unwrap_or_default();
             let worktree = std::fs::read_to_string(&path).map_err(|err| anyhow::anyhow!("{err}"))?.replace("\r\n", "\n");
             let diff = dove_diff::Diff::new(&index, &worktree, &dove_diff::DiffOptions::default());
             let block = diff

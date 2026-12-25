@@ -501,16 +501,16 @@ pub fn pr_refs(number: u64) -> (String, String) {
 /// ([`pr_refs`]), leaving the checkout alone; `(merge base, head)`: the
 /// commits GitHub's diff of the PR compares.
 pub fn fetch(root: &Path, detail: &PrDetail) -> anyhow::Result<(String, String)> {
-    use crate::panes::flow::run::{git, git_checked};
+    use dove_git::cli::{git_checked, git_read};
     let (owner, name) = repo(root)?;
-    let remote = remote_for(&git(root, &["remote", "-v"]).unwrap_or_default(), &owner, &name);
+    let remote = remote_for(&git_read(root, &["remote", "-v"]).unwrap_or_default(), &owner, &name);
     let number = detail.summary.number;
     let (base_ref, head_ref) = pr_refs(number);
     let head_spec = format!("+refs/pull/{number}/head:{head_ref}");
     let base_spec = format!("+refs/heads/{}:{base_ref}", detail.summary.base);
     git_checked(root, &["fetch", "--no-tags", "--quiet", &remote, &head_spec, &base_spec])?;
-    let head = git(root, &["rev-parse", &head_ref])?.trim().to_owned();
-    let base = git(root, &["merge-base", &base_ref, &head_ref])?.trim().to_owned();
+    let head = git_read(root, &["rev-parse", &head_ref])?.trim().to_owned();
+    let base = git_read(root, &["merge-base", &base_ref, &head_ref])?.trim().to_owned();
     Ok((base, head))
 }
 

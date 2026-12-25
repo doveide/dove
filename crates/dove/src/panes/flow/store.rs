@@ -11,11 +11,11 @@ use std::{
 };
 
 use dove_build::{Job, System};
+use dove_git::board::{self, Commit, LocalRepo};
 use gpui_kit::*;
 
 use super::{
     gh::{self, Check, CheckState, GhStatus, PrState},
-    git::{self, Commit, LocalRepo},
     model::{self, Card, Column, Me, Origin, Sources, Workflow},
     todo::{self, TodoEntry},
 };
@@ -85,7 +85,7 @@ fn load(root: &Path, dirty: &[String], files: &[String]) -> Board {
         None => (Vec::new(), Vec::new(), None),
     };
     let milestone = gh.repo().and_then(|repo| gh::milestone(root, repo));
-    let local = git::load(root, gh.repo().and_then(|repo| repo.default_branch.as_deref())).unwrap_or_default();
+    let local = board::load(root, gh.repo().and_then(|repo| repo.default_branch.as_deref())).unwrap_or_default();
     let todo_text = std::fs::read_to_string(root.join(todo::FILE_NAME)).ok();
     let todos: Vec<TodoEntry> = todo_text.as_deref().map(todo::parse).unwrap_or_default();
     let workflow = Workflow::load(root);
@@ -728,7 +728,7 @@ impl FlowStore {
         let tip = tip.to_string();
         let work = cx.background_executor().spawn({
             let name = name.clone();
-            async move { git::commits(&root, &base, &name, 20) }
+            async move { board::commits(&root, &base, &name, 20) }
         });
         self.commit_tasks.insert(
             name.clone(),
@@ -936,15 +936,15 @@ impl FlowStore {
 fn execute(root: &Path, step: &Step) -> anyhow::Result<String> {
     match step {
         Step::StartBranch { name, base } => {
-            git::start_branch(root, name, base)?;
+            board::start_branch(root, name, base)?;
             Ok(format!("Switched to the new branch {name}"))
         }
         Step::BranchHere { name } => {
-            git::branch_here(root, name)?;
+            board::branch_here(root, name)?;
             Ok(format!("Your changes are on the new branch {name}"))
         }
         Step::OpenPr { branch, base, remote, title, body, draft } => {
-            git::push(root, remote, branch)?;
+            board::push(root, remote, branch)?;
             let url = gh::create_pr(root, branch, base, title, body, *draft, &[])?;
             Ok(format!("Opened {url}"))
         }
@@ -968,18 +968,18 @@ fn execute(root: &Path, step: &Step) -> anyhow::Result<String> {
             Ok(format!("Merged #{number}"))
         }
         Step::MergeLocal { branch, base, message, todo_line } => {
-            git::squash_merge(root, base, branch, message)?;
+            board::squash_merge(root, base, branch, message)?;
             if let Some(line) = todo_line {
                 set_todo(root, *line, true)?;
             }
             Ok(format!("Squashed {branch} into {base}"))
         }
         Step::DeleteBranch { branch, force } => {
-            git::delete_branch(root, branch, *force)?;
+            board::delete_branch(root, branch, *force)?;
             Ok(format!("Deleted {branch}"))
         }
         Step::SwitchBranch { branch } => {
-            git::switch(root, branch)?;
+            board::switch(root, branch)?;
             Ok(format!("Switched to {branch}"))
         }
         Step::SetDone { issue, todo_line, done } => {
@@ -1013,11 +1013,9 @@ fn set_todo(root: &Path, line: usize, done: bool) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     // gpui_kit's glob exports a `test` macro; this keeps the built-in one.
-    use crate::panes::flow::{
-        gh::{Pr, Repo, ReviewDecision},
-        git::LocalBranch,
-    };
+    use crate::panes::flow::gh::{Pr, Repo, ReviewDecision};
     use core::prelude::v1::test;
+    use dove_git::board::LocalBranch;
 
     fn board(github: bool, cards: Vec<Card>) -> Board {
         Board {

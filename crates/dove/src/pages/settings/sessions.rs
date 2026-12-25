@@ -19,9 +19,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use dove_git::{board::parse_worktrees, cli::git_read};
+
 use crate::kit;
 use crate::{
-    panes::{agent::history::when, flow::git::parse_worktrees, flow::run::git, home_relative},
+    panes::{agent::history::when, home_relative},
     project::NoticeLevel,
     theme::{Tokens, tokens},
 };
@@ -133,9 +135,12 @@ fn now_ms() -> i64 {
 
 fn project_roots_for(root: &Path) -> Vec<PathBuf> {
     let mut roots = vec![root.to_path_buf()];
-    if let Ok(out) = git(root, &["worktree", "list", "--porcelain"]) {
+    // Git reports the canonical worktree path; the project root may use a
+    // symlinked spelling (for example /var versus /private/var on macOS).
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if let Ok(out) = git_read(root, &["worktree", "list", "--porcelain"]) {
         for (tree, _) in parse_worktrees(&out) {
-            if !roots.iter().any(|known| dove_os::paths::same_path(known, &tree)) {
+            if !dove_os::paths::same_path(&canonical_root, &tree) && !roots.iter().any(|known| dove_os::paths::same_path(known, &tree)) {
                 roots.push(tree);
             }
         }
@@ -1119,6 +1124,31 @@ mod tests {
         assert!(sel.contains(&(SourceKind::Pi, "1".into())));
         assert!(!sel.contains(&(SourceKind::ClaudeCode, "2".into())));
         assert!(sel.contains(&(SourceKind::Codex, "3".into())));
+    }
+
+    #[test]
+    fn project_roots_include_real_git_worktrees() {
+        let base = std::env::temp_dir().join(format!(
+            "dove-session-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let (root, tree) = (base.join("main"), base.join("task"));
+        std::fs::create_dir_all(&root).unwrap();
+        dove_git::cli::git_checked(&root, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(root.join("a.txt"), "initial\n").unwrap();
+        dove_git::cli::git_checked(&root, &["add", "a.txt"]).unwrap();
+        dove_git::cli::git_checked(
+            &root,
+            &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "initial"],
+        )
+        .unwrap();
+        dove_git::cli::git_checked(&root, &["worktree", "add", "-q", "-b", "task", tree.to_str().unwrap()]).unwrap();
+        let roots = project_roots_for(&root);
+        assert_eq!(roots.len(), 2);
+        assert!(roots.iter().any(|path| path == &root));
+        assert!(roots.iter().any(|path| std::fs::canonicalize(path).unwrap() == std::fs::canonicalize(&tree).unwrap()));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

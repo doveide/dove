@@ -25,6 +25,7 @@ use std::{
 
 use chrono::{Datelike as _, Local, TimeZone as _};
 use dove_agent::ChatSummary;
+use dove_git::{board::parse_worktrees, cli::git_read};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, h_flex,
@@ -39,11 +40,7 @@ use super::{clip, first_line, flock::short_model};
 use crate::{
     chrome::confirm::Confirm,
     motion,
-    panes::{
-        SELECT_EASE, ease, ease_id,
-        flow::{git::parse_worktrees, run::git},
-        home_relative, mix,
-    },
+    panes::{SELECT_EASE, ease, ease_id, home_relative, mix},
     theme::{Tokens, tokens},
 };
 
@@ -199,7 +196,7 @@ fn now_ms() -> i64 {
 /// The project's folders: `root` and the other worktrees of its repository.
 fn project_roots(root: &Path) -> Vec<PathBuf> {
     let mut roots = vec![root.to_path_buf()];
-    if let Ok(out) = git(root, &["worktree", "list", "--porcelain"]) {
+    if let Ok(out) = git_read(root, &["worktree", "list", "--porcelain"]) {
         for (tree, _) in parse_worktrees(&out) {
             if !roots.iter().any(|known| dove_os::paths::same_path(known, &tree)) {
                 roots.push(tree);

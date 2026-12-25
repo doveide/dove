@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 
-use super::run::{git, git_checked};
+use crate::cli::{git_checked, git_read};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBranch {
@@ -162,15 +162,17 @@ pub fn pick_default(origin_head: Option<&str>, github: Option<&str>, names: &[St
 /// Read the repository in `root`. `github_default` is the default branch
 /// GitHub reports, when known.
 pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
-    let rows = parse_refs(&git(root, &["for-each-ref", "--sort=-committerdate", REF_FORMAT, "refs/heads"])?);
+    let rows = parse_refs(&git_read(root, &["for-each-ref", "--sort=-committerdate", REF_FORMAT, "refs/heads"])?);
     let names: Vec<String> = rows.iter().map(|row| row.name.clone()).collect();
-    let current =
-        git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
-    let origin_head = git(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
+    let current = git_read(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    let origin_head = git_read(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
     let default_branch = pick_default(origin_head.as_deref(), github_default, &names, current.as_deref());
     let default_tip = rows.iter().find(|row| row.name == default_branch).map(|row| row.tip.clone()).unwrap_or_default();
-    let worktrees = git(root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
-    let merged: Vec<String> = git(root, &["branch", "--merged", &default_branch, "--format=%(refname:short)"])
+    let worktrees = git_read(root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
+    let merged: Vec<String> = git_read(root, &["branch", "--merged", &default_branch, "--format=%(refname:short)"])
         .map(|out| out.lines().map(str::to_string).collect())
         .unwrap_or_default();
 
@@ -178,8 +180,10 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
     // Old branches past the first 40 stay off the board.
     for row in rows.into_iter().filter(|row| row.name != default_branch).take(40) {
         let range = format!("{default_branch}...{}", row.name);
-        let (behind, ahead) =
-            git(root, &["rev-list", "--left-right", "--count", &range]).ok().and_then(|out| parse_left_right(&out)).unwrap_or_default();
+        let (behind, ahead) = git_read(root, &["rev-list", "--left-right", "--count", &range])
+            .ok()
+            .and_then(|out| parse_left_right(&out))
+            .unwrap_or_default();
         let worktree = worktrees.iter().find(|(_, branch)| branch.as_deref() == Some(row.name.as_str())).map(|(path, _)| path.clone());
         // Work left uncommitted in the worktree it is checked out in (a
         // task's) is merged nowhere.
@@ -187,11 +191,13 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
             && merged.contains(&row.name)
             && row.tip != default_tip
             && (row.gone
-                || git(root, &["reflog", "show", "--format=%gs", &format!("refs/heads/{}", row.name)])
+                || git_read(root, &["reflog", "show", "--format=%gs", &format!("refs/heads/{}", row.name)])
                     .is_ok_and(|out| reflog_has_work(&out)))
-            && worktree.as_deref().is_none_or(|tree| dove_git::worktree::uncommitted(tree) == 0);
+            && worktree.as_deref().is_none_or(|tree| crate::worktree::uncommitted(tree) == 0);
         let files = if ahead > 0 {
-            git(root, &["diff", "--name-only", &range]).map(|out| out.lines().take(200).map(str::to_string).collect()).unwrap_or_default()
+            git_read(root, &["diff", "--name-only", &range])
+                .map(|out| out.lines().take(200).map(str::to_string).collect())
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -212,8 +218,8 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
         });
     }
     let config =
-        |key: &str| git(root, &["config", "--get", key]).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
-    let remotes = git(root, &["remote", "-v"]).unwrap_or_default();
+        |key: &str| git_read(root, &["config", "--get", key]).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    let remotes = git_read(root, &["remote", "-v"]).unwrap_or_default();
     let remote = remotes
         .lines()
         .filter_map(|line| line.split_whitespace().next())
@@ -236,7 +242,7 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
 pub fn commits(root: &Path, base: &str, branch: &str, limit: usize) -> Vec<Commit> {
     let limit = format!("-n{limit}");
     let range = if base == branch { branch.to_string() } else { format!("{base}..{branch}") };
-    git(root, &["log", LOG_FORMAT, &limit, &range]).map(|out| parse_log(&out)).unwrap_or_default()
+    git_read(root, &["log", LOG_FORMAT, &limit, &range]).map(|out| parse_log(&out)).unwrap_or_default()
 }
 
 /// Create `name` from `base` and check it out (keeping uncommitted changes,
@@ -267,7 +273,7 @@ pub fn delete_branch(root: &Path, branch: &str, force: bool) -> Result<()> {
 /// Squash `branch` into `base` as one commit with `message`, then delete
 /// the branch. Needs a clean working tree.
 pub fn squash_merge(root: &Path, base: &str, branch: &str, message: &str) -> Result<()> {
-    let dirty = git(root, &["status", "--porcelain", "--untracked-files=no"])?;
+    let dirty = git_read(root, &["status", "--porcelain", "--untracked-files=no"])?;
     if !dirty.trim().is_empty() {
         return Err(anyhow!("Commit or stash your changes first: the working tree has uncommitted changes"));
     }
@@ -296,8 +302,6 @@ pub fn is_valid_branch_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // `gpui_kit::*` brings gpui's `test` macro; keep the built-in one.
-    use core::prelude::v1::test;
 
     #[test]
     fn parses_refs() {

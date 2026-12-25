@@ -13,14 +13,11 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use dove_agents::{MessageKind, Status};
+use dove_git::cli::git_read;
 use gpui_kit::*;
 
 use super::jobs::{self, GitRemote, Job, JobState, PrRef};
-use crate::{
-    agents::AgentSession,
-    github,
-    panes::{agent::flock::plain_line, flow::run::git},
-};
+use crate::{agents::AgentSession, github, panes::agent::flock::plain_line};
 
 /// How long a finished worker's job waits for its result to arrive.
 const RESULT_GRACE: Duration = Duration::from_millis(1500);
@@ -55,10 +52,11 @@ pub fn prepare(root: &Path, number: u64) -> Result<Prepared> {
     }
     let (_, head) = github::fetch(root, &detail).context("fetching the PR")?;
     let (owner, name) = github::repo(root).map_err(|err| anyhow!("{err}"))?;
-    let remote = github::remote_for(&git(root, &["remote", "-v"]).unwrap_or_default(), &owner, &name);
+    let remote = github::remote_for(&git_read(root, &["remote", "-v"]).unwrap_or_default(), &owner, &name);
     // Pushes go to the PR's own branch, so it has to be a branch of this
     // repository (a fork's isn't) and where GitHub says its head is.
-    let listed = git(root, &["ls-remote", &remote, &format!("refs/heads/{}", pr.head)]).context("asking the remote for the PR's branch")?;
+    let listed =
+        git_read(root, &["ls-remote", &remote, &format!("refs/heads/{}", pr.head)]).context("asking the remote for the PR's branch")?;
     let tip = listed.split_whitespace().next().unwrap_or_default();
     if tip.is_empty() {
         bail!("#{number}'s branch {} isn't on {remote} (a fork?): dove can only push to this repository's branches", pr.head);

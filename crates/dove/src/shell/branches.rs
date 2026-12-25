@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Result, anyhow};
 
 use super::task_start;
-use crate::panes::flow::run::{git, git_checked};
+use dove_git::cli::{git_checked, git_read};
 
 /// One local branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,16 +52,18 @@ const REF_FORMAT: &str = "--format=%(refname:short)%00%(upstream:short)%00%(upst
 
 /// Read the branches of the repository at `root`.
 pub fn load(root: &Path) -> Result<Branches> {
-    let refs = git(root, &["for-each-ref", "--sort=-committerdate", REF_FORMAT, "refs/heads"])?;
+    let refs = git_read(root, &["for-each-ref", "--sort=-committerdate", REF_FORMAT, "refs/heads"])?;
     let mut rows = parse_refs(&refs);
-    let current =
-        git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
-    let worktrees = git(root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
+    let current = git_read(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    let worktrees = git_read(root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
     let names: Vec<String> = rows.iter().map(|(branch, _)| branch.name.clone()).collect();
-    let origin_head = git(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
-    let default = crate::panes::flow::git::pick_default(origin_head.as_deref(), None, &names, current.as_deref());
+    let origin_head = git_read(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
+    let default = dove_git::board::pick_default(origin_head.as_deref(), None, &names, current.as_deref());
     let default_tip = rows.iter().find(|(branch, _)| branch.name == default).map(|(_, tip)| tip.clone());
-    let merged: Vec<String> = git(root, &["branch", "--merged", &default, "--format=%(refname:short)"])
+    let merged: Vec<String> = git_read(root, &["branch", "--merged", &default, "--format=%(refname:short)"])
         .map(|out| out.lines().map(|line| line.trim().to_string()).collect())
         .unwrap_or_default();
     let here = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -86,7 +88,7 @@ pub fn load(root: &Path) -> Result<Branches> {
         let ix = branches.iter().position(|branch| branch.name == name)?;
         Some(branches.remove(ix))
     });
-    let dirty = git(root, &["status", "--porcelain"]).map(|out| out.lines().filter(|line| !line.is_empty()).count()).unwrap_or(0);
+    let dirty = git_read(root, &["status", "--porcelain"]).map(|out| out.lines().filter(|line| !line.is_empty()).count()).unwrap_or(0);
     // A fetch that failed left FETCH_HEAD empty: it fetched nothing.
     let fetched = crate::projects::git_dir(root)
         .and_then(|dir| std::fs::metadata(dir.join("FETCH_HEAD")).ok())
@@ -205,7 +207,7 @@ pub fn stash_and_switch(root: &Path, from: Option<&str>, branch: &str) -> Result
 /// Start `name` at HEAD and check it out, taking the changes along.
 pub fn create(root: &Path, name: &str) -> Result<()> {
     let name = name.trim();
-    if !crate::panes::flow::git::is_valid_branch_name(name) {
+    if !dove_git::board::is_valid_branch_name(name) {
         return Err(anyhow!("“{name}” isn't a name git takes for a branch"));
     }
     git_checked(root, &["switch", "-c", name]).map(drop)
@@ -220,7 +222,7 @@ pub fn create(root: &Path, name: &str) -> Result<()> {
 /// it started from ([`task_branch`] reads it, Merge merges into it).
 pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<TaskTree> {
     let name = name.trim();
-    if !crate::panes::flow::git::is_valid_branch_name(name) {
+    if !dove_git::board::is_valid_branch_name(name) {
         return Err(anyhow!("“{name}” isn't a name git takes for a branch"));
     }
     std::fs::create_dir_all(trees)?;
@@ -242,7 +244,7 @@ pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<TaskTree
         Ok(left_out) => Ok(TaskTree { path: tree, left_out }),
         Err(err) => {
             dove_git::worktree::remove(root, &tree);
-            let _ = git(root, &["branch", "-D", name]);
+            let _ = git_checked(root, &["branch", "-D", name]);
             Err(err.context("The project's uncommitted files couldn't be copied for the task"))
         }
     }
@@ -264,14 +266,14 @@ fn left_out_key(branch: &str) -> String {
 
 /// The untracked files left out of task `branch`'s worktree, as kept.
 fn left_out_of(dir: &Path, branch: &str) -> Option<task_start::LeftOut> {
-    let kept = git(dir, &["config", "--get", &left_out_key(branch)]).ok()?;
+    let kept = git_read(dir, &["config", "--get", &left_out_key(branch)]).ok()?;
     let (files, bytes) = kept.trim().split_once(' ')?;
     Some(task_start::LeftOut { files: files.parse().ok()?, bytes: bytes.parse().ok()? })
 }
 
 /// The branch checked out at `root`; none when HEAD is detached.
 fn current_branch(root: &Path) -> Option<String> {
-    git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())
+    git_read(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())
 }
 
 /// The config key naming the branch a task's `branch` started from (git
@@ -317,7 +319,7 @@ pub fn task_branch(tree: &Path) -> Result<Option<TaskBranch>> {
     let Some(TaskWork { branch, base, comparison, .. }) = task_work(tree)? else { return Ok(None) };
     let caches = task_start::not_caches();
     let uncommitted =
-        git(tree, &task_start::with_work_paths(&["status", "--porcelain"], &caches))?.lines().filter(|line| !line.is_empty()).count();
+        git_read(tree, &task_start::with_work_paths(&["status", "--porcelain"], &caches))?.lines().filter(|line| !line.is_empty()).count();
     let (added, removed) = (comparison.added(), comparison.removed());
     let left_out = left_out_of(tree, &branch);
     Ok(Some(TaskBranch { branch, base, commits: comparison.ahead, uncommitted, files: comparison.files.len(), added, removed, left_out }))
@@ -409,13 +411,16 @@ fn task_work(tree: &Path) -> Result<Option<TaskWork>> {
 fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::branchwork::Comparison)>> {
     use dove_git::branchwork::{Comparison, FileDiff};
     let Some(branch) = current_branch(tree) else { return Ok(None) };
-    let base =
-        match git(tree, &["config", "--get", &base_key(&branch)]).ok().map(|base| base.trim().to_owned()).filter(|base| !base.is_empty()) {
-            Some(base) => Some(base),
-            None => worktrees(tree)?.into_iter().next().and_then(|(_, branch)| branch),
-        };
+    let base = match git_read(tree, &["config", "--get", &base_key(&branch)])
+        .ok()
+        .map(|base| base.trim().to_owned())
+        .filter(|base| !base.is_empty())
+    {
+        Some(base) => Some(base),
+        None => worktrees(tree)?.into_iter().next().and_then(|(_, branch)| branch),
+    };
     let Some(base) = base.filter(|base| *base != branch && dove_git::branchwork::exists(tree, base)) else { return Ok(None) };
-    let counts = git(tree, &["rev-list", "--left-right", "--count", &format!("{base}...{branch}")])?;
+    let counts = git_read(tree, &["rev-list", "--left-right", "--count", &format!("{base}...{branch}")])?;
     let mut counts = counts.split_whitespace().map(|count| count.parse::<usize>().unwrap_or(0));
     let (behind, ahead) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
     let top = top(tree)?;
@@ -434,15 +439,15 @@ fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::bran
     let caches = task_start::not_caches();
     if let Some(start) = task_start::start_of(&top, &branch) {
         let now = task_start::snapshot(&top)?;
-        let files = numstat(git(&top, &task_start::with_work_paths(&["diff", "--numstat", "--no-renames", &start, &now], &caches))?);
+        let files = numstat(git_read(&top, &task_start::with_work_paths(&["diff", "--numstat", "--no-renames", &start, &now], &caches))?);
         return Ok(Some((branch, base, Comparison { ahead, behind, files })));
     }
     // None kept (a task from before): the worktree's tracked files,
     // committed or not, against where its branch started.
-    let start = git(tree, &["merge-base", &base, &branch])?.trim().to_owned();
-    let mut files = numstat(git(&top, &task_start::with_work_paths(&["diff", "--numstat", "--no-renames", &start], &caches))?);
+    let start = git_read(tree, &["merge-base", &base, &branch])?.trim().to_owned();
+    let mut files = numstat(git_read(&top, &task_start::with_work_paths(&["diff", "--numstat", "--no-renames", &start], &caches))?);
     // Untracked files are all new lines (none for a binary one).
-    for path in git(&top, &task_start::with_work_paths(&["ls-files", "--others", "--exclude-standard", "-z"], &caches))?
+    for path in git_read(&top, &task_start::with_work_paths(&["ls-files", "--others", "--exclude-standard", "-z"], &caches))?
         .split('\0')
         .filter(|path| !path.is_empty())
     {
@@ -457,7 +462,7 @@ fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::bran
 
 /// Every worktree of the repository `dir` is in, the main one first.
 fn worktrees(dir: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
-    Ok(parse_worktrees(&git(dir, &["worktree", "list", "--porcelain"])?))
+    Ok(parse_worktrees(&git_read(dir, &["worktree", "list", "--porcelain"])?))
 }
 
 /// A task branch merged: into which branch, and the `.orig` copies kept of
@@ -517,7 +522,7 @@ pub fn merge_task_branch(tree: &Path, message: &str, keep_mine: bool, build_outp
     let built = if build_output { &task.build_output[..] } else { &[] };
     let paths: Vec<String> = task.comparison.files.iter().chain(built).map(|file| file.path.clone()).collect();
     dove_git::worktree::stage_only(tree, &paths)?;
-    if git(tree, &["diff", "--cached", "--quiet"]).is_err() {
+    if git_read(tree, &["diff", "--cached", "--quiet"]).is_err() {
         git_checked(tree, &["commit", "-q", "-m", message])?;
     }
     let trees = worktrees(tree)?;
@@ -539,10 +544,10 @@ pub fn merge_task_branch(tree: &Path, message: &str, keep_mine: bool, build_outp
             let merged = set.and_then(|()| git_checked(checkout, &["merge", "--no-edit", branch]).map(drop));
             if let Err(err) = merged {
                 // Read before the abort clears them: the files both changed.
-                let files: Vec<String> = git(checkout, &["diff", "--name-only", "--diff-filter=U"])
+                let files: Vec<String> = git_read(checkout, &["diff", "--name-only", "--diff-filter=U"])
                     .map(|out| out.lines().map(str::to_owned).collect())
                     .unwrap_or_default();
-                let _ = git(checkout, &["merge", "--abort"]);
+                let _ = git_checked(checkout, &["merge", "--abort"]);
                 let restored = aside.restore();
                 let err = if files.is_empty() {
                     anyhow!("{branch} couldn't be merged into {base}, nothing changed: {err}")
@@ -576,7 +581,7 @@ pub fn discard_task_branch(tree: &Path) -> Result<()> {
 
 /// The top folder of the worktree `dir` is in.
 fn top(dir: &Path) -> Result<PathBuf> {
-    Ok(PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?.trim()))
+    Ok(PathBuf::from(git_read(dir, &["rev-parse", "--show-toplevel"])?.trim()))
 }
 
 /// Remove the worktree at `tree` and its `branch`, from the repository's
@@ -591,14 +596,14 @@ fn remove_task_tree(trees: &[(PathBuf, Option<String>)], tree: &Path, branch: &s
 /// Whether `root` has a commit to start a branch at: not outside git, nor
 /// in a repository nothing was committed to yet.
 pub fn has_commit(root: &Path) -> bool {
-    git(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_ok()
+    git_read(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_ok()
 }
 
 /// `name`, else `name-2`, `name-3`…: the first that is no branch yet and
 /// has no worktree folder under `trees`.
 pub fn unused_branch(root: &Path, name: &str, trees: &Path) -> String {
     let taken = |candidate: &str| {
-        git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{candidate}")]).is_ok()
+        git_read(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{candidate}")]).is_ok()
             || trees.join(candidate.replace('/', "-")).exists()
     };
     let mut candidate = name.to_owned();
@@ -759,6 +764,24 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_switch_keeps_the_files_and_stash_action() {
+        let (base, repo, _) = task_repo("refused-switch");
+        git_checked(&repo, &["switch", "-q", "-c", "feature"]).unwrap();
+        commit(&repo, "a.txt", "feature\n");
+        git_checked(&repo, &["switch", "-q", "main"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "my changes\n").unwrap();
+
+        let error = switch(&repo, "feature").unwrap_err().to_string();
+        assert!(is_blocked_by_changes(&error), "{error}");
+        assert!(error.contains("Aborting"), "{error}");
+        assert_eq!(blocked_message(&error, "feature"), "Your changes to a.txt would be overwritten by feature. Stash them to switch.");
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "my changes\n");
+        assert_eq!(git_read(&repo, &["branch", "--show-current"]).unwrap().trim(), "main");
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn a_switch_refused_for_local_changes_can_be_stashed_through() {
         assert!(is_blocked_by_changes("error: Your local changes to the following files would be overwritten by checkout:"));
         assert!(is_blocked_by_changes("Please commit your changes or stash them before you switch branches."));
@@ -809,13 +832,13 @@ mod tests {
         assert_eq!(tree, trees.join("task-tabs-scroll"));
         assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap().trim(), "changed");
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "changed");
-        assert_eq!(git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
+        assert_eq!(git_read(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
         let branches = load(&repo).unwrap();
         let task = branches.others.iter().find(|branch| branch.name == "task/tabs-scroll").unwrap();
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
         assert_eq!(task.worktree.as_deref().map(canonical), Some(canonical(&tree)));
         assert!(create_worktree(&repo, "task/tabs-scroll", &trees).is_err(), "a branch can't be started twice");
-        let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+        let _ = git_checked(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -847,7 +870,7 @@ mod tests {
         commit(&origin, "theirs.txt");
         commit(&clone, "mine.txt");
         remote(&clone, "main", true, Remote::Pull, dove_git::sync::PullMode::Merge).unwrap();
-        let parents = git(&clone, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        let parents = git_read(&clone, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 3, "a merge commit: {parents}");
     }
 
@@ -872,7 +895,7 @@ mod tests {
         let second = create_worktree(&repo, &next, &trees).unwrap().path;
         assert_eq!(unused_branch(&repo, "task/login-bug", &trees), "task/login-bug-3");
         for tree in [first, second] {
-            let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+            let _ = git_checked(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
         }
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -905,7 +928,7 @@ mod tests {
     }
 
     fn branch_exists(repo: &Path, branch: &str) -> bool {
-        git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
+        git_read(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
     }
 
     /// A task's commits are on its branch only: read against the branch it
@@ -940,11 +963,11 @@ mod tests {
         for file in ["lib.rs", "main.rs", "notes.txt"] {
             assert!(repo.join(file).exists(), "{file} reached main's checkout");
         }
-        assert_eq!(git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
+        assert_eq!(git_read(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
         assert!(!tree.exists(), "its worktree is removed");
         assert!(!branch_exists(&repo, "task/tiny"), "its branch is deleted");
-        assert_eq!(git(&repo, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out).len()).unwrap(), 1);
-        assert!(git(&repo, &["config", "--get", &base_key("task/tiny")]).is_err(), "its start went with it");
+        assert_eq!(git_read(&repo, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out).len()).unwrap(), 1);
+        assert!(git_read(&repo, &["config", "--get", &base_key("task/tiny")]).is_err(), "its start went with it");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -970,7 +993,7 @@ mod tests {
         assert_eq!(merge_task_branch(&tree, "Build bf", false, false).unwrap().base, "main");
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a\nmore\n");
         assert!(repo.join("main.go").exists() && repo.join("testdata/hello.bf").exists());
-        assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "committed on main");
+        assert!(git_read(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "committed on main");
         assert!(!tree.exists() && !branch_exists(&repo, "task/bf"));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -983,7 +1006,7 @@ mod tests {
         git_checked(&repo, &["switch", "-q", "-c", "other"]).unwrap();
         commit(&tree, "b.txt", "b\n");
         assert_eq!(merge_task_branch(&tree, "b", false, false).unwrap().base, "main");
-        assert_eq!(git(&repo, &["show", "main:b.txt"]).unwrap().trim(), "b");
+        assert_eq!(git_read(&repo, &["show", "main:b.txt"]).unwrap().trim(), "b");
         assert!(!tree.exists() && !branch_exists(&repo, "task/away"));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -997,18 +1020,18 @@ mod tests {
         let tree = create_worktree(&repo, "task/clash", &trees).unwrap().path;
         commit(&tree, "a.txt", "task\n");
         commit(&repo, "a.txt", "main\n");
-        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let head = git_read(&repo, &["rev-parse", "HEAD"]).unwrap();
         let err = merge_task_branch(&tree, "clash", false, false).unwrap_err();
         let conflict = err.downcast_ref::<Conflict>().expect("a conflict");
         assert_eq!(conflict, &Conflict { branch: "task/clash".into(), base: "main".into(), files: vec!["a.txt".into()] });
         assert_eq!(err.to_string(), "task/clash wasn't merged into main: both changed a.txt. Nothing changed.");
-        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
-        assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "the merge was aborted");
+        assert_eq!(git_read(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert!(git_read(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "the merge was aborted");
         assert!(tree.exists() && branch_exists(&repo, "task/clash"));
 
         discard_task_branch(&tree).unwrap();
         assert!(!tree.exists() && !branch_exists(&repo, "task/clash"));
-        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(git_read(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "main\n");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1054,7 +1077,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\nthree\n");
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nmore\n", "your change stays");
         assert!(repo.join("test_word_freq.py").exists());
-        assert_eq!(git(&repo, &["status", "--porcelain"]).unwrap(), " M README.md\n", "only what the task changed is committed");
+        assert_eq!(git_read(&repo, &["status", "--porcelain"]).unwrap(), " M README.md\n", "only what the task changed is committed");
         assert!(!tree.exists() && !branch_exists(&repo, "task/min-length"));
         assert!(task_start::start_of(&repo, "task/min-length").is_none(), "its starting state went with it");
         let _ = std::fs::remove_dir_all(&base);
@@ -1112,7 +1135,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\n");
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nmore\n");
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "main\n");
-        assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_err(), "no merge left half done");
+        assert!(git_read(&repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_err(), "no merge left half done");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1189,7 +1212,7 @@ mod tests {
         assert_eq!(changed, ["word_freq.py"]);
 
         merge_task_branch(&tree, "Two words", false, false).unwrap();
-        let committed = git(&repo, &["ls-files"]).unwrap();
+        let committed = git_read(&repo, &["ls-files"]).unwrap();
         assert!(committed.lines().any(|path| path == "word_freq.py"), "{committed}");
         assert!(
             !committed.contains("__pycache__") && !committed.contains(".pytest_cache") && !committed.contains("node_modules"),
@@ -1227,10 +1250,10 @@ mod tests {
         );
 
         merge_task_branch(&tree, "Hello", false, false).unwrap();
-        let committed = git(&repo, &["ls-files"]).unwrap();
+        let committed = git_read(&repo, &["ls-files"]).unwrap();
         assert_eq!(committed, "a.txt\nhello.c\n", "no build output on main");
         assert!(!repo.join("build").exists() && !repo.join("hello.o").exists());
-        assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty());
+        assert!(git_read(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty());
         assert!(!tree.exists() && !branch_exists(&repo, "task/hello"));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1250,7 +1273,7 @@ mod tests {
         assert_eq!(preview.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["build/config.cmake"]);
         assert_eq!(preview.build_output, ["build/hello"]);
         merge_task_branch(&tree, "Both", false, true).unwrap();
-        assert_eq!(git(&repo, &["ls-files", "build"]).unwrap(), "build/config.cmake\nbuild/hello\n");
+        assert_eq!(git_read(&repo, &["ls-files", "build"]).unwrap(), "build/config.cmake\nbuild/hello\n");
 
         commit(&repo, ".gitignore", "*.log\n");
         let tree = create_worktree(&repo, "task/ignored", &trees).unwrap().path;
@@ -1268,18 +1291,18 @@ mod tests {
         use std::time::{Duration, SystemTime};
 
         let (base, repo, trees) = task_repo("task-racy-edit");
-        git(&repo, &["config", "core.trustctime", "false"]).unwrap();
+        git_checked(&repo, &["config", "core.trustctime", "false"]).unwrap();
         std::fs::create_dir_all(repo.join("build")).unwrap();
         commit(&repo, "build/config.cmake", "set(A 1)\n");
         let tree = create_worktree(&repo, "task/racy", &trees).unwrap().path;
         let file = tree.join("build/config.cmake");
-        let index = PathBuf::from(git(&tree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).unwrap().trim());
+        let index = PathBuf::from(git_read(&tree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).unwrap().trim());
         let past = SystemTime::now() - Duration::from_secs(10);
 
         // Record `past` as the cached stat mtime in the worktree's index, then
         // backdate the index file to `past` so the entry is racily clean.
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(past).unwrap();
-        git(&tree, &["update-index", "--refresh"]).unwrap();
+        git_checked(&tree, &["update-index", "--refresh"]).unwrap();
         std::fs::File::options().write(true).open(&index).unwrap().set_modified(past).unwrap();
 
         // Overwrite with the same byte length and keep the same mtime (as
