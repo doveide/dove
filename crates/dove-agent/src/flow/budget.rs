@@ -9,7 +9,7 @@
 //! user's answer (or `Command::SetRunBudget`) releases the waiting agents.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -19,8 +19,10 @@ use std::{
     time::Duration,
 };
 
-use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, BudgetState, Command, Event, FlowEvent, parse_ask_reply};
-use dove_llm::AbortSignal;
+use dove_agent_model::{
+    Approval, ApprovalKind, ApprovalOption, BudgetState, Command, Event, FlowEvent, Item, NoticeLevel, parse_ask_reply,
+};
+use dove_llm::{AbortSignal, Model};
 
 use super::{Compiled, NodePath, RunId};
 use crate::{
@@ -85,6 +87,8 @@ struct MeterState {
     /// What the requests going out now are expected to cost (USD micros):
     /// admitted against the limit before they start.
     reserved: u64,
+    /// Unpriced model selectors (`provider/id`) already warned about in this budgeted run.
+    unpriced_warned: HashSet<String>,
 }
 
 /// Whether a request may go out now ([`Budget::try_reserve`]).
@@ -346,6 +350,36 @@ impl Budget {
 
     pub fn limit(&self) -> Option<f64> {
         self.0.lock().limit_usd
+    }
+
+    /// Warn once per unpriced model when a flow run (or step) has an active USD
+    /// budget, since `$0.00` token pricing prevents USD limits from firing.
+    pub fn note_unpriced(&self, model: &Model, task_budget: Option<f64>) {
+        let rates = &model.pricing;
+        if rates.input > 0.0 || rates.output > 0.0 || rates.cache_read > 0.0 || rates.cache_write > 0.0 {
+            return;
+        }
+        let run_limit = self.limit();
+        let step_limit = task_budget.filter(|limit| limit.is_finite() && *limit > 0.0);
+        if run_limit.is_none() && step_limit.is_none() {
+            return;
+        }
+        let selector = format!("{}/{}", model.provider, model.id);
+        let first = self.0.lock().unpriced_warned.insert(selector.clone());
+        if !first {
+            return;
+        }
+        let scope = match (run_limit, step_limit) {
+            (Some(limit), _) => format!("this flow's {} budget", usd(limit)),
+            (None, Some(limit)) => format!("this step's {} task budget", usd(limit)),
+            (None, None) => return,
+        };
+        let text = format!("Model ‘{selector}’ has no pricing configured: spend reports $0.00 and {scope} cannot be enforced for it.");
+        (self.0.emit)(Event::ItemAdded(Item::Notice {
+            id: format!("flow-unpriced-{}-{}", self.0.run, uuid::Uuid::now_v7()).into(),
+            level: NoticeLevel::Warning,
+            text,
+        }));
     }
 
     /// The warnings so far, and the reminder agents get once per warning.

@@ -423,15 +423,21 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
             Kind::LlamaCpp | Kind::ModelsList | Kind::Custom => {}
         }
         let fallback = bundled_family_fallback(id, &models[..bundled_count]);
-        let context_window = found.context_window.or_else(|| fallback.map(|model| model.context_window)).unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let alias = bundled_separator_alias(id, &models[..bundled_count]);
+        let context_window =
+            found.context_window.or_else(|| alias.or(fallback).map(|model| model.context_window)).unwrap_or(DEFAULT_CONTEXT_WINDOW);
         let max_tokens =
-            found.max_tokens.or_else(|| fallback.map(|model| model.max_tokens)).unwrap_or(DEFAULT_MAX_TOKENS).min(context_window);
-        let images = found.images.or_else(|| fallback.map(|model| model.images)).unwrap_or(false);
+            found.max_tokens.or_else(|| alias.or(fallback).map(|model| model.max_tokens)).unwrap_or(DEFAULT_MAX_TOKENS).min(context_window);
+        let images = found.images.or_else(|| alias.or(fallback).map(|model| model.images)).unwrap_or(false);
         let thinking = match found.reasoning {
             Some(false) => None,
-            Some(true) => Some(found.thinking.unwrap_or_else(|| default_thinking_spec(server.kind, id, fallback))),
-            None => fallback.and_then(|model| model.thinking.clone()),
+            Some(true) => Some(found.thinking.unwrap_or_else(|| default_thinking_spec(server.kind, id, alias.or(fallback)))),
+            None => alias.or(fallback).and_then(|model| model.thinking.clone()),
         };
+        let pricing = found
+            .pricing
+            .or_else(|| alias.map(|model| model.pricing.clone()).filter(|p| p.input > 0.0 || p.output > 0.0))
+            .unwrap_or_default();
         let name = entry
             .get("display_name")
             .or_else(|| entry.get("displayName"))
@@ -449,7 +455,7 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
             max_tokens,
             images,
             thinking,
-            pricing: found.pricing.unwrap_or_default(),
+            pricing,
             compat: compat.clone(),
             headers: Vec::new(),
         });
@@ -695,9 +701,41 @@ fn model_family(id: &str) -> Option<FamilyKey> {
             };
             ("openai-o", line)
         }
+        "deepseek" => {
+            let line = if has("pro") || has("reasoner") || has("r1") {
+                "pro"
+            } else if has("flash") {
+                "flash"
+            } else if has("chat") {
+                "chat"
+            } else {
+                ""
+            };
+            let version: Vec<u32> = tokens
+                .iter()
+                .skip(1)
+                .flat_map(|token| {
+                    let body = token.strip_prefix('v').or_else(|| token.strip_prefix('r')).unwrap_or(token);
+                    body.split('p').collect::<Vec<_>>()
+                })
+                .filter(|part| !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit()))
+                .filter_map(|part| part.parse::<u32>().ok())
+                .collect();
+            return Some(FamilyKey { family: "deepseek", line, healthcare, dated, version });
+        }
         _ => return None,
     };
     Some(FamilyKey { family, line, healthcare, dated, version })
+}
+
+/// Exact same-provider bundled row differing only in punctuation separators
+/// (for example `deepseek-v4.1-flash-1214` vs bundled `deepseek-v4-1-flash-1214`,
+/// or `deepseek-v4.1-flash-1017-uncensored` vs `deepseek-v4-1-flash-1017-uncensored`).
+/// Never matches a different version, tier, or modifier.
+fn bundled_separator_alias<'a>(id: &str, bundled: &'a [Model]) -> Option<&'a Model> {
+    let normalize = |s: &str| s.to_ascii_lowercase().replace(['.', '_'], "-");
+    let target = normalize(id);
+    bundled.iter().find(|model| normalize(&model.id) == target)
 }
 
 /// Closest bundled sibling of the same provider and model family, used to fill
@@ -748,13 +786,24 @@ fn list_pricing(entry: &Json) -> Option<Pricing> {
                 return Some(Pricing { input, output, cache_read, cache_write });
             }
         }
+        if let Some(parsed) = parse_venice_pricing_object(pricing, true) {
+            return Some(parsed);
+        }
     }
     let venice = entry.get("model_spec")?.get("pricing")?;
+    parse_venice_pricing_object(venice, false)
+}
+
+/// Parse Venice-style pricing objects (`{"input": {"usd": 0.15}, "output": {"usd": 0.6}, ...}`).
+/// When `require_usd_key` is true (top-level `pricing`), requires explicit `"usd"` sub-fields
+/// so bare or non-USD shapes are never misread.
+fn parse_venice_pricing_object(venice: &Json, require_usd_key: bool) -> Option<Pricing> {
     let parse_rate =
         |value: &Json| value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|rate: &f64| rate.is_finite() && *rate >= 0.);
     let usd = |key: &str| {
         let value = venice.get(key)?;
-        value.get("usd").and_then(parse_rate).or_else(|| parse_rate(value))
+        let from_usd = value.get("usd").and_then(parse_rate);
+        if require_usd_key { from_usd } else { from_usd.or_else(|| parse_rate(value)) }
     };
     let (input, output) = (usd("input")?, usd("output")?);
     let cache_read = usd("cache_input").or_else(|| usd("cached_input")).or_else(|| usd("cache_read")).unwrap_or(input);
@@ -1137,6 +1186,29 @@ pub(super) mod tests {
             .expect("deepseek-v4-1-flash-1214 bundled under venice");
         assert_eq!(bundled.pricing, Pricing { input: 0.15, output: 0.6, cache_read: 0.0075, cache_write: 0.0 });
         assert_eq!((bundled.context_window, bundled.max_tokens), (1_000_000, 262_144));
+
+        // Dot-vs-hyphen punctuation aliases on the same provider (e.g. `deepseek-v4.1-flash-1214`
+        // matching bundled `deepseek-v4-1-flash-1214`) inherit exact bundled rates & limits,
+        // while truly new variants (like `-1214-uncensored` without list pricing) inherit DeepSeek
+        // family limits/thinking without inventing prices.
+        let alias_list = r#"{"data":[
+            {"id":"deepseek-v4.1-flash-1214"},
+            {"id":"deepseek-v4.1-flash-1214-uncensored"},
+            {"id":"deepseek-v4.1-flash-1214-uncensored-priced","pricing":{"input":{"usd":0.165},"output":{"usd":0.66},"cache_input":{"usd":0.00825}}}
+        ]}"#;
+        let alias_base = serve(vec![("GET /v1/models", alias_list.to_owned())]);
+        let venice_server = Server::new("venice", Kind::ModelsList, &alias_base, Api::OpenAiChat, None, None);
+        let venice_models = discover(&venice_server, &|_| None).unwrap();
+        let find = |id: &str| venice_models.iter().find(|m| m.id.as_ref() == id).unwrap();
+        let dot_alias = find("deepseek-v4.1-flash-1214");
+        assert_eq!(dot_alias.pricing, Pricing { input: 0.15, output: 0.6, cache_read: 0.0075, cache_write: 0.0 });
+        assert_eq!((dot_alias.context_window, dot_alias.max_tokens), (1_000_000, 262_144));
+        let unpriced_variant = find("deepseek-v4.1-flash-1214-uncensored");
+        assert_eq!(unpriced_variant.pricing, Pricing::default(), "never invent prices for an unbundled modifier");
+        assert_eq!(unpriced_variant.context_window, 1_000_000, "DeepSeek family fallback fills context window");
+        assert!(unpriced_variant.thinking.is_some(), "DeepSeek family fallback fills thinking spec");
+        let top_level_priced = find("deepseek-v4.1-flash-1214-uncensored-priced");
+        assert_eq!(top_level_priced.pricing, Pricing { input: 0.165, output: 0.66, cache_read: 0.00825, cache_write: 0.165 });
     }
 
     #[test]
