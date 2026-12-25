@@ -512,7 +512,7 @@ fn clickable_point(quads: &[Json], viewport: (f64, f64)) -> Option<(f64, f64)> {
         let right = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).min(viewport.0);
         let top = ys.iter().copied().fold(f64::INFINITY, f64::min).max(0.0);
         let bottom = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max).min(viewport.1);
-        (right - left >= 1.0 && bottom - top >= 1.0).then(|| ((left + right) / 2.0, (top + bottom) / 2.0))
+        (right - left >= 1.0 && bottom - top >= 1.0).then_some(((left + right) / 2.0, (top + bottom) / 2.0))
     })
 }
 
