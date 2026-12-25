@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, anyhow, bail};
 use dove_agent_model::ChosenBy;
 use dove_llm::{AssistantMessage, Content, Message, UserMessage};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use uuid::Uuid;
 
 use super::{Entry, EntryBody, EntryId, SessionContext, SessionId, build_context};
@@ -398,6 +398,25 @@ pub struct SavedRun {
 /// every session and its subagents.
 pub struct SessionStore {
     db: Mutex<Connection>,
+    /// The database's file, for [`Self::scan_db`]; `None` in memory.
+    path: Option<PathBuf>,
+}
+
+/// The connection a whole-table read runs on ([`SessionStore::scan_db`]).
+enum ScanDb<'a> {
+    Own(Connection),
+    Shared(MutexGuard<'a, Connection>),
+}
+
+impl std::ops::Deref for ScanDb<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Own(db) => db,
+            Self::Shared(db) => db,
+        }
+    }
 }
 
 impl SessionStore {
@@ -407,7 +426,8 @@ impl SessionStore {
         let path = agent_dir.join("dove.db");
         let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let _ = dove_os::paths::set_owner_only(&path);
-        Self::init(db).with_context(|| format!("initialising {}", path.display()))
+        let store = Self::init(db).with_context(|| format!("initialising {}", path.display()))?;
+        Ok(Self { path: Some(path), ..store })
     }
 
     fn init(mut db: Connection) -> anyhow::Result<Self> {
@@ -426,13 +446,26 @@ impl SessionStore {
         }
         db.execute_batch(SCHEMA)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self { db: Mutex::new(db), path: None })
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
         // Every write is one statement or one transaction, so a panic in
         // another holder leaves the database consistent.
         self.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A read-only connection of its own for a read that goes through whole
+    /// tables: many seconds on a database of gigabytes, which the Agents
+    /// board and every running agent would wait out on the shared one. WAL
+    /// lets it read while the shared one writes. A database in memory has
+    /// only the shared one.
+    fn scan_db(&self) -> anyhow::Result<ScanDb<'_>> {
+        let Some(path) = &self.path else { return Ok(ScanDb::Shared(self.db())) };
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(path, flags).with_context(|| format!("opening {} to read", path.display()))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        Ok(ScanDb::Own(db))
     }
 
     /// The connection, for the Flock bus's tables in the same file: one
@@ -883,7 +916,7 @@ impl SessionStore {
     /// chat history shows of it. Four statements, each one pass over its
     /// table, whatever the number of sessions.
     pub fn chats(&self, limit: usize) -> anyhow::Result<Vec<ChatSummary>> {
-        let db = self.db();
+        let db = self.scan_db()?;
         let mut statement = db.prepare(&format!(
             "SELECT {SESSION_COLUMNS} FROM sessions s
              WHERE EXISTS (SELECT 1 FROM entries e WHERE e.session_id = s.id)
@@ -978,7 +1011,7 @@ impl SessionStore {
     /// provider, the Flock agents' included. A forked session's copied
     /// messages count once (a copy's body is the original's).
     pub fn spend_since(&self, since_ms: i64) -> anyhow::Result<Vec<(String, f64)>> {
-        let db = self.db();
+        let db = self.scan_db()?;
         let mut statement = db.prepare(&format!(
             "SELECT json_extract(body, '$.message.provider') AS provider,
                     TOTAL(json_extract(body, '$.message.usage.cost.total'))
@@ -999,7 +1032,7 @@ impl SessionStore {
     /// count once. The replies kept aside count too ([`Self::record_aside`]):
     /// a one-shot action's is a task of its own, named by its label.
     pub fn usage_since(&self, since_ms: i64) -> anyhow::Result<Vec<UsageRecord>> {
-        let db = self.db();
+        let db = self.scan_db()?;
         let mut statement = db.prepare(&format!(
             "SELECT e.created_at, COALESCE(s.parent_session_id, s.id, json_extract(e.body, '$.label')),
                     COALESCE(p.title, s.title, CASE WHEN s.id IS NULL THEN json_extract(e.body, '$.label') END), COALESCE(p.cwd, s.cwd, ''),
@@ -1063,7 +1096,7 @@ impl SessionStore {
     /// The models of `provider` its assistant messages came from, the most
     /// answers first (a fork's copies count once).
     pub fn models_used(&self, provider: &str) -> anyhow::Result<Vec<String>> {
-        let db = self.db();
+        let db = self.scan_db()?;
         let mut statement = db.prepare(
             "SELECT json_extract(body, '$.message.model') AS model, COUNT(*) AS answers
              FROM (SELECT DISTINCT body FROM entries WHERE kind = 'message')
@@ -2090,6 +2123,32 @@ mod tests {
         assert_eq!(store.leaf(&s).unwrap(), Some(first));
         assert_eq!(texts(&store, &s), ["kept"]);
         assert_eq!(store.open_session(&s[..13]).unwrap().id, s);
+    }
+
+    /// Spending reads months of messages at every launch: the Agents board
+    /// and the running agents need the shared connection meanwhile.
+    #[test]
+    fn whole_table_reads_leave_the_shared_connection_free() {
+        let dir = TempDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let s = store.create(Path::new("/work")).unwrap().id;
+        store.append(&s, message(user("first"))).unwrap();
+        store.append(&s, message(assistant("answer"))).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let shared = store.db();
+            scope.spawn(|| {
+                let chats = store.chats(10).unwrap().len();
+                let usage = store.usage_since(0).unwrap().len();
+                store.spend_since(0).unwrap();
+                store.models_used("anthropic").unwrap();
+                done.send((chats, usage)).unwrap();
+            });
+            let read = finished.recv_timeout(std::time::Duration::from_secs(10));
+            // Before the assert: the thread ends either way.
+            drop(shared);
+            assert_eq!(read, Ok((1, 1)), "they read what was saved, without the shared connection");
+        });
     }
 
     #[test]
