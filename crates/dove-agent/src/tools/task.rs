@@ -239,6 +239,7 @@ fn envelope(result: &TaskResult, output: &str) -> String {
         format!(" files=\"{}{more}\"", attribute(&shown.join(", ")))
     };
     let status = match (result.exit_code, result.stopped) {
+        _ if result.declined => "declined",
         (0, _) => "done",
         (_, true) => "stopped",
         _ => "failed",
@@ -704,6 +705,7 @@ mod tests {
                     exit_code: 0,
                     stopped: false,
                     nothing_to_do: false,
+                    declined: false,
                     output: self.output.clone(),
                     structured_output: None,
                     files: Vec::new(),
@@ -915,6 +917,7 @@ mod tests {
             exit_code: 1,
             stopped: false,
             nothing_to_do: false,
+            declined: false,
             output: "  \n".into(),
             structured_output: None,
             files: Vec::new(),

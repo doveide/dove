@@ -13,13 +13,16 @@ use super::{Concurrency, Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, 
 pub const NAME: &str = "yield";
 
 /// What a call hands in, as the chat shows it: its `result` (JSON
-/// pretty-printed), or why it can't be done (`failed`) or needs no work
-/// (`nothing`); empty when its last message is the answer (`{}`, or a
-/// `part` without `result`).
+/// pretty-printed), or why it can't be done (`failed`), needs no work
+/// (`nothing`) or is declined (`declined`); empty when its last message is
+/// the answer (`{}`, or a `part` without `result`).
 pub fn handed_in(args: &Json) -> String {
     let field = |key: &str| args.get(key).filter(|value| !value.is_null());
     if let Some(why) = nothing(args) {
         return nothing_to_do(why);
+    }
+    if let Some(why) = said(args, "declined") {
+        return format!("Declined: {why}");
     }
     match field("failed").or_else(|| field("result")) {
         Some(Json::String(text)) => text.trim().to_owned(),
@@ -30,7 +33,20 @@ pub fn handed_in(args: &Json) -> String {
 
 /// Why the assignment calls for no work, when the call says so.
 fn nothing(args: &Json) -> Option<&str> {
-    args.get("nothing").and_then(Json::as_str).map(str::trim).filter(|why| !why.is_empty())
+    said(args, "nothing")
+}
+
+/// The text of argument `key`, unless it is blank.
+fn said<'a>(args: &'a Json, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Json::as_str).map(str::trim).filter(|why| !why.is_empty())
+}
+
+/// The result of an agent that declined its assignment, for its parent.
+pub(crate) fn declined(why: &str) -> String {
+    format!(
+        "Declined: {why}\n\nLeave this one to the user: tell them what was declined and why, and don't start it again, in other \
+         words or on another model, unless they ask for it. The rest of the work can go on."
+    )
 }
 
 const NOTHING: &str = "Nothing to do:";
@@ -59,6 +75,8 @@ pub enum Yielded {
     Error(String),
     /// The assignment calls for no work (`nothing`: why).
     Nothing(String),
+    /// The agent won't do the assignment (`declined`: why).
+    Declined(String),
     /// `{}` without a schema: the last assistant message is the answer.
     LastTurn,
     /// A piece handed in early (`part`); `data: None` takes the last
@@ -67,7 +85,7 @@ pub enum Yielded {
 }
 
 const DESCRIPTION: &str = "Hand your work back to the agent that started you. A call with `result`, \
-`failed` or `nothing` ends your assignment.\n\n\
+`failed`, `nothing` or `declined` ends your assignment.\n\n\
 - `result`: your answer. If this parameter has a schema, match it exactly and send JSON, not JSON \
 inside a string; otherwise text or JSON.\n\
 - `failed`: instead of a result, the obstacle that ends the assignment, and the attempts it \
@@ -75,6 +93,8 @@ defeated.\n\
 - `nothing`: instead of a result, why the assignment calls for no work: there is nothing to work on, \
 or it is already done. The steps that would follow yours in a flow are then left out. Work you did that \
 found nothing is a `result`.\n\
+- `declined`: instead of a result, why you won't do the assignment, when you judge that you shouldn't. The user \
+then decides about it.\n\
 - `part`: labels for a piece of a long answer handed in early, with the piece in `result` (or your \
 last message when `result` is left out). You keep working after it.\n\
 - `{}`: only when `result` has no schema. The answer is then your last message as it stands, so \
@@ -122,6 +142,10 @@ impl YieldTool {
                     "type": "string",
                     "description": "Why the assignment calls for no work.",
                 },
+                "declined": {
+                    "type": "string",
+                    "description": "Why you won't do the assignment.",
+                },
                 "part": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -139,7 +163,7 @@ impl YieldTool {
             Json::Object(object) => object,
             _ => return Err("Send an object, e.g. {\"result\": \"…\"}.".into()),
         };
-        if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "result" | "failed" | "nothing" | "part")) {
+        if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "result" | "failed" | "nothing" | "declined" | "part")) {
             return Err(match key.as_str() {
                 "data" => "Unknown argument `data`: send your answer as `result`.".into(),
                 "error" => "Unknown argument `error`: send why it can't be done as `failed`.".into(),
@@ -161,6 +185,12 @@ impl YieldTool {
                 return Err("Send `nothing` on its own: it says there was no work to do.".into());
             }
             return Ok((Yielded::Nothing(why.to_owned()), "Reported as nothing to do.".into()));
+        }
+        if let Some(why) = said(args, "declined") {
+            if result.is_some() || part.is_some() {
+                return Err("Send `declined` on its own: it says you won't do the assignment.".into());
+            }
+            return Ok((Yielded::Declined(why.to_owned()), "Reported as declined.".into()));
         }
         if let Some(part) = part {
             let labels = labels(part).ok_or("`part` must be a label or a list of labels, e.g. [\"findings\"].")?;
@@ -501,6 +531,16 @@ mod tests {
         assert!(yielded.is_none() && text.contains("`nothing` on its own"), "{text}");
         // Left blank beside a result, it says nothing.
         assert_eq!(call(&YieldTool::new(None), json!({ "nothing": "", "result": "r" })).0, Some(Yielded::Data(json!("r"))));
+    }
+
+    #[test]
+    fn declined_says_why_whatever_the_schema() {
+        let tool = YieldTool::new(Some(schema()));
+        let args = json!({ "declined": " It asks for someone's password. " });
+        assert_eq!(handed_in(&args), "Declined: It asks for someone's password.");
+        assert_eq!(call(&tool, args).0, Some(Yielded::Declined("It asks for someone's password.".into())));
+        let (yielded, text) = call(&tool, json!({ "declined": "x", "result": { "summary": "s" } }));
+        assert!(yielded.is_none() && text.contains("`declined` on its own"), "{text}");
     }
 
     #[test]

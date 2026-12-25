@@ -327,6 +327,9 @@ fn agents_that_yielded_are_gone() {
     t.workers[1].leave();
     let error = t.workers[0].send(Some("Worker2"), "hello?", None, false, &[]).unwrap_err();
     assert!(error.contains("@Worker2 has finished (it yielded)"), "{error}");
+    assert!(error.ends_with("@Flock can give it more work."), "{error}");
+    let error = t.lead.send(Some("Worker2"), "hello?", None, false, &[]).unwrap_err();
+    assert!(error.ends_with("`task` with `resume: \"Worker2\"` gives it more work."), "{error}");
     assert_eq!(names(&t.workers[0].send(Some("#flock"), "all", None, false, &[]).unwrap()), ["Flock", "Worker3", "Reviewer1"]);
     let roster = t.lead.roster().unwrap();
     assert!(roster.contains("- @Worker2 (your worker) — worker, done"), "{roster}");
@@ -387,6 +390,34 @@ fn an_agent_hears_of_peers_that_join_and_finish_and_change_its_files() {
     assert!(t.workers[2].take_overlaps().unwrap().contains("@Worker1 changed "));
     assert_eq!(t.lead.take_overlaps(), None, "it handed the work on");
     assert_eq!(pings.load(Ordering::SeqCst), 0, "nobody is woken for it");
+}
+
+#[test]
+fn a_reviews_findings_reach_who_made_the_change() {
+    let t = team();
+    let (folder, one, two) = (std::env::temp_dir().join("dove-review-tree"), &t.workers[0], &t.workers[1]);
+    t.lead.set_place(&folder);
+    t.lead.changed(&[folder.join("src/lead.rs")]);
+    one.changed(&[folder.join("src/a.rs")]);
+    two.changed(&[folder.join("src/b.rs")]);
+    two.finish("", true, End::Done);
+    let issue =
+        |path: &str, severity: &str| serde_json::json!({ "path": path, "severity": severity, "problem": "It leaks.", "fix": "Close it." });
+    let review = serde_json::json!({ "verdict": "changes", "issues": [
+        issue("src/a.rs:40-52", "blocker"), issue("src/a.rs:7", "minor"), issue("src/b.rs:3:9", "major"),
+        issue("src/lead.rs:1", "major"), issue("src/old.rs:1", "major"),
+    ] });
+    let note = t.reviewer.share_findings(&review).unwrap();
+    assert!(note.contains("still at work: @Worker1 (1).") && note.contains("have finished: @Worker2 (1)."), "{note}");
+    assert!(!note.contains("@Flock"), "it reads the review itself: {note}");
+    let mail = one.inbox(true, 5, Duration::ZERO, &AbortSignal::default()).unwrap();
+    assert_eq!(mail.len(), 1);
+    assert!(mail[0].body.ends_with("\n- src/a.rs:40-52 (blocker): It leaks. Fix: Close it."), "{}", mail[0].body);
+    // The one that finished starts with them when it is resumed.
+    let again = t.lead.join_child("Worker2", "worker", "m", None);
+    assert_eq!(again.take_findings().unwrap(), "A review of what you changed found:\n- src/b.rs:3:9 (major): It leaks. Fix: Close it.");
+    assert_eq!(again.take_findings(), None);
+    assert_eq!(t.reviewer.share_findings(&serde_json::json!({ "verdict": "approve", "issues": [] })), None);
 }
 
 #[test]

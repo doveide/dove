@@ -105,7 +105,7 @@ the reply goes to the same conversation.\n\
 - `requires_ack`: ask recipients to confirm with `ack` (for instructions they must not miss).\n\
 - `members`: create or extend the `to` team channel with these agents (leads only).\n\n\
 The recipient sees it at its next step if it is working, or is woken if it is idle. Messages to an agent that has \
-finished fail.";
+finished fail; the error says how to reach it.";
 
 const INBOX: &str = "Read the messages sent to you, oldest first, and mark them read. New messages also appear on \
 their own as a short <flock-briefing> at your next step; use `inbox` for their full text, or to wait for a reply.\n\n\
@@ -120,7 +120,8 @@ const ACK: &str = "Confirm you received and will act on a message, typically one
 
 const ASK_AGENT: &str = "Ask one agent a question and wait for its answer. Use it only when you cannot continue \
 without the answer; otherwise `message` and keep working.\n\n\
-- `to`: an agent's name or `@parent`.\n\
+- `to`: an agent's name or `@parent`. One that has finished comes back to answer from what it knows: ask it rather \
+than working out again what it did and why.\n\
 - `timeout_seconds` (default 120, at most 300): after it you get control back; a later answer reaches you in a \
 briefing.\n\
 Don't ask your parent while it waits on you inside `task`: it only reads messages once your batch is done.";

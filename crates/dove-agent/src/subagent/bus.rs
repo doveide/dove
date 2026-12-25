@@ -111,7 +111,7 @@ pub(crate) struct Outgoing<'a> {
 /// the hub locked: it must not block or use the bus.
 pub(crate) type Relay = Arc<dyn Fn(Outgoing<'_>) + Send + Sync>;
 
-/// A question for an agent of a flow run that already finished: the agent
+/// A question for an agent of the run that already finished: the agent
 /// comes back from its own transcript to answer it.
 pub(crate) struct Revive {
     /// The finished agent's name and its node.
@@ -1039,10 +1039,13 @@ struct Run {
     /// The flow run its agents work in now, for the live view's message
     /// pulses.
     flow_run: Option<RunId>,
-    /// Brings a finished agent of the flow run back to answer a question
-    /// asked of it over a can-talk wire (`None`: a finished agent can't be
-    /// asked).
+    /// Brings a finished agent back to answer a question asked of it (in a
+    /// user's flow, over a can-talk wire); `None`: a finished agent can't be
+    /// asked.
     reviver: Option<Reviver>,
+    /// What a review found in the changes of agents that had finished, by
+    /// agent: it starts with them when it comes back.
+    findings: HashMap<Arc<str>, Vec<String>>,
     /// Questions asked this flow run over each can-talk wire, by the
     /// asker's node and the asked one's (their limit is the wire's).
     asked: HashMap<(NodePath, NodePath), u32>,
@@ -1160,6 +1163,7 @@ impl Hub {
             talk: None,
             flow_run: None,
             reviver: None,
+            findings: HashMap::new(),
             asked: HashMap::new(),
             team: false,
             adopt: false,
@@ -1350,6 +1354,7 @@ impl Hub {
             talk: None,
             flow_run: None,
             reviver: None,
+            findings: HashMap::new(),
             asked: HashMap::new(),
             team: true,
             adopt,
@@ -1743,13 +1748,14 @@ impl State {
         policy.allows(me.node.as_ref(), them.node.as_ref(), kin)
     }
 
-    /// `written`, one name, is an agent of `from`'s flow run that finished
-    /// and that a can-talk wire lets `from` ask, with no live agent of that
-    /// name: its seat, the run's reviver and what to revive it with.
+    /// `written`, one name, is an agent of `from`'s run that finished its
+    /// work (not one that was stopped, failed or declined) and that `from`
+    /// may ask (in a user's flow, over a can-talk wire), with no live agent
+    /// of that name: its seat, the run's reviver and what to revive it with.
     fn finished_peer(&self, from: u64, written: &str) -> Option<(u64, Reviver, Revive)> {
         let me = self.seats.get(&from)?;
         let run = self.runs.get(&me.run)?;
-        let (reviver, policy) = (run.reviver.clone()?, run.talk.as_ref()?);
+        let reviver = run.reviver.clone()?;
         let in_run = self.members(me.run);
         let named: Vec<u64> = in_run.into_iter().filter(|key| answers_to(&self.seats[key], written)).collect();
         if named.iter().any(|key| self.live(*key)) {
@@ -1758,7 +1764,11 @@ impl State {
         let key = *named.last()?;
         let seat = &self.seats[&key];
         let node = seat.node.clone()?;
-        if seat.proxy.is_some() || !policy.allows(me.node.as_ref(), Some(&node), Kin::Other) {
+        if seat.proxy.is_some() || run.talk.as_ref().is_some_and(|policy| !policy.allows(me.node.as_ref(), Some(&node), Kin::Other)) {
+            return None;
+        }
+        let saved = run.store.saved_agents(&run.session).ok()?;
+        if !saved.iter().any(|agent| same_name(&agent.name, &seat.name) && agent.status == "done") {
             return None;
         }
         let revive = Revive { name: seat.name.clone(), node, asker: me.name.clone(), question: 0, body: String::new() };
@@ -1840,11 +1850,21 @@ impl State {
                 return Err(self.refusal(from, &format!("@{}", seat.name)));
             }
             if seat.presence == Presence::Done {
-                return Err(format!(
-                    "@{} has finished (it yielded), so it can't receive messages; message @parent or a live peer instead \
-                     (`agents` lists them).",
-                    seat.name
-                ));
+                let name = &seat.name;
+                let mut ways = Vec::new();
+                if self.finished_peer(from, bare).is_some() {
+                    ways.push("`ask_agent` brings it back to answer a question".to_owned());
+                }
+                if self.runs.get(&me.run).is_some_and(|run| run.talk.is_none()) {
+                    ways.push(match seat.parent.filter(|parent| *parent != from).and_then(|parent| self.seat(parent)) {
+                        Some(lead) => format!("@{} can give it more work", lead.name),
+                        None => format!("`task` with `resume: \"{name}\"` gives it more work"),
+                    });
+                }
+                if ways.is_empty() {
+                    ways.push("message @parent or a live peer instead (`agents` lists them)".to_owned());
+                }
+                return Err(format!("@{name} has finished (it yielded), so it can't receive messages; {}.", ways.join("; ")));
             }
             return Ok(vec![*key]);
         }
@@ -2050,8 +2070,8 @@ impl Member {
         }
     }
 
-    /// How this root's flow run brings a finished agent back to answer a
-    /// question ([`Self::ask`]).
+    /// How this root's run brings a finished agent back to answer a question
+    /// ([`Self::ask`]).
     pub fn set_reviver(&self, reviver: Option<Reviver>) {
         let mut st = self.hub.lock();
         let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
@@ -2415,6 +2435,73 @@ impl Member {
                 }
             }
         }
+    }
+
+    /// Send what `review` (a result with `issues`, each with its `path`,
+    /// `severity`, `problem` and `fix`) found to the agents that made those
+    /// changes: at work, as a message; finished, for when they are resumed.
+    /// Minor ones and this agent's own parent's, which reads the review, are
+    /// left out. Returns who has what, for that parent. In a user's flow,
+    /// whose wires say who reads a review, nothing.
+    pub fn share_findings(&self, review: &serde_json::Value) -> Option<String> {
+        let mut st = self.hub.lock();
+        let (me, run) = st.run_of(self.key).ok()?;
+        if run.talk.is_some() {
+            return None;
+        }
+        let (parent, run_key) = (me.parent, me.run);
+        let mut found: BTreeMap<Arc<str>, Vec<String>> = BTreeMap::new();
+        for issue in review.get("issues")?.as_array()? {
+            let text = |key: &str| issue.get(key).and_then(serde_json::Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+            let (Some(path), Some(problem)) = (text("path"), text("problem")) else { continue };
+            let severity = text("severity").unwrap_or("major");
+            let Some(author) = run.work.author(path).filter(|_| severity != "minor") else { continue };
+            let fix = text("fix").map(|fix| format!(" Fix: {fix}")).unwrap_or_default();
+            found.entry(author.clone()).or_default().push(format!("- {path} ({severity}): {problem}{fix}"));
+        }
+        let (mut sent, mut kept) = (Vec::new(), Vec::new());
+        for (author, findings) in found {
+            let seats: Vec<u64> = st.members(run_key).into_iter().filter(|key| st.seats[key].name == author).collect();
+            let named = format!("@{author} ({})", findings.len());
+            match seats.iter().copied().find(|key| st.live(*key)) {
+                Some(key) if Some(key) == parent || key == self.key => {}
+                Some(key) => {
+                    let body = format!(
+                        "My review of what you changed found this. Fix what holds before you hand in; your lead has the verdict.\n{}",
+                        findings.join("\n")
+                    );
+                    match self.post(&mut st, Target::Direct(vec![key]), MessageKind::Message, &body, None, false) {
+                        Ok(_) => sent.push(named),
+                        Err(error) => log::warn!("flock: @{author} didn't get the findings of @{}: {error}", self.name),
+                    }
+                }
+                None if seats.is_empty() => {}
+                None => {
+                    st.runs.get_mut(&run_key)?.findings.entry(author).or_default().extend(findings);
+                    kept.push(named);
+                }
+            }
+        }
+        let mut notes = Vec::new();
+        if !sent.is_empty() {
+            notes.push(format!("Sent to who made the change and is still at work: {}.", sent.join(", ")));
+        }
+        if !kept.is_empty() {
+            notes.push(format!(
+                "Made by agents that have finished: {}. `task` with `resume: <name>` brings one back with its findings in its prompt, \
+                 so don't repeat them.",
+                kept.join(", ")
+            ));
+        }
+        (!notes.is_empty()).then(|| notes.join("\n"))
+    }
+
+    /// What reviews found in this agent's changes after it finished, once.
+    pub fn take_findings(&self) -> Option<String> {
+        let mut st = self.hub.lock();
+        let run = st.seats.get(&self.key)?.run;
+        let findings = st.runs.get_mut(&run)?.findings.remove(&self.name)?;
+        Some(format!("A review of what you changed found:\n{}", findings.join("\n")))
     }
 
     /// What [`Self::changed`] left for this agent to read, once.
@@ -3061,8 +3148,8 @@ impl Member {
     }
 
     /// Ask one agent `question` and block until it answers, `timeout`
-    /// passes or `abort` fires. An agent of the flow run that finished
-    /// already, asked over a can-talk wire, comes back from its own
+    /// passes or `abort` fires. An agent of the run that finished already (in
+    /// a user's flow, asked over a can-talk wire) comes back from its own
     /// transcript to answer (nothing after it runs again).
     pub fn ask(&self, to: &str, question: &str, timeout: Duration, abort: &AbortSignal) -> Result<Asked, String> {
         if question.trim().is_empty() {
@@ -3496,6 +3583,10 @@ impl Member {
                  replaces the older one."
             }
         };
+        let finished = match run.talk {
+            Some(_) => "messages to it fail after that",
+            None => "messages to it fail after that, but `ask_agent` still brings it back to answer a question",
+        };
         let Some(parent) = me.parent else {
             return format!(
                 "You are @{name}, the lead of this Flock run: the user talks to you, and the agents you start report to \
@@ -3507,8 +3598,8 @@ impl Member {
                  asking for a status.\n\
                  - The board (`task_add`) is for work not assigned one-to-one: a queue several agents `task_claim` \
                  from, or items found along the way.\n\
-                 - An agent leaves the run when it yields, and messages to it fail after that; to give it more work, \
-                 `resume` it with `task`.{brief}",
+                 - An agent leaves the run when it yields, and {finished}; to give it more work, `resume` it with \
+                 `task`.{brief}",
                 name = self.name
             );
         };
@@ -3618,7 +3709,8 @@ fn result_summary(envelope: &str) -> String {
         .map(|f| format!(" [files: {f}]"))
         .unwrap_or_default();
     let output = envelope.split_once("<output>").map_or(envelope, |(_, rest)| rest.split("</output>").next().unwrap_or(rest));
-    format!("{status}{files}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
+    let rule = if status == "declined" { " (the user's to decide: don't start it again)" } else { "" };
+    format!("{status}{rule}{files}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
 }
 
 /// The brief a resumed session's team had recorded.
