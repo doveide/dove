@@ -6,7 +6,12 @@
 //! question shows its choices, ticks with Send when it takes several,
 //! "Other…" (a field for the user's own answer) and Dismiss.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dove_agents::{Approval, ApprovalKind, Attachment, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, ask_reply};
 use gpui_kit::assets::IconName;
@@ -55,6 +60,7 @@ pub struct NeedsPanel {
     ticked: HashMap<Arc<str>, Vec<Arc<str>>>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
+    redraw_due: Cell<Option<Instant>>,
     _subscriptions: Vec<Subscription>,
     _answer_subscription: Option<Subscription>,
     _direction_subscription: Option<Subscription>,
@@ -81,6 +87,7 @@ impl NeedsPanel {
             ticked: HashMap::new(),
             focus_handle: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            redraw_due: Cell::new(None),
             _subscriptions: subscriptions,
             _answer_subscription: None,
             _direction_subscription: None,
@@ -249,6 +256,22 @@ impl NeedsPanel {
         cx.notify();
     }
 
+    fn redraw_in(&self, after: Duration, cx: &Context<Self>) {
+        let due = Instant::now() + after;
+        if self.redraw_due.get().is_some_and(|scheduled| scheduled <= due) {
+            return;
+        }
+        self.redraw_due.set(Some(due));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                this.redraw_due.set(None);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_need(
         &self,
         need: &Need,
@@ -269,10 +292,18 @@ impl NeedsPanel {
                     .any(|approval| approval.id == *id && approval.options.iter().any(|option| option.id.as_ref() == GUARD_CHANGE)) =>
             {
                 let approval = session.approvals().find(|approval| approval.id == *id)?.clone();
+                if approval.expires_at.is_some() {
+                    self.redraw_in(Duration::from_secs(1), cx);
+                }
                 let who = worker.as_deref().map_or_else(|| session.info().name.to_string(), str::to_string);
-                let heading = match session.guard_pause(&approval.id) {
-                    Some(firing) => format!("Guard · {} · paused {who}", crate::panes::agent::guard_subject(firing)),
-                    None => format!("Guard · paused {who}"),
+                let countdown = crate::panes::agent::guard_countdown_label(approval.expires_at, crate::panes::agent::guard_now_ms());
+                let heading = match (session.guard_pause(&approval.id), countdown.as_deref()) {
+                    (Some(firing), Some(countdown)) => {
+                        format!("Guard · {} · paused {who} · {countdown}", crate::panes::agent::guard_subject(firing))
+                    }
+                    (Some(firing), None) => format!("Guard · {} · paused {who}", crate::panes::agent::guard_subject(firing)),
+                    (None, Some(countdown)) => format!("Guard · paused {who} · {countdown}"),
+                    (None, None) => format!("Guard · paused {who}"),
                 };
                 let changing = self.directing.as_ref().is_some_and(|(open, _)| *open == approval.id);
                 let mut buttons: Vec<AnyElement> = Vec::new();

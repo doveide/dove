@@ -917,6 +917,7 @@ fn resumed_conversation_restores_pattern_guard_ladder_rung() {
         dropped: None,
         pause: None,
         answer: None,
+        auto_continued_secs: None,
         agent: None,
         tokens_saved: None,
         tokens_wasted: 0,
@@ -950,6 +951,7 @@ fn a_resumed_conversation_remembers_what_fired() {
         dropped: None,
         pause: None,
         answer: None,
+        auto_continued_secs: None,
         agent: None,
         tokens_saved: None,
         tokens_wasted: 0,
@@ -1199,6 +1201,7 @@ fn stats_sum_firings_and_mark_false_alarms() {
         dropped: None,
         pause: None,
         answer: None,
+        auto_continued_secs: None,
         agent: None,
         tokens_saved: Some(100),
         tokens_wasted: 10,
@@ -1228,4 +1231,92 @@ fn stats_sum_firings_and_mark_false_alarms() {
     let g = &stats[0];
     assert_eq!((g.fires, g.rewinds, g.pauses, g.nudges, g.false_alarms), (2, 1, 1, 0, 1));
     assert_eq!((g.tokens_saved, g.tokens_wasted, g.last_at), (200, 20, Some(5)));
+}
+
+#[test]
+fn pause_mode_settings_parse_persist_and_nudge_mode_downgrades_pauses() {
+    let tmp = Tmp::new("pause-mode");
+    let cat = super::catalog(&tmp.0, &tmp.0);
+    assert_eq!(cat.pause_mode, dove_agent_model::GuardPauseMode::AutoContinue);
+    assert_eq!(cat.pause_timeout_secs, super::DEFAULT_PAUSE_TIMEOUT_SECS);
+
+    super::set_pause_mode(&tmp.0, dove_agent_model::GuardPauseMode::Wait).unwrap();
+    super::set_pause_timeout_secs(&tmp.0, 45).unwrap();
+    let cat = super::catalog(&tmp.0, &tmp.0);
+    assert_eq!(cat.pause_mode, dove_agent_model::GuardPauseMode::Wait);
+    assert_eq!(cat.pause_timeout_secs, 45);
+
+    super::set_pause_mode(&tmp.0, dove_agent_model::GuardPauseMode::Nudge).unwrap();
+    let cat = super::catalog(&tmp.0, &tmp.0);
+    assert_eq!(cat.pause_mode, dove_agent_model::GuardPauseMode::Nudge);
+
+    // In Nudge mode, a guard whose ladder reaches Pause downgrades to Nudge
+    // instead of returning Act::Pause.
+    let pattern =
+        parse_guard("no-rm-rf", "---\ncondition: 'rm -rf'\nladder: [pause]\n---\nDon't run rm -rf.\n", source(GuardOrigin::Project))
+            .unwrap();
+    let mut book = GuardBook::of(vec![Arc::new(Compiled::new(pattern).unwrap())]);
+    book.settings.pause_mode = dove_agent_model::GuardPauseMode::Nudge;
+    let (mut guards, _) = Guards::new(&book, &[], Vec::new(), None, None, tmp.0.clone());
+    guards.new_turn();
+    let mut scan = guards.scan("fake/m1").expect("scan");
+    let hit = scan.text(0, "rm -rf build", false).expect("hit");
+    guards.on_hit(&scan, hit);
+    assert!(matches!(guards.decide(false, &no_items), Act::Go), "Pause rung downgraded to Nudge");
+    let nudges = guards.take_nudges();
+    assert_eq!(nudges.len(), 1);
+    assert_eq!(nudges[0].1.response, GuardResponse::Nudge);
+    assert!(nudges[0].2.contains("Don't run rm -rf."));
+}
+
+#[test]
+fn stats_record_auto_continues_separately_and_migrate_old_db() {
+    let tmp = Tmp::new("stats-auto");
+    // Simulate a legacy guards.db without the `auto_continue` column.
+    let db = rusqlite::Connection::open(tmp.0.join("guards.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE firings (
+            id TEXT PRIMARY KEY,
+            guard TEXT NOT NULL,
+            session TEXT,
+            response TEXT NOT NULL,
+            tokens_saved INTEGER NOT NULL DEFAULT 0,
+            tokens_wasted INTEGER NOT NULL DEFAULT 0,
+            judge_cost_usd REAL NOT NULL DEFAULT 0,
+            false_alarm INTEGER NOT NULL DEFAULT 0,
+            at INTEGER NOT NULL
+        );",
+    )
+    .unwrap();
+    drop(db);
+
+    let mut auto = dove_agent_model::GuardFiring {
+        id: "f-auto".into(),
+        guard: "builtin/same-call".into(),
+        name: "Same call repeated".into(),
+        kind: GuardKind::Behaviour,
+        source: source(GuardOrigin::Builtin),
+        trigger: GuardTrigger::Behaviour { detector: Detector::SameCall, count: 3, detail: "cargo test".into() },
+        summary: "same call ×3".into(),
+        response: GuardResponse::Pause,
+        message: String::new(),
+        why: String::new(),
+        tool: None,
+        dropped: None,
+        pause: Some("guard-1".into()),
+        answer: Some(dove_agent_model::GuardAnswer::Continue),
+        auto_continued_secs: Some(30),
+        agent: None,
+        tokens_saved: None,
+        tokens_wasted: 0,
+        at: 10,
+        also: Vec::new(),
+    };
+    super::stats::record(&tmp.0, Some("s"), &auto).unwrap();
+    auto.id = "f-user".into();
+    auto.auto_continued_secs = None;
+    super::stats::record(&tmp.0, Some("s"), &auto).unwrap();
+    let stats = super::stats(&tmp.0);
+    assert_eq!(stats.len(), 1);
+    assert_eq!((stats[0].fires, stats[0].pauses, stats[0].auto_continues), (2, 2, 1));
 }

@@ -5310,6 +5310,7 @@ impl Agent {
                     },
                 ],
                 request: None,
+                expires_at: None,
             };
             (self.emit)(Event::ApprovalRequested(approval));
             self.set_status(Status::NeedsYou);

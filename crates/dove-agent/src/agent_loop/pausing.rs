@@ -367,6 +367,7 @@ impl Agent {
             tool: None,
             options,
             request: None,
+            expires_at: None,
         };
         let relayed = self.raise(approval);
         let deadline = Instant::now() + delay;
@@ -544,6 +545,7 @@ impl Agent {
             tool: None,
             options,
             request: None,
+            expires_at: None,
         };
         if let (Some(run), Some(node)) = (&self.flow_run, &self.node) {
             run.paused(node, &reason, &said);

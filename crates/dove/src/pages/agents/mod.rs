@@ -1525,7 +1525,11 @@ fn pending(approval: &Approval, task: &TaskSummary, session: &AgentSession) -> P
     // Continue), never an Allow ([`tasks::offers`]).
     let waits = tasks::Waits::of(approval);
     if let Some(paused) = tasks::offers::paused(waits, &approval.title, approval.detail.as_deref()) {
-        ask = board::Ask { line: paused, command: None };
+        let line = match crate::panes::agent::guard_countdown_label(approval.expires_at, crate::panes::agent::guard_now_ms()) {
+            Some(countdown) => format!("{paused} · {countdown}"),
+            None => paused,
+        };
+        ask = board::Ask { line, command: None };
     }
     let choices = if question {
         approval

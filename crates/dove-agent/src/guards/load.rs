@@ -5,6 +5,8 @@
 //! ```json
 //! "guards": {
 //!   "enabled": true,
+//!   "pauseMode": "auto_continue",
+//!   "pauseTimeoutSecs": 30,
 //!   "off": ["builtin/reread"],
 //!   "on": ["draft-guard"],
 //!   "packs": { "deepseek": false },
@@ -24,9 +26,12 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use dove_agent_model::{Detector, GuardId, GuardOrigin, GuardProblem, GuardResponse, GuardSource};
+use dove_agent_model::{Detector, GuardId, GuardOrigin, GuardPauseMode, GuardProblem, GuardResponse, GuardSource};
 use dove_flow::GuardRef;
 use serde_json::{Map, Value};
+
+/// How long a paused guard waits before continuing on its own by default.
+pub const DEFAULT_PAUSE_TIMEOUT_SECS: u32 = 30;
 
 use super::{
     packs::{PACKS, builtin_guards},
@@ -38,6 +43,10 @@ use super::{
 pub(crate) struct GuardSettings {
     /// Guards at all (on unless `false`).
     pub enabled: bool,
+    /// What happens when a guard reaches its `Pause` rung.
+    pub pause_mode: GuardPauseMode,
+    /// Seconds to wait before auto-continuing in [`GuardPauseMode::AutoContinue`].
+    pub pause_timeout_secs: u32,
     pub off: HashSet<String>,
     pub on: HashSet<String>,
     pub packs: HashMap<String, bool>,
@@ -58,6 +67,8 @@ impl Default for GuardSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            pause_mode: GuardPauseMode::AutoContinue,
+            pause_timeout_secs: DEFAULT_PAUSE_TIMEOUT_SECS,
             off: HashSet::new(),
             on: HashSet::new(),
             packs: HashMap::new(),
@@ -76,6 +87,12 @@ impl GuardSettings {
         let Some(guards) = config.and_then(|config| config.get("guards")) else { return settings };
         if let Some(on) = guards.get("enabled").and_then(Value::as_bool) {
             settings.enabled = on;
+        }
+        if let Some(mode) = guards.get("pauseMode").and_then(Value::as_str).and_then(parse_pause_mode) {
+            settings.pause_mode = mode;
+        }
+        if let Some(secs) = guards.get("pauseTimeoutSecs").and_then(Value::as_u64) {
+            settings.pause_timeout_secs = secs.clamp(1, 3600) as u32;
         }
         let ids = |key: &str| -> HashSet<String> {
             guards
@@ -138,10 +155,14 @@ impl GuardSettings {
 
 /// Every guard the user has for a project, the packs, and what couldn't be
 /// read.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Catalog {
     /// Guards at all (`guards.enabled`).
     pub enabled: bool,
+    /// What happens when a guard reaches its `Pause` rung (`guards.pauseMode`).
+    pub pause_mode: GuardPauseMode,
+    /// Seconds before a paused guard continues on its own (`guards.pauseTimeoutSecs`).
+    pub pause_timeout_secs: u32,
     /// Guards drafted from the user's corrections (`guards.learn`).
     pub learn: bool,
     /// Built-in first, then the project's and the personal ones; a
@@ -149,6 +170,20 @@ pub struct Catalog {
     pub guards: Vec<Guard>,
     pub packs: Vec<Pack>,
     pub problems: Vec<GuardProblem>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pause_mode: GuardPauseMode::AutoContinue,
+            pause_timeout_secs: DEFAULT_PAUSE_TIMEOUT_SECS,
+            learn: false,
+            guards: Vec::new(),
+            packs: Vec::new(),
+            problems: Vec::new(),
+        }
+    }
 }
 
 /// A built-in pack.
@@ -202,7 +237,15 @@ pub fn catalog(cwd: &Path, agent_dir: &Path) -> Catalog {
             guards: guards.iter().filter(|guard| guard.source.pack.as_deref() == Some(pack.id)).map(|guard| guard.id.clone()).collect(),
         })
         .collect();
-    Catalog { enabled: settings.enabled, learn: settings.learn, guards, packs, problems }
+    Catalog {
+        enabled: settings.enabled,
+        pause_mode: settings.pause_mode,
+        pause_timeout_secs: settings.pause_timeout_secs,
+        learn: settings.learn,
+        guards,
+        packs,
+        problems,
+    }
 }
 
 /// The guards of every source, unsettled, and the problems.
@@ -346,6 +389,38 @@ pub fn set_guards_enabled(agent_dir: &Path, on: bool) -> anyhow::Result<()> {
     update_guards(agent_dir, |guards| {
         guards.insert("enabled".to_owned(), on.into());
     })
+}
+
+/// What happens when a guard reaches its `Pause` rung (`guards.pauseMode`).
+pub fn set_pause_mode(agent_dir: &Path, mode: GuardPauseMode) -> anyhow::Result<()> {
+    update_guards(agent_dir, |guards| {
+        guards.insert("pauseMode".to_owned(), pause_mode_name(mode).into());
+    })
+}
+
+/// Seconds before a paused guard continues on its own (`guards.pauseTimeoutSecs`).
+pub fn set_pause_timeout_secs(agent_dir: &Path, secs: u32) -> anyhow::Result<()> {
+    let secs = secs.clamp(1, 3600);
+    update_guards(agent_dir, |guards| {
+        guards.insert("pauseTimeoutSecs".to_owned(), secs.into());
+    })
+}
+
+fn parse_pause_mode(raw: &str) -> Option<GuardPauseMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto_continue" | "auto-continue" | "continue" => Some(GuardPauseMode::AutoContinue),
+        "wait" => Some(GuardPauseMode::Wait),
+        "nudge" | "never_pause" | "never-pause" => Some(GuardPauseMode::Nudge),
+        _ => None,
+    }
+}
+
+fn pause_mode_name(mode: GuardPauseMode) -> &'static str {
+    match mode {
+        GuardPauseMode::AutoContinue => "auto_continue",
+        GuardPauseMode::Wait => "wait",
+        GuardPauseMode::Nudge => "nudge",
+    }
 }
 
 /// Guards drafted from the user's corrections (`guards.learn`).

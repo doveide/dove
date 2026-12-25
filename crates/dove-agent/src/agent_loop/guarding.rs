@@ -2,11 +2,15 @@
 //! they say (`guards::engine`). A session where nothing fires sends and
 //! saves exactly what it would without guards.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dove_agent_model::{
-    Approval, ApprovalKind, ApprovalOption, Event, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring, GuardResponse,
-    ItemId, NoticeLevel, Status,
+    Approval, ApprovalKind, ApprovalOption, Event, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring, GuardPauseMode,
+    GuardResponse, ItemId, NoticeLevel, Status,
 };
 use dove_llm::{AssistantMessage, Content, Json, Model, StopReason, StreamOptions, ToolResultMessage};
 
@@ -504,6 +508,8 @@ impl Agent {
     }
 
     /// Hold everything and ask the user: Continue / Change approach / Stop.
+    /// In [`GuardPauseMode::AutoContinue`], continues on its own once the
+    /// timeout passes with no answer.
     /// `held`: the paused step hasn't run (it is dropped unless it goes on).
     fn guard_pause(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>, held: bool) -> Answered {
         self.approvals_requested += 1;
@@ -512,6 +518,15 @@ impl Agent {
             None => format!("guard-{}", self.approvals_requested).into(),
         };
         firing.pause = Some(id.clone());
+        let auto_timeout = (self.guards.pause_mode() == GuardPauseMode::AutoContinue).then(|| {
+            let duration =
+                self.shared.hooks.guard_auto_continue.unwrap_or_else(|| Duration::from_secs(u64::from(self.guards.pause_timeout_secs())));
+            let secs = if duration.is_zero() { 0 } else { duration.as_secs().max(1).min(u64::from(u32::MAX)) as u32 };
+            (duration, secs)
+        });
+        let deadline = auto_timeout.map(|(duration, _)| Instant::now() + duration);
+        let expires_at =
+            auto_timeout.map(|(duration, _)| crate::agent_loop::now_ms().saturating_add(duration.as_millis().min(i64::MAX as u128) as i64));
         let (title, detail) = pause_question(&firing, self.agent_name.as_deref());
         let option = |id: &str, label: &str, kind| ApprovalOption { id: id.into(), label: label.into(), kind };
         let approval = Approval {
@@ -520,6 +535,7 @@ impl Agent {
             detail: Some(detail),
             tool: firing.tool.clone(),
             request: None,
+            expires_at,
             options: vec![
                 option(GUARD_CONTINUE, "Continue", ApprovalKind::AllowOnce),
                 option(GUARD_CHANGE, "Change approach", ApprovalKind::Choice),
@@ -534,9 +550,16 @@ impl Agent {
                 true
             }
             (None, true) => {
-                // Nobody can answer: never spend on silently.
+                if auto_timeout.is_some() {
+                    self.notice(
+                        NoticeLevel::Warning,
+                        format!("Guard “{}” paused ({}): continued automatically (no one to ask).", firing.name, firing.summary),
+                    );
+                    return self.guard_answered(firing, sighting, GuardAnswer::Continue, Some(0), held);
+                }
+                // Nobody can answer in Wait mode: never spend on silently.
                 self.notice(NoticeLevel::Warning, format!("Stopped by guard “{}”: {} (no one to ask).", firing.name, firing.summary));
-                return self.guard_answered(firing, sighting, GuardAnswer::Stop, held);
+                return self.guard_answered(firing, sighting, GuardAnswer::Stop, None, held);
             }
             _ => {
                 (self.emit)(Event::ApprovalRequested(approval));
@@ -544,6 +567,7 @@ impl Agent {
             }
         };
         self.set_status(Status::NeedsYou);
+        let mut auto_continued = None;
         let answer = loop {
             if self.abort.is_aborted() || self.closed {
                 break GuardAnswer::Stop;
@@ -564,8 +588,17 @@ impl Agent {
             if !self.steering.is_empty() {
                 break GuardAnswer::Message;
             }
-            if let Some(message) = self.next(None) {
-                self.background(message);
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                auto_continued = auto_timeout.map(|(_, secs)| secs);
+                break GuardAnswer::Continue;
+            }
+            match self.next(deadline) {
+                Some(message) => self.background(message),
+                None if deadline.is_some_and(|at| Instant::now() >= at) => {
+                    auto_continued = auto_timeout.map(|(_, secs)| secs);
+                    break GuardAnswer::Continue;
+                }
+                None => {}
             }
         };
         // A relayed request still queued (the turn was stopped) is taken back.
@@ -576,13 +609,20 @@ impl Agent {
         if !self.abort.is_aborted() {
             self.set_status(Status::Working);
         }
-        self.guard_answered(firing, sighting, answer, held)
+        self.guard_answered(firing, sighting, answer, auto_continued, held)
     }
 
     /// Record the answer on the firing (shown again, saved) and in the
     /// guard's state; a change of approach, or a message that answered it,
     /// becomes the correction text.
-    fn guard_answered(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>, answer: GuardAnswer, held: bool) -> Answered {
+    fn guard_answered(
+        &mut self,
+        mut firing: GuardFiring,
+        sighting: Option<Sighting>,
+        answer: GuardAnswer,
+        auto_continued_secs: Option<u32>,
+        held: bool,
+    ) -> Answered {
         self.guards.answered(&firing, sighting.as_ref(), &answer);
         let answered = match &answer {
             GuardAnswer::Continue => Answered::Go,
@@ -594,6 +634,7 @@ impl Agent {
             firing.message = direction.clone();
         }
         firing.answer = Some(answer);
+        firing.auto_continued_secs = auto_continued_secs;
         if firing.response == GuardResponse::Pause {
             self.guard_emit(&firing);
         }

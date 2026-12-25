@@ -1630,11 +1630,15 @@ impl Transcript {
             Event::Exited { error: Some(error), .. } => self.line(&format!("✗ exited: {error}")),
             Event::Flow(flow) => self.flow(flow),
             Event::Guard(firing) => {
-                let response = match (&firing.answer, firing.response) {
-                    (Some(answer), _) => format!("answered {answer:?}"),
-                    (None, dove_agents::model::GuardResponse::Nudge) => "nudged".to_owned(),
-                    (None, dove_agents::model::GuardResponse::Rewind) => "rewound".to_owned(),
-                    (None, dove_agents::model::GuardResponse::Pause) => "paused".to_owned(),
+                let response = match (&firing.answer, firing.auto_continued_secs, firing.response) {
+                    (Some(dove_agents::model::GuardAnswer::Continue), Some(0), _) => "continued automatically (no answer)".to_owned(),
+                    (Some(dove_agents::model::GuardAnswer::Continue), Some(secs), _) => {
+                        format!("continued after {secs}s (no answer)")
+                    }
+                    (Some(answer), _, _) => format!("answered {answer:?}"),
+                    (None, _, dove_agents::model::GuardResponse::Nudge) => "nudged".to_owned(),
+                    (None, _, dove_agents::model::GuardResponse::Rewind) => "rewound".to_owned(),
+                    (None, _, dove_agents::model::GuardResponse::Pause) => "paused".to_owned(),
                 };
                 self.line(&format!("⛨ guard {}: {} · {response}", firing.name, firing.summary));
             }
@@ -2144,6 +2148,7 @@ mod tests {
             detail: None,
             tool: None,
             request: None,
+            expires_at: None,
             options: options
                 .iter()
                 .map(|(id, kind)| dove_agents::model::ApprovalOption { id: (*id).into(), label: format!("{id} label"), kind: *kind })

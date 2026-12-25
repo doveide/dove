@@ -14,7 +14,7 @@ use std::{
 };
 
 use dove_agent::guards::{self as engine, Catalog, Guard, Sample, TestOutcome};
-use dove_agents::{GuardId, GuardOrigin, GuardSource, GuardStats, GuardSuggestion};
+use dove_agents::{GuardId, GuardOrigin, GuardPauseMode, GuardSource, GuardStats, GuardSuggestion};
 use gpui_kit::*;
 
 pub struct GuardLibrary {
@@ -222,6 +222,13 @@ impl GuardLibrary {
         self.catalog.enabled = on;
         cx.notify();
         self.write(move |dir| engine::set_guards_enabled(dir, on), cx);
+    }
+
+    /// What happens when a guard reaches its `Pause` rung.
+    pub fn set_pause_mode(&mut self, mode: GuardPauseMode, cx: &mut Context<Self>) {
+        self.catalog.pause_mode = mode;
+        cx.notify();
+        self.write(move |dir| engine::set_pause_mode(dir, mode), cx);
     }
 
     /// Save guard `id` as `text` in `dir` (a guards folder); the path, or

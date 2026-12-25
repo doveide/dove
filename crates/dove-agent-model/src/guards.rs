@@ -43,6 +43,21 @@ pub enum GuardResponse {
     Pause,
 }
 
+/// What happens when a guard reaches its `Pause` rung.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardPauseMode {
+    /// Wait for the configured timeout (30 s by default), then continue on its
+    /// own if nobody answers.
+    #[default]
+    AutoContinue,
+    /// Hold and wait indefinitely until the user answers.
+    Wait,
+    /// Never pause: downgrade `Pause` rungs to `Nudge` so the agent keeps
+    /// running and still receives the guard's correction message.
+    Nudge,
+}
+
 /// Where a guard came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,6 +206,11 @@ pub struct GuardFiring {
     pub pause: Option<Arc<str>>,
     /// A pause, once answered.
     pub answer: Option<GuardAnswer>,
+    /// When a pause continued on its own because nobody answered within the
+    /// timeout: the timeout in seconds (`0` when no one could answer, e.g.
+    /// headless). Recorded separately from user answers in stats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_continued_secs: Option<u32>,
     /// The worker it fired for (`None`: the session's own agent).
     pub agent: Option<Arc<str>>,
     /// Estimated tokens it saved (a rewound edit's retry instead of a fix-up
@@ -245,6 +265,9 @@ pub struct GuardStats {
     pub nudges: u64,
     pub rewinds: u64,
     pub pauses: u64,
+    /// Pauses that continued on their own after nobody answered.
+    #[serde(default)]
+    pub auto_continues: u64,
     pub false_alarms: u64,
     pub tokens_saved: u64,
     pub tokens_wasted: u64,

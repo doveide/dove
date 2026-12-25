@@ -21,7 +21,7 @@ use std::{
 };
 
 use dove_agent::guards::{Guard, Sample, TestOutcome, backtest::Backtest};
-use dove_agents::{GuardFiring, GuardId, GuardOrigin, GuardResponse, GuardStats, GuardStream, GuardSuggestion};
+use dove_agents::{GuardFiring, GuardId, GuardOrigin, GuardPauseMode, GuardResponse, GuardStats, GuardStream, GuardSuggestion};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
@@ -434,8 +434,57 @@ impl GuardsPage {
 
     fn render_master(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let catalog = self.library.read(cx).catalog();
-        let (on, learn) = (catalog.enabled, catalog.learn);
-        let (library, learning) = (self.library.clone(), self.library.clone());
+        let (on, learn, pause_mode, timeout_secs) = (catalog.enabled, catalog.learn, catalog.pause_mode, catalog.pause_timeout_secs);
+        let (library, learning, pausing) = (self.library.clone(), self.library.clone(), self.library.clone());
+        let pause_desc: SharedString = match pause_mode {
+            GuardPauseMode::AutoContinue => {
+                format!("Waits {timeout_secs} s for your answer, then continues on its own so unattended runs don't stall.").into()
+            }
+            GuardPauseMode::Wait => "Holds the agent until you click Continue, Change approach, or Stop.".into(),
+            GuardPauseMode::Nudge => "Never pauses. Sends the guard's reminder to the agent and keeps running.".into(),
+        };
+        let auto_label = format!("Continue after {timeout_secs} s");
+        let pause_choices = [
+            (GuardPauseMode::AutoContinue, SharedString::from(auto_label)),
+            (GuardPauseMode::Wait, SharedString::new_static("Wait")),
+            (GuardPauseMode::Nudge, SharedString::new_static("Never pause")),
+        ];
+        let hover_text = t.text_secondary;
+        let pause_picker = h_flex()
+            .id("guards-pause-mode")
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(t.border)
+            .when(!on, |picker| picker.opacity(0.5))
+            .child(self.probe("pause-mode"))
+            .children(pause_choices.into_iter().enumerate().map(|(ix, (mode, label))| {
+                let active = pause_mode == mode;
+                let pausing = pausing.clone();
+                div()
+                    .id(("guards-pause-mode-opt", ix))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .tab_index(0)
+                    .focus_visible(|style| style.text_color(t.accent))
+                    .map(|segment| {
+                        if active {
+                            segment.bg(t.hover_bg).font_weight(FontWeight::MEDIUM).text_color(t.text)
+                        } else {
+                            segment.text_color(t.text_muted).cursor_pointer().hover(move |style| style.text_color(hover_text))
+                        }
+                    })
+                    .on_click(move |_, _, cx| {
+                        if !active {
+                            pausing.update(cx, |library, cx| library.set_pause_mode(mode, cx));
+                        }
+                    })
+                    .child(label)
+            }));
         card(t)
             .child(row(
                 "Guards".into(),
@@ -453,6 +502,7 @@ impl GuardsPage {
                 false,
                 t,
             ))
+            .child(row("When a guard would pause".into(), Some(pause_desc), Some(pause_picker.into_any_element()), false, t))
             .child(row(
                 "Learn from my corrections".into(),
                 Some(
@@ -1489,6 +1539,9 @@ fn stats_text(stats: Option<&GuardStats>) -> String {
     }
     parts.push(plural(stats.rewinds, "rewind", "rewinds"));
     parts.push(plural(stats.pauses, "pause", "pauses"));
+    if stats.auto_continues > 0 {
+        parts.push(plural(stats.auto_continues, "auto-continue", "auto-continues"));
+    }
     parts.push(plural(stats.false_alarms, "false alarm", "false alarms"));
     parts.extend(marked);
     parts.join(" · ")

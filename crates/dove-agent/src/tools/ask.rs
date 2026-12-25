@@ -123,6 +123,7 @@ impl AskQuestion {
             detail: (!details.is_empty()).then(|| details.join("\n")),
             tool: None,
             request: None,
+            expires_at: None,
             options,
         }
     }

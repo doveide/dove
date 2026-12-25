@@ -125,6 +125,9 @@ pub(crate) struct Hooks {
     /// How often a pause looks for the provider or the network coming back
     /// ("Dove tries every minute").
     pub try_every: Duration,
+    /// Override for how long a paused guard waits before continuing on its own
+    /// in `GuardPauseMode::AutoContinue` (`None`: use `GuardSettings::pause_timeout_secs`).
+    pub guard_auto_continue: Option<Duration>,
 }
 
 impl Default for Hooks {
@@ -138,6 +141,7 @@ impl Default for Hooks {
             wait_limits: crate::tools::waiting::Limits::default(),
             pause_on_trouble: !cfg!(test),
             try_every: Duration::from_secs(60),
+            guard_auto_continue: None,
         }
     }
 }

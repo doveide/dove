@@ -10,8 +10,8 @@ use std::{
 };
 
 use dove_agent_model::{
-    AlsoFired, Detector, DroppedPartial, GuardAnswer, GuardFiring, GuardId, GuardKind, GuardProblem, GuardResponse, GuardStream,
-    GuardTrigger,
+    AlsoFired, Detector, DroppedPartial, GuardAnswer, GuardFiring, GuardId, GuardKind, GuardPauseMode, GuardProblem, GuardResponse,
+    GuardStream, GuardTrigger,
 };
 use dove_flow::GuardRef;
 
@@ -153,6 +153,8 @@ impl Pending {
 
 pub(crate) struct Guards {
     on: bool,
+    pause_mode: GuardPauseMode,
+    pause_timeout_secs: u32,
     guards: Arc<Vec<Arc<Compiled>>>,
     who: Who,
     agent: Option<Arc<str>>,
@@ -190,6 +192,8 @@ impl Guards {
         let (guards, problems) = if book.settings.enabled { book.for_agent(refs) } else { (Vec::new(), Vec::new()) };
         let guards = Self {
             on: book.settings.enabled && !guards.is_empty(),
+            pause_mode: book.settings.pause_mode,
+            pause_timeout_secs: book.settings.pause_timeout_secs,
             guards: Arc::new(guards),
             who: Who { model: String::new(), roles, node },
             agent,
@@ -228,6 +232,14 @@ impl Guards {
 
     pub fn is_on(&self) -> bool {
         self.on
+    }
+
+    pub fn pause_mode(&self) -> GuardPauseMode {
+        self.pause_mode
+    }
+
+    pub fn pause_timeout_secs(&self) -> u32 {
+        self.pause_timeout_secs
     }
 
     /// Whether a guard in force for this agent watches `detector` (so its
@@ -495,6 +507,9 @@ impl Guards {
             .into_iter()
             .map(|item| {
                 let mut response = self.rung(&self.guards[item.guard], item.key());
+                if response == GuardResponse::Pause && self.pause_mode == GuardPauseMode::Nudge {
+                    response = GuardResponse::Nudge;
+                }
                 if response == GuardResponse::Rewind && (!before_run || !item.interruptible) {
                     response = GuardResponse::Nudge;
                 }
@@ -569,6 +584,7 @@ impl Guards {
             dropped: None,
             pause: None,
             answer: None,
+            auto_continued_secs: None,
             agent: self.agent.clone(),
             tokens_saved: None,
             tokens_wasted,

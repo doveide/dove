@@ -978,7 +978,15 @@ impl Runner {
                     tool_call.and_then(|tc| tc.get("toolCallId")).and_then(Value::as_str).map(|id| ItemId::from(format!("acp-tool-{id}")));
                 let detail = tool_call.and_then(|tc| tc.get("rawInput")).filter(|v| !v.is_null()).map(Value::to_string);
                 self.pending_permissions.insert(approval_id.clone(), req_id);
-                self.emit(Event::ApprovalRequested(Approval { id: approval_id, title, detail, tool, options, request: None }));
+                self.emit(Event::ApprovalRequested(Approval {
+                    id: approval_id,
+                    title,
+                    detail,
+                    tool,
+                    options,
+                    request: None,
+                    expires_at: None,
+                }));
                 self.emit(Event::Status(Status::NeedsYou));
             }
             _ => {

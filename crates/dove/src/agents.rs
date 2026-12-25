@@ -3235,6 +3235,7 @@ pub(crate) mod tests {
         let approval = Approval {
             id: "q".into(),
             request: None,
+            expires_at: None,
             title: "Run cargo test?".into(),
             detail: None,
             tool: Some("t".into()),
@@ -3259,6 +3260,7 @@ pub(crate) mod tests {
         let approval = |id: &str| Approval {
             id: id.into(),
             request: None,
+            expires_at: None,
             title: "Rate limited".into(),
             detail: None,
             tool: None,
@@ -4187,6 +4189,7 @@ pub(crate) mod tests {
         let approval = Approval {
             id: "Csv-approval-1".into(),
             request: None,
+            expires_at: None,
             title: "Run cargo test?".into(),
             detail: None,
             tool: Some("e".into()),

@@ -958,6 +958,7 @@ mod tests {
             tool: None,
             options: Vec::new(),
             request: None,
+            expires_at: None,
         };
         let facts = facts(&approval);
         assert_eq!((facts["kind"].as_str(), facts["who"].as_str(), facts["try"].as_str()), ("wait", "Reverser", "2"));

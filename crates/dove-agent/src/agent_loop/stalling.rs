@@ -194,6 +194,7 @@ impl Agent {
                 option("skip", "Skip the tool".into(), ApprovalKind::Choice),
             ],
             request: None,
+            expires_at: None,
         };
         if let (Some(run), Some(node)) = (&self.flow_run, &self.node) {
             run.paused(node, &reason, &said);
@@ -246,6 +247,7 @@ impl Agent {
                 option("stop", "Stop".into(), ApprovalKind::RejectOnce),
             ],
             request: None,
+            expires_at: None,
         };
         let Some(reply) = self.hold(approval) else { return true };
         let (picked, typed) = parse_ask_reply(&reply);

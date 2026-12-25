@@ -662,6 +662,7 @@ mod tests {
             detail: None,
             tool: None,
             request: None,
+            expires_at: None,
             options: vec![ApprovalOption { id: "allow".into(), label: "Allow once".into(), kind: ApprovalKind::AllowOnce }],
         }
     }
