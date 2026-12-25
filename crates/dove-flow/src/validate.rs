@@ -17,9 +17,10 @@
 //!   depth 0. Every other agent the flow runs is depth 1, a delegated one its
 //!   parent's depth + 1, and a swarm's agents count from the swarm's depth.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::{
+    BUILTIN_ID,
     model::{
         AgentNode, Builtin, Destination, Effort, Flow, Graph, Node, NodeId, NodeKind, PortRef, PrCommentFilter, Schedule, Swarm, SwarmId,
         Wire, WireId, WireKind,
@@ -354,6 +355,27 @@ impl<'a> Scope<'a> {
         }
         reached
     }
+
+    /// The nodes that run from triggers / Swarm inputs without crossing
+    /// on-demand `can ask` (`hands -> task`) delegation wires.
+    fn flow_reached(&self) -> HashSet<&'a NodeId> {
+        let mut reached: HashSet<&NodeId> = HashSet::new();
+        let mut stack: Vec<&NodeId> = Vec::new();
+        for node in &self.graph.nodes {
+            if node.kind.is_trigger() || matches!(node.kind, NodeKind::SwarmInput) {
+                reached.insert(&node.id);
+                stack.push(&node.id);
+            }
+        }
+        while let Some(id) = stack.pop() {
+            for link in self.links.iter().filter(|link| &link.from.id == id && !link.delegates()) {
+                if activates(&link.to.kind, link.into.id.as_str()) && reached.insert(&link.to.id) {
+                    stack.push(&link.to.id);
+                }
+            }
+        }
+        reached
+    }
 }
 
 /// Whether a wire into `port` makes a node of `kind` run. Data inputs only
@@ -599,20 +621,402 @@ fn flow_rules(flow: &Flow, top: &Scope, problems: &mut Vec<Problem>) {
     }
 }
 
-/// The agents `front` all start from one `then` pin ("At the same time")
-/// and one node's input gets each one's `then`: the run goes on there once
-/// all of them are done ("waits for both"), so one answer comes back. The
-/// conductor joins exactly these (`run.rs` `all_arrived`).
+/// The agents `front` all start from one pin ("At the same time")
+/// and one downstream node's input joins all of their branches (directly or
+/// across multi-hop pipelines) via [`exec_join_arms`], so one answer comes back.
 fn waits_for_all(scope: &Scope, front: &[&Node]) -> bool {
     let then = |link: &&Link| link.kind() == WireKind::RunsNext && link.wire.retry.is_none() && link.wire.from.port.as_str() == "then";
     let all_from = |pin: &PortRef| {
         front.iter().all(|node| scope.links.iter().filter(then).any(|link| link.wire.from == *pin && link.to.id == node.id))
     };
-    let all_into = |pin: &PortRef| {
-        front.iter().all(|node| scope.links.iter().filter(then).any(|link| link.wire.to == *pin && link.from.id == node.id))
+    if !scope.links.iter().filter(then).any(|link| all_from(&link.wire.from)) {
+        return false;
+    }
+    let graph = scope.graph;
+    for node in &graph.nodes {
+        if matches!(node.kind, NodeKind::ReportToYou(_)) {
+            let incoming: Vec<&Wire> = graph
+                .wires
+                .iter()
+                .filter(|wire| wire.kind == WireKind::RunsNext && wire.retry.is_none() && wire.to.node == node.id)
+                .collect();
+            let covers_front = !incoming.is_empty()
+                && front.iter().all(|start| {
+                    let reached = forward_flow_reach(graph, &start.id, &node.id);
+                    incoming.iter().any(|wire| reached.contains(&wire.from.node))
+                });
+            if covers_front {
+                return true;
+            }
+            continue;
+        }
+        let mut ports: Vec<&str> = graph
+            .wires
+            .iter()
+            .filter(|wire| wire.kind == WireKind::RunsNext && wire.retry.is_none() && wire.to.node == node.id)
+            .map(|wire| wire.to.port.as_str())
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        for port in ports {
+            let candidates = graph.wires.iter().filter(|wire| {
+                wire.kind == WireKind::RunsNext && wire.retry.is_none() && wire.to.node == node.id && wire.to.port.as_str() == port
+            });
+            for sample in candidates {
+                let arms = exec_join_arms(graph, &node.id, port, &sample.id);
+                if arms.len() < front.len() {
+                    continue;
+                }
+                let covers_front = front.iter().all(|start| {
+                    let reached = forward_flow_reach(graph, &start.id, &node.id);
+                    arms.iter().any(|arm| arm.iter().any(|wire| reached.contains(&wire.from.node)))
+                });
+                if covers_front {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Forward nodes reachable from `start` along non-retry flow edges (`RunsNext`,
+/// trigger/Parallel `HandsWorkTo`, and `Results` into `WaitForAll`), stopping
+/// before stepping through `stop_at` and never crossing `hands -> task`
+/// delegation or `LoopUntil.again` loop back-edges.
+fn forward_flow_reach<'a>(graph: &'a Graph, start: &'a NodeId, stop_at: &NodeId) -> HashSet<&'a NodeId> {
+    let mut seen: HashSet<&'a NodeId> = HashSet::new();
+    if start == stop_at {
+        return seen;
+    }
+    seen.insert(start);
+    let mut queue = VecDeque::from([start]);
+    while let Some(cur) = queue.pop_front() {
+        for wire in &graph.wires {
+            if &wire.from.node != cur || wire.retry.is_some() {
+                continue;
+            }
+            let loop_again = wire.to.port.as_str() == "again"
+                && graph.node(&wire.to.node).is_some_and(|node| matches!(node.kind, NodeKind::LoopUntil { .. }));
+            if loop_again {
+                continue;
+            }
+            let follows = match wire.kind {
+                WireKind::RunsNext => true,
+                WireKind::HandsWorkTo => wire.from.port.as_str() != "hands",
+                WireKind::Results => graph.node(&wire.to.node).is_some_and(|node| matches!(node.kind, NodeKind::WaitForAll { .. })),
+                WireKind::CanTalk => false,
+            };
+            if !follows || &wire.to.node == stop_at {
+                continue;
+            }
+            if seen.insert(&wire.to.node) {
+                queue.push_back(&wire.to.node);
+            }
+        }
+    }
+    seen
+}
+
+/// One arm of a parallel fork: either wire(s) landing directly on `(to_node, to_port)`
+/// or the set of nodes forward-reachable from the arm's start before `to_node`.
+struct ForkArm<'a> {
+    direct: Vec<&'a WireId>,
+    reach: HashSet<&'a NodeId>,
+}
+
+impl<'a> ForkArm<'a> {
+    fn contains_wire(&self, wire: &Wire) -> bool {
+        self.direct.contains(&&wire.id) || self.reach.contains(&wire.from.node)
+    }
+}
+
+/// Compute the symmetric `separated` matrix among `incoming` non-retry `RunsNext`
+/// wires arriving at `(to_node, to_port)` from parallel forks in `graph`
+/// (optionally restricted to fork nodes present in `active_forks`).
+fn parallel_separation_matrix<'a>(
+    graph: &'a Graph,
+    to_node: &NodeId,
+    to_port: &str,
+    incoming: &[&'a Wire],
+    active_forks: Option<&HashSet<&NodeId>>,
+) -> Vec<Vec<bool>> {
+    let n = incoming.len();
+    let mut separated = vec![vec![false; n]; n];
+    if n < 2 {
+        return separated;
+    }
+
+    // Collect every parallel fork in `graph`:
+    // 1) any `(node, port)` with >= 2 non-retry `RunsNext` wires (excluding `LoopUntil.again`);
+    // 2) any `Parallel` node with >= 2 non-retry lane wires;
+    // 3) any trigger / `SwarmInput` `task` pin with >= 2 `HandsWorkTo` wires targeting nodes with unwired `start`.
+    let mut exec_forks: BTreeMap<(&'a NodeId, &'a str), Vec<&'a Wire>> = BTreeMap::new();
+    let mut parallel_forks: BTreeMap<&'a NodeId, Vec<&'a Wire>> = BTreeMap::new();
+    let mut task_forks: BTreeMap<&'a NodeId, Vec<&'a Wire>> = BTreeMap::new();
+    let has_start_wire = |node_id: &NodeId| {
+        graph
+            .wires
+            .iter()
+            .any(|w| w.kind == WireKind::RunsNext && w.retry.is_none() && w.to.node == *node_id && w.to.port.as_str() == "start")
     };
-    scope.links.iter().filter(then).any(|link| all_from(&link.wire.from))
-        && scope.links.iter().filter(then).any(|link| all_into(&link.wire.to))
+
+    for wire in &graph.wires {
+        if wire.retry.is_some() {
+            continue;
+        }
+        if active_forks.is_some_and(|active| !active.contains(&wire.from.node)) {
+            continue;
+        }
+        let loop_again = wire.to.port.as_str() == "again"
+            && graph.node(&wire.to.node).is_some_and(|node| matches!(node.kind, NodeKind::LoopUntil { .. }));
+        if loop_again {
+            continue;
+        }
+        let from_node = graph.node(&wire.from.node);
+        if from_node.is_some_and(|node| matches!(node.kind, NodeKind::Parallel { .. }))
+            && matches!(wire.kind, WireKind::HandsWorkTo | WireKind::RunsNext)
+            && wire.from.port.as_str() != "hands"
+        {
+            parallel_forks.entry(&wire.from.node).or_default().push(wire);
+        } else if wire.kind == WireKind::RunsNext {
+            exec_forks.entry((&wire.from.node, wire.from.port.as_str())).or_default().push(wire);
+        } else if wire.kind == WireKind::HandsWorkTo
+            && wire.from.port.as_str() == "task"
+            && from_node.is_some_and(|node| node.kind.is_trigger() || matches!(node.kind, NodeKind::SwarmInput))
+            && !has_start_wire(&wire.to.node)
+        {
+            task_forks.entry(&wire.from.node).or_default().push(wire);
+        }
+    }
+
+    let mut forks: Vec<Vec<ForkArm<'a>>> = Vec::new();
+    for wires in exec_forks.into_values().chain(parallel_forks.into_values()).chain(task_forks.into_values()) {
+        if wires.len() < 2 {
+            continue;
+        }
+        let arms: Vec<ForkArm<'a>> = wires
+            .into_iter()
+            .map(|w| {
+                if &w.to.node == to_node && w.to.port.as_str() == to_port {
+                    ForkArm { direct: vec![&w.id], reach: HashSet::new() }
+                } else {
+                    ForkArm { direct: Vec::new(), reach: forward_flow_reach(graph, &w.to.node, to_node) }
+                }
+            })
+            .collect();
+        forks.push(arms);
+    }
+    if forks.is_empty() {
+        return separated;
+    }
+
+    // Precompute arm membership per (fork, incoming_wire) to keep complexity O(F * n * (A + n)).
+    for arms in &forks {
+        let hits: Vec<Vec<usize>> = incoming
+            .iter()
+            .map(|wire| arms.iter().enumerate().filter_map(|(ai, arm)| arm.contains_wire(wire).then_some(ai)).collect())
+            .collect();
+        for i in 0..n {
+            if hits[i].is_empty() {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if separated[i][j] || hits[j].is_empty() {
+                    continue;
+                }
+                if incoming[i].from.node == incoming[j].from.node && incoming[i].id != incoming[j].id {
+                    // Two wires from different ports of the same node (e.g. Branch yes/no)
+                    // are mutually exclusive, unless they are literally parallel copies from one port.
+                    if incoming[i].from.port != incoming[j].from.port {
+                        continue;
+                    }
+                }
+                let i_only = hits[i].iter().any(|a| !hits[j].contains(a));
+                let j_only = hits[j].iter().any(|b| !hits[i].contains(b));
+                if i_only && j_only {
+                    separated[i][j] = true;
+                    separated[j][i] = true;
+                }
+            }
+        }
+    }
+    separated
+}
+
+/// Bron-Kerbosch maximal clique enumeration over the compatibility (`!separated`)
+/// graph on `active_nodes`, producing exact CNF join clauses (AND of OR-sets).
+fn maximal_compat_cliques(active_nodes: &[usize], separated: &[Vec<bool>]) -> Vec<Vec<usize>> {
+    // Fast path: check if `!separated` on `active_nodes` is transitive (a cluster graph).
+    let mut is_cluster = true;
+    'check: for &u in active_nodes {
+        for &v in active_nodes {
+            if u >= v || separated[u][v] {
+                continue;
+            }
+            for &w in active_nodes {
+                if w != u && w != v && separated[u][w] != separated[v][w] {
+                    is_cluster = false;
+                    break 'check;
+                }
+            }
+        }
+    }
+    if is_cluster {
+        let mut assigned = vec![false; separated.len()];
+        let mut cliques = Vec::new();
+        for &i in active_nodes {
+            if assigned[i] {
+                continue;
+            }
+            let mut group = Vec::new();
+            for &j in active_nodes {
+                if !assigned[j] && !separated[i][j] {
+                    assigned[j] = true;
+                    group.push(j);
+                }
+            }
+            cliques.push(group);
+        }
+        return cliques;
+    }
+
+    fn bk(r: &mut Vec<usize>, mut p: Vec<usize>, mut x: Vec<usize>, separated: &[Vec<bool>], out: &mut Vec<Vec<usize>>) {
+        if out.len() >= 128 {
+            return;
+        }
+        if p.is_empty() && x.is_empty() {
+            out.push(r.clone());
+            return;
+        }
+        // Choose pivot u in P ∪ X maximizing neighbors in P.
+        let pivot =
+            p.iter().chain(x.iter()).copied().max_by_key(|&u| p.iter().filter(|&&v| v != u && !separated[u][v]).count()).unwrap_or(0);
+        let candidates: Vec<usize> = p.iter().copied().filter(|&v| v == pivot || separated[pivot][v]).collect();
+        for v in candidates {
+            r.push(v);
+            let next_p: Vec<usize> = p.iter().copied().filter(|&w| w != v && !separated[v][w]).collect();
+            let next_x: Vec<usize> = x.iter().copied().filter(|&w| w != v && !separated[v][w]).collect();
+            bk(r, next_p, next_x, separated, out);
+            r.pop();
+            p.retain(|&w| w != v);
+            x.push(v);
+        }
+    }
+
+    let mut cliques = Vec::new();
+    let mut r = Vec::new();
+    bk(&mut r, active_nodes.to_vec(), Vec::new(), separated, &mut cliques);
+    cliques
+}
+
+/// Parallel execution join clauses at `(to_node, to_port)` for an arriving
+/// non-retry `RunsNext` wire `wire_id`.
+///
+/// Each returned inner `Vec` is one clause (usually a single wire, or mutually
+/// exclusive alternatives); the node fires once every clause has an arrived wire.
+/// Returns empty when `wire_id` is not part of a parallel fork join.
+pub fn exec_join_arms<'a>(graph: &'a Graph, to_node: &NodeId, to_port: &str, wire_id: &WireId) -> Vec<Vec<&'a Wire>> {
+    exec_join_arms_for_reached(graph, to_node, to_port, wire_id, None)
+}
+
+/// Same as [`exec_join_arms`], optionally restricting considered forks to nodes
+/// that were actually reached in the active run (`active_forks`).
+pub fn exec_join_arms_for_reached<'a>(
+    graph: &'a Graph,
+    to_node: &NodeId,
+    to_port: &str,
+    wire_id: &WireId,
+    active_forks: Option<&HashSet<&NodeId>>,
+) -> Vec<Vec<&'a Wire>> {
+    if graph.node(to_node).is_some_and(|node| {
+        matches!(node.kind, NodeKind::ReportToYou(_)) || (matches!(node.kind, NodeKind::LoopUntil { .. }) && to_port == "again")
+    }) {
+        return Vec::new();
+    }
+    let incoming: Vec<&'a Wire> = graph
+        .wires
+        .iter()
+        .filter(|wire| wire.kind == WireKind::RunsNext && wire.retry.is_none())
+        .filter(|wire| &wire.to.node == to_node && wire.to.port.as_str() == to_port)
+        .collect();
+    if incoming.len() < 2 {
+        return Vec::new();
+    }
+    let Some(target_idx) = incoming.iter().position(|wire| &wire.id == wire_id) else {
+        return Vec::new();
+    };
+
+    let separated = parallel_separation_matrix(graph, to_node, to_port, &incoming, active_forks);
+    let n = incoming.len();
+    if !(0..n).any(|j| separated[target_idx][j]) {
+        return Vec::new();
+    }
+
+    // Keep only incoming wires connected to `target_idx` in the fork-separation graph.
+    let mut active = vec![false; n];
+    let mut queue = VecDeque::from([target_idx]);
+    active[target_idx] = true;
+    while let Some(u) = queue.pop_front() {
+        for v in 0..n {
+            if separated[u][v] && !active[v] {
+                active[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+    let active_nodes: Vec<usize> = (0..n).filter(|&i| active[i]).collect();
+    let cliques = maximal_compat_cliques(&active_nodes, &separated);
+    let arms: Vec<Vec<&'a Wire>> = cliques.into_iter().map(|c| c.into_iter().map(|idx| incoming[idx]).collect()).collect();
+    if arms.len() < 2 { Vec::new() } else { arms }
+}
+
+/// How many concurrent parallel arms `to_node` waits for on its busiest
+/// `RunsNext` join input (`0` when it doesn't wait for parallel branches).
+pub fn exec_join_count(graph: &Graph, to_node: &NodeId) -> usize {
+    if graph.node(to_node).is_some_and(|node| matches!(node.kind, NodeKind::ReportToYou(_))) {
+        return 0;
+    }
+    let mut by_port: BTreeMap<&str, Vec<&Wire>> = BTreeMap::new();
+    for wire in &graph.wires {
+        if wire.kind == WireKind::RunsNext && wire.retry.is_none() && &wire.to.node == to_node {
+            by_port.entry(wire.to.port.as_str()).or_default().push(wire);
+        }
+    }
+    let mut best = 0usize;
+    for (port, incoming) in by_port {
+        if incoming.len() < 2
+            || (port == "again" && graph.node(to_node).is_some_and(|node| matches!(node.kind, NodeKind::LoopUntil { .. })))
+        {
+            continue;
+        }
+        let separated = parallel_separation_matrix(graph, to_node, port, &incoming, None);
+        let n = incoming.len();
+        let mut visited = vec![false; n];
+        for start in 0..n {
+            if visited[start] || !(0..n).any(|j| separated[start][j]) {
+                continue;
+            }
+            let mut comp = Vec::new();
+            let mut q = VecDeque::from([start]);
+            visited[start] = true;
+            while let Some(u) = q.pop_front() {
+                comp.push(u);
+                for v in 0..n {
+                    if separated[u][v] && !visited[v] {
+                        visited[v] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+            comp.sort_unstable();
+            let count = maximal_compat_cliques(&comp, &separated).len();
+            if count >= 2 {
+                best = best.max(count);
+            }
+        }
+    }
+    best
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +1053,7 @@ fn graph_rules(scope: &Scope, problems: &mut Vec<Problem>) {
     }
 
     let reached = scope.reach(None);
+    let flow_reached = scope.flow_reached();
     for node in &graph.nodes {
         let root = node.kind.is_trigger() || matches!(node.kind, NodeKind::SwarmInput);
         if !root && !reached.contains(&node.id) {
@@ -666,7 +1071,145 @@ fn graph_rules(scope: &Scope, problems: &mut Vec<Problem>) {
     for node in &graph.nodes {
         config_rules(scope, node, problems);
         if reached.contains(&node.id) {
-            dead_ends(scope, node, problems);
+            dead_ends(scope, node, &flow_reached, problems);
+            join_rules(scope, node, problems);
+        }
+    }
+}
+
+/// Whether `(kind, port)` is one of a node's mutually exclusive outgoing
+/// `RunsNext` ports (e.g. `yes`/`no`, `approved`/`declined`, `done`/`gaveUp`,
+/// `then`/`failed`). Notably, `RunTests`/`Build` `then` and `LoopUntil` `body`
+/// fire alongside other outcomes and are not mutually exclusive.
+fn is_exclusive_exec_port(kind: &NodeKind, port: &str) -> bool {
+    match kind {
+        NodeKind::Branch { .. } | NodeKind::RunTests { .. } | NodeKind::Build { .. } => {
+            matches!(port, "yes" | "no")
+        }
+        NodeKind::AskMeFirst { .. } => matches!(port, "approved" | "declined"),
+        NodeKind::LoopUntil { .. } => matches!(port, "done" | "gaveUp"),
+        NodeKind::RunCommand { .. } | NodeKind::Commit { .. } | NodeKind::OpenPullRequest { .. } | NodeKind::McpTool { .. } => {
+            matches!(port, "then" | "failed")
+        }
+        _ => false,
+    }
+}
+
+/// W08: multiple `RunsNext` wires converge on one input without being forked
+/// together in parallel or coming from mutually exclusive paths, so the node
+/// runs once per incoming branch instead of waiting for all.
+fn join_rules(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
+    if matches!(node.kind, NodeKind::ReportToYou(_)) {
+        return;
+    }
+    let graph = scope.graph;
+    let mut by_port: BTreeMap<&str, Vec<&Wire>> = BTreeMap::new();
+    for wire in &graph.wires {
+        if wire.kind == WireKind::RunsNext && wire.retry.is_none() && wire.to.node == node.id {
+            by_port.entry(wire.to.port.as_str()).or_default().push(wire);
+        }
+    }
+    for (port, wires) in by_port {
+        if wires.len() < 2 || (matches!(node.kind, NodeKind::LoopUntil { .. }) && port == "again") {
+            continue;
+        }
+        let separated = parallel_separation_matrix(graph, &node.id, port, &wires, None);
+        let n = wires.len();
+
+        // Mutually exclusive branching splitters (disjoint exclusive ports of Branch / check / approval / loop / tool).
+        let mut branch_arms: Vec<Vec<ForkArm<'_>>> = Vec::new();
+        for other in &graph.nodes {
+            let mut by_out: BTreeMap<&str, Vec<&Wire>> = BTreeMap::new();
+            for w in &graph.wires {
+                if w.from.node == other.id
+                    && w.kind == WireKind::RunsNext
+                    && w.retry.is_none()
+                    && is_exclusive_exec_port(&other.kind, w.from.port.as_str())
+                {
+                    let loop_again = w.to.port.as_str() == "again"
+                        && graph.node(&w.to.node).is_some_and(|n| matches!(n.kind, NodeKind::LoopUntil { .. }));
+                    if !loop_again {
+                        by_out.entry(w.from.port.as_str()).or_default().push(w);
+                    }
+                }
+            }
+            if by_out.len() < 2 {
+                continue;
+            }
+            let mut arms = Vec::new();
+            for port_wires in by_out.into_values() {
+                let mut reach = HashSet::new();
+                let mut direct = Vec::new();
+                for w in port_wires {
+                    if w.to.node == node.id && w.to.port.as_str() == port {
+                        direct.push(&w.id);
+                    } else {
+                        reach.extend(forward_flow_reach(graph, &w.to.node, &node.id));
+                    }
+                }
+                arms.push(ForkArm { direct, reach });
+            }
+            branch_arms.push(arms);
+        }
+
+        // Trigger exclusivity: wires reachable ONLY from disjoint trigger / SwarmInput roots.
+        let root_reaches: Vec<HashSet<&NodeId>> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind.is_trigger() || matches!(n.kind, NodeKind::SwarmInput))
+            .map(|root| forward_flow_reach(graph, &root.id, &node.id))
+            .collect();
+        let wire_roots: Vec<Vec<usize>> = wires
+            .iter()
+            .map(|w| root_reaches.iter().enumerate().filter_map(|(ri, r)| r.contains(&w.from.node).then_some(ri)).collect())
+            .collect();
+
+        let branch_hits: Vec<Vec<Vec<usize>>> = branch_arms
+            .iter()
+            .map(|arms| {
+                wires.iter().map(|w| arms.iter().enumerate().filter_map(|(ai, arm)| arm.contains_wire(w).then_some(ai)).collect()).collect()
+            })
+            .collect();
+
+        let mut unjoined = false;
+        'pairs: for i in 0..n {
+            for j in (i + 1)..n {
+                if separated[i][j] {
+                    continue;
+                }
+                if wires[i].from.node == wires[j].from.node
+                    && wires[i].from.port != wires[j].from.port
+                    && graph.node(&wires[i].from.node).is_some_and(|n| {
+                        is_exclusive_exec_port(&n.kind, wires[i].from.port.as_str())
+                            && is_exclusive_exec_port(&n.kind, wires[j].from.port.as_str())
+                    })
+                {
+                    continue;
+                }
+                let mutually_exclusive_branch = branch_hits.iter().any(|hits| {
+                    !hits[i].is_empty()
+                        && !hits[j].is_empty()
+                        && hits[i].iter().all(|a| !hits[j].contains(a))
+                        && hits[j].iter().all(|b| !hits[i].contains(b))
+                });
+                if mutually_exclusive_branch {
+                    continue;
+                }
+                let disjoint_triggers =
+                    !wire_roots[i].is_empty() && !wire_roots[j].is_empty() && wire_roots[i].iter().all(|r| !wire_roots[j].contains(r));
+                if disjoint_triggers {
+                    continue;
+                }
+                unjoined = true;
+                break 'pairs;
+            }
+        }
+        if unjoined {
+            let name = scope.label(&node.id);
+            let message = format!(
+                "‘{name}’ has {n} incoming branches into one input, but they aren't started together in parallel — it runs once per incoming branch instead of waiting for all {n}."
+            );
+            problems.push(warning("W08", vec![scope.node_target(&node.id)], message));
         }
     }
 }
@@ -864,6 +1407,47 @@ fn work_rules(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
             let message = format!("‘{name}’ has no purpose. {} {verb} it to decide when to hand it work.", and_list(&readers));
             problems.push(error("F10", at(), message));
         }
+        // W09: copies at once exceeds the summed `can ask` wire call limit.
+        if let Some(agent) = node.kind.agent()
+            && agent.limits.copies > 1
+        {
+            let asks: Vec<u32> = scope
+                .graph
+                .wires
+                .iter()
+                .filter_map(|wire| {
+                    if wire.kind != WireKind::HandsWorkTo || wire.from.port.as_str() != "hands" {
+                        return None;
+                    }
+                    let ask = wire.ask.as_ref()?;
+                    let into = wire.to.node == node.id;
+                    let back = ask.both_ways && wire.from.node == node.id;
+                    (into || back).then_some(u32::from(ask.max.max(1)))
+                })
+                .collect();
+            if !asks.is_empty() {
+                let limit: u32 = asks.iter().sum();
+                if u32::from(agent.limits.copies) > limit {
+                    let copies = agent.limits.copies;
+                    let message = format!(
+                        "‘{name}’ allows {copies} copies at once, but its ‘can ask’ wires allow at most {limit} calls a run. Raise the wire limit or lower copies."
+                    );
+                    problems.push(warning("W09", at(), message));
+                }
+            }
+        }
+    }
+    // W10: custom TeamLead with Edit files AND delegated children may work alone.
+    if scope.flow.id.as_str() != BUILTIN_ID
+        && scope.flow.template.as_deref() != Some("flock")
+        && let NodeKind::TeamLead(lead) = &node.kind
+        && lead.tools.builtin.contains(&Builtin::EditFiles)
+        && scope.links.iter().any(|link| link.from.id == node.id && link.delegates())
+    {
+        let message = format!(
+            "‘{name}’ has Edit files enabled as well as agents it can ask, so it may do the work itself instead of delegating. Remove Edit files if you want it to coordinate only."
+        );
+        problems.push(warning("W10", at(), message));
     }
 }
 
@@ -941,7 +1525,8 @@ fn mcp_missing(server: &str, tool: &str, args: &serde_json::Map<String, serde_js
 }
 
 /// W01: an unwired yes / no / failed / declined ends the run there.
-fn dead_ends(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
+/// W11: a top-level flow-run agent or team goes nowhere while Report to you exists.
+fn dead_ends(scope: &Scope, node: &Node, flow_reached: &HashSet<&NodeId>, problems: &mut Vec<Problem>) {
     let title = scope.label(&node.id);
     let ends: Vec<(&str, String)> = match &node.kind {
         // A test or build node whose `then` is wired goes on either way.
@@ -958,6 +1543,23 @@ fn dead_ends(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
         if scope.outgoing(&node.id, port).next().is_none() {
             let message = format!("‘{port}’ goes nowhere: {when}, the run ends there.");
             problems.push(warning("W01", vec![scope.node_target(&node.id)], message));
+        }
+    }
+    // W11: a flow-run agent or team in a top-level flow with Report to you whose
+    // outputs don't connect to any next step or report (excluding sibling steps
+    // reached only behind `can ask` delegation, whose results return to their caller).
+    if scope.id.is_none()
+        && is_unit(&node.kind)
+        && flow_reached.contains(&node.id)
+        && scope.delegators(&node.id).is_empty()
+        && entry_agent(scope.flow).as_ref() != Some(&node.id)
+        && scope.graph.nodes.iter().any(|other| matches!(other.kind, NodeKind::ReportToYou(_)))
+    {
+        let has_outgoing =
+            scope.links.iter().any(|link| link.from.id == node.id && matches!(link.kind(), WireKind::RunsNext | WireKind::Results));
+        if !has_outgoing {
+            let message = format!("‘{title}’ goes nowhere: its result never reaches Report to you or a next step.");
+            problems.push(warning("W11", vec![scope.node_target(&node.id)], message));
         }
     }
 }

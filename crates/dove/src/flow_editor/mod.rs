@@ -1467,15 +1467,18 @@ impl FlowEditor {
             let this = this.clone();
             let from = node.clone();
             let to = other.id.clone();
+            let copies = other.kind.agent().map_or(1, |agent| agent.limits.copies);
             let label = geometry::node_title(&swarms, other);
             items.push(MenuItem::new(label).on_select(move |window, cx| {
+                let mut ask = dove_flow::model::Ask::default();
+                ask.max = ask.max.max(copies.min(u16::from(u8::MAX)) as u8);
                 let mut wire = Wire::new(
                     WireId::new(""),
                     WireKind::HandsWorkTo,
                     PortRef { node: from.clone(), port: dove_flow::model::PortId::new("hands") },
                     PortRef { node: to.clone(), port: dove_flow::model::PortId::new("task") },
                 );
-                wire.ask = Some(Default::default());
+                wire.ask = Some(ask);
                 let id = doc.update(cx, |doc, cx| {
                     doc.connect(wire, None, cx);
                     doc.graph().wires.last().map(|wire| wire.id.clone())

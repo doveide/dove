@@ -361,6 +361,8 @@ struct Plan {
     /// The flow node it is a copy of, in the flow the batch started on.
     node: NodePath,
     flow: Arc<Compiled>,
+    /// True when a child asked its parent back over a `both_ways` "can ask" wire.
+    ask_back: bool,
 }
 
 /// One task item, ready to run: its id, spec, plan and seat on the bus.
@@ -374,6 +376,8 @@ struct Job {
     /// Brought back to answer this question (its id): no continuation, and
     /// its result answers it.
     answers: Option<i64>,
+    /// Started directly by the flow (`run_node`), not delegated via `task`.
+    flow_copy: bool,
 }
 
 /// What the session saved of an agent that `resume` brings back.
@@ -823,7 +827,7 @@ impl Spawner {
                     }
                     _ => None,
                 };
-                Job { id, spec, plan, seat, revival, answers: None }
+                Job { id, spec, plan, seat, revival, answers: None, flow_copy: false }
             })
             .collect()
     }
@@ -947,7 +951,7 @@ impl Spawner {
     /// run (a team's, a "can ask" wire's), it ends failed with why.
     fn run_seated(&self, job: &Job, context: &str, slots: &Arc<Slots>, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
         match (&self.run, &job.plan) {
-            (Some(run), Ok(plan)) => match run.admit(&plan.node, abort) {
+            (Some(run), Ok(plan)) => match run.admit(&plan.node, job.flow_copy, abort) {
                 Ok(_seat) => self.run_one(job, context, shared_tree, abort, quiet),
                 Err(why) => self.refused(job, plan, why, quiet),
             },
@@ -997,7 +1001,10 @@ impl Spawner {
             model: self.run.as_ref().and_then(|run| run.model_override(node)),
             ..TaskSpec::default()
         };
-        let jobs = self.prepare_with(vec![spec], Some(node));
+        let mut jobs = self.prepare_with(vec![spec], Some(node));
+        for job in &mut jobs {
+            job.flow_copy = true;
+        }
         self.run_jobs(&jobs, context, &Arc::default(), 0, abort, true).pop().expect("one job ran")
     }
 
@@ -1028,7 +1035,9 @@ impl Spawner {
         // the built-in flow, where an explicit one was always honoured).
         let picks = child.parent_picks_model || flow.is_builtin() || (fixed.is_some() && spec.model.is_some());
         let (model, effort, auto, role) = self.child_model(spec, &child.def, picks).ok_or("No model is available for the agent.")?;
-        Ok(Plan { def: child.def.clone(), model, effort, auto, role, node: child.path.clone(), flow: flow.clone() })
+        let ask_back =
+            fixed.is_none() && self.node.as_ref().is_some_and(|caller| flow.ask_backs.contains(&(caller.clone(), child.path.clone())));
+        Ok(Plan { def: child.def.clone(), model, effort, auto, role, node: child.path.clone(), flow: flow.clone(), ask_back })
     }
 
     /// How an isolated item's change goes back: its own `merge`, its flow
@@ -1045,7 +1054,7 @@ impl Spawner {
     /// copy's continuation (tests, retries, a sibling) runs before its
     /// parent reads the result.
     fn run_one(&self, job: &Job, context: &str, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
-        let Job { id, spec, plan, seat, revival, answers } = job;
+        let Job { id, spec, plan, seat, revival, answers, flow_copy } = job;
         let started = Instant::now();
         let agent_name = spec.agent.as_deref().unwrap_or(DEFAULT_AGENT).to_owned();
         let plan = match plan {
@@ -1382,6 +1391,7 @@ impl Spawner {
         let outcome = run_copy(history, prompt, below.unwrap_or_default());
         let mut result = result_of(&outcome);
         let stopped_by_user = std::cell::Cell::new(outcome.stopped_by_user);
+        let mut deferred_activations: Option<crate::flow::DeferredActivations> = None;
         if let Some(run) = self.run.as_ref().filter(|_| answers.is_none()) {
             let transcript = Mutex::new(outcome.history);
             // The same copy goes on from its transcript (the continuation's
@@ -1395,8 +1405,18 @@ impl Spawner {
                 *transcript.lock().unwrap_or_else(PoisonError::into_inner) = outcome.history;
                 result
             };
-            let copy = CopyRun { node: &plan.node, agent: id, cwd: &cwd, abort, rerun: &rerun };
-            result = run.continuation(copy, result, self);
+            let copy = CopyRun {
+                node: &plan.node,
+                agent: id,
+                cwd: &cwd,
+                abort,
+                flow_copy: *flow_copy,
+                ask_back: !*flow_copy && plan.ask_back,
+                rerun: &rerun,
+            };
+            let (next_result, deferred) = run.continuation(copy, result, self);
+            result = next_result;
+            deferred_activations = Some(deferred);
         }
         // Brought back to answer: its result is the answer unless it gave one.
         if let (Some(question), Some(seat)) = (answers, seat)
@@ -1464,6 +1484,12 @@ impl Spawner {
                 merged.report()
             };
             result.output = if result.output.trim().is_empty() { report } else { format!("{}\n\n{report}", result.output) };
+        }
+        if let Some(deferred) = deferred_activations.take()
+            && !aborted
+            && !stopped_by_user
+        {
+            deferred.spawn();
         }
         result.duration = started.elapsed();
         // A review's findings go to the agents whose changes they are about.

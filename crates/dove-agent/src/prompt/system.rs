@@ -63,6 +63,9 @@ pub struct PromptInputs {
     /// A user's Flock flow: `task` lists the agents it may hand work to, by
     /// purpose, instead of Flock's worker, runner and reviewer.
     pub flow: bool,
+    /// `(name, purpose)` of each agent wired to this lead in a custom flow,
+    /// surfaced directly in `# Agents` so leads reliably delegate to their team.
+    pub flow_children: Vec<(String, String)>,
     /// Agents at once in its run (`None`: Flock's 32).
     pub max_agents: Option<u16>,
 }
@@ -406,6 +409,16 @@ fn agents_section(s: &mut String, p: &PromptInputs) {
              role and instructions rather than doing their work yourself, and give each only work that fits its \
              purpose.\n"
         );
+        if !p.flow_children.is_empty() {
+            s.push_str("Your wired agents in this flow (delegate matching work via `task` before doing it yourself):\n");
+            for (name, purpose) in &p.flow_children {
+                if purpose.trim().is_empty() {
+                    let _ = writeln!(s, "- `{name}`");
+                } else {
+                    let _ = writeln!(s, "- `{name}`: {}", purpose.trim());
+                }
+            }
+        }
     } else {
         let _ = write!(
             s,

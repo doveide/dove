@@ -1034,18 +1034,34 @@ pub fn replaced_by_drop(graph: &Graph, swarms: &BTreeMap<SwarmId, Swarm>, into: 
 
 /// The muted words after a node's title.
 fn tag(kind: &NodeKind, graph: &Graph, node: &Node) -> Option<String> {
-    let waits = graph
-        .wires
-        .iter()
-        .filter(|wire| wire.to.node == node.id && wire.kind == WireKind::RunsNext && wire.retry.is_none())
-        .map(|wire| &wire.to.port)
-        .fold(BTreeMap::<&PortId, usize>::new(), |mut counts, port| {
-            *counts.entry(port).or_default() += 1;
-            counts
-        })
-        .into_values()
-        .max()
-        .unwrap_or(0);
+    let waits = if matches!(kind, NodeKind::ReportToYou(_)) {
+        0
+    } else {
+        let joined = dove_flow::validate::exec_join_count(graph, &node.id);
+        if joined >= 2 {
+            joined
+        } else if !graph.nodes.iter().any(|n| n.kind.is_trigger() || matches!(n.kind, NodeKind::SwarmInput))
+            && !graph.wires.iter().any(|w| w.kind == WireKind::HandsWorkTo && w.from.port.as_str() == "hands")
+        {
+            // Triggerless work-in-progress graph (upstream fork not wired yet).
+            graph
+                .wires
+                .iter()
+                .filter(|wire| {
+                    wire.to.node == node.id && wire.kind == WireKind::RunsNext && wire.retry.is_none() && wire.from.port.as_str() == "then"
+                })
+                .map(|wire| &wire.to.port)
+                .fold(BTreeMap::<&PortId, usize>::new(), |mut counts, port| {
+                    *counts.entry(port).or_default() += 1;
+                    counts
+                })
+                .into_values()
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    };
     match waits {
         0 | 1 => {}
         2 => return Some("waits for both".to_owned()),

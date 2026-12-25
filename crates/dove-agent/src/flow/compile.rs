@@ -48,6 +48,10 @@ pub(crate) struct Compiled {
     pub limits: FlowLimits,
     /// `None`: messaging is open (the built-in flow), as Flock's bus always was.
     pub talk: Option<Arc<TalkPolicy>>,
+    /// `(caller, asked)` pairs that exist only because a `both_ways` "can ask"
+    /// wire lets `caller` ask its parent `asked` back (with no forward `hands`
+    /// wire from `caller` to `asked`).
+    pub ask_backs: HashSet<(NodePath, NodePath)>,
 }
 
 /// One agent node as the spawner runs its copies.
@@ -212,6 +216,8 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
     }
     // Hands-work-to and can-talk wires, per scope.
     let mut talk = TalkPolicy::default();
+    let mut forward_hands: HashSet<(NodePath, NodePath)> = HashSet::new();
+    let mut ask_backs: HashSet<(NodePath, NodePath)> = HashSet::new();
     for (prefix, graph) in &scopes {
         let resolve = |node: &dove_flow::NodeId| -> Option<NodePath> {
             let target = graph.node(node)?;
@@ -229,12 +235,15 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
             match wire.kind {
                 WireKind::HandsWorkTo if wire.from.port.as_str() == "hands" => {
                     let (Some(from), Some(to)) = (resolve(&wire.from.node), resolve(&wire.to.node)) else { continue };
+                    forward_hands.insert((from.clone(), to.clone()));
                     // "Both ways": the asked agent may ask back.
-                    if wire.ask.as_ref().is_some_and(|ask| ask.both_ways)
-                        && let Some(asked) = agents.get_mut(&to)
-                        && !asked.children.contains(&from)
-                    {
-                        asked.children.push(from.clone());
+                    if wire.ask.as_ref().is_some_and(|ask| ask.both_ways) {
+                        ask_backs.insert((to.clone(), from.clone()));
+                        if let Some(asked) = agents.get_mut(&to)
+                            && !asked.children.contains(&from)
+                        {
+                            asked.children.push(from.clone());
+                        }
                     }
                     if let Some(parent) = agents.get_mut(&from)
                         && !parent.children.contains(&to)
@@ -261,8 +270,9 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
             }
         }
     }
+    ask_backs.retain(|pair| !forward_hands.contains(pair));
     let talk = (flow.talk == TalkMode::Wired).then(|| Arc::new(talk));
-    Compiled { flow: Arc::new(flow.clone()), mode, entry, agents, limits: flow.limits.clone(), talk }
+    Compiled { flow: Arc::new(flow.clone()), mode, entry, agents, limits: flow.limits.clone(), talk, ask_backs }
 }
 
 /// Every graph of the flow with its path prefix (`""`, `"s1/"`, …): the top
