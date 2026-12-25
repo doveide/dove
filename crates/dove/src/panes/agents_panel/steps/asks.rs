@@ -598,6 +598,7 @@ mod tests {
             shows_body: false,
             opened: None,
             time: None,
+            guard_id: None,
         };
         let waiting = Asks.step(&call(ToolStatus::Running, ""), step(End::NeedsYou));
         assert_eq!((waiting.verb.to_string(), waiting.object), ("Asking you".into(), Object::Nothing));

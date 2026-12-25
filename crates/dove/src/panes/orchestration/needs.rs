@@ -8,7 +8,7 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -58,6 +58,8 @@ pub struct NeedsPanel {
     directing: Option<(Arc<str>, Entity<Composer>)>,
     /// The options ticked in each open `ask` question that takes several.
     ticked: HashMap<Arc<str>, Vec<Arc<str>>>,
+    /// Guard pause cards showing expandable trigger details, keyed by approval id.
+    open_guard_pauses: HashSet<Arc<str>>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
     redraw_due: Cell<Option<Instant>>,
@@ -85,6 +87,7 @@ impl NeedsPanel {
             answering: None,
             directing: None,
             ticked: HashMap::new(),
+            open_guard_pauses: HashSet::new(),
             focus_handle: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             redraw_due: Cell::new(None),
@@ -297,7 +300,8 @@ impl NeedsPanel {
                 }
                 let who = worker.as_deref().map_or_else(|| session.info().name.to_string(), str::to_string);
                 let countdown = crate::panes::agent::guard_countdown_label(approval.expires_at, crate::panes::agent::guard_now_ms());
-                let heading = match (session.guard_pause(&approval.id), countdown.as_deref()) {
+                let firing = session.guard_pause(&approval.id);
+                let heading = match (firing, countdown.as_deref()) {
                     (Some(firing), Some(countdown)) => {
                         format!("Guard · {} · paused {who} · {countdown}", crate::panes::agent::guard_subject(firing))
                     }
@@ -305,6 +309,50 @@ impl NeedsPanel {
                     (None, Some(countdown)) => format!("Guard · paused {who} · {countdown}"),
                     (None, None) => format!("Guard · paused {who}"),
                 };
+                let call = firing
+                    .and_then(|f| f.tool.as_ref().or_else(|| f.dropped.as_ref().and_then(|d| d.items.first())))
+                    .or(approval.tool.as_ref())
+                    .and_then(|tool_id| {
+                        session.items().iter().find_map(|item| match item {
+                            dove_agents::Item::Tool(call) if &call.id == tool_id => Some(call),
+                            _ => None,
+                        })
+                    });
+                let details = firing
+                    .map(|f| crate::panes::agent::guard_details(f, call))
+                    .filter(|d| !d.is_empty())
+                    .or_else(|| crate::panes::agent::guard_fallback_details(approval.detail.as_deref(), None));
+                let details_open = details.is_some() && self.open_guard_pauses.contains(&approval.id);
+                let toggle_id = approval.id.clone();
+                let hover_bg = t.surface_hover;
+                let details_toggle = details.is_some().then(|| {
+                    let label = if details_open { "Hide details" } else { "Details" };
+                    h_flex()
+                        .id(ElementId::Name(format!("orchestration-guard-details-{key}").into()))
+                        .flex_none()
+                        .gap(px(3.))
+                        .items_center()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(move |this| this.bg(hover_bg))
+                        .child(div().text_size(px(11.)).text_color(t.text_muted).child(label))
+                        .child(
+                            Icon::new(if details_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .size(px(12.))
+                                .text_color(t.text_muted),
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if !this.open_guard_pauses.remove(&toggle_id) {
+                                this.open_guard_pauses.insert(toggle_id.clone());
+                            }
+                            cx.notify();
+                        }))
+                });
+                let details_panel = details
+                    .filter(|_| details_open)
+                    .map(|details| div().w_full().pl(px(34.)).child(crate::panes::agent::render_guard_details(&details, t)));
                 let changing = self.directing.as_ref().is_some_and(|(open, _)| *open == approval.id);
                 let mut buttons: Vec<AnyElement> = Vec::new();
                 for (ix, (option, label, primary)) in [
@@ -353,17 +401,21 @@ impl NeedsPanel {
                                 .gap(px(2.))
                                 .child(
                                     h_flex()
+                                        .w_full()
                                         .gap(px(5.))
+                                        .items_center()
                                         .child(Icon::new(IconName::ShieldQuestionMark).size(px(12.)).text_color(t.warning))
                                         .child(
                                             div()
+                                                .flex_1()
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.warning)
                                                 .child(heading),
-                                        ),
+                                        )
+                                        .children(details_toggle),
                                 )
                                 .when(!approval.title.starts_with("Guard"), |column| {
                                     column.child(
@@ -374,15 +426,22 @@ impl NeedsPanel {
                                             .child(approval.title.clone()),
                                     )
                                 })
-                                .children(approval.detail.clone().map(|detail| {
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_family(t.mono_font.clone())
-                                        .text_color(t.text_muted)
-                                        .child(model::first_line(&detail).to_string())
-                                })),
+                                .children(
+                                    (!details_open)
+                                        .then(|| {
+                                            approval.detail.clone().map(|detail| {
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_family(t.mono_font.clone())
+                                                    .text_color(t.text_muted)
+                                                    .child(model::first_line(&detail).to_string())
+                                            })
+                                        })
+                                        .flatten(),
+                                ),
                         ),
                     )
+                    .children(details_panel)
                     .child(h_flex().w_full().flex_wrap().justify_end().gap(px(6.)).pl(px(34.)).children(buttons))
             }
             Need::Approval { id, worker }
@@ -778,8 +837,9 @@ impl Render for NeedsPanel {
             self.directing = None;
             self._direction_subscription = None;
         }
-        // Ticks of a question answered elsewhere go with it.
+        // Ticks and expanded guard details of an approval answered elsewhere go with it.
         self.ticked.retain(|id, _| needs.iter().any(|need| matches!(need, Need::Approval { id: open, .. } if open == id)));
+        self.open_guard_pauses.retain(|id| needs.iter().any(|need| matches!(need, Need::Approval { id: open, .. } if open == id)));
         if needs.is_empty() {
             return root.child(
                 v_flex()

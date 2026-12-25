@@ -10,6 +10,7 @@ use std::{
     collections::HashSet,
     ops::Range,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -624,7 +625,7 @@ impl TaskView {
         if live && self.log_paused_since(from, live, cx).is_none() {
             self.redraw_in(Duration::from_secs(1), cx);
         }
-        let open = single_thought || (step.opens && self.open_steps.contains(&(from, step.item)));
+        let open = single_thought || self.step_is_open(from, &step);
         let body_item = (open || step.shows_body)
             .then(|| self.source(from, cx).and_then(|source| source.read(cx).items().get(step.item).cloned()))
             .flatten();
@@ -787,6 +788,17 @@ impl TaskView {
         footer.children(stop_card.map(|card| div().w_full().pt(px(8.)).child(card))).into_any_element()
     }
 
+    /// Whether `step` is currently expanded in `from`'s transcript.
+    fn step_is_open(&self, from: From, step: &Step) -> bool {
+        if !step.opens {
+            return false;
+        }
+        match &step.guard_id {
+            Some(guard_id) => self.open_guards.contains(&(from, guard_id.clone())),
+            None => self.open_steps.contains(&(from, step.item)),
+        }
+    }
+
     /// One step: its line and, opened (or always, for some), its body.
     fn render_log_step(
         &self,
@@ -798,20 +810,35 @@ impl TaskView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let at = At { from, item: step.item };
-        let open = step.opens && self.open_steps.contains(&(from, step.item));
-        let chevron = (chevrons && step.opens).then(|| crate::motion::chevron(at.id("chev"), open, 12., t.text_faint));
+        let open = self.step_is_open(from, step);
+        let (chev_id, step_id, body_id) = match &step.guard_id {
+            Some(guard_id) => {
+                let prefix = super::from_id(from);
+                (
+                    SharedString::from(format!("chat-guard-chev-{prefix}-{guard_id}")),
+                    SharedString::from(format!("chat-guard-step-{prefix}-{guard_id}")),
+                    SharedString::from(format!("chat-guard-body-{prefix}-{guard_id}")),
+                )
+            }
+            None => (at.id("chev"), at.id("step"), at.id("body")),
+        };
+        let chevron = (chevrons && step.opens).then(|| crate::motion::chevron(chev_id, open, 12., t.text_faint));
         let object = if open { step.opened.as_ref().unwrap_or(&step.object) } else { &step.object };
         let line = step_line(step, object, chevrons, chevron, Some(at), t, cx);
         let line = if step.opens {
             let hover = t.surface_hover;
             let item = step.item;
-            line.id(at.id("step"))
+            let guard_id = step.guard_id.clone();
+            line.id(step_id)
                 .control(accesskit::Role::Button, step_label(step), t)
                 .aria_expanded(open)
                 .rounded(px(4.))
                 .cursor_pointer()
                 .hover(move |this| this.bg(hover))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_step(from, item, cx)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match &guard_id {
+                    Some(guard_id) => this.toggle_guard_step(from, guard_id.clone(), cx),
+                    None => this.toggle_step(from, item, cx),
+                }))
                 .into_any_element()
         } else {
             line.into_any_element()
@@ -829,7 +856,7 @@ impl TaskView {
                     .or_else(|| matches!(step.end, End::Failed(_)).then(|| render_failed_body(call, &body, cx)).flatten()),
                 _ => None,
             }?;
-            Some(if open { crate::motion::pop_in(at.id("body"), inner, -3., cx) } else { inner })
+            Some(if open { crate::motion::pop_in(body_id, inner, -3., cx) } else { inner })
         });
         v_flex().w_full().gap(px(5.)).py(px(4.)).child(line).children(body).into_any_element()
     }
@@ -859,6 +886,7 @@ impl TaskView {
             shows_body: false,
             opened: None,
             time: None,
+            guard_id: None,
         };
         let hover = t.surface_hover;
         let id = SharedString::from(format!("chat-group-{}-{}-{group}", super::from_id(key.0), key.1));
@@ -970,6 +998,15 @@ impl TaskView {
         cx.notify();
     }
 
+    /// Open guard step `guard_id` of `from`'s transcript, or fold it.
+    pub(in crate::panes::agents_panel) fn toggle_guard_step(&mut self, from: From, guard_id: Arc<str>, cx: &mut Context<Self>) {
+        if !self.open_guards.remove(&(from, guard_id.clone())) {
+            self.open_guards.insert((from, guard_id.clone()));
+        }
+        self.remeasure_guard_step(from, &guard_id);
+        cx.notify();
+    }
+
     fn toggle_group(&mut self, key: (From, usize, SharedString), cx: &mut Context<Self>) {
         if !self.open_groups.remove(&key) {
             self.open_groups.insert(key);
@@ -1053,7 +1090,29 @@ impl TaskView {
             _ => None,
         });
         let Some(log_key) = log_key else { return };
-        if let Some(step_ix) = self.log_cache.get(&log_key).and_then(|cached| cached.steps.iter().position(|step| step.item == item))
+        if let Some(step_ix) = self
+            .log_cache
+            .get(&log_key)
+            .and_then(|cached| cached.steps.iter().position(|step| step.item == item && step.guard_id.is_none()))
+            && let Some(list_ix) = self.view_rows.iter().position(|row| {
+                matches!(row, ViewRow::LogStep { from: at, start, step_ix: at_step, .. } if (*at, *start) == log_key && *at_step == step_ix)
+            })
+        {
+            self.list.remeasure_items(list_ix..list_ix + 1);
+        }
+    }
+
+    /// Guard step `guard_id` of `from`'s transcript opened or folded: remeasure
+    /// just its virtualized list row.
+    fn remeasure_guard_step(&mut self, from: From, guard_id: &str) {
+        let found = self.log_cache.iter().find_map(|(&log_key, cached)| {
+            if log_key.0 != from {
+                return None;
+            }
+            let step_ix = cached.steps.iter().position(|step| step.guard_id.as_deref() == Some(guard_id))?;
+            Some((log_key, step_ix))
+        });
+        if let Some((log_key, step_ix)) = found
             && let Some(list_ix) = self.view_rows.iter().position(|row| {
                 matches!(row, ViewRow::LogStep { from: at, start, step_ix: at_step, .. } if (*at, *start) == log_key && *at_step == step_ix)
             })
@@ -1669,6 +1728,7 @@ mod tests {
             shows_body: false,
             opened: None,
             time: None,
+            guard_id: None,
         }
     }
 

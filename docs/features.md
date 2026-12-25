@@ -13,6 +13,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   shows a live countdown and continues on its own if nobody answers, recording auto-continues
   separately from user answers), **Wait** (holds until you answer), or **Never pause**
   (downgrades `pause` rungs to `nudge` so the agent keeps running with the guard's reminder).
+  Guard pause cards (in the chat and Needs you panel) and `Guard` steps in the work log expand
+  with a **Details** dropdown showing what triggered the guard (the repeated command or tool
+  arguments, matched pattern excerpt and file path, or judge verdict, plus the rule description,
+  any correction sent, and co-fired guards).
   Sources: built-in packs, `.dove/guards/*.md` and your
   personal folder; a guard saved meanwhile applies from the next
   prompt. Settings › Agents › Guards (packs, files, editor with live test, stats,
