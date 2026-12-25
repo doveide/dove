@@ -659,7 +659,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     reports `Started { turns }`, live `Progress`, then `Done { before, after, kept_turns, summary }`
     (the summary is the markdown handoff notes, with the live `<plan>` and `<files>` blocks
     appended deterministically) or `Failed`; the task chat shows a live compacting banner and
-    expandable compaction dividers (`Compacted · before → after`) alongside a composer indicator.
+    expandable compaction dividers (`Compacted · before → after`) alongside a composer indicator,
+    automatically collapsing runs of two or more consecutive compaction dividers into one expandable
+    summary row (`Compacted N× · before → after`) so long autonomous runs do not stack dividers.
     *Compact now* (`Command::Compact`) compacts at once when idle, or before the next request
     when busy. The notes are asked for in the conversation itself, as its next message: the
     request repeats the last one, so the provider reads it from its cache, and the model writes

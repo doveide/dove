@@ -179,6 +179,8 @@ pub struct TaskView {
     pub(super) show_inherited: bool,
     /// Compaction dividers whose handoff notes are expanded (index into `compactions()`).
     pub(super) open_compactions: HashSet<usize>,
+    /// Consecutive compaction groups currently expanded (first compaction index in the run).
+    pub(super) open_compaction_groups: HashSet<usize>,
     /// What the box says while empty, as last set ([`Self::placeholder`]).
     placeholder: SharedString,
     /// Mermaid blocks showing their source instead of the diagram, by reply
@@ -307,6 +309,7 @@ impl TaskView {
             thought_texts: HashMap::new(),
             show_inherited: false,
             open_compactions: HashSet::new(),
+            open_compaction_groups: HashSet::new(),
             placeholder: "Ask AI, or describe a task".into(),
             diagram_source: HashSet::new(),
             collapse_user_messages: chat::collapse_long_messages_setting(),
@@ -364,6 +367,7 @@ impl TaskView {
             self.rewind = None;
             self.editing = None;
             self.open_compactions.clear();
+            self.open_compaction_groups.clear();
             self.attach(session, window, cx);
         }
     }
@@ -505,6 +509,7 @@ impl TaskView {
         self.user_expanded.clear();
         self.said_expanded.clear();
         self.open_compactions.clear();
+        self.open_compaction_groups.clear();
         self.feedback.clear();
         self.hovered = None;
         self.selection_press = None;
@@ -577,6 +582,7 @@ impl TaskView {
                 self.forget_from(range.start);
                 let compactions = self.shown().read(cx).compactions().len();
                 self.open_compactions.retain(|&ix| ix < compactions);
+                self.open_compaction_groups.retain(|&ix| ix < compactions);
                 self.rebuild(cx);
             }
             AgentSessionEvent::GuardsChanged
@@ -622,6 +628,7 @@ impl TaskView {
                 self.forget_from(range.start);
                 let compactions = self.shown().read(cx).compactions().len();
                 self.open_compactions.retain(|&ix| ix < compactions);
+                self.open_compaction_groups.retain(|&ix| ix < compactions);
                 self.rebuild(cx);
                 // A rewind landed: what waited for it goes (as Tasks at
                 // once allows).
@@ -742,6 +749,7 @@ impl TaskView {
                     now: SystemTime::now(),
                 },
                 &compactions,
+                &self.open_compaction_groups,
                 compacting,
                 forked,
                 self.show_inherited,
