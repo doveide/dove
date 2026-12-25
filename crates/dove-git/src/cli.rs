@@ -112,12 +112,6 @@ fn failure(text: &str) -> String {
 /// Return an actual no-index patch, distinguishing different files from a
 /// Git error (which may also exit 1).
 pub fn diff_no_index(root: &Path, old: &Path, new: &Path) -> Result<String> {
-    let output = command("git", root)
-        .args(["diff", "--no-index", "--no-color", "-U4", "--"])
-        .arg(old)
-        .arg(new)
-        .output()
-        .context("running git diff --no-index (is it installed and on PATH?)")?;
     for operand in [old, new] {
         let metadata = std::fs::metadata(operand).with_context(|| format!("reading diff operand {}", operand.display()))?;
         if !metadata.is_file() {
@@ -125,16 +119,26 @@ pub fn diff_no_index(root: &Path, old: &Path, new: &Path) -> Result<String> {
         }
         std::fs::File::open(operand).with_context(|| format!("opening diff operand {}", operand.display()))?;
     }
+    let output = command("git", root)
+        .args(["diff", "--no-index", "--no-color", "-U4", "--"])
+        .arg(old)
+        .arg(new)
+        .output()
+        .context("running git diff --no-index (is it installed and on PATH?)")?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let patch = String::from_utf8_lossy(&output.stdout).into_owned();
     if !stderr.trim().is_empty()
         || !(output.status.success() && patch.is_empty()
             || output.status.code() == Some(1) && patch.starts_with("diff --git ") && patch.contains("\n@@"))
     {
-        return Err(anyhow!(
-            "git diff --no-index: {}",
-            if stderr.trim().is_empty() { format!("exit {}: {}", output.status, patch.trim()) } else { stderr.trim().to_owned() }
-        ));
+        let status = output.status.code().map_or_else(|| output.status.to_string(), |code| format!("exit {code}"));
+        let reason = match (stderr.trim(), patch.trim()) {
+            ("", "") => "failed".to_owned(),
+            ("", stdout) => stdout.to_owned(),
+            (stderr, "") => stderr.to_owned(),
+            (stderr, stdout) => format!("{stderr}\n{stdout}"),
+        };
+        return Err(anyhow!("git diff --no-index: {status}: {reason}"));
     }
     Ok(patch)
 }
@@ -284,6 +288,25 @@ mod tests {
     }
 
     #[test]
+    fn no_index_git_failure_keeps_exit_status_and_stderr() {
+        let dir = std::env::temp_dir().join(format!(
+            "dove-bad-diff-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        git_checked(&dir, &["init", "-q"]).unwrap();
+        let (a, b) = (dir.join("old.json"), dir.join("new.json"));
+        std::fs::write(&a, "old\n").unwrap();
+        std::fs::write(&b, "new\n").unwrap();
+        std::fs::write(dir.join(".git/config"), "[core\n").unwrap();
+        let error = format!("{:#}", diff_no_index(&dir, &a, &b).unwrap_err());
+        assert!(error.contains("exit 128"), "{error}");
+        assert!(error.contains("bad config line"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn long_switch_refusal_preserves_overwritten_file_reason() {
         let mut reason = String::from("error: Your local changes to the following files would be overwritten by checkout:\n");
         for i in 0..24 {
@@ -299,9 +322,19 @@ mod tests {
     #[test]
     fn no_index_spawn_error_preserves_os_cause() {
         let root = std::env::temp_dir();
-        let missing = root.join(format!("dove-missing-diff-cwd-{}-{}", std::process::id(), "not-present"));
-        let error = format!("{:#}", diff_no_index(&missing, &root.join("a"), &root.join("b")).unwrap_err());
+        let dir = root.join(format!(
+            "dove-spawn-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, "old").unwrap();
+        std::fs::write(&b, "new").unwrap();
+        let missing = dir.join("nonexistent-cwd");
+        let error = format!("{:#}", diff_no_index(&missing, &a, &b).unwrap_err());
         assert!(error.contains("No such file") || error.contains("not found"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A git that never answers is stopped at its limit, with what it

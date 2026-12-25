@@ -705,8 +705,16 @@ mod tests {
         let outcome = see_as_text_outcome(missing);
         assert!(matches!(&outcome, SeeTextOutcome::Notify(message) if message.contains("invalid diff operand name")), "{outcome:?}");
         let root = std::env::temp_dir();
-        let nonexistent = root.join(format!("no-diff-root-{}-{}", std::process::id(), "missing"));
-        let spawned = see_as_text_file_with(&slug, || dove_git::cli::diff_no_index(&nonexistent, &root.join("old"), &root.join("new")));
+        let dir = root.join(format!(
+            "dove-spawn-versions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("old"), dir.join("new"));
+        std::fs::write(&a, "old").unwrap();
+        std::fs::write(&b, "new").unwrap();
+        let spawned = see_as_text_file_with(&slug, || dove_git::cli::diff_no_index(&dir.join("missing-cwd"), &a, &b));
         let outcome = see_as_text_outcome(spawned);
         assert!(
             matches!(&outcome, SeeTextOutcome::Notify(message) if message.contains("No such file") || message.contains("not found")),
@@ -717,6 +725,37 @@ mod tests {
             !std::fs::read_dir(&root).unwrap().filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)),
             "a spawn failure must not leave a diff file for the editor"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn see_as_text_git_failure_notifies_with_status_and_stderr_without_editor_file() {
+        let slug = format!("git-error-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!(
+            "dove-versions-git-error-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dove_git::cli::git_checked(&dir, &["init", "-q"]).unwrap();
+        let (a, b) = (dir.join("old.json"), dir.join("new.json"));
+        std::fs::write(&a, "old\n").unwrap();
+        std::fs::write(&b, "new\n").unwrap();
+        std::fs::write(dir.join(".git/config"), "[core\n").unwrap();
+        let outcome = see_as_text_outcome(see_as_text_file_with(&slug, || dove_git::cli::diff_no_index(&dir, &a, &b)));
+        assert!(
+            matches!(&outcome, SeeTextOutcome::Notify(message) if message.contains("exit 128") && message.contains("bad config line")),
+            "{outcome:?}"
+        );
+        let prefix = format!("{slug}-{}-", std::process::id());
+        assert!(
+            !std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)),
+            "a Git failure must not leave a diff file for the editor"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
