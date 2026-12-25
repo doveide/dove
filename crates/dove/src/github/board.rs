@@ -6,13 +6,13 @@
 //! The parsers take the JSON `gh … --json` prints, so they are tested on
 //! captured output.
 
-use std::path::Path;
+use std::{path::Path, process::Output};
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use super::run::{output, run_checked};
+use super::cli::{output as gh_out, program, run_checked as gh_run};
 
 /// Fields asked of `gh pr list`.
 pub const PR_FIELDS: &str = "number,title,state,isDraft,headRefName,baseRefName,author,labels,updatedAt,mergedAt,url,reviewDecision,statusCheckRollup,closingIssuesReferences,body,milestone";
@@ -486,23 +486,10 @@ pub fn set_task(root: &Path, kind: &str, number: u64, index: usize, done: bool) 
     gh_run(&[kind, "edit", &number, "--body", &updated], Some(root)).map(drop)
 }
 
-/// Where `gh` is: on PATH or in the usual install folders, or where its
-/// Windows installer puts it (`GitHub CLI` under Program Files or
-/// `%LOCALAPPDATA%\Programs`; dove's own PATH predates an install made from
-/// the board).
-pub fn program() -> Option<std::path::PathBuf> {
-    dove_os::paths::find_program("gh")
-        .or_else(|| dove_os::paths::which_in("gh", dove_os::paths::app_roots().into_iter().map(|root| root.join("GitHub CLI"))))
-}
-
-fn gh_out(args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let program = program().ok_or_else(|| anyhow!("the GitHub CLI (gh) is not installed"))?;
-    output(&program.to_string_lossy(), args, cwd)
-}
-
-fn gh_run(args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let program = program().ok_or_else(|| anyhow!("the GitHub CLI (gh) is not installed"))?;
-    run_checked(&program.to_string_lossy(), args, cwd)
+/// A valid active account on either stream still counts when a different
+/// account makes `gh auth status` exit unsuccessfully.
+pub(super) fn auth_login(out: &Output) -> Option<String> {
+    parse_auth(&String::from_utf8_lossy(&out.stdout)).or_else(|| parse_auth(&String::from_utf8_lossy(&out.stderr)))
 }
 
 /// Installed? Signed in? Which repository is `root`?
@@ -510,7 +497,7 @@ pub fn status(root: &Path) -> GhStatus {
     if program().is_none() {
         return GhStatus::Missing;
     }
-    let Some(login) = gh_out(&["auth", "status", "--json", "hosts"], None).ok().and_then(|json| parse_auth(&json)) else {
+    let Some(login) = super::cli::raw(&["auth", "status", "--json", "hosts"]).ok().and_then(|out| auth_login(&out)) else {
         return GhStatus::SignedOut;
     };
     let repo =

@@ -8,10 +8,8 @@ use chrono::{DateTime, Utc};
 use dove_git::board::{LocalBranch, LocalRepo};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    gh::{Check, CheckState, Issue, Pr, PrState, summary, task_list},
-    todo::{TodoEntry, slug},
-};
+use super::todo::{TodoEntry, slug};
+use crate::github::board::{Check, CheckState, Issue, Pr, PrState, summary, task_list};
 
 /// The workflow's stages, left to right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -635,7 +633,7 @@ pub fn age(updated: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<String>
 mod tests {
     use super::*;
     // `gpui_kit::*` brings gpui's `test` macro; keep the built-in one.
-    use crate::panes::flow::gh::ReviewDecision;
+    use crate::github::board::ReviewDecision;
     use core::prelude::v1::test;
 
     fn branch(name: &str, ahead: usize, merged: bool) -> LocalBranch {

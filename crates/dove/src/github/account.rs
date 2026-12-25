@@ -3,7 +3,7 @@
 //! lets dove do, and signing out. Signing in runs gh's own browser sign-in
 //! in a terminal ([`super::login_command`]).
 
-use std::process::{Command, Stdio};
+use std::path::Path;
 
 /// Where gh stands on github.com.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,21 +24,26 @@ pub enum Account {
 pub fn parse_status(text: &str) -> Account {
     let mut login = None;
     let mut scopes: Option<Vec<String>> = None;
+    let mut reading_scopes = false;
     for line in text.lines().map(str::trim) {
-        if login.is_none()
-            && let Some((before, rest)) = line.split_once("Logged in to github.com")
-            && !before.contains(['X', '✗', 'x'])
-        {
-            let rest = rest.trim_start();
-            let name = rest.strip_prefix("account ").or_else(|| rest.strip_prefix("as ")).unwrap_or_default();
-            let name = name.split_whitespace().next().unwrap_or_default().trim_end_matches(',');
-            if !name.is_empty() {
-                login = Some(name.to_owned());
+        if line.contains("Logged in to github.com") || line.contains("Failed to log in to github.com") {
+            reading_scopes = false;
+            if login.is_none()
+                && let Some((before, rest)) = line.split_once("Logged in to github.com")
+                && !before.contains(['X', '✗', 'x'])
+            {
+                let rest = rest.trim_start();
+                let name = rest.strip_prefix("account ").or_else(|| rest.strip_prefix("as ")).unwrap_or_default();
+                let name = name.split_whitespace().next().unwrap_or_default().trim_end_matches(',');
+                if !name.is_empty() {
+                    login = Some(name.to_owned());
+                    reading_scopes = true;
+                }
             }
             continue;
         }
-        // Only the active account's scopes: the first ones after its login.
-        if login.is_some()
+        // Scopes belong to the selected account, not a later broken one.
+        if reading_scopes
             && scopes.is_none()
             && let Some((_, list)) = line.split_once("Token scopes:")
         {
@@ -58,31 +63,26 @@ pub fn parse_status(text: &str) -> Account {
     }
 }
 
-/// gh with prompts, colour and update checks off; (success, stdout and
-/// stderr together).
-fn run(args: &[&str]) -> Option<(bool, String)> {
-    let program = crate::panes::flow::gh::program()?;
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .env("GH_PAGER", "");
-    dove_os::spawn::quiet(&mut command);
-    let out = command.output().ok()?;
-    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    Some((out.status.success(), text))
-}
-
 /// The account gh is signed in to on github.com. Runs gh: call it off the
 /// UI thread.
 pub fn status() -> Account {
-    match run(&["auth", "status", "--hostname", "github.com"]) {
-        None => Account::Missing,
-        Some((_, text)) => parse_status(&text),
-    }
+    status_with_program(super::cli::program().as_deref())
+}
+
+fn status_with_program(program: Option<&Path>) -> Account {
+    let Ok(out) = super::cli::raw_with(program, &["auth", "status", "--hostname", "github.com"]) else {
+        return Account::Missing;
+    };
+    // A revoked secondary account makes gh exit nonzero even when another
+    // valid account is still active. Both streams are part of its answer.
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    parse_status(&text)
+}
+
+fn run(args: &[&str]) -> Option<(bool, String)> {
+    let out = super::cli::raw(args).ok()?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    Some((out.status.success(), text))
 }
 
 /// Sign gh out of github.com (`login`'s account). Runs gh: call it off the
@@ -123,6 +123,105 @@ pub fn reach(private_repos: bool, github_projects: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        path::PathBuf,
+        process::Command,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct Stub {
+        dir: PathBuf,
+        executable: PathBuf,
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn stub(name: &str) -> Stub {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("dove account stub {} {}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("stub.rs");
+        let executable = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(
+            &source,
+            r#"
+fn main() {
+    assert_eq!(std::env::var("GH_PROMPT_DISABLED").unwrap(), "1");
+    assert_eq!(std::env::var("GH_NO_UPDATE_NOTIFIER").unwrap(), "1");
+    assert_eq!(std::env::var("NO_COLOR").unwrap(), "1");
+    assert_eq!(std::env::var("GH_PAGER").unwrap(), "");
+    assert_eq!(std::env::var("GIT_TERMINAL_PROMPT").unwrap(), "0");
+    let name = std::env::current_exe().unwrap();
+    let name = name.file_stem().unwrap().to_str().unwrap();
+    match name {
+        "mixed-account" => {
+            println!("github.com\n  ✓ Logged in to github.com account valid-user (keyring)\n  - Active account: true\n  - Token scopes: 'gist', 'repo'");
+            eprintln!("  X Failed to log in to github.com account broken-user (keyring)\n  - The token is invalid.");
+            std::process::exit(1);
+        }
+        "stderr-account" => {
+            println!("  X Failed to log in to github.com account broken-user (keyring)");
+            eprintln!("  ✓ Logged in to github.com account valid-user (keyring)\n  - Token scopes: 'gist'");
+            std::process::exit(1);
+        }
+        "broken-account" => {
+            eprintln!("github.com\n  X Failed to log in to github.com account broken-user (keyring)\n  - The token is invalid.");
+            std::process::exit(1);
+        }
+        "signed-in" => {
+            println!("github.com\n  ✓ Logged in to github.com account valid-user (keyring)\n  - Token scopes: 'repo'");
+        }
+        "mixed-unscoped" => {
+            println!("github.com\n  ✓ Logged in to github.com account valid-user (GH_TOKEN)");
+            eprintln!("  X Failed to log in to github.com account broken-user (keyring)\n  - Token scopes: 'gist'");
+            std::process::exit(1);
+        }
+        _ => panic!("unexpected executable"),
+    }
+}
+"#,
+        )
+        .unwrap();
+        let build = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        Stub { dir, executable }
+    }
+
+    #[test]
+    fn failed_auth_keeps_valid_account_on_stdout_despite_broken_stderr() {
+        let stub = stub("mixed-account");
+        assert_eq!(status_with_program(Some(&stub.executable)), Account::SignedIn { login: "valid-user".into(), private_repos: true });
+    }
+
+    #[test]
+    fn failed_auth_keeps_valid_account_on_stderr_despite_broken_stdout() {
+        let stub = stub("stderr-account");
+        assert_eq!(status_with_program(Some(&stub.executable)), Account::SignedIn { login: "valid-user".into(), private_repos: false });
+    }
+
+    #[test]
+    fn broken_account_scopes_do_not_limit_an_unscoped_valid_account() {
+        let stub = stub("mixed-unscoped");
+        assert_eq!(status_with_program(Some(&stub.executable)), Account::SignedIn { login: "valid-user".into(), private_repos: true });
+    }
+
+    #[test]
+    fn broken_only_and_missing_gh_are_distinct_from_successful_login() {
+        let broken = stub("broken-account");
+        let valid = stub("signed-in");
+        assert_eq!(status_with_program(Some(&broken.executable)), Account::SignedOut);
+        assert_eq!(status_with_program(None), Account::Missing);
+        assert_eq!(status_with_program(Some(&valid.executable)), Account::SignedIn { login: "valid-user".into(), private_repos: true });
+    }
 
     #[test]
     fn todays_gh_names_the_account_and_its_scopes() {

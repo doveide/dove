@@ -539,15 +539,8 @@ impl GhEvent {
 
 /// `gh <args>` in `root`, its JSON.
 fn gh_json(root: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
-    let program = crate::panes::flow::gh::program().ok_or("GitHub's gh isn't installed")?;
-    let mut command = std::process::Command::new(program);
-    command.args(args).current_dir(root).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1").stdin(std::process::Stdio::null());
-    dove_os::spawn::quiet(&mut command);
-    let out = command.output().map_err(|error| error.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-    }
-    serde_json::from_slice(&out.stdout).map_err(|error| error.to_string())
+    let out = crate::github::cli::output(args, Some(root)).map_err(|error| error.to_string())?;
+    serde_json::from_str(&out).map_err(|error| error.to_string())
 }
 
 /// One poll of an On merge, On issue or On PR trigger: what's new since `since`.
