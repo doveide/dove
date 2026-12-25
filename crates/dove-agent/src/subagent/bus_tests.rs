@@ -1015,6 +1015,33 @@ fn a_flow_lets_agents_reach_only_kin_and_wired_peers_and_the_user_anyone() {
     assert_eq!(pulses, ["w7: hi", "w7: all"]);
 }
 
+/// In a wired flow the brief and the open items follow the wires: an agent
+/// kept apart from another doesn't hear from it that way either.
+#[test]
+fn a_wired_flows_brief_and_open_items_come_from_those_who_may_message_the_reader() {
+    let lead = Hub::new().join_root(None, None, Arc::new(|_| {}));
+    let (a, b, c): (NodePath, NodePath, NodePath) = ("a".into(), "b".into(), "c".into());
+    let mut talk = TalkPolicy::default();
+    talk.pairs.insert((a.clone(), b.clone()));
+    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)));
+    lead.working_on("Add a dark theme to the settings page");
+    let author = lead.join_child("Author", "a", "m", Some(a));
+    assert!(author.prompt_block().contains("What the agents you can message must know goes in the team's brief"));
+    author.send(Some("#brief"), "theme: Theme::load(name)", None, false, &[]).unwrap();
+    lead.send(Some("#brief"), "tests: only with a scratch folder", None, false, &[]).unwrap();
+    author.leave_open(&["no icon yet".into()]).unwrap();
+    author.finish("", true, End::Done);
+
+    let wired = lead.join_child("Wired", "b", "m", Some(b)).take_brief().unwrap();
+    assert!(wired.contains("- theme: ") && wired.contains("- tests: ") && wired.contains("T-1 \"no icon yet\""), "{wired}");
+    assert!(!wired.contains("dark theme"), "the flow's wires say who gets the user's prompt: {wired}");
+    let apart = lead.join_child("Apart", "c", "m", Some(c)).take_brief().unwrap();
+    assert_eq!(
+        apart,
+        "<flock-briefing>\nThe team's brief, settled for everyone:\n- tests: only with a scratch folder (@Flock)\n</flock-briefing>"
+    );
+}
+
 /// A revived agent takes back the tasks dove's closing took from it, and
 /// only those: one it dropped by failing earlier reads the same on the
 /// board ("interrupted: … stopped before finishing") and stays anyone's.

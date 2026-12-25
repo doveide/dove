@@ -940,7 +940,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   rule, decision, interface or path with `message` to `#brief` (`topic: fact`, at most 400
   characters; a topic's newer entry replaces the older one). Agents at work read it at their next
   step without being woken, later ones start with it and with what you asked of the task, and it is
-  kept with the chat. A flow of your own has none: its wires say who tells whom what. `task` names
+  kept with the chat. In a flow of your own whose messages are Wired, an agent reads what those who
+  may message it wrote there, and starts with the board items they left open. `task` names
   the `files` it was given that don't exist, to the lead and to the agent.
 - **Interrupted sessions** — a session that was working when dove closed or crashed is not a
   failure: reopened, it and the agents it had started show as **interrupted** (an amber pill

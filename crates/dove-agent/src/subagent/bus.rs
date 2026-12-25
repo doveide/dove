@@ -820,6 +820,17 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// The open ones, and who put each on the board.
+    fn open_tasks(&self, session: &str) -> anyhow::Result<Vec<(BoardTask, String)>> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT number, title, detail, status, claimed_by, note, created_by FROM flock_tasks \
+             WHERE session_id = ?1 AND status = 'open' ORDER BY number",
+        )?;
+        let rows = statement.query_map([session], |row| Ok((task_row(row)?, row.get(6)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     fn task(&self, session: &str, number: i64) -> anyhow::Result<Option<BoardTask>> {
         Ok(self
             .db()
@@ -2614,17 +2625,19 @@ impl Member {
     /// What the team's brief says that this agent hasn't read: all of it,
     /// what the user asked of the team and what is open on the board, when
     /// it has just started. In a user's flow, whose wires say who tells whom
-    /// what, nothing.
+    /// what, only what those who may message it wrote and left open.
     pub fn take_brief(&self) -> Option<String> {
         let mut st = self.hub.lock();
         let (seat, run) = st.run_of(self.key).ok()?;
-        if run.talk.is_some() {
-            return None;
-        }
-        let (facts, read) = run.contracts.brief_since(seat.last_contract_seq, &self.name);
+        let wired = run.talk.is_some();
+        let hears = |name: &str| {
+            let named = |key: &u64| same_name(&st.seats[key].name, name) && st.may_talk(*key, self.key);
+            !wired || st.members(seat.run).iter().any(named)
+        };
+        let (facts, read) = run.contracts.brief_since(seat.last_contract_seq, &self.name, hears);
         let starts = !seat.briefed;
         let mut text = String::new();
-        if starts && seat.parent.is_some() && !run.work.ask.is_empty() {
+        if starts && !wired && seat.parent.is_some() && !run.work.ask.is_empty() {
             text.push_str(&format!(
                 "For orientation, the user asked of the whole team: \"{}\" Your assignment says which part is yours.\n",
                 clip(&run.work.ask, ASK_CHARS)
@@ -2635,8 +2648,8 @@ impl Member {
             text.push_str(&facts);
         }
         if starts && seat.parent.is_some() {
-            let board = run.store.tasks(&run.session).unwrap_or_default();
-            let open: Vec<String> = board.iter().filter(|task| task.status == TaskState::Open).map(item).collect();
+            let board = run.store.open_tasks(&run.session).unwrap_or_default();
+            let open: Vec<String> = board.iter().filter(|(_, by)| hears(by)).map(|(task, _)| item(task)).collect();
             if !open.is_empty() {
                 let more = open.len().saturating_sub(BRIEF_ITEMS);
                 let more = if more > 0 { format!(" (+{more} more: `tasks`)") } else { String::new() };
@@ -2672,9 +2685,6 @@ impl Member {
             ));
         }
         let (me, run) = st.run_of(self.key)?;
-        if run.talk.is_some() {
-            return Err("This flow's wires say who tells whom what, so it has no shared brief: `message` the agents you can reach.".into());
-        }
         let (key, at) = (me.run, now_ms());
         let message = NewMessage {
             session: &run.session,
@@ -3744,15 +3754,13 @@ impl Member {
             seat.peers = Some(live);
         }
         let Ok((me, run)) = st.run_of(self.key) else { return String::new() };
-        let brief = match run.talk {
-            Some(_) => "",
-            None => {
-                "\n- What everyone must know goes in the team's brief: `message` `#brief` with `topic: fact` when you learn a \
-                 rule from the user, settle an interface or a decision, or find the path others will need. Agents at work \
-                 read it at their next step and later ones start with it, so don't repeat it to each; a topic's newer entry \
-                 replaces the older one."
-            }
-        };
+        let who = if run.talk.is_some() { "the agents you can message" } else { "everyone" };
+        let brief = format!(
+            "\n- What {who} must know goes in the team's brief: `message` `#brief` with `topic: fact` when you learn a rule \
+             from the user, settle an interface or a decision, or find the path others will need. Agents at work read it at \
+             their next step and later ones start with it, so don't repeat it to each; a topic's newer entry replaces the \
+             older one."
+        );
         let finished = match run.talk {
             Some(_) => "messages to it fail after that",
             None => "messages to it fail after that, but `ask_agent` still brings it back to answer a question",
