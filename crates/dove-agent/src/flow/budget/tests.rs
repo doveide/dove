@@ -196,6 +196,63 @@ fn amounts_read_as_people_write_them() {
 }
 
 #[test]
+fn unpriced_model_warns_once_when_flow_or_task_budget_is_active() {
+    use dove_llm::{Api, Compat, Pricing};
+
+    let mk_model = |id: &str, pricing: Pricing| Model {
+        provider: "venice".into(),
+        id: id.into(),
+        name: id.into(),
+        api: Api::OpenAiChat,
+        base_url: "https://api.venice.ai/api/v1".into(),
+        context_window: 1_000_000,
+        max_tokens: 64_000,
+        images: false,
+        thinking: None,
+        pricing,
+        compat: Compat::default(),
+        headers: Vec::new(),
+    };
+    let notices = |fx: &Fixture| -> Vec<String> {
+        fx.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::ItemAdded(Item::Notice { text, .. }) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let unpriced = mk_model("deepseek-v4.1-flash-1214-uncensored", Pricing::default());
+    let priced = mk_model("deepseek-v4-1-flash-1214", Pricing { input: 0.15, output: 0.6, cache_read: 0.0075, cache_write: 0.0 });
+
+    // Budgeted flow warns once for the unpriced model and stays silent for priced models.
+    let fx = fixture();
+    let budget = fx.budget(Some(5.0));
+    budget.note_unpriced(&priced, None);
+    assert!(notices(&fx).is_empty(), "priced model should not warn");
+    budget.note_unpriced(&unpriced, None);
+    budget.note_unpriced(&unpriced, None);
+    let seen = notices(&fx);
+    assert_eq!(seen.len(), 1, "should warn exactly once per unpriced model: {seen:?}");
+    assert!(seen[0].contains("venice/deepseek-v4.1-flash-1214-uncensored") && seen[0].contains("$5 budget"), "{}", seen[0]);
+
+    // No flow budget and no task budget: no warning.
+    let fx2 = fixture();
+    let unlimited = fx2.budget(None);
+    unlimited.note_unpriced(&unpriced, None);
+    assert!(notices(&fx2).is_empty());
+
+    // Task budget alone still warns.
+    unlimited.note_unpriced(&unpriced, Some(0.5));
+    let seen2 = notices(&fx2);
+    assert_eq!(seen2.len(), 1);
+    assert!(seen2[0].contains("$0.50 task budget"), "{}", seen2[0]);
+}
+
+#[test]
 fn requests_are_admitted_against_what_is_spent_and_reserved() {
     let fx = fixture();
     let budget = fx.budget(Some(3.0));

@@ -91,26 +91,42 @@ impl CredentialSource for Creds {
 
 /// The models the fixtures name, all answered by the scripted provider.
 fn models() -> Vec<Model> {
-    ["anthropic/claude-opus-5-5", "openai/gpt-6-astra", "openai/gpt-6-mini", "deepseek/deepseek-v4.1-flash", "fake/m1"]
-        .iter()
-        .map(|selector| {
-            let (provider, id) = selector.split_once('/').unwrap();
-            Model {
-                provider: provider.into(),
-                id: id.into(),
-                name: id.into(),
-                api: Api::AnthropicMessages,
-                base_url: "http://fake.invalid".into(),
-                context_window: 200_000,
-                max_tokens: 8192,
-                images: false,
-                thinking: None,
-                pricing: Pricing { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
-                compat: Compat::default(),
-                headers: Vec::new(),
-            }
-        })
-        .collect()
+    let mut list: Vec<Model> =
+        ["anthropic/claude-opus-5-5", "openai/gpt-6-astra", "openai/gpt-6-mini", "deepseek/deepseek-v4.1-flash", "fake/m1"]
+            .iter()
+            .map(|selector| {
+                let (provider, id) = selector.split_once('/').unwrap();
+                Model {
+                    provider: provider.into(),
+                    id: id.into(),
+                    name: id.into(),
+                    api: Api::AnthropicMessages,
+                    base_url: "http://fake.invalid".into(),
+                    context_window: 200_000,
+                    max_tokens: 8192,
+                    images: false,
+                    thinking: None,
+                    pricing: Pricing { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+                    compat: Compat::default(),
+                    headers: Vec::new(),
+                }
+            })
+            .collect();
+    list.push(Model {
+        provider: "venice".into(),
+        id: "deepseek-v4.1-flash-1214-uncensored".into(),
+        name: "DeepSeek V4.1 Flash 1214 Uncensored".into(),
+        api: Api::AnthropicMessages,
+        base_url: "http://fake.invalid".into(),
+        context_window: 1_000_000,
+        max_tokens: 65_536,
+        images: false,
+        thinking: None,
+        pricing: Pricing::default(),
+        compat: Compat::default(),
+        headers: Vec::new(),
+    });
+    list
 }
 
 /// `bash` and `build` whose answers the test scripts; every call is kept.
@@ -1585,5 +1601,50 @@ fn change_sends_the_note_to_the_chats_agent() {
     assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
     let last = h.requests().into_iter().rfind(|ctx| !is_summary(ctx)).and_then(|ctx| user_texts(&ctx).last().cloned()).unwrap();
     assert!(last.contains("# Your note\nMention the license."), "{last}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Running a budgeted flow on a model with no configured pricing emits a
+/// warning notice so USD budgets never silently fail to enforce.
+#[test]
+fn budgeted_flow_warns_when_running_on_an_unpriced_model() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            return answer("Lead done.");
+        }
+        tool("yield", json!({ "result": "Worker done." }))
+    };
+    let flow = small_flow(
+        "Unpriced budget check",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Leads." },
+            { "id": "w", "at": [0, 0], "kind": "agent", "role": "Worker", "model": "venice/deepseek-v4.1-flash-1214-uncensored", "purpose": "Works." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("lead", "then"), ("w", "start")),
+            wire("w4", "results", ("lead", "result"), ("w", "inputs")),
+            wire("w5", "runsNext", ("w", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Check pricing warning.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let warned: Vec<String> = h
+        .notices()
+        .into_iter()
+        .filter(|notice| notice.contains("has no pricing configured") && notice.contains("venice/deepseek-v4.1-flash-1214-uncensored"))
+        .collect();
+    assert_eq!(warned.len(), 1, "expected exactly one unpriced-model budget warning: {:?}", h.notices());
+    assert!(warned[0].contains("$5 budget"), "{:?}", warned);
     let _ = std::fs::remove_dir_all(dir);
 }

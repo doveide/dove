@@ -3226,6 +3226,7 @@ impl Agent {
     /// `None`: no run, nothing to hold.
     fn reserve_spend(&mut self, model: &Model, context: &Context) -> Result<Option<crate::flow::budget::Reservation>, Box<Step>> {
         let Some(run) = self.flow_run.clone() else { return Ok(None) };
+        run.budget().note_unpriced(model, self.task_budget);
         let replies = self.requests.max(1);
         let output = if self.usage.output > 0 { self.usage.output / replies } else { u64::from(model.max_tokens).min(4096) };
         let estimate = (request_tokens(context) as f64 * model.pricing.input + output as f64 * model.pricing.output) / 1e6;
