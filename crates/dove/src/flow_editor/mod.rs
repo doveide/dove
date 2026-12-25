@@ -1253,6 +1253,27 @@ impl FlowEditor {
         let this = cx.entity().downgrade();
         let catalog = models::catalog();
         let mut items = Vec::new();
+        // Formal safety violations (V01–V04) with deterministic $0 repair (edit mode only).
+        if self.mode == Mode::Edit
+            && self.deleted.is_none()
+            && doc.read(cx).node_problems(&node).iter().any(|problem| problem.code.starts_with('V'))
+            && doc.read(cx).can_make_safe()
+        {
+            let (doc, this) = (doc.clone(), this.clone());
+            items.push(
+                MenuItem::new("Make safe ($0)")
+                    .detail("fixes safety warnings without calling a model")
+                    .icon(IconName::ShieldCheck)
+                    .on_select(move |_, cx| {
+                        let res = doc.update(cx, |doc, cx| doc.make_safe(cx));
+                        let msg = match res {
+                            Ok(note) => note,
+                            Err(err) => err,
+                        };
+                        let _ = this.update(cx, |editor, cx| editor.show_notice(msg.into(), cx));
+                    }),
+            );
+        }
         // An agent with no name, a taken one or another's (F11).
         if doc.read(cx).node_problems(&node).iter().any(|problem| problem.code == "F11") {
             let (doc, inspector, node) = (doc.clone(), session.inspector.clone(), node.clone());
@@ -1699,6 +1720,8 @@ impl FlowEditor {
         let scope = doc.scope().to_vec();
         let names = doc.scope_names();
         let errors = doc.error_count();
+        let safety_count = doc.proof().violations.len();
+        let can_make_safe = doc.can_make_safe();
         let inside = !scope.is_empty();
         let trying = session.trying.as_ref().map(|trying| trying.read(cx));
         let running = trying.is_some_and(Trying::running);
@@ -2098,6 +2121,39 @@ impl FlowEditor {
                 .into_any_element()
         };
 
+        let make_safe_pill = (self.mode == Mode::Edit && self.deleted.is_none() && !replaying && !running && errors == 0 && can_make_safe)
+            .then(|| {
+                let label = if safety_count == 1 { "Make safe ($0)".to_owned() } else { format!("Make safe · {safety_count} ($0)") };
+                let tip = format!(
+                    "Fix {} formal safety {} deterministically without calling an LLM",
+                    safety_count,
+                    if safety_count == 1 { "warning" } else { "warnings" }
+                );
+                h_flex()
+                    .id("flow-header-make-safe")
+                    .flex_none()
+                    .h(px(23.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .rounded(px(6.))
+                    .bg(with_alpha(t.yellow, 0x22))
+                    .border_1()
+                    .border_color(with_alpha(t.yellow, 0x55))
+                    .cursor_pointer()
+                    .managed_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(Icon::new(IconName::ShieldCheck).size(px(12.)).text_color(t.yellow))
+                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(label))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(session) = &this.session {
+                            let msg = match session.doc.update(cx, |doc, cx| doc.make_safe(cx)) {
+                                Ok(note) => note,
+                                Err(err) => err,
+                            };
+                            this.show_notice(msg.into(), cx);
+                        }
+                    }))
+            });
+
         let right: Option<AnyElement> =
             session.runs.as_ref().filter(|_| self.mode == Mode::Runs).and_then(|runs| runs.read(cx).header_right(cx));
         let _ = window;
@@ -2117,6 +2173,7 @@ impl FlowEditor {
             .when(!template, |row| row.child(modes))
             .child(div().flex_1())
             .children(right)
+            .children(make_safe_pill)
             .when(!replaying, |row| {
                 row.child(
                     div()
@@ -2512,6 +2569,8 @@ impl FlowEditor {
                 "wires": doc.selection().wires.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
             },
             "problems": doc.problems().map(|problem| serde_json::json!({ "code": problem.code, "message": problem.message, "error": problem.severity == dove_flow::Severity::Error })).collect::<Vec<_>>(),
+            "safety_violations": doc.proof().violations.len(),
+            "can_make_safe": doc.can_make_safe(),
             "ai_pending": doc.ai().is_some(),
             "zoom": view.zoom,
             "pan": view.pan,

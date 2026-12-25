@@ -39,7 +39,10 @@ use std::{
 };
 
 use crate::{
-    model::{AfterLimit, Builtin, Condition, Flow, Graph, MergeMode, NoAnswer, Node, NodeId, NodeKind, TalkMode, Wire, WireKind},
+    model::{
+        AfterLimit, Builtin, Condition, Flow, Graph, MergeMode, NoAnswer, Node, NodeId, NodeKind, ReportWhen, SwarmId, TalkMode, Wire,
+        WireKind,
+    },
     ops::{FlowOp, NodePatch, StepSpec},
 };
 
@@ -249,12 +252,20 @@ fn is_mutating_agent(node: &Node) -> bool {
     !node.off && node.kind.agent().is_some_and(|a| a.tools.builtin.contains(&Builtin::EditFiles))
 }
 
+/// Whether `w` transfers control (including `Results` into `WaitForAll`, which
+/// activates exclusively via its `Results` data inputs).
+fn is_control_wire(w: &Wire, nodes: &BTreeMap<NodeId, &Node>) -> bool {
+    matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo)
+        || (w.kind == WireKind::Results && nodes.get(&w.to.node).is_some_and(|n| matches!(n.kind, NodeKind::WaitForAll { .. })))
+}
+
 /// Forward control-flow adjacency (for dominance V02 & test witness V04):
-/// includes `RunsNext` and `HandsWorkTo` (excluding `retry` back-edges and `Results` data edges).
-fn control_edges(graph: &Graph, include_retry: bool) -> BTreeMap<NodeId, Vec<NodeId>> {
+/// includes `RunsNext`, `HandsWorkTo`, and `Results` targeting `WaitForAll`
+/// (excluding `retry` back-edges and non-activating `Results` data edges).
+fn control_edges(graph: &Graph, nodes: &BTreeMap<NodeId, &Node>, include_retry: bool) -> BTreeMap<NodeId, Vec<NodeId>> {
     let mut adj: BTreeMap<NodeId, Vec<NodeId>> = graph.nodes.iter().map(|n| (n.id.clone(), Vec::new())).collect();
     for w in &graph.wires {
-        if !matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo) {
+        if !is_control_wire(w, nodes) {
             continue;
         }
         if !include_retry && w.retry.is_some() {
@@ -269,9 +280,82 @@ fn control_edges(graph: &Graph, include_retry: bool) -> BTreeMap<NodeId, Vec<Nod
     adj
 }
 
+/// Compute control graphs for approval dominance:
+/// - `approved_ctrl`: forward control edges excluding `AskMeFirst.declined`.
+/// - `unapproved_ctrl`: forward control edges excluding active `AskMeFirst.approved`.
+fn approval_control_graphs(
+    graph: &Graph,
+    nodes: &BTreeMap<NodeId, &Node>,
+) -> (BTreeMap<NodeId, Vec<NodeId>>, BTreeMap<NodeId, Vec<NodeId>>) {
+    let mut approved_ctrl = BTreeMap::new();
+    let mut unapproved_ctrl = BTreeMap::new();
+    for n in &graph.nodes {
+        approved_ctrl.insert(n.id.clone(), Vec::new());
+        unapproved_ctrl.insert(n.id.clone(), Vec::new());
+    }
+    for w in &graph.wires {
+        if !is_control_wire(w, nodes) || w.retry.is_some() {
+            continue;
+        }
+        let from_node = nodes.get(&w.from.node);
+        let is_declined = from_node.is_some_and(|n| matches!(n.kind, NodeKind::AskMeFirst { .. })) && w.from.port.as_str() == "declined";
+        if !is_declined
+            && let Some(list) = approved_ctrl.get_mut(&w.from.node)
+            && !list.contains(&w.to.node)
+        {
+            list.push(w.to.node.clone());
+        }
+        let is_active_approved = from_node.is_some_and(|n| is_active_approval_gate(n)) && w.from.port.as_str() == "approved";
+        if !is_active_approved
+            && let Some(list) = unapproved_ctrl.get_mut(&w.from.node)
+            && !list.contains(&w.to.node)
+        {
+            list.push(w.to.node.clone());
+        }
+    }
+    (approved_ctrl, unapproved_ctrl)
+}
+
+/// Protected sinks whose execution is strictly gated by an active `AskMeFirst.approved`
+/// barrier on every control path from entries (and, for `ReportToYou`, only delivers
+/// `OnSuccess` so declining approval prevents external delivery). Passive `Results`
+/// data wires into such sinks (like `Coder.result -> PR.changes`) cannot fire the sink
+/// without human approval.
+fn approval_gated_sinks(
+    nodes: &BTreeMap<NodeId, &Node>,
+    ctrl_reachable: &BTreeSet<NodeId>,
+    unapproved_reachable: &BTreeSet<NodeId>,
+) -> BTreeSet<NodeId> {
+    let mut gated = BTreeSet::new();
+    for id in ctrl_reachable {
+        if unapproved_reachable.contains(id) {
+            continue;
+        }
+        let Some(node) = nodes.get(id) else { continue };
+        if !is_protected_sink(node) {
+            continue;
+        }
+        let delivery_respects_gate = match &node.kind {
+            NodeKind::ReportToYou(r) => {
+                r.when == ReportWhen::OnSuccess
+                    && r.destinations.iter().filter(|d| d.enabled).all(|d| d.when.unwrap_or(r.when) == ReportWhen::OnSuccess)
+            }
+            _ => true,
+        };
+        if delivery_respects_gate {
+            gated.insert(id.clone());
+        }
+    }
+    gated
+}
+
 /// Taint propagation adjacency (for V01 & SMT-LIB2): includes control, data (`Results`),
 /// and `CanTalk` wires — carrying only edges that do NOT cross an active declassification barrier.
-fn taint_propagation_edges(graph: &Graph, nodes: &BTreeMap<NodeId, &Node>) -> BTreeMap<NodeId, Vec<NodeId>> {
+fn taint_propagation_edges(
+    graph: &Graph,
+    nodes: &BTreeMap<NodeId, &Node>,
+    gated_sinks: &BTreeSet<NodeId>,
+) -> BTreeMap<NodeId, Vec<NodeId>> {
     let mut adj: BTreeMap<NodeId, Vec<NodeId>> = graph.nodes.iter().map(|n| (n.id.clone(), Vec::new())).collect();
     for w in &graph.wires {
         let Some(from_node) = nodes.get(&w.from.node) else { continue };
@@ -292,6 +376,11 @@ fn taint_propagation_edges(graph: &Graph, nodes: &BTreeMap<NodeId, &Node>) -> BT
             continue;
         }
         if wire_declassifies(graph, from_node, w) {
+            continue;
+        }
+        // A passive `Results` data input into a strictly human-approval-gated sink cannot
+        // fire the sink unless the user approves the dominating `AskMeFirst` gate.
+        if w.kind == WireKind::Results && gated_sinks.contains(&w.to.node) {
             continue;
         }
         if let Some(list) = adj.get_mut(&w.from.node)
@@ -334,13 +423,37 @@ fn entry_nodes_in(graph: &Graph) -> Vec<NodeId> {
     entries
 }
 
-/// Run the pure-Rust exact formal verifier over `flow` (both top-level and all nested swarms)
-/// under `policy`.
+/// Active reachable swarm IDs referenced from `flow.graph` (recursively, skipping `off` swarm nodes).
+fn active_swarms(flow: &Flow) -> BTreeSet<SwarmId> {
+    let mut seen: BTreeSet<SwarmId> = BTreeSet::new();
+    let mut queue: VecDeque<&Graph> = VecDeque::from([&flow.graph]);
+    while let Some(graph) = queue.pop_front() {
+        let entries = entry_nodes_in(graph);
+        let reach = bfs_reachable(&entries, &reachability_edges(graph));
+        for node in &graph.nodes {
+            if !node.off
+                && reach.contains(&node.id)
+                && let NodeKind::Swarm { swarm } = &node.kind
+                && seen.insert(swarm.clone())
+                && let Some(sub) = flow.swarms.get(swarm)
+            {
+                queue.push_back(&sub.graph);
+            }
+        }
+    }
+    seen
+}
+
+/// Run the pure-Rust exact formal verifier over `flow` (both top-level and all active
+/// reachable nested swarms) under `policy`.
 pub fn verify_flow(flow: &Flow, policy: VerifyPolicy) -> ProofReport {
     let mut report = verify_graph(flow, &flow.graph, policy, None);
+    let referenced = active_swarms(flow);
     for (sid, swarm) in &flow.swarms {
-        let sub = verify_graph(flow, &swarm.graph, policy, Some(sid.as_str()));
-        report.violations.extend(sub.violations);
+        if referenced.contains(sid) {
+            let sub = verify_graph(flow, &swarm.graph, policy, Some(sid.as_str()));
+            report.violations.extend(sub.violations);
+        }
     }
     report
 }
@@ -355,14 +468,17 @@ fn scope_id(prefix: Option<&str>, id: &NodeId) -> NodeId {
 fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<&str>) -> ProofReport {
     let nodes: BTreeMap<NodeId, &Node> = graph.nodes.iter().map(|n| (n.id.clone(), n)).collect();
     let reach_adj = reachability_edges(graph);
-    let ctrl_adj = control_edges(graph, false);
-    let taint_adj = taint_propagation_edges(graph, &nodes);
+    let ctrl_adj = control_edges(graph, &nodes, false);
     let entries = entry_nodes_in(graph);
     let reachable = bfs_reachable(&entries, &reach_adj);
+    let ctrl_reachable = bfs_reachable(&entries, &ctrl_adj);
+    let (approved_ctrl, unapproved_ctrl) = approval_control_graphs(graph, &nodes);
+    let unapproved_reachable = bfs_reachable(&entries, &unapproved_ctrl);
+    let gated_sinks = approval_gated_sinks(&nodes, &ctrl_reachable, &unapproved_reachable);
+    let taint_adj = taint_propagation_edges(graph, &nodes, &gated_sinks);
     let mut violations = Vec::new();
 
     // --- 1. Exact Control-Flow Dominator Sets (Cooper-Harvey-Kennedy fixpoint) ---
-    let ctrl_reachable = bfs_reachable(&entries, &ctrl_adj);
     let mut preds: BTreeMap<NodeId, Vec<NodeId>> = ctrl_reachable.iter().map(|id| (id.clone(), Vec::new())).collect();
     for (u, vs) in &ctrl_adj {
         if !ctrl_reachable.contains(u) {
@@ -465,37 +581,6 @@ fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<
 
     // --- 3. V02: Control-Flow Approval Dominance & No-Replay ---
     if policy.require_approval_for_push {
-        // Control graph restricted to approved edges (excluding `AskMeFirst.declined`!).
-        let mut approved_ctrl = BTreeMap::new();
-        // Control graph with active `AskMeFirst.approved` edges removed: any destructive sink
-        // still reachable here can execute without human approval (including via `declined`).
-        let mut unapproved_ctrl = BTreeMap::new();
-        for n in &graph.nodes {
-            approved_ctrl.insert(n.id.clone(), Vec::new());
-            unapproved_ctrl.insert(n.id.clone(), Vec::new());
-        }
-        for w in &graph.wires {
-            if !matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo) || w.retry.is_some() {
-                continue;
-            }
-            let from_node = nodes.get(&w.from.node);
-            let is_declined =
-                from_node.is_some_and(|n| matches!(n.kind, NodeKind::AskMeFirst { .. })) && w.from.port.as_str() == "declined";
-            if !is_declined
-                && let Some(list) = approved_ctrl.get_mut(&w.from.node)
-                && !list.contains(&w.to.node)
-            {
-                list.push(w.to.node.clone());
-            }
-            let is_active_approved = from_node.is_some_and(|n| is_active_approval_gate(n)) && w.from.port.as_str() == "approved";
-            if !is_active_approved
-                && let Some(list) = unapproved_ctrl.get_mut(&w.from.node)
-                && !list.contains(&w.to.node)
-            {
-                list.push(w.to.node.clone());
-            }
-        }
-        let unapproved_reachable = bfs_reachable(&entries, &unapproved_ctrl);
         for id in &ctrl_reachable {
             let Some(n) = nodes.get(id) else { continue };
             if !is_destructive_push_sink(n) {
@@ -519,17 +604,26 @@ fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<
                 let sinks: Vec<NodeId> =
                     downstream.into_iter().filter(|v| v != id && nodes.get(v).is_some_and(|vn| is_destructive_push_sink(vn))).collect();
                 if sinks.len() > 1 {
+                    let sink_names = sinks.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
                     violations.push(Violation::ApprovalReplay {
                         gate: scope_id(scope, id),
-                        reason: format!("ApprovalToken reaches {} destructive sinks ({:?}) without re-asking.", sinks.len(), sinks),
+                        reason: format!("reaches {} destructive steps ({sink_names}) without re-asking", sinks.len()),
                     });
                 }
             }
         }
     }
 
-    // --- 4. V03: Linear WorktreeLease Exclusivity (Parallel, TeamLead, and multi-copy EditFiles) ---
+    // --- 4. V03: Linear WorktreeLease Exclusivity (Parallel, then-fork, TeamLead, and multi-copy EditFiles) ---
     if policy.enforce_worktree_linearity {
+        let is_shared_mutator_node = |nid: &NodeId| {
+            nodes.get(nid).is_some_and(|n| {
+                !n.off
+                    && (n.kind.agent().is_some_and(|a| a.tools.builtin.contains(&Builtin::EditFiles) && !a.limits.own_worktree)
+                        || matches!(&n.kind, NodeKind::Swarm { swarm } if swarm_has_shared_mutator(flow, swarm, &mut BTreeSet::new())))
+            })
+        };
+        let mut seen_v03: BTreeSet<(NodeId, Vec<NodeId>)> = BTreeSet::new();
         for node in &graph.nodes {
             if !reachable.contains(&node.id) || node.off {
                 continue;
@@ -545,20 +639,8 @@ fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<
                 let mut shared_mutators: Vec<NodeId> = Vec::new();
                 let mut lanes_with_shared_mut = 0usize;
                 for start in &lane_starts {
-                    let sub = bfs_until_join(start, &ctrl_adj, &nodes);
-                    let mut lane_muts: Vec<NodeId> = sub
-                        .into_iter()
-                        .filter(|nid| {
-                            nodes.get(nid).is_some_and(|n| {
-                                !n.off
-                                    && (n
-                                        .kind
-                                        .agent()
-                                        .is_some_and(|a| a.tools.builtin.contains(&Builtin::EditFiles) && !a.limits.own_worktree)
-                                        || matches!(&n.kind, NodeKind::Swarm { swarm } if swarm_has_shared_mutator(flow, swarm, &mut BTreeSet::new())))
-                            })
-                        })
-                        .collect();
+                    let sub = bfs_until_join(start, &ctrl_adj, graph, &nodes);
+                    let mut lane_muts: Vec<NodeId> = sub.into_iter().filter(|nid| is_shared_mutator_node(nid)).collect();
                     if !lane_muts.is_empty() {
                         lanes_with_shared_mut += 1;
                         shared_mutators.append(&mut lane_muts);
@@ -567,10 +649,11 @@ fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<
                 if lanes_with_shared_mut >= 2 {
                     shared_mutators.sort();
                     shared_mutators.dedup();
-                    violations.push(Violation::AliasedWorktree {
-                        parallel: scope_id(scope, &node.id),
-                        agents: shared_mutators.iter().map(|a| scope_id(scope, a)).collect(),
-                    });
+                    let p = scope_id(scope, &node.id);
+                    let agents: Vec<NodeId> = shared_mutators.iter().map(|a| scope_id(scope, a)).collect();
+                    if seen_v03.insert((p.clone(), agents.clone())) {
+                        violations.push(Violation::AliasedWorktree { parallel: p, agents });
+                    }
                 }
             }
             // 4b. Single EditFiles agent with `copies > 1` and `own_worktree == false`.
@@ -579,8 +662,11 @@ fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<
                 && !a.limits.own_worktree
                 && a.limits.copies > 1
             {
-                violations
-                    .push(Violation::AliasedWorktree { parallel: scope_id(scope, &node.id), agents: vec![scope_id(scope, &node.id)] });
+                let p = scope_id(scope, &node.id);
+                let agents = vec![p.clone()];
+                if seen_v03.insert((p.clone(), agents.clone())) {
+                    violations.push(Violation::AliasedWorktree { parallel: p, agents });
+                }
             }
             // 4c. TeamLead / delegator handing work (`hands`) to >=2 shared-worktree EditFiles children.
             if node.kind.agent().is_some() {
@@ -588,21 +674,55 @@ fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<
                     .wires
                     .iter()
                     .filter(|w| w.from.node == node.id && w.kind == WireKind::HandsWorkTo && w.from.port.as_str() == "hands")
-                    .filter_map(|w| nodes.get(&w.to.node))
-                    .filter(|child| {
-                        !child.off
-                            && (child.kind.agent().is_some_and(|a| a.tools.builtin.contains(&Builtin::EditFiles) && !a.limits.own_worktree)
-                                || matches!(&child.kind, NodeKind::Swarm { swarm } if swarm_has_shared_mutator(flow, swarm, &mut BTreeSet::new())))
-                    })
-                    .map(|child| child.id.clone())
+                    .map(|w| w.to.node.clone())
+                    .filter(|cid| is_shared_mutator_node(cid))
                     .collect();
                 shared_children.sort();
                 shared_children.dedup();
                 if shared_children.len() >= 2 {
-                    violations.push(Violation::AliasedWorktree {
-                        parallel: scope_id(scope, &node.id),
-                        agents: shared_children.iter().map(|a| scope_id(scope, a)).collect(),
-                    });
+                    let p = scope_id(scope, &node.id);
+                    let agents: Vec<NodeId> = shared_children.iter().map(|a| scope_id(scope, a)).collect();
+                    if seen_v03.insert((p.clone(), agents.clone())) {
+                        violations.push(Violation::AliasedWorktree { parallel: p, agents });
+                    }
+                }
+            }
+            // 4d. Single `RunsNext` output port fanning out in parallel to >=2 branches with shared writers.
+            let mut by_port: BTreeMap<&str, Vec<NodeId>> = BTreeMap::new();
+            for w in &graph.wires {
+                if w.from.node == node.id && w.kind == WireKind::RunsNext && w.retry.is_none() {
+                    let loop_again = w.to.port.as_str() == "again"
+                        && nodes.get(&w.to.node).is_some_and(|n| matches!(n.kind, NodeKind::LoopUntil { .. }));
+                    if !loop_again {
+                        let targets = by_port.entry(w.from.port.as_str()).or_default();
+                        if !targets.contains(&w.to.node) {
+                            targets.push(w.to.node.clone());
+                        }
+                    }
+                }
+            }
+            for targets in by_port.into_values() {
+                if targets.len() < 2 {
+                    continue;
+                }
+                let mut shared_mutators: Vec<NodeId> = Vec::new();
+                let mut branches_with_mut = 0usize;
+                for start in &targets {
+                    let sub = bfs_until_join(start, &ctrl_adj, graph, &nodes);
+                    let mut branch_muts: Vec<NodeId> = sub.into_iter().filter(|nid| is_shared_mutator_node(nid)).collect();
+                    if !branch_muts.is_empty() {
+                        branches_with_mut += 1;
+                        shared_mutators.append(&mut branch_muts);
+                    }
+                }
+                if branches_with_mut >= 2 {
+                    shared_mutators.sort();
+                    shared_mutators.dedup();
+                    let p = scope_id(scope, &node.id);
+                    let agents: Vec<NodeId> = shared_mutators.iter().map(|a| scope_id(scope, a)).collect();
+                    if seen_v03.insert((p.clone(), agents.clone())) {
+                        violations.push(Violation::AliasedWorktree { parallel: p, agents });
+                    }
                 }
             }
         }
@@ -612,7 +732,7 @@ fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<
     if policy.enforce_test_witness {
         let mut pass_adj: BTreeMap<NodeId, Vec<NodeId>> = graph.nodes.iter().map(|n| (n.id.clone(), Vec::new())).collect();
         for w in &graph.wires {
-            if !matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo) || w.retry.is_some() {
+            if !is_control_wire(w, &nodes) || w.retry.is_some() {
                 continue;
             }
             // Ignore `no` failure branches out of RunTests/Build (those go to retry/error handlers).
@@ -664,85 +784,267 @@ fn verify_graph(flow: &Flow, graph: &Graph, policy: VerifyPolicy, scope: Option<
     ProofReport { violations, tainted_nodes: taint, dominators: dom }
 }
 
-/// Deterministic 1-click safe repair: synthesizes minimal [`FlowOp`] patches directly
-/// from a [`ProofReport`] with zero LLM round-trips.
-pub fn repair_ops(flow: &Flow, report: &ProofReport) -> Vec<FlowOp> {
-    let mut ops = Vec::new();
-    let mut fixed_worktree: BTreeSet<String> = BTreeSet::new();
-    let mut gated_sinks: BTreeSet<String> = BTreeSet::new();
+/// Split a scoped violation node ID (`swarm/node` or `node`) safely by checking
+/// whether the prefix matches an actual swarm key in `flow`.
+fn split_scoped(flow: &Flow, raw: &NodeId) -> (Option<String>, String) {
+    if let Some((s, n)) = raw.as_str().split_once('/')
+        && flow.swarms.contains_key(&SwarmId::new(s))
+    {
+        return (Some(s.to_owned()), n.to_owned());
+    }
+    (None, raw.as_str().to_owned())
+}
 
-    for v in &report.violations {
-        match v {
-            Violation::AliasedWorktree { agents, .. } => {
-                for a in agents {
-                    let raw = a.as_str();
-                    if fixed_worktree.insert(raw.to_owned()) {
-                        let (scope, id) = match raw.split_once('/') {
-                            Some((s, n)) => (Some(s.to_owned()), n.to_owned()),
-                            None => (None, raw.to_owned()),
-                        };
-                        ops.push(FlowOp::UpdateNode {
-                            id,
-                            scope,
-                            patch: NodePatch { own_worktree: Some(true), merge: Some(MergeMode::Patch), ..Default::default() },
-                        });
-                    }
-                }
-            }
-            Violation::MissingApprovalDominance { sink, .. } | Violation::TaintedSink { sink, .. } => {
-                let raw = sink.as_str();
-                if gated_sinks.insert(raw.to_owned()) {
-                    let (scope, id) = match raw.split_once('/') {
-                        Some((s, n)) => (Some(s.to_owned()), n.to_owned()),
-                        None => (None, raw.to_owned()),
-                    };
-                    let graph = match scope.as_deref() {
-                        Some(s) => flow.swarms.get(&crate::model::SwarmId::new(s)).map(|sw| &sw.graph),
-                        None => Some(&flow.graph),
-                    };
-                    if let Some(g) = graph
-                        && let Some(pred) = g
-                            .wires
-                            .iter()
-                            .find(|w| {
-                                w.to.node.as_str() == id
-                                    && w.retry.is_none()
-                                    && matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo)
-                            })
-                            .map(|w| w.from.node.as_str().to_owned())
-                    {
-                        ops.push(FlowOp::InsertBetween {
-                            from: pred,
-                            to: id,
-                            scope,
-                            step: StepSpec::AskMeFirst { id: None, question: "Approve this action before continuing?".into() },
-                        });
-                    }
-                }
-            }
-            Violation::StaleTestWitness { sink, mutator, witness_path } => {
-                let raw = sink.as_str();
-                if gated_sinks.insert(format!("test:{raw}")) {
-                    let (scope, sink_id) = match raw.split_once('/') {
-                        Some((s, n)) => (Some(s.to_owned()), n.to_owned()),
-                        None => (None, raw.to_owned()),
-                    };
-                    let strip_scope = |nid: &NodeId| nid.as_str().rsplit('/').next().unwrap_or(nid.as_str()).to_owned();
-                    let (from_id, to_id) = if witness_path.len() >= 2 {
-                        (strip_scope(&witness_path[0]), strip_scope(&witness_path[1]))
-                    } else {
-                        (strip_scope(mutator), sink_id)
-                    };
-                    ops.push(FlowOp::InsertBetween {
-                        from: from_id,
-                        to: to_id,
-                        scope,
-                        step: StepSpec::RunTests { id: None, title: "Re-verify tests".into(), command: None, filter: None },
-                    });
-                }
-            }
-            Violation::ApprovalReplay { .. } => {}
+fn fresh_node_id(graph: &Graph, prefix: &str) -> String {
+    let mut n = 1usize;
+    loop {
+        let cand = format!("{prefix}{n}");
+        if !graph.nodes.iter().any(|node| node.id.as_str() == cand) {
+            return cand;
         }
+        n += 1;
+    }
+}
+
+fn graph_for_scope<'a>(flow: &'a Flow, scope: Option<&str>) -> Option<&'a Graph> {
+    match scope {
+        None => Some(&flow.graph),
+        Some(s) => flow.swarms.get(&SwarmId::new(s)).map(|sw| &sw.graph),
+    }
+}
+
+fn collect_swarm_shared_mutators(
+    flow: &Flow,
+    swarm_id: &SwarmId,
+    visited: &mut BTreeSet<SwarmId>,
+    out: &mut Vec<(Option<String>, String)>,
+) {
+    if !visited.insert(swarm_id.clone()) {
+        return;
+    }
+    let Some(swarm) = flow.swarms.get(swarm_id) else { return };
+    for node in &swarm.graph.nodes {
+        if node.off {
+            continue;
+        }
+        if node.kind.agent().is_some_and(|a| a.tools.builtin.contains(&Builtin::EditFiles) && !a.limits.own_worktree) {
+            out.push((Some(swarm_id.as_str().to_owned()), node.id.as_str().to_owned()));
+        } else if let NodeKind::Swarm { swarm: inner } = &node.kind {
+            collect_swarm_shared_mutators(flow, inner, visited, out);
+        }
+    }
+}
+
+/// Deterministic 1-click safe repair: synthesizes minimal, verified [`FlowOp`] patches
+/// directly from a [`ProofReport`] with zero LLM round-trips.
+///
+/// Simulates each op on a scratch copy of `flow` so combined V03 + V04 + V01/V02 repairs
+/// chain cleanly (re-verifying tests before approval), preserve `Results` wires and branch
+/// polarity, resolve `Swarm` inner writers, and never emit no-op or graph-breaking ops.
+pub fn repair_ops(flow: &Flow, report: &ProofReport) -> Vec<FlowOp> {
+    if report.is_safe() {
+        return Vec::new();
+    }
+    let baseline_errors: BTreeSet<String> =
+        crate::validate::validate(flow).into_iter().filter(|p| p.severity == crate::validate::Severity::Error).map(|p| p.message).collect();
+
+    let mut working = flow.clone();
+    let mut ops = Vec::new();
+    let mut fixed_worktree: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+
+    // Helper: apply an op to `working`, keeping it only if it succeeds and mutates `working`.
+    let try_apply = |working: &mut Flow, ops: &mut Vec<FlowOp>, op: FlowOp| -> bool {
+        let mut next = working.clone();
+        if crate::ops::apply_one_op(&mut next, &op).is_ok() && next != *working {
+            *working = next;
+            ops.push(op);
+            true
+        } else {
+            false
+        }
+    };
+
+    // --- Phase 1: V03 (AliasedWorktree) — isolate shared writers (resolving Swarm inner writers) ---
+    for v in &report.violations {
+        if let Violation::AliasedWorktree { agents, .. } = v {
+            for a in agents {
+                let (scope, id) = split_scoped(&working, a);
+                let mut targets: Vec<(Option<String>, String)> = Vec::new();
+                if let Some(g) = graph_for_scope(&working, scope.as_deref())
+                    && let Some(node) = g.node(&NodeId::new(&id))
+                {
+                    match &node.kind {
+                        NodeKind::Agent(_) | NodeKind::TeamLead(_) => targets.push((scope.clone(), id.clone())),
+                        NodeKind::Swarm { swarm } => {
+                            collect_swarm_shared_mutators(&working, swarm, &mut BTreeSet::new(), &mut targets);
+                        }
+                        _ => {}
+                    }
+                }
+                for (t_scope, t_id) in targets {
+                    if fixed_worktree.insert((t_scope.clone(), t_id.clone())) {
+                        let op = FlowOp::UpdateNode {
+                            id: t_id,
+                            scope: t_scope,
+                            patch: NodePatch { own_worktree: Some(true), merge: Some(MergeMode::Patch), ..Default::default() },
+                        };
+                        try_apply(&mut working, &mut ops, op);
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Phase 2: V04 (StaleTestWitness) — splice RunTests BEFORE AskMeFirst gates ---
+    let mut handled_v04: BTreeSet<(Option<String>, String, String)> = BTreeSet::new();
+    for v in &report.violations {
+        if let Violation::StaleTestWitness { sink, mutator, witness_path } = v {
+            let (scope, sink_id) = split_scoped(&working, sink);
+            let (_, mut_id) = split_scoped(&working, mutator);
+            if !handled_v04.insert((scope.clone(), mut_id.clone(), sink_id.clone())) {
+                continue;
+            }
+            let Some(g) = graph_for_scope(&working, scope.as_deref()) else { continue };
+            let nodes_map: BTreeMap<NodeId, &Node> = g.nodes.iter().map(|n| (n.id.clone(), n)).collect();
+            // Pick the first concrete non-retry RunsNext edge along the witness path.
+            let candidate_edge = witness_path
+                .windows(2)
+                .filter_map(|pair| {
+                    let (_, u) = split_scoped(&working, &pair[0]);
+                    let (_, v_node) = split_scoped(&working, &pair[1]);
+                    g.wires
+                        .iter()
+                        .find(|w| {
+                            w.from.node.as_str() == u
+                                && w.to.node.as_str() == v_node
+                                && w.retry.is_none()
+                                && w.kind == WireKind::RunsNext
+                                && !(nodes_map.get(&w.from.node).is_some_and(|n| is_active_test_gate(g, n)) && w.from.port.as_str() == "no")
+                        })
+                        .map(|w| (u, v_node, w.from.port.as_str().to_owned()))
+                })
+                .next();
+            if let Some((from_id, to_id, from_port)) = candidate_edge {
+                let tests_id = fresh_node_id(g, "tests");
+                let op = FlowOp::InsertBetween {
+                    from: from_id,
+                    to: to_id,
+                    from_port: Some(from_port),
+                    scope,
+                    step: StepSpec::RunTests { id: Some(tests_id), title: "Re-verify tests".into(), command: None, filter: None },
+                };
+                try_apply(&mut working, &mut ops, op);
+            }
+        }
+    }
+
+    // --- Phase 3: V01 / V02 (TaintedSink / MissingApprovalDominance) — re-verify working graph ---
+    let mid_report = verify_flow(&working, VerifyPolicy::default());
+    // 3a. Re-enable any turned-off AskMeFirst node lying on an unapproved/tainted witness path.
+    let mut reenabled: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+    for v in &mid_report.violations {
+        if matches!(v, Violation::TaintedSink { .. } | Violation::MissingApprovalDominance { .. }) {
+            for step in v.witness_path() {
+                let (scope, id) = split_scoped(&working, step);
+                if let Some(g) = graph_for_scope(&working, scope.as_deref())
+                    && let Some(node) = g.node(&NodeId::new(&id))
+                    && node.off
+                    && matches!(node.kind, NodeKind::AskMeFirst { if_no_answer, .. } if if_no_answer != NoAnswer::Approve)
+                    && reenabled.insert((scope.clone(), id.clone()))
+                {
+                    let op = FlowOp::UpdateNode { id, scope, patch: NodePatch { off: Some(false), ..Default::default() } };
+                    try_apply(&mut working, &mut ops, op);
+                }
+            }
+        }
+    }
+
+    // 3b. Gate remaining unapproved incoming RunsNext wires on each violating sink.
+    let post_enable = if reenabled.is_empty() { mid_report } else { verify_flow(&working, VerifyPolicy::default()) };
+    let mut gated_sinks: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+    for v in &post_enable.violations {
+        if let Violation::MissingApprovalDominance { sink, .. } | Violation::TaintedSink { sink, .. } = v {
+            let (scope, sink_id) = split_scoped(&working, sink);
+            if !gated_sinks.insert((scope.clone(), sink_id.clone())) {
+                continue;
+            }
+            let sink_nid = NodeId::new(&sink_id);
+            let unapproved_edges: Vec<(String, String)> = {
+                let Some(g) = graph_for_scope(&working, scope.as_deref()) else { continue };
+                let nodes_map: BTreeMap<NodeId, &Node> = g.nodes.iter().map(|n| (n.id.clone(), n)).collect();
+                let entries = entry_nodes_in(g);
+                let ctrl_adj = control_edges(g, &nodes_map, false);
+                let ctrl_reachable = bfs_reachable(&entries, &ctrl_adj);
+                if !ctrl_reachable.contains(&sink_nid) {
+                    // Sink isn't control-activated (e.g. data-only ReportToYou): don't invent a bogus control gate.
+                    continue;
+                }
+                let (_, unapproved_ctrl) = approval_control_graphs(g, &nodes_map);
+                let unapproved_reachable = bfs_reachable(&entries, &unapproved_ctrl);
+                let mut edges: Vec<(String, String)> = Vec::new();
+                for w in &g.wires {
+                    if w.to.node == sink_nid && w.retry.is_none() && w.kind == WireKind::RunsNext {
+                        let from_is_gate = nodes_map.get(&w.from.node).is_some_and(|n| is_active_approval_gate(n));
+                        // Don't splice onto an already-approved edge or chain a second AskMeFirst onto `declined`.
+                        if from_is_gate && matches!(w.from.port.as_str(), "approved" | "declined") {
+                            continue;
+                        }
+                        if unapproved_reachable.contains(&w.from.node) {
+                            let pair = (w.from.node.as_str().to_owned(), w.from.port.as_str().to_owned());
+                            if !edges.contains(&pair) {
+                                edges.push(pair);
+                            }
+                        }
+                    }
+                }
+                edges
+            };
+            for (from_id, from_port) in unapproved_edges {
+                let Some(g) = graph_for_scope(&working, scope.as_deref()) else { break };
+                let ask_id = fresh_node_id(g, "ask");
+                let op = FlowOp::InsertBetween {
+                    from: from_id,
+                    to: sink_id.clone(),
+                    from_port: Some(from_port),
+                    scope: scope.clone(),
+                    step: StepSpec::AskMeFirst { id: Some(ask_id), question: "Approve this action before continuing?".into() },
+                };
+                try_apply(&mut working, &mut ops, op);
+            }
+            // If `sink` is an external `ReportToYou` now strictly control-gated by AskMeFirst,
+            // tighten `when` to `OnSuccess` so declining approval actually prevents external delivery.
+            let needs_on_success = {
+                let Some(g) = graph_for_scope(&working, scope.as_deref()) else { continue };
+                let nodes_map: BTreeMap<NodeId, &Node> = g.nodes.iter().map(|n| (n.id.clone(), n)).collect();
+                let entries = entry_nodes_in(g);
+                let (_, unapproved_ctrl) = approval_control_graphs(g, &nodes_map);
+                let unapproved_reachable = bfs_reachable(&entries, &unapproved_ctrl);
+                !unapproved_reachable.contains(&sink_nid)
+                    && g.node(&sink_nid).is_some_and(|n| match &n.kind {
+                        NodeKind::ReportToYou(r) => {
+                            r.when != ReportWhen::OnSuccess
+                                || r.destinations.iter().any(|d| d.enabled && d.when.unwrap_or(r.when) != ReportWhen::OnSuccess)
+                        }
+                        _ => false,
+                    })
+            };
+            if needs_on_success {
+                let op = FlowOp::UpdateNode {
+                    id: sink_id,
+                    scope,
+                    patch: NodePatch { report_when: Some(ReportWhen::OnSuccess), ..Default::default() },
+                };
+                try_apply(&mut working, &mut ops, op);
+            }
+        }
+    }
+
+    // Never emit repairs that introduce new structural validation errors.
+    let new_error = crate::validate::validate(&working)
+        .into_iter()
+        .any(|p| p.severity == crate::validate::Severity::Error && !baseline_errors.contains(&p.message));
+    if new_error || working == *flow {
+        return Vec::new();
     }
     ops
 }
@@ -800,9 +1102,14 @@ pub fn verify_subsumption(old: &Flow, new: &Flow) -> SubsumptionReport {
 pub fn emit_taint_smtlib2(flow: &Flow) -> String {
     let nodes: BTreeMap<NodeId, &Node> = flow.graph.nodes.iter().map(|n| (n.id.clone(), n)).collect();
     let reach_adj = reachability_edges(&flow.graph);
-    let taint_adj = taint_propagation_edges(&flow.graph, &nodes);
+    let ctrl_adj = control_edges(&flow.graph, &nodes, false);
     let entries = entry_nodes_in(&flow.graph);
     let reachable = bfs_reachable(&entries, &reach_adj);
+    let ctrl_reachable = bfs_reachable(&entries, &ctrl_adj);
+    let (_, unapproved_ctrl) = approval_control_graphs(&flow.graph, &nodes);
+    let unapproved_reachable = bfs_reachable(&entries, &unapproved_ctrl);
+    let gated_sinks = approval_gated_sinks(&nodes, &ctrl_reachable, &unapproved_reachable);
+    let taint_adj = taint_propagation_edges(&flow.graph, &nodes, &gated_sinks);
 
     let sym_map: BTreeMap<NodeId, String> = reachable.iter().enumerate().map(|(i, id)| (id.clone(), format!("n_{i}"))).collect();
 
@@ -914,16 +1221,20 @@ fn bfs_reachable_avoiding(starts: &[NodeId], adj: &BTreeMap<NodeId, Vec<NodeId>>
     seen
 }
 
-fn bfs_until_join(start: &NodeId, adj: &BTreeMap<NodeId, Vec<NodeId>>, nodes: &BTreeMap<NodeId, &Node>) -> BTreeSet<NodeId> {
-    let mut seen = BTreeSet::from([start.clone()]);
+fn bfs_until_join(start: &NodeId, adj: &BTreeMap<NodeId, Vec<NodeId>>, graph: &Graph, nodes: &BTreeMap<NodeId, &Node>) -> BTreeSet<NodeId> {
+    let is_join = |id: &NodeId| {
+        nodes.get(id).is_some_and(|n| matches!(n.kind, NodeKind::WaitForAll { .. })) || crate::validate::exec_join_count(graph, id) >= 2
+    };
+    let mut seen = BTreeSet::new();
+    if is_join(start) {
+        return seen;
+    }
+    seen.insert(start.clone());
     let mut q = VecDeque::from([start.clone()]);
     while let Some(u) = q.pop_front() {
-        if nodes.get(&u).is_some_and(|n| matches!(n.kind, NodeKind::WaitForAll { .. })) {
-            continue;
-        }
         if let Some(vs) = adj.get(&u) {
             for v in vs {
-                if !nodes.get(v).is_some_and(|n| matches!(n.kind, NodeKind::WaitForAll { .. })) && seen.insert(v.clone()) {
+                if !is_join(v) && seen.insert(v.clone()) {
                     q.push_back(v.clone());
                 }
             }
@@ -1387,5 +1698,201 @@ mod tests {
                 flow.swarms.len()
             );
         }
+    }
+
+    #[test]
+    fn make_safe_repairs_templates_preserving_results_and_is_idempotent() {
+        for name in ["research-build", "reverse-engineering"] {
+            let flow = crate::templates::template(name).expect("template exists");
+            let proof = verify_flow(&flow, VerifyPolicy::default());
+            assert!(!proof.is_safe(), "{name} has external ReportToYou reachable from Web");
+            let fixes = repair_ops(&flow, &proof);
+            assert!(!fixes.is_empty(), "{name} should have deterministic repairs");
+            let outcome = crate::ai_session::apply_make_safe(&flow, &fixes).expect("make_safe succeeds cleanly");
+            assert!(outcome.verify_report.is_safe(), "{name} must be V01-V04 safe after Make safe: {:?}", outcome.verify_report.violations);
+            assert!(outcome.remaining_repairs.is_empty(), "{name} repair must be idempotent");
+            // Existing Results wires into ReportToYou must stay intact.
+            let orig_results: Vec<_> = flow
+                .graph
+                .wires
+                .iter()
+                .filter(|w| w.kind == WireKind::Results && w.to.node.as_str() == "n7")
+                .map(|w| (w.from.clone(), w.to.clone()))
+                .collect();
+            for (from, to) in orig_results {
+                assert!(
+                    outcome.flow.graph.wires.iter().any(|w| w.kind == WireKind::Results && w.from == from && w.to == to),
+                    "{name}: Results wire {from:?} -> {to:?} was disconnected by Make safe!"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combined_v02_and_v04_chains_tests_before_approval_without_bypass_and_keeps_results() {
+        let mut flow = blank_flow();
+        flow.graph.nodes.push(Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrComment { filter: PrCommentFilter::Mentions }));
+        apply_ops(
+            &mut flow,
+            &[FlowOp::BuildPipeline {
+                after: Some("trig".into()),
+                steps: vec![
+                    StepSpec::RunTests { id: Some("t1".into()), title: "Initial tests".into(), command: None, filter: None },
+                    agent_spec("editor", "PostEditor", vec![Builtin::EditFiles], true),
+                    StepSpec::OpenPullRequest { id: Some("pr".into()), title: String::new(), draft: true },
+                ],
+            }],
+        )
+        .unwrap();
+        let proof = verify_flow(&flow, VerifyPolicy::default());
+        assert!(proof.violations.iter().any(|v| matches!(v, Violation::MissingApprovalDominance { .. })));
+        assert!(proof.violations.iter().any(|v| matches!(v, Violation::StaleTestWitness { .. })));
+
+        let fixes = repair_ops(&flow, &proof);
+        let outcome = crate::ai_session::apply_make_safe(&flow, &fixes).expect("combined V01+V02+V04 repair succeeds");
+        assert!(outcome.verify_report.is_safe(), "combined repair must certify safe: {:?}", outcome.verify_report.violations);
+        assert!(outcome.remaining_repairs.is_empty());
+        // `editor.result -> pr.changes` data wire must be preserved!
+        assert!(
+            outcome
+                .flow
+                .graph
+                .wires
+                .iter()
+                .any(|w| w.kind == WireKind::Results && w.from.node.as_str() == "editor" && w.to.node.as_str() == "pr"),
+            "Coder.result -> PR.changes must remain connected"
+        );
+        // No parallel bypass directly from `editor` to `pr` via RunsNext.
+        assert!(
+            !outcome
+                .flow
+                .graph
+                .wires
+                .iter()
+                .any(|w| w.kind == WireKind::RunsNext && w.from.node.as_str() == "editor" && w.to.node.as_str() == "pr")
+        );
+    }
+
+    #[test]
+    fn v02_and_v04_see_through_wait_for_all_and_v03_resolves_swarms_and_then_forks() {
+        // 1. V02 and V04 downstream of WaitForAll.
+        let mut wfa = blank_flow();
+        wfa.graph.nodes.push(Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt));
+        apply_ops(
+            &mut wfa,
+            &[
+                FlowOp::BuildPipeline {
+                    after: Some("trig".into()),
+                    steps: vec![StepSpec::RunTests { id: Some("t1".into()), title: "Tests".into(), command: None, filter: None }],
+                },
+                FlowOp::FanOutParallel {
+                    after: "t1".into(),
+                    branches: vec![
+                        vec![agent_spec("ed", "Editor", vec![Builtin::EditFiles], true)],
+                        vec![agent_spec("rd", "Reader", vec![], false)],
+                    ],
+                    join_into: None,
+                    parallel_id: Some("par".into()),
+                    join_id: Some("join".into()),
+                    consults: Vec::new(),
+                },
+                FlowOp::BuildPipeline {
+                    after: Some("join".into()),
+                    steps: vec![StepSpec::OpenPullRequest { id: Some("pr".into()), title: String::new(), draft: true }],
+                },
+            ],
+        )
+        .unwrap();
+        let proof = verify_flow(&wfa, VerifyPolicy::default());
+        assert!(
+            proof.violations.iter().any(|v| matches!(v, Violation::MissingApprovalDominance { sink, .. } if sink.as_str() == "pr")),
+            "V02 must detect unapproved PR downstream of WaitForAll: {:?}",
+            proof.violations
+        );
+        assert!(
+            proof.violations.iter().any(
+                |v| matches!(v, Violation::StaleTestWitness { sink, mutator, .. } if sink.as_str() == "pr" && mutator.as_str() == "ed")
+            ),
+            "V04 must detect stale test witness downstream of WaitForAll: {:?}",
+            proof.violations
+        );
+
+        // 2. V03 on `then`-pin parallel fork and parallel Swarm nodes.
+        let mut forked = blank_flow();
+        forked.graph.nodes.push(Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt));
+        apply_ops(
+            &mut forked,
+            &[
+                FlowOp::AddTeam {
+                    id: Some("team1".into()),
+                    name: "Team 1".into(),
+                    after: Some("trig".into()),
+                    lead: agent_spec("l1", "Lead 1", vec![Builtin::EditFiles], false),
+                    members: vec![agent_spec("m1", "Mem 1", vec![], false)],
+                    consults: Vec::new(),
+                },
+                FlowOp::AddTeam {
+                    id: Some("team2".into()),
+                    name: "Team 2".into(),
+                    after: Some("trig".into()),
+                    lead: agent_spec("l2", "Lead 2", vec![Builtin::EditFiles], false),
+                    members: vec![agent_spec("m2", "Mem 2", vec![], false)],
+                    consults: Vec::new(),
+                },
+            ],
+        )
+        .unwrap();
+        let fork_proof = verify_flow(&forked, VerifyPolicy::default());
+        assert!(
+            fork_proof.violations.iter().any(|v| matches!(v, Violation::AliasedWorktree { .. })),
+            "then-forked parallel swarms with shared EditFiles writers must trigger V03: {:?}",
+            fork_proof.violations
+        );
+        let fixes = repair_ops(&forked, &fork_proof);
+        assert!(
+            fixes.iter().any(|op| matches!(op, FlowOp::UpdateNode { scope: Some(_), .. })),
+            "V03 repair must resolve Swarm nodes to inner scoped agents: {fixes:?}"
+        );
+        let repaired = crate::ai_session::apply_make_safe(&forked, &fixes).expect("swarm V03 repair succeeds");
+        assert!(repaired.verify_report.is_safe(), "repaired parallel swarms must be V03 safe: {:?}", repaired.verify_report.violations);
+    }
+
+    #[test]
+    fn insert_between_preserves_branch_polarity_and_rejects_missing_edge() {
+        let mut flow = blank_flow();
+        flow.graph.nodes.extend([
+            Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt),
+            Node::new(NodeId::new("br"), [200.0, 0.0], NodeKind::Branch { condition: Condition::Passed }),
+            Node::new(NodeId::new("pr"), [400.0, 0.0], NodeKind::OpenPullRequest { title: String::new(), draft: true }),
+        ]);
+        flow.graph.wires.extend([
+            Wire::new(
+                crate::model::WireId::new("w1"),
+                WireKind::RunsNext,
+                crate::model::PortRef { node: NodeId::new("trig"), port: crate::model::PortId::new("then") },
+                crate::model::PortRef { node: NodeId::new("br"), port: crate::model::PortId::new("check") },
+            ),
+            Wire::new(
+                crate::model::WireId::new("w2"),
+                WireKind::RunsNext,
+                crate::model::PortRef { node: NodeId::new("br"), port: crate::model::PortId::new("no") },
+                crate::model::PortRef { node: NodeId::new("pr"), port: crate::model::PortId::new("open") },
+            ),
+        ]);
+        let op = FlowOp::InsertBetween {
+            from: "br".into(),
+            to: "pr".into(),
+            from_port: None,
+            scope: None,
+            step: StepSpec::AskMeFirst { id: Some("ask1".into()), question: "Ok?".into() },
+        };
+        apply_ops_incremental(&mut flow, std::slice::from_ref(&op)).unwrap();
+        assert!(
+            flow.graph.wires.iter().any(|w| w.from.node.as_str() == "br" && w.from.port.as_str() == "no" && w.to.node.as_str() == "ask1"),
+            "InsertBetween must preserve Branch.no polarity: {:?}",
+            flow.graph.wires
+        );
+        // Repeating InsertBetween on the now-removed direct edge must fail loudly rather than create a bypass.
+        assert!(apply_ops_incremental(&mut flow, &[op]).is_err());
     }
 }

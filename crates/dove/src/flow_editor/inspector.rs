@@ -738,7 +738,8 @@ impl Inspector {
         let mut body = v_flex().w_full().child(head);
         let node_problems: Vec<dove_flow::Problem> = self.doc.read(cx).node_problems(&id).into_iter().cloned().collect();
         if !node_problems.is_empty() {
-            body = body.child(problems_section("Problems", &node_problems, false, &t));
+            let can_safe = self.doc.read(cx).can_make_safe();
+            body = body.child(problems_section("Problems", &node_problems, false, can_safe.then(|| self.make_safe_cb(cx)), &t));
         }
         match &node.kind {
             NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
@@ -2746,7 +2747,7 @@ impl Inspector {
         let wire_problems: Vec<dove_flow::Problem> = doc_read.wire_problems(&wire.id).into_iter().cloned().collect();
         let mut out = v_flex().w_full().child(head);
         if !wire_problems.is_empty() {
-            out = out.child(problems_section("Problems", &wire_problems, false, &t));
+            out = out.child(problems_section("Problems", &wire_problems, false, None, &t));
         }
         out = out.child(ui::section("Connects", None, &t).child(end_row("flow-wire-from", "From", &wire.from)).child(end_row(
             "flow-wire-to",
@@ -2936,7 +2937,9 @@ impl Inspector {
                 .child(div().text_size(px(12.)).text_color(t.text_muted).child("Nobody asks or talks to anyone: each agent works alone."));
         }
         let all_problems: Vec<dove_flow::Problem> = doc.problems().cloned().collect();
-        let flow_problems = (!all_problems.is_empty()).then(|| problems_section("PROBLEMS", &all_problems, true, &t));
+        let can_safe = doc.can_make_safe();
+        let flow_problems = (!all_problems.is_empty())
+            .then(|| problems_section("PROBLEMS", &all_problems, true, can_safe.then(|| self.make_safe_cb(cx)), &t));
         v_flex()
             .w_full()
             .child(
@@ -2953,6 +2956,19 @@ impl Inspector {
             .child(list)
             .child(talk)
             .children(flow_problems)
+    }
+
+    fn make_safe_cb(&self, cx: &Context<Self>) -> Rc<dyn Fn(&mut App)> {
+        let doc = self.doc.clone();
+        let weak = cx.entity().downgrade();
+        Rc::new(move |cx: &mut App| {
+            let result = doc.update(cx, |doc, cx| doc.make_safe(cx));
+            let msg = match result {
+                Ok(note) => note,
+                Err(err) => err,
+            };
+            let _ = weak.update(cx, |_, cx| cx.emit(InspectorEvent::Notice(msg.into())));
+        })
     }
 
     #[cfg(automation)]
@@ -3061,14 +3077,42 @@ pub fn step_money(now: Option<f64>, up: bool) -> Option<f64> {
     }
 }
 
-fn problems_section(heading: &'static str, problems: &[dove_flow::Problem], jump: bool, t: &Tokens) -> Div {
-    let mut sec = v_flex().w_full().gap(px(6.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.border_subtle).child(
-        if heading.chars().all(|c| !c.is_lowercase()) {
-            ui::caps(heading, t)
-        } else {
-            div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(heading)
+fn problems_section(
+    heading: &'static str,
+    problems: &[dove_flow::Problem],
+    jump: bool,
+    make_safe: Option<Rc<dyn Fn(&mut App)>>,
+    t: &Tokens,
+) -> Div {
+    let has_safety = problems.iter().any(|p| p.code.starts_with('V'));
+    let title_el: AnyElement = if heading.chars().all(|c| !c.is_lowercase()) {
+        ui::caps(heading, t).into_any_element()
+    } else {
+        div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(heading).into_any_element()
+    };
+    let head_row = h_flex().w_full().items_center().gap(px(6.)).child(title_el).child(div().flex_1()).when_some(
+        has_safety.then_some(make_safe).flatten(),
+        |row, fix| {
+            let id = if heading.chars().all(|c| !c.is_lowercase()) { "flow-make-safe" } else { "flow-node-make-safe" };
+            row.child(
+                h_flex()
+                    .id(id)
+                    .flex_none()
+                    .h(px(21.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .rounded(px(5.))
+                    .bg(with_alpha(t.green, 0x20))
+                    .border_1()
+                    .border_color(with_alpha(t.green, 0x55))
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::ShieldCheck).size(px(12.)).text_color(t.green))
+                    .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Make safe ($0)"))
+                    .on_click(move |_, _, cx| fix(cx)),
+            )
         },
     );
+    let mut sec = v_flex().w_full().gap(px(6.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.border_subtle).child(head_row);
     for (ix, problem) in problems.iter().enumerate() {
         let color = if problem.severity == dove_flow::Severity::Error { t.red } else { t.yellow };
         let target = jump.then(|| problem.at.first().cloned()).flatten();

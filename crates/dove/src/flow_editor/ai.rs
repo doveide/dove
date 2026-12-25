@@ -5,13 +5,19 @@
 //! waits for Keep or Undo; the answer lists what changed and what a run
 //! costs more or less.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 use dove_flow::{
     Flow,
-    answer::{self, Answer, Known, KnownModel},
+    ai_session::{self, AiTurnOutcome},
+    answer::{self, Known, KnownModel},
     diff::{self, Mark},
-    model::{Builtin, Node, NodeId, PortId, PortRef, Wire, WireId, WireKind},
+    layout,
+    model::{Builtin, Node, NodeId, PortId, PortRef, SwarmId, Wire, WireId, WireKind},
+    verify::{VerifyPolicy, repair_ops, verify_flow},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -58,6 +64,9 @@ enum Turn {
         cost: Option<String>,
         fate: Fate,
         note: Option<String>,
+        verification_note: Option<String>,
+        verified_safe: bool,
+        has_repairs: bool,
     },
     /// The model answered without a flow that reads, or not at all.
     Failed(String),
@@ -123,17 +132,19 @@ left to right in the order they run.\n\n\
 Nodes, each kind as a new node of it (a node is one flat object: its id, its place \"at\", \"kind\", an optional \"name\", and its kind's fields):\n{kinds}\n\
 An agent's \"role\" is its name. Always write clear, concrete \"instructions\" for every agent (never leave \"instructions\" empty). \
 Its \"tools\": \"builtin\" lists what it gets besides reading and searching the project: {}; give agents that write code or run commands \
-[\"editFiles\", \"terminal\"], and leave \"builtin\" empty only for read-only planners or reviewers. \
+[\"editFiles\", \"terminal\"], and leave \"builtin\" empty only for read-only planners, reviewers, or coordinating TeamLeads that delegate coding. \
+For multiple parallel workers doing the same role, prefer one Agent with \"limits\": {{\"copies\": N, \"ownWorktree\": true}} over duplicating N identical nodes; always set \"ownWorktree\": true whenever parallel agents have \"editFiles\". \
 \"mcp\" is \"all\" (every MCP server) or per server, as below. \"noProjectFiles\": true leaves it without the project's files: \
 it sees only what it is given.\n\n\
 {}\n\
 A wire: {}\n\
 Wire kinds: runsNext (then → start/check, what runs next), results (a data pin → inputs, what it gets), handsWorkTo (hands → task, \
-a lead handing work to an agent), canTalk (talk → talk, between two agents: the first can ask the second while it works; \
-add \"ask\": {{\"purpose\", \"max\", \"bothWays\"}}: what for, at most how many times a run, whether the second may ask back). \
+a lead or agent delegating work to another agent; add \"ask\": {{\"purpose\", \"max\", \"bothWays\"}} for on-demand delegation and set \"max\" >= target's limits.copies), \
+canTalk (talk → talk, peer messaging between two agents, or a self-loop so an agent's own copies can message each other). \
 When a node should run after multiple parallel branches finish (for example a Reviewer after Worker A and Worker B), \
-wire runsNext from EVERY parallel branch's \"then\" port to that node's \"start\" port (it waits for all incoming runsNext wires). \
+fork those branches from one \"then\" pin or a Parallel node and wire runsNext from EVERY branch's \"then\" port to that node's \"start\" port (it waits for all incoming forked branches, not branches behind \"can ask\"). \
 A wire back to an earlier node is a loop: give it \"retry\": the most times it goes back.\n\
+Put an AskMeFirst gate before OpenPullRequest or Commit with push: true when untrusted inputs (PR comments, issues, PRs, web/browser) can reach them.\n\
 Agents' \"model\" is a selector from the models above (blank: the parent's); a check asks a model \"question\" and answers yes or no.",
         builtins.join(", "),
         known.describe(),
@@ -166,8 +177,12 @@ fn known(cwd: Option<&Path>) -> Known {
         })
         .collect();
     let roles = catalog.roles.iter().map(|(role, selector)| (role.clone(), selector.clone())).collect();
-    let servers = cwd.and_then(|cwd| dove_agents::native::mcp_tools(cwd).ok()).map(|servers| {
-        servers.into_iter().map(|server| (server.server, server.tools.into_iter().map(|tool| tool.name).collect())).collect()
+    let servers = cwd.and_then(|cwd| {
+        ai_session::cached_mcp_tools(cwd, |dir| {
+            dove_agents::native::mcp_tools(dir).ok().map(|servers| {
+                servers.into_iter().map(|server| (server.server, server.tools.into_iter().map(|tool| tool.name).collect())).collect()
+            })
+        })
     });
     Known { models: offered, roles, servers }
 }
@@ -239,15 +254,95 @@ fn mark_sign(mark: Mark) -> &'static str {
     }
 }
 
+/// Format a live formal-verification banner message from a [`dove_flow::verify::ProofReport`].
+fn verification_banner(report: &dove_flow::verify::ProofReport, repair_count: usize) -> String {
+    if report.is_safe() {
+        "✓ Verified safe (V01–V04)".to_owned()
+    } else {
+        let details = report.violations.iter().take(2).map(|v| format!("[{}] {v}", v.code())).collect::<Vec<_>>().join("; ");
+        if repair_count == 0 {
+            format!("⚠ {} invariant(s): {details}", report.violations.len())
+        } else {
+            format!("⚠ {} invariant(s): {details} ({repair_count} deterministic $0 repair ready)", report.violations.len())
+        }
+    }
+}
+
+/// Run a Build-with-AI turn: prefers compact semantic `FlowOp` JSONL (fast,
+/// layout-free, port-safe) with a capped retry budget, and falls back to full-flow
+/// JSON when `FlowOp` lowering or validation still has faults (e.g. node kinds
+/// outside `StepSpec`), always applying height-aware incremental layout and
+/// V01–V04 formal safety verification.
+fn run_build_turn<E>(
+    asked: &Flow,
+    known: &Known,
+    selected: &[String],
+    request: &str,
+    model_label: &dyn Fn(&str) -> String,
+    mut converse: impl FnMut(&str, &[String]) -> Result<(String, bool), E>,
+) -> Result<AiTurnOutcome, E> {
+    let outcome = ai_session::run_ai_turn_with_tries(asked, known, selected, request, true, 2, model_label, &mut converse)?;
+    if outcome.faults.is_empty() {
+        return Ok(outcome);
+    }
+    let system = system_prompt(asked, known);
+    let prompt = user_prompt(asked, selected, request);
+    let fallback = answer::build(prompt, asked, known, |turns| converse(&system, turns))?;
+    let Some(mut after) = fallback.flow else {
+        if outcome.flow.is_some() {
+            return Ok(outcome);
+        }
+        return Ok(AiTurnOutcome {
+            text: fallback.text,
+            flow: None,
+            diff: None,
+            highlights: Default::default(),
+            verify_report: None,
+            repair_ops: Vec::new(),
+            verification_note: None,
+            faults: fallback.faults,
+        });
+    };
+    if outcome.flow.is_some() && !fallback.faults.is_empty() && fallback.faults.len() > outcome.faults.len() {
+        return Ok(outcome);
+    }
+    let pinned_top: BTreeSet<NodeId> = asked.graph.nodes.iter().map(|n| n.id.clone()).collect();
+    let pinned_swarms: BTreeMap<SwarmId, BTreeSet<NodeId>> =
+        asked.swarms.iter().map(|(sid, sw)| (sid.clone(), sw.graph.nodes.iter().map(|n| n.id.clone()).collect())).collect();
+    layout::layout_incremental(&mut after.graph, &mut after.swarms, &pinned_top, &pinned_swarms);
+    let highlights = ai_session::compute_highlights(asked, &after);
+    let found = diff::diff(asked, &after, model_label);
+    let report = verify_flow(&after, VerifyPolicy::default());
+    let repairs = if report.is_safe() { Vec::new() } else { repair_ops(&after, &report) };
+    let verification_note = Some(verification_banner(&report, repairs.len()));
+    Ok(AiTurnOutcome {
+        text: fallback.text,
+        flow: Some(after),
+        diff: Some(found),
+        highlights,
+        verify_report: Some(report),
+        repair_ops: repairs,
+        verification_note,
+        faults: fallback.faults,
+    })
+}
+
 impl AiPanel {
     pub fn new(doc: Entity<FlowDoc>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input =
             cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).submit_on_enter(true).placeholder("Describe a change to this flow"));
-        let subscriptions = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                this.send(window, cx);
-            }
-        })];
+        let subscriptions = vec![
+            cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.send(window, cx);
+                }
+            }),
+            cx.subscribe(&doc, |_, _, event: &super::doc::DocEvent, cx| {
+                if matches!(event, super::doc::DocEvent::Changed | super::doc::DocEvent::SelectionChanged) {
+                    cx.notify();
+                }
+            }),
+        ];
         Self { doc, input, turns: Vec::new(), asking: None, cwd, _subscriptions: subscriptions }
     }
 
@@ -277,45 +372,50 @@ impl AiPanel {
         }
         let doc = self.doc.read(cx);
         let before = doc.flow().clone();
+        let scope_swarm = doc.scope_swarm();
         let selected: Vec<String> = doc
             .selection()
             .nodes
             .iter()
             .filter_map(|id| doc.node(id))
-            .map(|node| format!("{} ({})", node.id, geometry::node_title(&before.swarms, node)))
+            .map(|node| {
+                let title = geometry::node_title(&before.swarms, node);
+                match &scope_swarm {
+                    Some(sid) => format!("{} (in swarm '{}', {title})", node.id, sid.as_str()),
+                    None => format!("{} ({title})", node.id),
+                }
+            })
             .collect();
-        let prompt = user_prompt(&before, &selected, &request);
         let cwd = self.cwd.clone().or_else(dove_agents::native::agent_dir);
-        self.turns.push(Turn::You(request));
+        self.turns.push(Turn::You(request.clone()));
         let asked = before.clone();
         let work = cx.background_executor().spawn(async move {
             let known = known(cwd.as_deref());
-            let system = system_prompt(&asked, &known);
             let mut last = String::new();
-            let built = answer::build(prompt, &asked, &known, |turns| {
+            let built = run_build_turn(&asked, &known, &selected, &request, &|selector| models::label(selector).0, |system, turns| {
                 if let [.., said, again] = turns {
                     log::warn!(
                         "Build with AI: its flow can't be used yet, asking again.\n--- its answer ---\n{said}\n--- sent back ---\n{again}"
                     );
                 }
-                let reply = dove_agents::native::converse(ROLE, &system, turns, MAX_TOKENS)?;
+                let reply = dove_agents::native::converse(ROLE, system, turns, MAX_TOKENS)?;
                 last.clone_from(&reply.text);
                 Ok::<_, anyhow::Error>((reply.text, reply.cut_off))
             });
-            if let Ok(answer) = &built
-                && !answer.faults.is_empty()
+            if let Ok(outcome) = &built
+                && !outcome.faults.is_empty()
             {
-                let faults: Vec<&str> = answer.faults.iter().map(|fault| fault.detail.as_str()).collect();
+                let faults: Vec<&str> = outcome.faults.iter().map(|fault| fault.detail.as_str()).collect();
                 log::warn!("Build with AI: its last answer still has faults: {faults:?}\n--- its answer ---\n{last}");
             }
             built
         });
         self.asking = Some(cx.spawn(async move |this, cx| {
-            let answer = work.await;
+            let outcome = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.asking = None;
-                match answer {
-                    Ok(answer) => this.answered(answer, before, cx),
+                match outcome {
+                    Ok(outcome) => this.answered(outcome, before, cx),
                     Err(err) => this.turns.push(Turn::Failed(format!("The model couldn't answer: {err:#}"))),
                 }
                 cx.notify();
@@ -324,8 +424,8 @@ impl AiPanel {
         cx.notify();
     }
 
-    fn answered(&mut self, answer: Answer, before: Flow, cx: &mut Context<Self>) {
-        let Answer { text, flow, faults } = answer;
+    fn answered(&mut self, outcome: AiTurnOutcome, before: Flow, cx: &mut Context<Self>) {
+        let AiTurnOutcome { text, flow, faults, verify_report, repair_ops: initial_repairs, verification_note, .. } = outcome;
         let Some(mut after) = flow else {
             // No flow and nothing wrong: it answered in words (a question).
             let why = (!faults.is_empty() || text.is_empty()).then(|| answer::failure(&faults));
@@ -345,7 +445,8 @@ impl AiPanel {
         }
         // Edited while it thought: its change goes on top of those edits, or
         // not at all when both changed one thing.
-        let (before, after) = if super::doc::same_flow(&before, &now) {
+        let merged_concurrent = !super::doc::same_flow(&before, &now);
+        let (before, after) = if !merged_concurrent {
             (before, after)
         } else {
             match dove_flow::merge::onto(&before, &now, &after) {
@@ -358,9 +459,35 @@ impl AiPanel {
                 }
             }
         };
+        let (verified_safe, has_repairs, verification_note) = if merged_concurrent {
+            let report = verify_flow(&after, VerifyPolicy::default());
+            let repairs = if report.is_safe() { Vec::new() } else { repair_ops(&after, &report) };
+            let vnote = if report.is_safe() {
+                Some("✓ Verified safe (V01–V04)".to_owned())
+            } else {
+                let details = report.violations.iter().take(2).map(|v| format!("[{}] {v}", v.code())).collect::<Vec<_>>().join("; ");
+                Some(if repairs.is_empty() {
+                    format!("⚠ {} invariant(s): {details}", report.violations.len())
+                } else {
+                    format!("⚠ {} invariant(s): {details} ({} deterministic $0 repair ready)", report.violations.len(), repairs.len())
+                })
+            };
+            (report.is_safe(), !repairs.is_empty(), vnote)
+        } else {
+            (verify_report.as_ref().is_none_or(|r| r.is_safe()), !initial_repairs.is_empty(), verification_note)
+        };
         let found = diff::diff(&before, &after, &|selector| models::label(selector).0);
         if found.is_empty() {
-            self.turns.push(Turn::Answer { text, changes: Vec::new(), cost: None, fate: Fate::Kept, note });
+            self.turns.push(Turn::Answer {
+                text,
+                changes: Vec::new(),
+                cost: None,
+                fate: Fate::Kept,
+                note,
+                verification_note,
+                verified_safe,
+                has_repairs: false,
+            });
             return;
         }
         let delta = models::run_cost(&after) - models::run_cost(&before);
@@ -376,15 +503,55 @@ impl AiPanel {
             }
         }
         self.doc.update(cx, |doc, cx| doc.apply_ai(after, cx));
-        self.turns.push(Turn::Answer { text, changes, cost, fate: Fate::Waiting, note });
+        self.turns.push(Turn::Answer { text, changes, cost, fate: Fate::Waiting, note, verification_note, verified_safe, has_repairs });
+    }
+
+    fn make_safe(&mut self, cx: &mut Context<Self>) {
+        match self.doc.update(cx, |doc, cx| doc.make_safe(cx)) {
+            Ok(note) => {
+                let (safe, more_repairs) = {
+                    let doc = self.doc.read(cx);
+                    (doc.proof().is_safe(), doc.can_make_safe())
+                };
+                if let Some(Turn::Answer { verification_note, verified_safe, has_repairs, .. }) =
+                    self.turns.iter_mut().rev().find(|t| matches!(t, Turn::Answer { fate: Fate::Waiting, .. }))
+                {
+                    *verification_note = Some(note.clone());
+                    *verified_safe = safe;
+                    *has_repairs = more_repairs;
+                }
+                cx.emit(AiEvent::Notice(note.into()));
+                cx.notify();
+            }
+            Err(err) => {
+                cx.emit(AiEvent::Notice(err.into()));
+            }
+        }
     }
 
     fn keep(&mut self, cx: &mut Context<Self>) {
         if let Some(Err(err)) = self.doc.update(cx, |doc, cx| doc.keep_ai(cx)) {
             cx.emit(AiEvent::Notice(format!("Kept, but not saved: {err}").into()));
         }
-        if self.doc.read(cx).place().is_none() {
+        let doc = self.doc.read(cx);
+        let proof = doc.proof();
+        let safe = proof.is_safe();
+        let repairs = doc.cached_repairs();
+        let banner = verification_banner(proof, repairs.len());
+        let has = !repairs.is_empty();
+        if doc.place().is_none() {
             cx.emit(AiEvent::SaveFlow);
+        }
+        for turn in &mut self.turns {
+            if let Turn::Answer { fate, verification_note, verified_safe, has_repairs, .. } = turn
+                && matches!(fate, Fate::Waiting | Fate::Folded)
+            {
+                if !(safe && verification_note.as_deref().is_some_and(|n| n.contains("Certified safe"))) {
+                    *verification_note = Some(banner.clone());
+                }
+                *verified_safe = safe;
+                *has_repairs = has;
+            }
         }
         self.settle(Fate::Kept, cx);
     }
@@ -412,7 +579,16 @@ impl AiPanel {
             "asking": self.asking.is_some(),
             "last": self.turns.last().map(|turn| match turn {
                 Turn::You(text) => serde_json::json!({ "you": text }),
-                Turn::Answer { text, changes, cost, fate, note } => serde_json::json!({ "answer": text, "changes": changes.iter().map(|(_, title)| title).collect::<Vec<_>>(), "cost": cost, "fate": format!("{fate:?}"), "note": note }),
+                Turn::Answer { text, changes, cost, fate, note, verification_note, verified_safe, has_repairs } => serde_json::json!({
+                    "answer": text,
+                    "changes": changes.iter().map(|(_, title)| title).collect::<Vec<_>>(),
+                    "cost": cost,
+                    "fate": format!("{fate:?}"),
+                    "note": note,
+                    "verification_note": verification_note,
+                    "verified_safe": verified_safe,
+                    "has_repairs": has_repairs,
+                }),
                 Turn::Failed(text) => serde_json::json!({ "failed": text }),
             }),
         })
@@ -455,7 +631,7 @@ impl Render for AiPanel {
                         .child(text.clone()),
                 ),
                 Turn::Failed(text) => div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_muted).child(text.clone()),
-                Turn::Answer { text, changes, cost, fate, note } => {
+                Turn::Answer { text, changes, cost, fate, note, verification_note, verified_safe, has_repairs } => {
                     let mut answer = v_flex()
                         .w_full()
                         .gap(px(7.))
@@ -533,6 +709,34 @@ impl Render for AiPanel {
                     if let Some(note) = note {
                         answer = answer.child(div().text_size(px(12.)).line_height(px(16.)).text_color(t.text_muted).child(note.clone()));
                     }
+                    let (live_vnote, live_safe, show_make_safe) = if *fate == Fate::Waiting {
+                        let doc = self.doc.read(cx);
+                        let proof = doc.proof();
+                        let safe = proof.is_safe();
+                        let repairs = doc.cached_repairs();
+                        let note = if safe && verification_note.as_deref().is_some_and(|n| n.contains("Certified safe")) {
+                            verification_note.clone()
+                        } else {
+                            Some(verification_banner(proof, repairs.len()))
+                        };
+                        (note, safe, !repairs.is_empty())
+                    } else {
+                        (verification_note.clone(), *verified_safe, *has_repairs && *fate == Fate::Waiting)
+                    };
+                    if let Some(vnote) = live_vnote {
+                        let color = if live_safe { t.green } else { t.yellow };
+                        answer = answer.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .bg(with_alpha(color, 0x16))
+                                .text_size(px(11.5))
+                                .line_height(px(15.5))
+                                .text_color(color)
+                                .child(vnote),
+                        );
+                    }
                     answer = answer.child(match fate {
                         Fate::Waiting => h_flex()
                             .w_full()
@@ -541,6 +745,12 @@ impl Render for AiPanel {
                                 ui::outline(("flow-ai-undo", ix), "Undo", None, &t)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo(cx))),
                             )
+                            .when(show_make_safe, |row| {
+                                row.child(
+                                    ui::outline(("flow-ai-make-safe", ix), "Make safe ($0)", Some(IconName::ShieldCheck), &t)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.make_safe(cx))),
+                                )
+                            })
                             .child(div().flex_1())
                             .child(
                                 ui::white(("flow-ai-keep", ix), "Keep", None, &t)
@@ -729,5 +939,72 @@ mod tests {
             ]
         );
         assert!(lines.iter().all(|(mark, _)| *mark != Mark::Removed), "the wire moved onto Safe? isn't taken out: {lines:?}");
+    }
+
+    #[test]
+    fn system_prompt_accurately_documents_copies_worktrees_and_wire_kinds() {
+        let flow = dove_flow::templates::template("blank").expect("blank template");
+        let prompt = system_prompt(&flow, &Known::default());
+        assert!(prompt.contains("\"copies\""), "should guide models on copies: {prompt}");
+        assert!(prompt.contains("\"ownWorktree\": true"), "should guide models on ownWorktree: {prompt}");
+        assert!(prompt.contains("handsWorkTo (hands → task"), "should document handsWorkTo ask config: {prompt}");
+        assert!(prompt.contains("canTalk (talk → talk, peer messaging"), "should keep canTalk distinct from ask: {prompt}");
+    }
+
+    #[test]
+    fn run_build_turn_uses_flow_ops_and_falls_back_with_layout_and_verify() {
+        let before = dove_flow::templates::template("blank").expect("blank template");
+        let trig_id = before.graph.nodes[0].id.as_str().to_owned();
+        let known = Known::default();
+
+        // 1. Primary FlowOp path builds, lays out without overlaps, and verifies safe.
+        let ops_reply = format!(
+            "Added a Coder and Report.\n```jsonl\n{{\"op\":\"build_pipeline\",\"after\":\"{trig_id}\",\"steps\":[{{\"type\":\"agent\",\"id\":\"coder\",\"role\":\"Coder\",\"instructions\":\"Edit code\",\"builtin\":[\"editFiles\",\"terminal\"],\"own_worktree\":true}},{{\"type\":\"report_to_you\",\"id\":\"rep\"}}]}}\n```"
+        );
+        let outcome = run_build_turn(&before, &known, &[], "add coder and report", &|s| s.to_owned(), |_, _| {
+            Ok::<_, String>((ops_reply.clone(), false))
+        })
+        .expect("FlowOp turn succeeds");
+        let after = outcome.flow.expect("flow built");
+        assert!(after.graph.node(&NodeId::new("coder")).is_some());
+        assert!(outcome.verify_report.as_ref().is_some_and(|r| r.is_safe()));
+
+        // 2. If FlowOp fails, fallback accepts full JSON, runs incremental layout, and verifies V01-V04.
+        let mut fallback_flow = before.clone();
+        let mut a = Node::new(
+            NodeId::new("worker1"),
+            before.graph.nodes[0].at, // intentionally overlapping trigger to prove incremental layout fixes it
+            dove_flow::model::NodeKind::Agent(dove_flow::model::AgentNode {
+                role: "Worker".into(),
+                instructions: "Work".into(),
+                ..Default::default()
+            }),
+        );
+        a.name = String::new();
+        fallback_flow.graph.nodes.push(a);
+        fallback_flow.graph.wires.push(Wire::new(
+            WireId::new("wf1"),
+            WireKind::RunsNext,
+            PortRef { node: NodeId::new(&trig_id), port: PortId::new("then") },
+            PortRef { node: NodeId::new("worker1"), port: PortId::new("start") },
+        ));
+        let json_reply = format!("Added Worker.\n```json\n{}\n```", answer::compact(&fallback_flow));
+        let mut calls = 0usize;
+        let fallback_out = run_build_turn(&before, &known, &[], "add worker", &|s| s.to_owned(), |system, _| {
+            calls += 1;
+            if system.contains("FlowOp") {
+                Ok::<_, String>(("Broken.\n```jsonl\n{\"op\":\"unknown_op\"}\n```".to_owned(), false))
+            } else {
+                Ok::<_, String>((json_reply.clone(), false))
+            }
+        })
+        .expect("fallback turn succeeds");
+        let built = fallback_out.flow.expect("fallback built flow");
+        let trig_at = built.graph.node(&NodeId::new(&trig_id)).unwrap().at;
+        let worker_at = built.graph.node(&NodeId::new("worker1")).unwrap().at;
+        assert_eq!(trig_at, before.graph.nodes[0].at, "pinned trigger keeps its position");
+        assert_ne!(worker_at, trig_at, "newly added overlapping node was moved cleanly off trigger");
+        assert!(fallback_out.verify_report.as_ref().is_some_and(|r| r.is_safe()));
+        assert!(calls >= 2);
     }
 }

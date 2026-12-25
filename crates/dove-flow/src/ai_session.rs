@@ -18,10 +18,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Flow, NodeId, NodeKind, WireId,
+    Flow, NodeId, NodeKind, SwarmId, WireId,
     answer::{self, Answer, Known},
     diff::{self, FlowDiff},
     ops::{self, FlowOp},
+    validate::{self, Severity},
     verify::{ProofReport, VerifyPolicy, repair_ops, verify_flow},
 };
 
@@ -31,7 +32,7 @@ pub type McpServerList = Vec<(String, Vec<String>)>;
 static MCP_CACHE: LazyLock<Mutex<HashMap<PathBuf, (Instant, McpServerList)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const MCP_CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// Probe MCP tools for `cwd` through `probe_fn`, caching results for 60s per workspace.
+/// Probe MCP tools for `cwd` through `probe_fn`, caching non-error results for 60s per workspace.
 pub fn cached_mcp_tools(cwd: &Path, probe_fn: impl FnOnce(&Path) -> Option<McpServerList>) -> Option<McpServerList> {
     let key = cwd.to_path_buf();
     if let Ok(cache) = MCP_CACHE.lock()
@@ -47,40 +48,72 @@ pub fn cached_mcp_tools(cwd: &Path, probe_fn: impl FnOnce(&Path) -> Option<McpSe
     Some(fresh)
 }
 
+/// Clear cached MCP tool discovery for `cwd` (or all workspaces when `None`).
+pub fn invalidate_mcp_cache(cwd: Option<&Path>) {
+    if let Ok(mut cache) = MCP_CACHE.lock() {
+        match cwd {
+            Some(path) => {
+                cache.remove(path);
+            }
+            None => cache.clear(),
+        }
+    }
+}
+
 /// Which nodes and wires should be highlighted on the canvas after an AI edit or repair
-/// (covers BOTH newly added AND surgically modified nodes/wires).
+/// (scoped by `(Option<SwarmId>, id)` so cross-scope ID collisions never bleed highlights).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiHighlights {
-    pub added_nodes: BTreeSet<NodeId>,
-    pub modified_nodes: BTreeSet<NodeId>,
-    pub added_wires: BTreeSet<WireId>,
-    pub modified_wires: BTreeSet<WireId>,
+    pub added_nodes: BTreeSet<(Option<SwarmId>, NodeId)>,
+    pub modified_nodes: BTreeSet<(Option<SwarmId>, NodeId)>,
+    pub added_wires: BTreeSet<(Option<SwarmId>, WireId)>,
+    pub modified_wires: BTreeSet<(Option<SwarmId>, WireId)>,
 }
 
 impl AiHighlights {
-    pub fn all_nodes(&self) -> BTreeSet<NodeId> {
+    pub fn all_nodes(&self) -> BTreeSet<(Option<SwarmId>, NodeId)> {
         self.added_nodes.union(&self.modified_nodes).cloned().collect()
     }
 
-    pub fn all_wires(&self) -> BTreeSet<WireId> {
+    pub fn all_wires(&self) -> BTreeSet<(Option<SwarmId>, WireId)> {
         self.added_wires.union(&self.modified_wires).cloned().collect()
+    }
+
+    pub fn nodes_in(&self, scope: Option<&SwarmId>) -> BTreeSet<NodeId> {
+        self.added_nodes.iter().chain(&self.modified_nodes).filter(|(s, _)| s.as_ref() == scope).map(|(_, id)| id.clone()).collect()
+    }
+
+    pub fn wires_in(&self, scope: Option<&SwarmId>) -> BTreeSet<WireId> {
+        self.added_wires.iter().chain(&self.modified_wires).filter(|(s, _)| s.as_ref() == scope).map(|(_, id)| id.clone()).collect()
     }
 }
 
 /// Compute exact canvas diff highlights between `before` and `after` across top-level
-/// and all swarm graphs (ignoring `[x, y]` coordinate jitter).
+/// and all swarm graphs (scoped by swarm ID, ignoring `[x, y]` coordinate jitter).
 pub fn compute_highlights(before: &Flow, after: &Flow) -> AiHighlights {
-    fn collect_nodes(flow: &Flow) -> HashMap<NodeId, &crate::Node> {
-        std::iter::once(&flow.graph)
-            .chain(flow.swarms.values().map(|s| &s.graph))
-            .flat_map(|g| g.nodes.iter().map(|n| (n.id.clone(), n)))
-            .collect()
+    fn collect_nodes(flow: &Flow) -> HashMap<(Option<SwarmId>, NodeId), &crate::Node> {
+        let mut out = HashMap::new();
+        for n in &flow.graph.nodes {
+            out.insert((None, n.id.clone()), n);
+        }
+        for (sid, swarm) in &flow.swarms {
+            for n in &swarm.graph.nodes {
+                out.insert((Some(sid.clone()), n.id.clone()), n);
+            }
+        }
+        out
     }
-    fn collect_wires(flow: &Flow) -> HashMap<WireId, &crate::Wire> {
-        std::iter::once(&flow.graph)
-            .chain(flow.swarms.values().map(|s| &s.graph))
-            .flat_map(|g| g.wires.iter().map(|w| (w.id.clone(), w)))
-            .collect()
+    fn collect_wires(flow: &Flow) -> HashMap<(Option<SwarmId>, WireId), &crate::Wire> {
+        let mut out = HashMap::new();
+        for w in &flow.graph.wires {
+            out.insert((None, w.id.clone()), w);
+        }
+        for (sid, swarm) in &flow.swarms {
+            for w in &swarm.graph.wires {
+                out.insert((Some(sid.clone()), w.id.clone()), w);
+            }
+        }
+        out
     }
     let old_n = collect_nodes(before);
     let new_n = collect_nodes(after);
@@ -88,24 +121,24 @@ pub fn compute_highlights(before: &Flow, after: &Flow) -> AiHighlights {
     let new_w = collect_wires(after);
 
     let mut out = AiHighlights::default();
-    for (id, n) in new_n {
-        match old_n.get(&id) {
+    for (key, n) in new_n {
+        match old_n.get(&key) {
             None => {
-                out.added_nodes.insert(id);
+                out.added_nodes.insert(key);
             }
             Some(prev) if prev.kind != n.kind || prev.name != n.name || prev.color != n.color || prev.off != n.off => {
-                out.modified_nodes.insert(id);
+                out.modified_nodes.insert(key);
             }
             Some(_) => {}
         }
     }
-    for (id, w) in new_w {
-        match old_w.get(&id) {
+    for (key, w) in new_w {
+        match old_w.get(&key) {
             None => {
-                out.added_wires.insert(id);
+                out.added_wires.insert(key);
             }
             Some(prev) if prev.kind != w.kind || prev.from != w.from || prev.to != w.to || prev.retry != w.retry || prev.ask != w.ask => {
-                out.modified_wires.insert(id);
+                out.modified_wires.insert(key);
             }
             Some(_) => {}
         }
@@ -161,12 +194,27 @@ pub fn run_ai_turn<E>(
     request: &str,
     use_flow_ops: bool,
     model_label: &dyn Fn(&str) -> String,
+    ask: impl FnMut(&str, &[String]) -> Result<(String, bool), E>,
+) -> Result<AiTurnOutcome, E> {
+    run_ai_turn_with_tries(before, known, selected, request, use_flow_ops, answer::TRIES, model_label, ask)
+}
+
+/// Same as [`run_ai_turn`] with an explicit attempt cap for `FlowOp` turns.
+#[allow(clippy::too_many_arguments)] // Direct extension of `run_ai_turn` with an explicit retry budget.
+pub fn run_ai_turn_with_tries<E>(
+    before: &Flow,
+    known: &Known,
+    selected: &[String],
+    request: &str,
+    use_flow_ops: bool,
+    max_tries: usize,
+    model_label: &dyn Fn(&str) -> String,
     mut ask: impl FnMut(&str, &[String]) -> Result<(String, bool), E>,
 ) -> Result<AiTurnOutcome, E> {
     let answer: Answer = if use_flow_ops {
         let system = ops::ops_system_prompt(known);
         let prompt = ops::ops_user_prompt(before, selected, request);
-        ops::build_ops(prompt, before, |turns| ask(&system, turns))?
+        ops::build_ops_with_tries(prompt, before, known, max_tries, |turns| ask(&system, turns))?
     } else {
         let prompt = format!("The flow:\n```json\n{}\n```\n\nWhat the user wants: {request}", answer::compact(before));
         answer::build(prompt, before, known, |turns| ask("", turns))?
@@ -214,8 +262,14 @@ pub fn run_ai_turn<E>(
 
 /// Deterministically apply `repairs` at `$0` LLM cost and re-verify V01–V04 immediately.
 pub fn apply_make_safe(current: &Flow, repairs: &[FlowOp]) -> Result<RepairOutcome, String> {
+    let before_errors: BTreeSet<String> =
+        validate::validate(current).into_iter().filter(|p| p.severity == Severity::Error).map(|p| p.message).collect();
     let mut candidate = current.clone();
-    let _ = ops::apply_ops_incremental(&mut candidate, repairs)?;
+    let lower = ops::apply_ops_incremental(&mut candidate, repairs)?;
+    let introduced: Vec<&String> = lower.validation_errors.iter().filter(|err| !before_errors.contains(*err)).collect();
+    if !introduced.is_empty() {
+        return Err(format!("Automatic repair rejected because it would break flow validation: {}", introduced[0]));
+    }
     let report = verify_flow(&candidate, VerifyPolicy::default());
     let highlights = compute_highlights(current, &candidate);
     let remaining = if report.is_safe() { Vec::new() } else { repair_ops(&candidate, &report) };
@@ -271,8 +325,8 @@ mod tests {
         .unwrap();
 
         let unsafe_flow = outcome.flow.expect("flow built");
-        assert!(outcome.highlights.added_nodes.contains(&NodeId::new("fixer")));
-        assert!(outcome.highlights.added_nodes.contains(&NodeId::new("pr1")));
+        assert!(outcome.highlights.added_nodes.contains(&(None, NodeId::new("fixer"))));
+        assert!(outcome.highlights.added_nodes.contains(&(None, NodeId::new("pr1"))));
         assert!(!outcome.verify_report.as_ref().unwrap().is_safe());
         assert!(!outcome.repair_ops.is_empty());
 
@@ -295,7 +349,7 @@ mod tests {
         .unwrap();
         let mod_hl = compute_highlights(&repaired.flow, &updated);
         assert!(mod_hl.added_nodes.is_empty());
-        assert!(mod_hl.modified_nodes.contains(&NodeId::new("fixer")));
+        assert!(mod_hl.modified_nodes.contains(&(None, NodeId::new("fixer"))));
         assert!(scope_survives(&updated, &[]));
         let _ = (Builtin::EditFiles, StepSpec::ReportToYou { id: None });
     }
@@ -314,5 +368,28 @@ mod tests {
         });
         assert_eq!(calls, 1);
         assert_eq!(a, b);
+        invalidate_mcp_cache(Some(&path));
+        let c = cached_mcp_tools(&path, |_| {
+            calls += 1;
+            Some(vec![("linear".into(), vec!["create_issue".into()])])
+        });
+        assert_eq!(calls, 2);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn compute_highlights_isolates_matching_ids_across_scopes() {
+        let sid = SwarmId::new("sw1");
+        let mut before = crate::templates::template("blank").expect("blank template");
+        before.graph.nodes.push(Node::new(NodeId::new("n10"), [0.0, 0.0], NodeKind::Swarm { swarm: sid.clone() }));
+        let mut inner = Graph::default();
+        inner.nodes.push(Node::new(NodeId::new("n1"), [0.0, 0.0], NodeKind::SwarmInput));
+        before.swarms.insert(sid.clone(), crate::model::Swarm { name: "Sub".into(), graph: inner, ..Default::default() });
+
+        let mut after = before.clone();
+        after.swarms.get_mut(&sid).unwrap().graph.nodes[0].name = "Renamed".into();
+        let hl = compute_highlights(&before, &after);
+        assert!(hl.nodes_in(None).is_empty(), "top-level n1 must not be highlighted when sw1/n1 changed");
+        assert!(hl.nodes_in(Some(&sid)).contains(&NodeId::new("n1")));
     }
 }

@@ -359,6 +359,8 @@ actions!(
         FlowPrevPin,
         /// Fit the flow in the canvas.
         FlowFit,
+        /// Auto-arrange the flow's nodes without overlaps.
+        FlowTidy,
         FlowZoomIn,
         FlowZoomOut,
         /// Frame the selection.

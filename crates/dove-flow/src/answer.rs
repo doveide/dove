@@ -285,7 +285,7 @@ pub fn read(answer: &str, cut_off: bool, before: &Flow, known: &Known) -> Answer
     Answer { text, flow: Some(flow), faults }
 }
 
-fn cut() -> Fault {
+pub(crate) fn cut() -> Fault {
     Fault::new(
         "The answer stopped before the flow's end.",
         "Your answer was cut off before the flow's end. Write it compactly: one line per node and wire, fields at their defaults left out, instructions short.",
@@ -725,7 +725,7 @@ fn title(node: &Node) -> String {
 
 /// The models of new and changed agents and checks, written as dove knows
 /// them; a model you don't have is a fault.
-fn check_models(flow: &mut Flow, before: &Flow, known: &Known) -> Vec<Fault> {
+pub(crate) fn check_models(flow: &mut Flow, before: &Flow, known: &Known) -> Vec<Fault> {
     let mut faults = Vec::new();
     for (scope, graph) in scopes_mut(flow) {
         for node in &mut graph.nodes {
@@ -766,7 +766,7 @@ fn model_mut(kind: &mut NodeKind) -> Option<&mut String> {
 
 /// New and changed agents' MCP grants, by the names the servers are set up
 /// under (`IDA` → `ida`); a server that isn't set up is a fault.
-fn check_servers(flow: &mut Flow, before: &Flow, known: &Known) -> Vec<Fault> {
+pub(crate) fn check_servers(flow: &mut Flow, before: &Flow, known: &Known) -> Vec<Fault> {
     let Some(servers) = &known.servers else { return Vec::new() };
     let mut faults = Vec::new();
     let list = servers.iter().map(|(server, _)| server.as_str()).collect::<Vec<_>>().join(", ");
@@ -802,7 +802,7 @@ fn check_servers(flow: &mut Flow, before: &Flow, known: &Known) -> Vec<Fault> {
 }
 
 /// The errors `after` has that `before` didn't.
-fn new_problems(before: &Flow, after: &Flow) -> Vec<Fault> {
+pub(crate) fn new_problems(before: &Flow, after: &Flow) -> Vec<Fault> {
     let had: HashSet<String> = validate::validate(before)
         .into_iter()
         .filter(|problem| problem.severity == Severity::Error)

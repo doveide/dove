@@ -52,8 +52,8 @@ use crate::{
     actions::{
         FLOW_CANVAS_CONTEXT, FlowCopy, FlowCut, FlowDelete, FlowDuplicate, FlowEnterSwarm, FlowFit, FlowFrameSelection, FlowMakeSwarm,
         FlowNextPin, FlowNudgeDown, FlowNudgeDownFar, FlowNudgeLeft, FlowNudgeLeftFar, FlowNudgeRight, FlowNudgeRightFar, FlowNudgeUp,
-        FlowNudgeUpFar, FlowPaste, FlowPrevPin, FlowQuickAdd, FlowRedo, FlowSave, FlowSelectAll, FlowUndo, FlowUngroup, FlowZoomIn,
-        FlowZoomOut,
+        FlowNudgeUpFar, FlowPaste, FlowPrevPin, FlowQuickAdd, FlowRedo, FlowSave, FlowSelectAll, FlowTidy, FlowUndo, FlowUngroup,
+        FlowZoomIn, FlowZoomOut,
     },
     motion,
     theme::{Tokens, tokens, with_alpha},
@@ -1816,15 +1816,18 @@ impl FlowCanvas {
         cx.emit(CanvasEvent::QuickAdd { screen, world, from: None, connect: false });
     }
 
-    /// Tidy the shown graph with height-aware layout and fit it into view.
-    fn tidy(&mut self, cx: &mut Context<Self>) {
+    /// Tidy the shown graph with height-aware layout, fit it into view, and notify.
+    pub fn tidy(&mut self, cx: &mut Context<Self>) {
         if !self.editable {
             return;
         }
-        self.doc.update(cx, |doc, cx| {
-            doc.tidy(cx);
-        });
+        let moved = self.doc.update(cx, |doc, cx| doc.tidy(cx));
         self.fit(cx);
+        if moved {
+            let undo = crate::palette::keys_for(&FlowUndo, cx);
+            let undo = undo.as_deref().filter(|s| !s.is_empty()).unwrap_or(concat!(crate::actions::secondary_name!(), "+Z"));
+            cx.emit(CanvasEvent::Notice(format!("Arranged cards without overlaps ({undo} to undo).").into()));
+        }
     }
 
     fn on_drop(&mut self, drag: &PaletteDrag, window: &mut Window, cx: &mut Context<Self>) {
@@ -1929,6 +1932,7 @@ impl Render for FlowCanvas {
         let doc = self.doc.read(cx);
         let selection = doc.selection().clone();
         let scope = doc.scope().to_vec();
+        let scope_swarm = doc.scope_swarm();
         let fade = motion::duration(CARD_FADE, cx);
         let ai = doc.ai().cloned();
         let weak = cx.weak_entity();
@@ -2073,7 +2077,7 @@ impl Render for FlowCanvas {
                         zoom: z,
                         selected: selection.nodes.contains(&node.id) && group.is_none(),
                         problem,
-                        ai: ai.as_ref().is_some_and(|ai| ai.nodes.contains(&node.id)),
+                        ai: ai.as_ref().is_some_and(|ai| ai.contains_node(scope_swarm.as_ref(), &node.id)),
                         run: card_run.as_ref(),
                         fresh: self.fresh.get(&node.id).map(|generation| (*generation, fade)),
                         on_model,
@@ -2130,7 +2134,7 @@ impl Render for FlowCanvas {
                 WireShape {
                     path: path.clone(),
                     look: geometry::wire_look(graph, &flow.swarms, wire),
-                    ai: ai.as_ref().is_some_and(|ai| ai.wires.contains(&wire.id)),
+                    ai: ai.as_ref().is_some_and(|ai| ai.contains_wire(scope_swarm.as_ref(), &wire.id)),
                     selected: selection.wires.contains(&wire.id),
                     problem: {
                         let problems = doc.wire_problems(&wire.id);
@@ -2695,6 +2699,7 @@ impl Render for FlowCanvas {
             .on_action(cx.listener(|this, _: &FlowNudgeUpFar, _, cx| this.nudge(0., -NUDGE_FAR, cx)))
             .on_action(cx.listener(|this, _: &FlowNudgeDownFar, _, cx| this.nudge(0., NUDGE_FAR, cx)))
             .on_action(cx.listener(|this, _: &FlowFit, _, cx| this.fit(cx)))
+            .on_action(cx.listener(|this, _: &FlowTidy, _, cx| this.tidy(cx)))
             .on_action(cx.listener(|this, _: &FlowZoomIn, _, cx| this.zoom_step(true, cx)))
             .on_action(cx.listener(|this, _: &FlowZoomOut, _, cx| this.zoom_step(false, cx)))
             .on_action(cx.listener(|this, _: &FlowFrameSelection, _, cx| this.frame_selection(cx)))
