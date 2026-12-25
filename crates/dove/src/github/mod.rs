@@ -9,19 +9,19 @@
 //! runs (when it was last seen, unsent review comments) is in [`local`].
 
 pub mod account;
+pub mod board;
+pub mod cli;
 pub mod conversation;
 pub mod local;
 pub mod parse;
 
 use std::{
     fmt,
-    io::Write as _,
-    path::Path,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
 };
 
 use chrono::{DateTime, Utc};
-use gpui_kit::Action;
+use gpui_kit::{Action, App, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -299,30 +299,7 @@ impl ReviewEvent {
 
 /// Run `gh args…` in `cwd`, `input` on its stdin; its stdout.
 fn gh(args: &[&str], cwd: &Path, input: Option<&str>) -> Result<String, GhError> {
-    let program = crate::panes::flow::gh::program().ok_or(GhError::Missing)?;
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .env("GH_PAGER", "")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    dove_os::spawn::quiet(&mut command);
-    let mut child = command.spawn().map_err(|err| GhError::Other(format!("gh: {err}")))?;
-    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(input.as_bytes()).map_err(|err| GhError::Other(format!("gh: {err}")))?;
-    }
-    let out = child.wait_with_output().map_err(|err| GhError::Other(format!("gh: {err}")))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    if out.status.success() {
-        return Ok(stdout);
-    }
-    Err(parse::failure(&stdout, &String::from_utf8_lossy(&out.stderr)))
+    cli::with_input(args, cwd, input)
 }
 
 /// POST a GraphQL query with its variables; the answer.
@@ -380,8 +357,41 @@ pub fn pr_diff(root: &Path, number: u64) -> Result<String, GhError> {
 
 /// What a terminal runs for "Sign in with GitHub": gh's browser sign-in.
 pub fn login_command() -> Option<(std::path::PathBuf, Vec<String>)> {
-    let program = crate::panes::flow::gh::program()?;
+    let program = cli::program()?;
     Some((program, ["auth", "login", "--web", "--git-protocol", "https"].map(str::to_owned).to_vec()))
+}
+
+/// Start installing gh, signing in, or publishing from a project terminal.
+/// These operations can prompt and must not go through the quiet CLI runner.
+pub(crate) fn connect_github(deps: &crate::panes::PaneDeps, status: &board::GhStatus, window: &mut Window, cx: &mut App) {
+    const GH: dove_os::open::Package = dove_os::open::Package {
+        name: "GitHub CLI",
+        winget: "GitHub.cli",
+        brew: "gh",
+        apt: "gh",
+        dnf: "gh",
+        pacman: "github-cli",
+        zypper: "gh",
+    };
+    let (program, args): (PathBuf, Vec<String>) = match status {
+        board::GhStatus::Missing => match dove_os::open::install_command(&GH, false) {
+            Some(install) => (install.program, install.args),
+            None => {
+                cx.open_url("https://github.com/cli/cli#installation");
+                return;
+            }
+        },
+        board::GhStatus::SignedOut => {
+            let program = dove_os::paths::find_program("gh").map(|_| "gh".into()).or_else(cli::program);
+            (program.unwrap_or_else(|| "gh".into()), vec!["auth".into(), "login".into()])
+        }
+        board::GhStatus::Ready { .. } => ("gh".into(), vec!["repo".into(), "create".into()]),
+    };
+    let workspace = deps.workspace.clone();
+    let command = dove_build::RunCommand { program, args, cwd: deps.project.read(cx).root().to_path_buf() };
+    window.defer(cx, move |window, cx| {
+        let _ = workspace.update(cx, |workspace, cx| workspace.type_in_new_terminal(&command, window, cx));
+    });
 }
 
 fn pr_query() -> String {

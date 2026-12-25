@@ -32,10 +32,19 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    github::{self, AskFlock, Checks, GhError, Inbox, NewPullRequest, OpenPullRequest, PrSummary, ReviewState},
-    panes::{PaneDeps, flow::gh::GhStatus, problems::tile},
+    github::{self, AskFlock, Checks, GhError, Inbox, NewPullRequest, OpenPullRequest, PrSummary, ReviewState, board::GhStatus},
+    panes::{PaneDeps, problems::tile},
     theme::{Tokens, tokens},
 };
+
+/// Repair offered when the inbox cannot read gh.
+fn repair_for(error: Option<&GhError>) -> Option<(&'static str, GhStatus)> {
+    match error {
+        Some(GhError::Missing) => Some(("Install GitHub CLI", GhStatus::Missing)),
+        Some(GhError::SignedOut) => Some(("Connect GitHub", GhStatus::SignedOut)),
+        _ => None,
+    }
+}
 
 pub const PANEL_NAME: &str = "dove.pull_requests";
 /// The block's keys.
@@ -503,37 +512,28 @@ impl PullRequestsPanel {
     /// What stands in for the list: why GitHub could not be asked, with the
     /// way to fix it, or that nothing is open.
     fn empty_state(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let (icon, title, detail, fix): (IconName, SharedString, Option<SharedString>, Option<(&'static str, GhStatus)>) = match &self.error
-        {
-            Some(GhError::Missing) => (
-                IconName::Download,
-                "The GitHub CLI is not installed".into(),
-                Some("dove reads pull requests through gh, as you.".into()),
-                Some(("Install GitHub CLI", GhStatus::Missing)),
-            ),
-            Some(GhError::SignedOut) => (
-                IconName::LogIn,
-                "gh is not signed in".into(),
-                Some("Sign in once; dove asks GitHub as you.".into()),
-                Some(("Connect GitHub", GhStatus::SignedOut)),
-            ),
+        let fix = repair_for(self.error.as_ref());
+        let (icon, title, detail): (IconName, SharedString, Option<SharedString>) = match &self.error {
+            Some(GhError::Missing) => {
+                (IconName::Download, "The GitHub CLI is not installed".into(), Some("dove reads pull requests through gh, as you.".into()))
+            }
+            Some(GhError::SignedOut) => {
+                (IconName::LogIn, "gh is not signed in".into(), Some("Sign in once; dove asks GitHub as you.".into()))
+            }
             Some(GhError::NoRemote) => {
-                (IconName::CloudOff, "No GitHub remote".into(), Some("This project's repository has no remote on github.com.".into()), None)
+                (IconName::CloudOff, "No GitHub remote".into(), Some("This project's repository has no remote on github.com.".into()))
             }
             Some(GhError::RateLimited) => {
-                (IconName::Clock, "GitHub's rate limit is used up".into(), Some("dove tries again in a minute.".into()), None)
+                (IconName::Clock, "GitHub's rate limit is used up".into(), Some("dove tries again in a minute.".into()))
             }
-            Some(GhError::Other(message)) => {
-                (IconName::TriangleAlert, "GitHub could not be read".into(), Some(message.clone().into()), None)
-            }
-            None if self.inbox.is_none() => (IconName::LoaderCircle, "Reading pull requests\u{2026}".into(), None, None),
+            Some(GhError::Other(message)) => (IconName::TriangleAlert, "GitHub could not be read".into(), Some(message.clone().into())),
+            None if self.inbox.is_none() => (IconName::LoaderCircle, "Reading pull requests\u{2026}".into(), None),
             None if self.filter.read(cx).value().is_empty() => (
                 IconName::GitPullRequest,
                 "Nothing waits for you".into(),
                 Some("No open pull requests of yours or for your review.".into()),
-                None,
             ),
-            None => (IconName::Search, "No pull request matches the filter".into(), None, None),
+            None => (IconName::Search, "No pull request matches the filter".into(), None),
         };
         let deps = self.deps.clone();
         v_flex()
@@ -558,7 +558,7 @@ impl PullRequestsPanel {
                     .text_color(t.on_primary)
                     .hover(|style| style.opacity(0.9))
                     .child(label)
-                    .on_click(move |_, window, cx| crate::panes::flow::connect_github(&deps, &status, window, cx))
+                    .on_click(move |_, window, cx| github::connect_github(&deps, &status, window, cx))
             }))
             .into_any_element()
     }
@@ -838,6 +838,13 @@ mod tests {
         assert_eq!(ago(at("2026-10-01T12:00:00Z"), now), "6 wk ago");
         // A clock a little behind GitHub's says "just now".
         assert_eq!(ago(at("2026-11-12T12:00:05Z"), now), "just now");
+    }
+
+    #[test]
+    fn missing_and_revoked_gh_offer_the_right_repair_in_pull_requests() {
+        assert_eq!(repair_for(Some(&GhError::Missing)), Some(("Install GitHub CLI", GhStatus::Missing)));
+        assert_eq!(repair_for(Some(&GhError::classify("not logged in: gh auth login"))), Some(("Connect GitHub", GhStatus::SignedOut)));
+        assert_eq!(repair_for(Some(&GhError::RateLimited)), None);
     }
 
     #[test]

@@ -106,9 +106,7 @@ fn quiet_output(program: &Path, args: &[&str]) -> Option<String> {
 /// default branch git can see; `None` when neither reaches it.
 fn look_up(url: &str) -> Option<RepoInfo> {
     if let Some(slug) = model::github_slug(url)
-        && let Some(gh) = crate::panes::flow::gh::program()
-        && let Some(json) = quiet_output(
-            &gh,
+        && let Ok(json) = crate::github::cli::output(
             &[
                 "repo",
                 "view",
@@ -116,6 +114,7 @@ fn look_up(url: &str) -> Option<RepoInfo> {
                 "--json",
                 "nameWithOwner,description,stargazerCount,defaultBranchRef,diskUsage,primaryLanguage,visibility",
             ],
+            None,
         )
         && let Some(info) = parse_repo(&json)
     {
@@ -554,7 +553,7 @@ impl CloneDialog {
                             ),
                     )
                 })
-                .when(crate::panes::flow::gh::program().is_some(), |this| {
+                .when(crate::github::cli::program().is_some(), |this| {
                     this.child(
                         div()
                             .flex()

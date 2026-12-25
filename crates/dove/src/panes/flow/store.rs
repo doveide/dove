@@ -15,13 +15,13 @@ use dove_git::board::{self, Commit, LocalRepo};
 use gpui_kit::*;
 
 use super::{
-    gh::{self, Check, CheckState, GhStatus, PrState},
     model::{self, Card, Column, Me, Origin, Sources, Workflow},
     todo::{self, TodoEntry},
 };
 use crate::{
     agents::{AgentSession, AgentStore},
     chrome::confirm::Confirm,
+    github::board::{self as gh, Check, CheckState, GhStatus, PrState},
     panes::{build, problems},
     project::{NoticeLevel, Project},
     workspace::notify,
@@ -1013,7 +1013,7 @@ fn set_todo(root: &Path, line: usize, done: bool) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     // gpui_kit's glob exports a `test` macro; this keeps the built-in one.
-    use crate::panes::flow::gh::{Pr, Repo, ReviewDecision};
+    use crate::github::board::{Pr, Repo, ReviewDecision};
     use core::prelude::v1::test;
     use dove_git::board::LocalBranch;
 

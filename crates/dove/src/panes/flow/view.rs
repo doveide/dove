@@ -9,13 +9,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    gh::{CheckState, PrState},
     model::{Card, Column, Person},
     store::Board,
 };
 use crate::{
     agents::{AgentSession, is_running},
     chrome::agent_stack::{agent_logo, session_color},
+    github::board::{Check, CheckState, PrState},
     panes::file_icon,
     theme::Tokens,
 };
@@ -121,7 +121,7 @@ pub fn card_icon(card: &Card, board: &Board, t: &Tokens) -> AnyElement {
 /// What a card shows besides its item, computed by the board.
 pub struct CardExtras<'a> {
     pub age: Option<String>,
-    pub checks: &'a [super::gh::Check],
+    pub checks: &'a [Check],
     pub agents: Vec<Entity<AgentSession>>,
     pub busy: Option<SharedString>,
 }

@@ -22,11 +22,13 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    connect_github,
-    gh::{Check, CheckState, GhStatus, PrState, ReviewDecision},
     model::{self, Card, Column, Origin},
     store::{self, Board, FlowStore, Step},
     view::{avatar, check_color, check_icon, dot, label_chip, stage_color},
+};
+use crate::github::{
+    board::{Check, CheckState, GhStatus, PrState, ReviewDecision},
+    connect_github,
 };
 use crate::{
     actions::ShowProblems,
@@ -1065,10 +1067,8 @@ impl Render for FlowCardPanel {
 mod tests {
     use super::*;
     // gpui_kit's glob exports a `test` macro; this keeps the built-in one.
-    use crate::panes::flow::{
-        gh::{Pr, Repo},
-        model::Workflow,
-    };
+    use crate::github::board::{Pr, Repo};
+    use crate::panes::flow::model::Workflow;
     use core::prelude::v1::test;
     use dove_git::board::{LocalBranch, LocalRepo};
     use std::path::PathBuf;

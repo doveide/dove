@@ -25,8 +25,8 @@ use gpui_kit::*;
 
 use super::describe::{self, RunFacts};
 use crate::{
+    github::board as gh,
     motion,
-    panes::flow::gh,
     project::NoticeLevel,
     theme::{Tokens, tokens},
     workspace::notify,
