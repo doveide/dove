@@ -117,6 +117,8 @@ pub struct TaskResult {
     /// It, or its model, declined the assignment (`output` says why): not
     /// to be started again unless the user asks.
     pub declined: bool,
+    /// Loose ends it left for someone else to pick up.
+    pub open: Vec<String>,
     /// Text output (the yielded data rendered, or the last assistant turn).
     pub output: String,
     pub structured_output: Option<Json>,

@@ -203,6 +203,8 @@ pub(crate) struct ChildOutcome {
     pub nothing_to_do: bool,
     /// It, or its model, declined the assignment (`output` says why).
     pub declined: bool,
+    /// Loose ends it left for someone else.
+    pub open: Vec<String>,
     /// Its transcript, to go on from (a flow continuation's retry).
     pub history: Vec<Entry>,
 }
@@ -530,6 +532,8 @@ struct ChildState {
     yielded: Option<Yielded>,
     /// Pieces handed in early (`part` labels), in order.
     sections: Vec<(String, Json)>,
+    /// The loose ends it handed in with its result (`open`).
+    open: Vec<String>,
     reminders: u32,
     /// Why the user stopped its turn ([`Command::StopWorker`]): its result.
     stopped: Option<String>,
@@ -2900,7 +2904,7 @@ impl Agent {
             Log::Memory { entries } => entries,
             Log::Store { .. } => Vec::new(),
         };
-        ChildOutcome { exit_code, output, structured, usage, stopped_by_user, nothing_to_do, declined, history }
+        ChildOutcome { exit_code, output, structured, usage, stopped_by_user, nothing_to_do, declined, open: state.open, history }
     }
 
     /// Where its loop's messages go: [`Command`]s for it reach it there.
@@ -5117,6 +5121,7 @@ impl Agent {
                 terminal => {
                     if child.yielded.is_none() {
                         child.yielded = Some(terminal.clone());
+                        child.open = yield_::loose_ends(&call.args).unwrap_or_default();
                     }
                 }
             }

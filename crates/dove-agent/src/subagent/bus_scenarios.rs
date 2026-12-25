@@ -440,6 +440,38 @@ fn a_finished_agent_comes_back_to_answer_a_question() {
     assert_eq!(h.requests_of("Maker").len(), 2);
 }
 
+/// What a worker leaves open goes on the board under its name; the lead
+/// reads it with the result and the next worker starts with it.
+#[test]
+fn loose_ends_go_on_the_board_and_reach_the_next_worker() {
+    let script = |ctx: &Context| {
+        let tasks = results(ctx).iter().filter(|(tool, ..)| tool == "task").count();
+        let start = |name: &str| tool("task", json!({ "context": "c", "blocking": true, "tasks": [{ "name": name, "task": "Go." }] }));
+        match (me(ctx).as_str(), tasks) {
+            ("First", _) => tool("yield", json!({ "result": "Built it.", "open": ["a.rs: not tested", "b.rs: the typo in its title"] })),
+            ("Second", _) => tool("yield", json!({ "result": "Tested it.", "open": ["a.rs: not tested"] })),
+            (_, 0) => start("First"),
+            (_, 1) => start("Second"),
+            _ => say("Done."),
+        }
+    };
+    let mut h = Harness::start(scratch(), None, script, lead_tools);
+    h.send(Command::Prompt { text: "Build the parser of this app".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let lead = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let listed = "T-1 \"a.rs: not tested\"; T-2 \"b.rs: the typo in its title\".";
+    assert!(results(&lead)[0].1.contains(&format!("Built it.\n\nLeft open, now on the board: {listed}")), "{:?}", results(&lead)[0]);
+    let first = user_texts(&h.requests_of("Second")[0]).join("\n");
+    assert!(first.contains(&format!("Open on the board, nobody on them yet: {listed}")), "{first}");
+    let board = h.seen.iter().rev().find_map(|event| match event {
+        Event::TaskBoard { tasks } => Some(tasks.clone()),
+        _ => None,
+    });
+    let board = board.unwrap();
+    assert_eq!(board.len(), 2, "one that is open already isn't added again");
+    assert!(board.iter().all(|task| task.status == TaskState::Open && task.detail.as_deref() == Some("Left open by @First.")), "{board:?}");
+}
+
 /// An assignment its agent won't do, and one the agent's model refuses:
 /// both reach the lead as declined, for the user to decide.
 #[test]
