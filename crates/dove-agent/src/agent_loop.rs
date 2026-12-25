@@ -729,6 +729,9 @@ pub(crate) struct Agent {
     /// The Flock flow run this agent belongs to: the entry agent's current
     /// run, a copy's run (its spawner and budget checks read it).
     flow_run: Option<Arc<crate::flow::FlowRun>>,
+    /// A Flock flow switch asked for while a turn or run went (`Command::SetFlow`),
+    /// installed as soon as it finishes (before any waiting follow-up or trigger).
+    pending_flow: Option<FlowChoice>,
     /// Triggers that fired while a run went (`Command::Fire`), run after it.
     queued_fires: VecDeque<(NodePath, TriggerPayload)>,
     /// Guards ([`crate::guards`]): this agent's, the scan of the response
@@ -880,6 +883,7 @@ impl Agent {
             early: None,
             held: None,
             flow_run: None,
+            pending_flow: None,
             queued_fires: VecDeque::new(),
             guards: guarding::no_guards(shared.agent_dir.clone()),
             scan: None,
@@ -1079,6 +1083,7 @@ impl Agent {
             agent_name: Some(setup.name),
             session_of: Some(setup.session),
             flow_run: setup.flow_run,
+            pending_flow: None,
             queued_fires: VecDeque::new(),
             guards: guarding::no_guards(agent_dir),
             scan: None,
@@ -1127,12 +1132,24 @@ impl Agent {
             if let Some((user_index, files_undone)) = self.held_rewind.take() {
                 self.rewind(user_index, files_undone);
             }
+            // A Flock flow switch queued during the turn takes effect now,
+            // before any waiting follow-up prompt or trigger runs.
+            self.apply_pending_flow();
+            // Follow-ups left waiting for a flow switch run on the new flow.
+            while !self.closed
+                && !self.flow_busy()
+                && let Some(next) = self.follow_ups.pop_front()
+            {
+                self.on_prompt(next);
+                self.apply_pending_flow();
+            }
             // Triggers that fired while a run went, one run each.
             while !self.closed
-                && self.status != Some(Status::Working)
+                && !self.flow_busy()
                 && let Some((trigger, payload)) = self.queued_fires.pop_front()
             {
                 self.fire(trigger, payload);
+                self.apply_pending_flow();
             }
         }
         // Its agents hear that the session ends before anything else ends
@@ -1491,8 +1508,11 @@ impl Agent {
             self.settle_early();
             let kept = self.kept_warm.take().filter(|_| end == TurnEnd::Done);
             // Follow-ups run once the turn finished; after a stop or a
-            // failure they stay in the conversation without running.
-            let next = if end == TurnEnd::Done && !self.closed { self.follow_ups.pop_front() } else { None };
+            // failure they stay in the conversation without running. When a
+            // Flock flow switch is pending, let this turn settle first so the
+            // switch installs before any queued follow-ups start on it.
+            let switch_pending = end == TurnEnd::Done && !self.closed && self.pending_flow.is_some();
+            let next = if end == TurnEnd::Done && !self.closed && !switch_pending { self.follow_ups.pop_front() } else { None };
             let status = match end {
                 TurnEnd::Done => Status::Done,
                 TurnEnd::Aborted => Status::Idle,
@@ -1506,7 +1526,9 @@ impl Agent {
                     asked = true;
                 }
                 None => {
-                    self.flush_queues();
+                    if !switch_pending {
+                        self.flush_queues();
+                    }
                     // A turn dove's closing cut off stays open, for Resume.
                     if !self.cut_off() {
                         self.close_turn();
@@ -1753,6 +1775,12 @@ impl Agent {
     /// A chat prompt: a run of the session's flow from On prompt (the
     /// built-in flow's too: its lead is this agent).
     fn on_prompt(&mut self, input: UserInput) {
+        if !self.closed
+            && self.held.is_none()
+            && let Some(choice) = self.pending_flow.take()
+        {
+            self.set_flow(choice);
+        }
         match self.prompt_trigger() {
             Some(trigger) => self.run_flow(trigger, input, None, None, Vec::new()),
             // A flow without On prompt can't run chats (validation says so):
@@ -1899,11 +1927,16 @@ impl Agent {
         self.conducted(&run);
         // The run is over, whatever its transcript ends on.
         self.close_turn();
+        // A flow switch queued during the run takes effect before any queued
+        // follow-up prompt starts the next run.
+        self.apply_pending_flow();
         // Prompts that came while it ran start the next runs.
         while !self.closed
+            && !self.flow_busy()
             && let Some(next) = self.follow_ups.pop_front()
         {
             self.on_prompt(next);
+            self.apply_pending_flow();
         }
     }
 
@@ -2037,6 +2070,36 @@ impl Agent {
         out
     }
 
+    /// Whether a turn, background subagents, or an unsettled flow run still
+    /// use the current Flock flow.
+    fn flow_busy(&self) -> bool {
+        self.held.is_some() || self.status == Some(Status::Working) || self.flow_run.as_ref().is_some_and(|run| !run.settled())
+    }
+
+    /// `Command::SetFlow` while a turn or run goes: keep `choice` and install
+    /// it automatically once the turn settles.
+    fn defer_flow(&mut self, choice: FlowChoice) {
+        let name = self.shared.flow_choice_name(&choice);
+        self.pending_flow = Some(choice);
+        let text = match name {
+            Some(name) => format!("Will switch to ‘{name}’ after this turn."),
+            None => "Will switch Flock flows after this turn.".into(),
+        };
+        self.notice(NoticeLevel::Info, text);
+    }
+
+    /// Install a Flock flow switch queued during a turn, once nothing runs.
+    fn apply_pending_flow(&mut self) -> bool {
+        if self.closed || self.flow_busy() {
+            return false;
+        }
+        let Some(choice) = self.pending_flow.take() else {
+            return false;
+        };
+        self.set_flow(choice);
+        true
+    }
+
     /// `Command::SetFlow`: the session runs `choice` from its next prompt;
     /// the chat keeps its history.
     fn set_flow(&mut self, choice: FlowChoice) {
@@ -2048,11 +2111,18 @@ impl Agent {
         }
         self.shared.set_flow(flow.compiled, flow.chosen_by, flow.choice);
         self.flow_run = None;
+        if let Some(flock) = &self.flock {
+            flock.set_flow_run(None);
+        }
+        // The prompt kept for the old flow's tools and role no longer fits.
+        self.kept_warm = None;
         self.apply_flow();
+        let problems = std::mem::take(&mut self.guard_problems);
+        self.report_guard_problems(problems);
         if let Some(warning) = warning {
             self.notice(NoticeLevel::Warning, warning);
         }
-        self.flow_loaded();
+        (self.emit)(Event::Flow(self.shared.flow_loaded()));
     }
 
     /// `FlowEvent::Loaded` for the flow the session runs, and a resumed
@@ -2161,6 +2231,7 @@ impl Agent {
             }
             // Stops the background agents a finished turn left running.
             Command::Cancel => {
+                self.flush_queues();
                 self.end_children();
                 self.stop_run();
                 self.kept_warm = None;
@@ -2182,7 +2253,13 @@ impl Agent {
                     desk.answer(&approval, &option);
                 }
             }
-            Command::SetFlow { flow } => self.set_flow(flow),
+            Command::SetFlow { flow } => {
+                if self.flow_busy() {
+                    self.defer_flow(flow);
+                } else {
+                    self.set_flow(flow);
+                }
+            }
             Command::Fire { trigger, payload } => self.fire(trigger, payload),
             Command::SetRunBudget { run, limit_usd } => self.set_run_budget(&run, limit_usd),
             // A worker's guard pause (the lead's own only wait during a turn).
@@ -2244,7 +2321,7 @@ impl Agent {
                 self.abort.abort();
                 self.stop_children();
             }
-            Command::SetFlow { .. } => self.notice(NoticeLevel::Warning, "Switch Flock flows after this turn.".into()),
+            Command::SetFlow { flow } => self.defer_flow(flow),
             Command::Fire { trigger, payload } => self.queued_fires.push_back((trigger, payload)),
             Command::SetRunBudget { run, limit_usd } => self.set_run_budget(&run, limit_usd),
             Command::GuardAnswer { approval, answer } => {
@@ -2402,7 +2479,19 @@ impl Agent {
         self.compact_requested = false;
         let next = self.steering.pop_front().or_else(|| self.follow_ups.pop_front());
         match next {
-            Some(next) if !self.closed => self.prompt(next, true),
+            Some(next) if !self.closed => {
+                let switched = self.held.is_none()
+                    && self.flow_run.as_ref().is_none_or(|run| run.settled())
+                    && self.pending_flow.take().is_some_and(|choice| {
+                        self.set_flow(choice);
+                        true
+                    });
+                if switched {
+                    self.on_prompt(next);
+                } else {
+                    self.prompt(next, true);
+                }
+            }
             _ => self.set_status(before.filter(|status| *status != Status::Working).unwrap_or(Status::Idle)),
         }
     }

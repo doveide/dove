@@ -1815,3 +1815,231 @@ fn asking_for_a_team_clears_earlier_solo_mode() {
     assert!(calls[0].1.contains("asked you to work alone"), "first prompt should decline task: {:?}", calls[0]);
     assert!(calls[1].1.contains("found it") && !calls[1].2, "second prompt asking for a team should allow task again: {:?}", calls[1]);
 }
+
+/// Selecting a different Flock flow while a turn runs queues the switch
+/// instead of dropping it, applies it automatically once the turn settles,
+/// and runs the next prompt on the new flow while keeping history.
+#[test]
+fn switching_flows_mid_turn_applies_automatically_after_the_turn() {
+    let dir = scratch();
+    let team_path = team_flow(&dir, 2);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release = Mutex::new(Some(release_rx));
+    let entered = Mutex::new(Some(entered_tx));
+    let mut h = Harness::start(dir, None, None, move |ctx| {
+        if let Some(tx) = entered.lock().unwrap().take() {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        if user_texts(ctx).iter().any(|text| text.contains("second turn")) { say("second reply") } else { say("first reply") }
+    });
+    h.until("initial flow", |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID));
+    h.until_idle();
+
+    h.prompt("first turn");
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("first turn entered provider");
+
+    h.send(Command::SetFlow { flow: FlowChoice::File(team_path) });
+    let notice = h.until("deferred flow notice", |event| {
+        matches!(
+            event,
+            Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Info, text, .. })
+                if text == "Will switch to ‘Team’ after this turn."
+        )
+    });
+    assert!(matches!(notice, Event::ItemAdded(dove_agent_model::Item::Notice { .. })));
+    assert!(
+        !h.seen.iter().any(|event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "Team")),
+        "flow must not switch before the running turn settles"
+    );
+
+    release_tx.send(()).unwrap();
+    h.until("switched flow loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "Team"));
+
+    h.prompt("second turn");
+    h.until("second turn finished", |event| matches!(event, Event::Status(Status::Done)));
+
+    let lead = h.last_of("Flock");
+    let task = lead.tools.iter().find(|tool| tool.name == "task").expect("task tool present");
+    assert!(
+        task.description.contains("- `researcher` (read-only): Looks things up."),
+        "second turn should run on Team flow: {}",
+        task.description
+    );
+    let prompts = user_texts(&lead);
+    assert!(
+        prompts.iter().any(|text| text.contains("first turn")) && prompts.iter().any(|text| text.contains("second turn")),
+        "history should be kept across the flow switch: {prompts:?}"
+    );
+}
+
+/// When a user changes flows more than once mid-turn and also queues a
+/// follow-up prompt, the latest flow choice installs before the follow-up
+/// starts so the follow-up runs on the newly selected flow.
+#[test]
+fn switching_flows_mid_turn_applies_before_a_queued_follow_up_and_latest_pick_wins() {
+    let dir = scratch();
+    let team_path = team_flow(&dir, 2);
+    let mut solo_lead = agent("lead", "teamLead", "Orchestrator", "Handles solo work.", &["editFiles"], 1, None);
+    solo_lead["instructions"] = json!("Handles solo work.");
+    let solo_path = flow_file(&dir, "Solo", vec![solo_lead], Vec::new(), json!({ "budget": null, "maxAgents": 8, "maxDepth": 1 }));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+    let mut h = Harness::start(dir, None, None, move |ctx| {
+        if let Some(tx) = entered.lock().unwrap().take() {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        if user_texts(ctx).iter().any(|text| text.contains("follow up")) { say("follow up reply") } else { say("first reply") }
+    });
+    h.until_idle();
+
+    h.prompt("first turn");
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("first turn entered provider");
+
+    h.send(Command::SetFlow { flow: FlowChoice::File(team_path) });
+    h.until("first deferred notice", |event| {
+        matches!(
+            event,
+            Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Info, text, .. })
+                if text == "Will switch to ‘Team’ after this turn."
+        )
+    });
+    h.send(Command::SetFlow { flow: FlowChoice::File(solo_path) });
+    h.until("second deferred notice", |event| {
+        matches!(
+            event,
+            Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Info, text, .. })
+                if text == "Will switch to ‘Solo’ after this turn."
+        )
+    });
+    h.prompt("follow up");
+
+    release_tx.send(()).unwrap();
+    h.until("Solo loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "Solo"));
+    h.until("follow up finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    assert!(notices(&h).iter().any(|text| text.starts_with("Report · Solo")), "follow-up run should report under Solo: {:?}", notices(&h));
+
+    assert!(
+        !h.seen.iter().any(|event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "Team")),
+        "superseded flow choice must not be loaded"
+    );
+    let follow_up_req = h
+        .requests_of("Flock")
+        .into_iter()
+        .find(|ctx| user_texts(ctx).iter().any(|text| text.contains("follow up")))
+        .expect("follow-up request sent");
+    assert!(
+        follow_up_req.system.iter().any(|block| block.contains("Handles solo work.")),
+        "queued follow-up must run on Solo flow: {:?}",
+        follow_up_req.system
+    );
+}
+
+/// Stopping a turn that had a queued flow switch still installs the new flow
+/// once the stopped turn settles.
+#[test]
+fn switching_flows_mid_turn_still_applies_when_the_turn_is_stopped() {
+    let dir = scratch();
+    let team_path = team_flow(&dir, 2);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+    let mut h = Harness::start(dir, None, None, move |_| {
+        if let Some(tx) = entered.lock().unwrap().take() {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        say("aborted")
+    });
+    h.until_idle();
+
+    h.prompt("first turn");
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("first turn entered provider");
+
+    h.send(Command::SetFlow { flow: FlowChoice::File(team_path) });
+    h.until("deferred notice", |event| {
+        matches!(
+            event,
+            Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Info, text, .. })
+                if text == "Will switch to ‘Team’ after this turn."
+        )
+    });
+    h.send(Command::Cancel);
+    release_tx.send(()).unwrap();
+
+    h.until("Team loaded after stop", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "Team"));
+}
+
+/// Selecting another flow while a conductor-mode flow run is active queues the
+/// switch and installs it automatically once the conducted run finishes.
+#[test]
+fn switching_flows_during_a_conductor_run_applies_automatically_after_the_run() {
+    let dir = scratch();
+    let nodes = vec![
+        on_prompt(),
+        agent("a1", "agent", "Alpha", "Does part one.", &[], 1, None),
+        agent("a2", "agent", "Beta", "Does part two.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("a1", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("a1", "task")),
+        wire("w3", "runsNext", ("p", "then"), ("a2", "start")),
+        wire("w4", "handsWorkTo", ("p", "task"), ("a2", "task")),
+        wire("w5", "runsNext", ("a1", "then"), ("rep", "report")),
+        wire("w6", "runsNext", ("a2", "then"), ("rep", "report")),
+    ];
+    let conductor_path = whole_flow_file(&dir, "ParallelTeam", nodes, wires);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+    let mut h = Harness::start(dir, Some(FlowChoice::File(conductor_path)), None, move |ctx| {
+        if me(ctx) == "Alpha1"
+            && let Some(tx) = entered.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        tool("yield", json!({ "result": "done" }))
+    });
+    h.until("conductor flow loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "ParallelTeam"));
+    h.until_idle();
+
+    h.prompt("run both");
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("conductor agent entered provider");
+
+    h.send(Command::SetFlow { flow: FlowChoice::Builtin });
+    h.until("deferred builtin notice", |event| {
+        matches!(
+            event,
+            Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Info, text, .. })
+                if text == "Will switch to ‘Default team’ after this turn."
+        )
+    });
+    assert!(
+        !h.seen.iter().any(|event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID)),
+        "flow must not switch while conductor run is still active"
+    );
+
+    release_tx.send(()).unwrap();
+    h.until("conductor run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    h.until(
+        "Default team loaded",
+        |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID),
+    );
+}
