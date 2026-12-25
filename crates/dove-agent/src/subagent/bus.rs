@@ -1073,6 +1073,9 @@ struct Run {
     /// user's flow, over a can-talk wire); `None`: a finished agent can't be
     /// asked.
     reviver: Option<Reviver>,
+    /// Board items its agents left open that its lead hasn't been reminded
+    /// of ([`Member::unsaid_items`]).
+    left_open: BTreeSet<i64>,
     /// Questions asked this flow run over each can-talk wire, by the
     /// asker's node and the asked one's (their limit is the wire's).
     asked: HashMap<(NodePath, NodePath), u32>,
@@ -1197,6 +1200,7 @@ impl Hub {
             talk: None,
             flow_run: None,
             reviver: None,
+            left_open: BTreeSet::new(),
             asked: HashMap::new(),
             team: false,
             adopt: false,
@@ -1392,6 +1396,7 @@ impl Hub {
             talk: None,
             flow_run: None,
             reviver: None,
+            left_open: BTreeSet::new(),
             asked: HashMap::new(),
             team: true,
             adopt,
@@ -3489,8 +3494,9 @@ impl Member {
         if ends.is_empty() {
             return None;
         }
-        let st = self.hub.lock();
-        let (_, run) = st.run_of(self.key).ok()?;
+        let mut st = self.hub.lock();
+        let run = st.seats.get(&self.key)?.run;
+        let run = st.runs.get_mut(&run)?;
         let mut open: Vec<BoardTask> = run.store.tasks(&run.session).unwrap_or_default();
         open.retain(|task| task.status == TaskState::Open);
         let mut listed = Vec::new();
@@ -3505,6 +3511,7 @@ impl Member {
             match run.store.task_add(&run.session, &title, Some(&detail), &self.name, now_ms()) {
                 Ok(task) => {
                     listed.push(item(&task));
+                    run.left_open.extend(parse_task_ref(&task.id));
                     open.push(task);
                 }
                 Err(error) => {
@@ -3518,6 +3525,38 @@ impl Member {
             "Left open, now on the board: {}. Hand each out, do it, or `task_release` it with `drop: true`; tell the user of what stays.",
             listed.join("; ")
         ))
+    }
+
+    /// For a root ending its turn with `reply`, once none of its agents is at
+    /// work: the items they left open that are still open and that `reply`
+    /// doesn't name. Said once an item.
+    pub fn unsaid_items(&self, reply: &str) -> Option<String> {
+        let mut st = self.hub.lock();
+        let run = st.seats.get(&self.key).filter(|seat| seat.parent.is_none())?.run;
+        if st.members(run).into_iter().any(|key| key != self.key && st.live(key)) {
+            return None;
+        }
+        let run = st.runs.get_mut(&run)?;
+        let left = std::mem::take(&mut run.left_open);
+        if left.is_empty() {
+            return None;
+        }
+        let names = |id: &str| reply.split(|c: char| !c.is_alphanumeric() && c != '-').any(|word| word.eq_ignore_ascii_case(id));
+        let board = run.store.tasks(&run.session).unwrap_or_default();
+        let unsaid: Vec<String> = board
+            .iter()
+            .filter(|task| task.status == TaskState::Open && parse_task_ref(&task.id).is_some_and(|number| left.contains(&number)))
+            .filter(|task| !names(&task.id) && !reply.contains(&task.title))
+            .map(item)
+            .collect();
+        (!unsaid.is_empty()).then(|| {
+            format!(
+                "<system-reminder>\nYour agents left this open, and your reply doesn't say what becomes of it: {}.\nIf it belongs to \
+                 what the user asked, hand it out or do it now. Else `task_release` it with `drop: true` when it doesn't matter, or \
+                 tell the user in a line that it stays open; don't repeat the rest of your reply.\n</system-reminder>",
+                unsaid.join("; ")
+            )
+        })
     }
 
     pub fn task_claim(&self, id: &str) -> Result<BoardTask, String> {

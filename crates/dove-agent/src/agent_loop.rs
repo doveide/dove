@@ -3179,6 +3179,11 @@ impl Agent {
                 self.persist(EntryBody::CustomMessage { custom_type: PLAN_REMINDER.into(), content: reminder });
                 continue;
             }
+            // Nor is work its agents left open forgotten without a word.
+            if let Some(reminder) = self.flock.as_ref().and_then(|flock| flock.unsaid_items(&text_of(&message.content))) {
+                self.persist(EntryBody::CustomMessage { custom_type: BOARD_REMINDER.into(), content: reminder });
+                continue;
+            }
             // Pre-finish deterministic check gate: catch post-edit conclusions
             // where code changed and no passing build/test check ran since.
             if self.child.is_none()
@@ -6509,6 +6514,8 @@ const ARGS_SALVAGED_ENTRY: &str = "dove_args_salvaged";
 /// `custom_type` of the message that reminds the agent of open plan items
 /// when it ends its turn: the model reads it, the chat doesn't show it.
 const PLAN_REMINDER: &str = "dove_plan_reminder";
+/// The same for what its agents left open on the board.
+const BOARD_REMINDER: &str = "dove_board_reminder";
 const UNCHECKED_REMINDER: &str = "dove_unchecked_edits_reminder";
 
 /// `custom_type` of a chat note kept with the transcript, which a reopened

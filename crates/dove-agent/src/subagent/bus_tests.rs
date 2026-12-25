@@ -468,6 +468,23 @@ fn finished_agents_are_known_after_a_restart() {
 }
 
 #[test]
+fn a_lead_is_reminded_once_of_open_items_its_reply_leaves_out() {
+    let t = team();
+    t.lead.task_add(&[("its own".into(), None)]).unwrap();
+    let ends = ["no tests", "a typo", "old docs", "no icon"].map(str::to_owned);
+    t.workers[0].leave_open(&ends).unwrap();
+    assert_eq!(t.lead.unsaid_items("Done."), None, "its agents are still at work");
+    for member in t.workers.iter().chain([&t.reviewer]) {
+        member.finish("", true, End::Done);
+    }
+    t.lead.task_release("T-3", None, true).unwrap();
+    assert_eq!(t.workers[0].unsaid_items("Done."), None, "only the lead talks to the user");
+    let reminder = t.lead.unsaid_items("Done. Still open: T-20, t-2, and old docs.").unwrap();
+    assert!(reminder.contains("becomes of it: T-5 \"no icon\"."), "{reminder}");
+    assert_eq!(t.lead.unsaid_items("Done."), None, "once");
+}
+
+#[test]
 fn waiting_for_a_resumed_agent_waits_for_its_new_run() {
     let t = team();
     t.workers[0].finish("", true, End::Done);

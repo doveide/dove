@@ -474,7 +474,8 @@ fn an_agent_that_finished_before_a_restart_comes_back_to_answer() {
 }
 
 /// What a worker leaves open goes on the board under its name; the lead
-/// reads it with the result and the next worker starts with it.
+/// reads it with the result and the next worker starts with it. The lead's
+/// reply names one of the two: it is reminded of the other, once.
 #[test]
 fn loose_ends_go_on_the_board_and_reach_the_next_worker() {
     let script = |ctx: &Context| {
@@ -485,7 +486,7 @@ fn loose_ends_go_on_the_board_and_reach_the_next_worker() {
             ("Second", _) => tool("yield", json!({ "result": "Tested it.", "open": ["a.rs: not tested"] })),
             (_, 0) => start("First"),
             (_, 1) => start("Second"),
-            _ => say("Done."),
+            _ => say("Done; T-1 stays open."),
         }
     };
     let mut h = Harness::start(scratch(), None, script, lead_tools);
@@ -494,6 +495,8 @@ fn loose_ends_go_on_the_board_and_reach_the_next_worker() {
     let lead = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
     let listed = "T-1 \"a.rs: not tested\"; T-2 \"b.rs: the typo in its title\".";
     assert!(results(&lead)[0].1.contains(&format!("Built it.\n\nLeft open, now on the board: {listed}")), "{:?}", results(&lead)[0]);
+    let reminders: Vec<String> = user_texts(&lead).into_iter().filter(|text| text.contains("Your agents left this open")).collect();
+    assert!(reminders.len() == 1 && reminders[0].contains("becomes of it: T-2 \"b.rs: the typo in its title\"."), "{reminders:?}");
     let first = user_texts(&h.requests_of("Second")[0]).join("\n");
     assert!(first.contains(&format!("Open on the board, nobody on them yet: {listed}")), "{first}");
     let board = h.seen.iter().rev().find_map(|event| match event {
