@@ -969,6 +969,7 @@ impl Spawner {
             stopped: false,
             nothing_to_do: false,
             declined: false,
+            open: Vec::new(),
             output: why,
             structured_output: None,
             files: Vec::new(),
@@ -1058,6 +1059,7 @@ impl Spawner {
                     stopped: false,
                     nothing_to_do: false,
                     declined: false,
+                    open: Vec::new(),
                     output: error.clone(),
                     structured_output: None,
                     files: Vec::new(),
@@ -1084,6 +1086,7 @@ impl Spawner {
                 stopped: false,
                 nothing_to_do: false,
                 declined: false,
+                open: Vec::new(),
                 output: "Aborted.".to_owned(),
                 structured_output: None,
                 files: Vec::new(),
@@ -1132,6 +1135,7 @@ impl Spawner {
                         stopped: false,
                         nothing_to_do: false,
                         declined: false,
+                        open: Vec::new(),
                         output: format!("{failure}: {error}"),
                         structured_output: None,
                         files: Vec::new(),
@@ -1367,6 +1371,7 @@ impl Spawner {
             stopped: outcome.stopped_by_user,
             nothing_to_do: outcome.nothing_to_do,
             declined: outcome.declined,
+            open: outcome.open.clone(),
             output: outcome.output.clone(),
             structured_output: outcome.structured.clone(),
             files: collect_files(),
@@ -1464,6 +1469,12 @@ impl Spawner {
         // A review's findings go to the agents whose changes they are about.
         if let (0, None, Some(seat), Some(review)) = (result.exit_code, answers, seat, &result.structured_output)
             && let Some(note) = seat.share_findings(review)
+        {
+            result.output = format!("{}\n\n{note}", result.output.trim_end());
+        }
+        // Its loose ends go on the board, where a later agent finds them.
+        if let (None, Some(seat)) = (answers, seat)
+            && let Some(note) = seat.leave_open(&result.open)
         {
             result.output = format!("{}\n\n{note}", result.output.trim_end());
         }
@@ -1684,15 +1695,16 @@ fn role_block(def: &AgentDef, context: &str, sharing: bool, schema: Option<&Json
          # Handing in\n\
          `yield` hands your result to your parent and ends your run. A reply without a tool call doesn't hand \
          anything in. Your parent reads your result, not your steps, and decides from it what to do next: lead \
-         with the outcome, then say what you changed (files), what you checked and how it came out, and what you \
-         left undone. Keep what you ran and saw apart from what you only expect, and label the second as \
-         unchecked.\n",
+         with the outcome, then say what you changed (files), what you checked and how it came out. What someone \
+         should still pick up (work left undone or unchecked, a problem outside your assignment) goes in `open`, \
+         one line each: it stays on the team's board, where prose in a result gets lost. Keep what you ran and saw \
+         apart from what you only expect, and label the second as unchecked.\n",
     );
     // The schema itself is the `result` parameter of `yield`, not repeated here.
     out.push_str(match schema {
         Some(_) => {
             "Your result must match the schema of `result`. Put the object itself in `result`: not a JSON string, \
-             and nothing beside `result`. `yield` checks it and tells you what to fix.\n"
+             and none of its fields beside `result`. `yield` checks it and tells you what to fix.\n"
         }
         None => {
             "Put your result in `result` (text or any JSON):\n\

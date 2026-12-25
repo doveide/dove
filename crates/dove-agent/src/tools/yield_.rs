@@ -41,6 +41,19 @@ fn said<'a>(args: &'a Json, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Json::as_str).map(str::trim).filter(|why| !why.is_empty())
 }
 
+/// The loose ends a call leaves for someone else (`open`), or what is
+/// wrong with them.
+pub(crate) fn loose_ends(args: &Json) -> Result<Vec<String>, String> {
+    let items = match args.get("open") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Array(items)) => items.iter().collect(),
+        Some(one) => vec![one],
+    };
+    let texts: Option<Vec<&str>> = items.into_iter().map(Json::as_str).collect();
+    let texts = texts.ok_or("`open` must be a list of texts, e.g. [\"src/parse.rs: the empty input isn't tested\"].")?;
+    Ok(texts.into_iter().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned).collect())
+}
+
 /// The result of an agent that declined its assignment, for its parent.
 pub(crate) fn declined(why: &str) -> String {
     format!(
@@ -95,6 +108,9 @@ or it is already done. The steps that would follow yours in a flow are then left
 found nothing is a `result`.\n\
 - `declined`: instead of a result, why you won't do the assignment, when you judge that you shouldn't. The user \
 then decides about it.\n\
+- `open`: beside any of these, the loose ends someone should still pick up: what you left undone or \
+unchecked, a problem you found outside your assignment. One line each, with the file; each becomes an open item \
+on the team's board. Leave out what needs nobody.\n\
 - `part`: labels for a piece of a long answer handed in early, with the piece in `result` (or your \
 last message when `result` is left out). You keep working after it.\n\
 - `{}`: only when `result` has no schema. The answer is then your last message as it stands, so \
@@ -146,6 +162,11 @@ impl YieldTool {
                     "type": "string",
                     "description": "Why you won't do the assignment.",
                 },
+                "open": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Loose ends for the team's board, one line each.",
+                },
                 "part": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -163,7 +184,8 @@ impl YieldTool {
             Json::Object(object) => object,
             _ => return Err("Send an object, e.g. {\"result\": \"…\"}.".into()),
         };
-        if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "result" | "failed" | "nothing" | "declined" | "part")) {
+        if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "result" | "failed" | "nothing" | "declined" | "open" | "part"))
+        {
             return Err(match key.as_str() {
                 "data" => "Unknown argument `data`: send your answer as `result`.".into(),
                 "error" => "Unknown argument `error`: send why it can't be done as `failed`.".into(),
@@ -173,6 +195,9 @@ impl YieldTool {
         }
         let result = object.get("result").filter(|value| !value.is_null());
         let part = object.get("part").filter(|value| !value.is_null());
+        if !loose_ends(args)?.is_empty() && part.is_some() {
+            return Err("Send `open` with the `yield` that ends your assignment, not with a `part`.".into());
+        }
         if let Some(failed) = object.get("failed").filter(|value| !value.is_null()) {
             if result.is_some() || part.is_some() {
                 return Err("Send `failed` on its own: it reports the assignment as not done.".into());
@@ -541,6 +566,19 @@ mod tests {
         assert_eq!(call(&tool, args).0, Some(Yielded::Declined("It asks for someone's password.".into())));
         let (yielded, text) = call(&tool, json!({ "declined": "x", "result": { "summary": "s" } }));
         assert!(yielded.is_none() && text.contains("`declined` on its own"), "{text}");
+    }
+
+    #[test]
+    fn loose_ends_go_beside_the_result() {
+        let tool = YieldTool::new(None);
+        let args = json!({ "result": "r", "open": ["a.rs: not tested", " "] });
+        assert_eq!(loose_ends(&args).unwrap(), ["a.rs: not tested"]);
+        assert_eq!(call(&tool, args).0, Some(Yielded::Data(json!("r"))));
+        assert_eq!(loose_ends(&json!({ "failed": "x", "open": "one" })).unwrap(), ["one"]);
+        let (yielded, text) = call(&tool, json!({ "result": "r", "open": [{ "title": "x" }] }));
+        assert!(yielded.is_none() && text.contains("`open` must be a list of texts"), "{text}");
+        let (yielded, text) = call(&tool, json!({ "part": "p", "result": "r", "open": ["x"] }));
+        assert!(yielded.is_none() && text.contains("not with a `part`"), "{text}");
     }
 
     #[test]

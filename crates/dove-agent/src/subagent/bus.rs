@@ -1061,6 +1061,13 @@ struct Run {
     work: Work,
 }
 
+/// Longest title of a loose end on the board, in characters; the item's
+/// detail has the rest.
+const LOOSE_END_CHARS: usize = 160;
+
+/// How many open board items a starting agent is told of.
+const BRIEF_ITEMS: usize = 8;
+
 #[derive(Default)]
 struct State {
     next: u64,
@@ -1585,6 +1592,11 @@ fn recover(store: &Store, session: &str) -> Option<String> {
 /// Which database a run's message ids belong to.
 fn store_key(run: &Run) -> usize {
     Arc::as_ptr(&run.store) as usize
+}
+
+/// A board item in a line: `T-3 "parser"`.
+fn item(task: &BoardTask) -> String {
+    format!("{} \"{}\"", task.id, clip(&task.title, LOOSE_END_CHARS))
 }
 
 fn emit_board(run: &Run) {
@@ -2539,9 +2551,10 @@ impl Member {
         Some(format!("<flock-briefing>\n{text}</flock-briefing>"))
     }
 
-    /// What the team's brief says that this agent hasn't read: all of it, and
-    /// what the user asked of the team, when it has just started. In a
-    /// user's flow, whose wires say who tells whom what, nothing.
+    /// What the team's brief says that this agent hasn't read: all of it,
+    /// what the user asked of the team and what is open on the board, when
+    /// it has just started. In a user's flow, whose wires say who tells whom
+    /// what, nothing.
     pub fn take_brief(&self) -> Option<String> {
         let mut st = self.hub.lock();
         let (seat, run) = st.run_of(self.key).ok()?;
@@ -2560,6 +2573,19 @@ impl Member {
         if !facts.is_empty() {
             text.push_str(if starts { "The team's brief, settled for everyone:\n" } else { "New in the team's brief:\n" });
             text.push_str(&facts);
+        }
+        if starts && seat.parent.is_some() {
+            let board = run.store.tasks(&run.session).unwrap_or_default();
+            let open: Vec<String> = board.iter().filter(|task| task.status == TaskState::Open).map(item).collect();
+            if !open.is_empty() {
+                let more = open.len().saturating_sub(BRIEF_ITEMS);
+                let more = if more > 0 { format!(" (+{more} more: `tasks`)") } else { String::new() };
+                text.push_str(&format!(
+                    "Open on the board, nobody on them yet: {}{more}. If your assignment covers one, `task_claim` it, then \
+                     `task_done`; leave the others.\n",
+                    open[..open.len().min(BRIEF_ITEMS)].join("; ")
+                ));
+            }
         }
         let seat = st.seats.get_mut(&self.key)?;
         seat.last_contract_seq = read;
@@ -3397,6 +3423,44 @@ impl Member {
         }
         emit_board(run);
         Ok(added)
+    }
+
+    /// Put the loose ends this agent hands in on the board, naming it; one
+    /// that is open there already isn't added again. What its parent reads
+    /// of them, with its result.
+    pub fn leave_open(&self, ends: &[String]) -> Option<String> {
+        if ends.is_empty() {
+            return None;
+        }
+        let st = self.hub.lock();
+        let (_, run) = st.run_of(self.key).ok()?;
+        let mut open: Vec<BoardTask> = run.store.tasks(&run.session).unwrap_or_default();
+        open.retain(|task| task.status == TaskState::Open);
+        let mut listed = Vec::new();
+        for end in ends {
+            let title = clip(end, LOOSE_END_CHARS);
+            if let Some(task) = open.iter().find(|task| task.title == title) {
+                listed.push(item(task));
+                continue;
+            }
+            let whole = if title == *end { String::new() } else { format!("{end}\n") };
+            let detail = format!("{whole}Left open by @{}.", self.name);
+            match run.store.task_add(&run.session, &title, Some(&detail), &self.name, now_ms()) {
+                Ok(task) => {
+                    listed.push(item(&task));
+                    open.push(task);
+                }
+                Err(error) => {
+                    log::warn!("flock: can't put a loose end of @{} on the board: {error:#}", self.name);
+                    listed.push(format!("\"{title}\""));
+                }
+            }
+        }
+        emit_board(run);
+        Some(format!(
+            "Left open, now on the board: {}. Hand each out, do it, or `task_release` it with `drop: true`; tell the user of what stays.",
+            listed.join("; ")
+        ))
     }
 
     pub fn task_claim(&self, id: &str) -> Result<BoardTask, String> {

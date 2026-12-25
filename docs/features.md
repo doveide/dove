@@ -927,6 +927,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   doesn't write them out again. An agent can decline its assignment (`yield` with `declined`);
   that, or its model refusing, reaches the lead as `declined` with the reason, for the user to
   decide, instead of as a failure to try again.
+- **Loose ends go on the board** — an agent hands in what someone should still pick up (work undone
+  or unchecked, a problem outside its assignment) as `open` beside its `yield` result. Each becomes
+  an open item on the task board that names who left it; the lead reads them with the result, and
+  an agent that starts later begins with the open items (the first 8), to claim what its
+  assignment covers. One that is open already isn't added twice.
 - **The team's brief** — what everyone in a task must know is said once: any of its agents records a
   rule, decision, interface or path with `message` to `#brief` (`topic: fact`, at most 400
   characters; a topic's newer entry replaces the older one). Agents at work read it at their next
