@@ -243,14 +243,15 @@ impl ContractLedger {
     }
 
     /// The team's brief for `reader`: the contracts after `since_seq` that
-    /// others wrote, a line each (`<= MAX_DIGEST_CHARS` in all), and the
-    /// `seq` it has read to with them. What didn't fit comes after that.
-    pub fn brief_since(&self, since_seq: u64, reader: &str) -> (String, u64) {
+    /// others wrote (those it `hears`), a line each (`<= MAX_DIGEST_CHARS`
+    /// in all), and the `seq` it has read to with them. What didn't fit
+    /// comes after that.
+    pub fn brief_since(&self, since_seq: u64, reader: &str, hears: impl Fn(&str) -> bool) -> (String, u64) {
         let mut facts: Vec<&MailRecord> = self.contracts.values().filter(|rec| rec.seq > since_seq).collect();
         facts.sort_by_key(|rec| rec.seq);
         let (mut out, mut read) = (String::new(), since_seq);
         for rec in facts {
-            if !rec.from.eq_ignore_ascii_case(reader) {
+            if !rec.from.eq_ignore_ascii_case(reader) && hears(&rec.from) {
                 let line = format!("- {} (@{})\n", fact(rec), rec.from);
                 if out.len() + line.len() > MAX_DIGEST_CHARS && !out.is_empty() {
                     break;
@@ -368,16 +369,16 @@ mod tests {
         record("Worker1", "[CONTRACT:port] 8080\nfor tests too");
         record("Worker1", "Never edit generated files");
         let all = "- api: v2 (@Flock)\n- port: 8080 for tests too (@Worker1)\n- Never edit generated files (@Worker1)\n";
-        assert_eq!(ledger.brief_since(0, "Worker2"), (all.to_owned(), 4));
-        assert_eq!(ledger.brief_since(0, "worker1"), ("- api: v2 (@Flock)\n".to_owned(), 4), "not what it wrote itself");
-        assert_eq!(ledger.brief_since(4, "Worker2"), (String::new(), 4));
+        assert_eq!(ledger.brief_since(0, "Worker2", |_| true), (all.to_owned(), 4));
+        assert_eq!(ledger.brief_since(0, "worker1", |_| true), ("- api: v2 (@Flock)\n".to_owned(), 4), "not what it wrote itself");
+        assert_eq!(ledger.brief_since(4, "Worker2", |_| true), (String::new(), 4));
         // More than fits comes in parts, none left out.
         for n in 0..12 {
             ledger.post("Flock", MailIntent::Contract, format!("t{n:02}"), &format!("t{n:02}: {}", "x".repeat(300))).unwrap();
         }
         let (mut read, mut seen) = (4, String::new());
         while read < ledger.latest_seq() {
-            let (part, to) = ledger.brief_since(read, "Worker2");
+            let (part, to) = ledger.brief_since(read, "Worker2", |_| true);
             assert!(part.len() <= MAX_DIGEST_CHARS && to > read);
             (read, seen) = (to, seen + &part);
         }
