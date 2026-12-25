@@ -843,6 +843,81 @@ fn only_the_tasks_doves_closing_took_from_an_agent_are_its_own_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two tasks at work in `one`, and one at work in `two`.
+fn tasks_in(one: &Path, two: &Path) -> [Arc<Member>; 3] {
+    let hub = Hub::new();
+    [one, one, two].map(|cwd| {
+        let lead = hub.join_root(None, None, Arc::new(|_| {}));
+        lead.set_place(cwd);
+        lead.set_presence(Presence::Working, None);
+        lead
+    })
+}
+
+#[test]
+fn tasks_in_one_project_see_what_each_other_is_doing() {
+    let (one, two) = (std::env::temp_dir().join("dove-near-one"), std::env::temp_dir().join("dove-near-two"));
+    let [a, b, c] = tasks_in(&one, &two);
+    a.working_on("Add a dark theme to the settings page");
+    a.now("$ cargo test");
+    a.join_child("Worker1", "worker", "m", None).changed(&[one.join("src/theme.rs")]);
+    c.working_on("Write the release notes for March");
+
+    let roster = b.roster().unwrap();
+    assert!(
+        roster.contains("- @Flock, working — task: \"Add a dark theme to the settings page\"; now: $ cargo test; changed: src/theme.rs\n"),
+        "{roster}"
+    );
+    assert!(roster.contains("Other Flock sessions (message their root by name): @Flock-3."), "{roster}");
+    assert!(!roster.contains("release notes"), "another project's work stays its own: {roster}");
+    assert!(a.roster().unwrap().contains("- @Flock-2, working\n"));
+    let elsewhere = c.roster().unwrap();
+    assert!(!elsewhere.contains("dark theme") && !elsewhere.contains("theme.rs"), "{elsewhere}");
+
+    // At the start of its turn a lead is told, once until it changes.
+    let met = b.meet_neighbors().unwrap();
+    assert!(met.contains("@Flock, working") && met.contains("dark theme") && !met.contains("@Flock-3"), "{met}");
+    assert_eq!(b.meet_neighbors(), None);
+    a.working_on("Now give the editor the same theme");
+    assert!(b.meet_neighbors().unwrap().contains("the same theme"));
+    a.set_presence(Presence::Idle, None);
+    assert_eq!(b.meet_neighbors(), None, "nobody else is at work");
+    assert_eq!(c.meet_neighbors(), None);
+}
+
+#[test]
+fn changing_a_file_another_task_changed_is_said_once_to_both() {
+    let (one, two) = (std::env::temp_dir().join("dove-lap-one"), std::env::temp_dir().join("dove-lap-two"));
+    let [a, b, c] = tasks_in(&one, &two);
+    a.working_on("Add a dark theme to the settings page");
+    let shared = [one.join("src/theme.rs")];
+    a.changed(&shared);
+    assert_eq!((a.take_overlaps(), b.take_overlaps()), (None, None));
+
+    // Its worker is the one to change it too: it hears of it, not its lead.
+    let worker = b.join_child("Worker1", "worker", "m", None);
+    worker.changed(&[one.join("src/other.rs"), shared[0].clone()]);
+    let note = worker.take_overlaps().unwrap();
+    assert!(note.contains("@Flock, another task") && note.contains("dark theme") && note.contains("changed src/theme.rs."), "{note}");
+    let note = a.take_overlaps().unwrap();
+    assert!(note.contains("@Flock-2") && note.contains("src/theme.rs") && !note.contains("other.rs"), "{note}");
+    assert_eq!(b.take_overlaps(), None);
+
+    worker.changed(&shared);
+    a.changed(&shared);
+    assert_eq!((a.take_overlaps(), worker.take_overlaps(), c.take_overlaps()), (None, None, None), "once a file");
+}
+
+#[test]
+fn a_task_that_is_over_raises_no_overlap() {
+    let one = std::env::temp_dir().join("dove-lap-over");
+    let [a, b, _] = tasks_in(&one, &one.join("elsewhere"));
+    a.changed(&[one.join("a.rs")]);
+    a.set_presence(Presence::Idle, None);
+    b.changed(&[one.join("a.rs")]);
+    assert_eq!((a.take_overlaps(), b.take_overlaps()), (None, None));
+}
+
 /// Agents told to stop are saved as stopped at once: the session may be
 /// gone before they get to leave.
 #[test]

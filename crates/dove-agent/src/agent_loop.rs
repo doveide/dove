@@ -786,6 +786,7 @@ impl Agent {
             Some(id) if elsewhere => Hub::global().join_root_beside(Some(shared.sessions.clone()), id, emit.clone()),
             id => Hub::global().join_root(Some(shared.sessions.clone()), id, emit.clone()),
         };
+        flock.set_place(&options.cwd);
         let ping = tx.clone();
         flock.connect(Arc::new(move || {
             let _ = ping.send(Inbox::Flock);
@@ -2924,6 +2925,12 @@ impl Agent {
             let problems = self.init_guards();
             self.report_guard_problems(problems);
         }
+        if asked
+            && self.child.is_none()
+            && let (Opening::Input(input), Some(flock)) = (&opening, &self.flock)
+        {
+            flock.working_on(&input.text);
+        }
         match opening {
             Opening::Input(input) => {
                 // A session's first message opens with the project's digest; an
@@ -2952,6 +2959,12 @@ impl Agent {
         self.boundary.new_turn();
         if let Some(briefing) = self.flock_briefing() {
             self.add_user(briefing);
+        }
+        let flock = self.flock.as_ref();
+        let met = flock.filter(|_| asked).and_then(|flock| flock.meet_neighbors());
+        let others = [met, flock.and_then(|flock| flock.take_overlaps())];
+        for note in others.into_iter().flatten() {
+            self.add_user(note);
         }
         // Hold the turn until the user allows or skips any untrusted project
         // MCP server, so its tools are ready before the first model call.
@@ -3114,6 +3127,14 @@ impl Agent {
             if let Some(input) = self.steering.pop_front() {
                 self.add_user_input(input);
                 continue;
+            }
+            // Another task changed a file this one did: said while it still
+            // works, not to a turn that is over.
+            if ran
+                && !closed_with_reply
+                && let Some(note) = self.flock.as_ref().and_then(|flock| flock.take_overlaps())
+            {
+                self.add_user(note);
             }
             // Mail from other agents, as a digest at the step boundary
             // (it keeps a turn that would end going).
@@ -4909,6 +4930,12 @@ impl Agent {
         call.started = Some(Instant::now());
         call.item.status = ToolStatus::Running;
         (self.emit)(Event::ItemUpdated(Item::Tool(call.item.clone())));
+        // A worker's is recorded by whoever started it.
+        if self.child.is_none()
+            && let Some(flock) = &self.flock
+        {
+            flock.now(&call.item.title);
+        }
         // Its own abort, linked to the turn's: the user can stop it alone.
         let abort = self.shared.stops.start(self.agent_name.as_deref(), &call.item.id, &self.abort);
         let (tx, run_ctx, spawner) = (self.tx.clone(), self.run_ctx.clone(), batch.spawner.clone());
@@ -5060,6 +5087,18 @@ impl Agent {
             let team = crate::team::state::registry();
             for diff in &diffs {
                 team.local_changed(&diff.path);
+            }
+        }
+        if !output.is_error
+            && self.child.is_none()
+            && let Some(flock) = &self.flock
+        {
+            let mut files: Vec<PathBuf> = diffs.iter().map(|diff| diff.path.clone()).collect();
+            if matches!(call.item.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) {
+                files.extend(call.item.locations.iter().cloned());
+            }
+            if !files.is_empty() {
+                flock.changed(&files);
             }
         }
         if self.guards.is_on() {
@@ -5640,6 +5679,9 @@ impl Agent {
         (self.emit)(Event::ItemAdded(Item::User { id: id.clone(), text: input.text.clone(), attachments: input.attachments }));
         // A lead's first turn can last the whole task: the title comes now.
         self.request_title();
+        if is_briefing(&input.text) {
+            return;
+        }
         self.note_user_policy(&input.text);
         // A helper's assignment is its lead's text, not the user asking.
         if self.child.is_none()
@@ -5652,6 +5694,9 @@ impl Agent {
 
     /// Update solo / review policy flags from a user prompt (or replayed turn).
     fn note_user_policy(&mut self, text: &str) {
+        if is_briefing(text) {
+            return;
+        }
         if policy::asks_for_solo(text) {
             self.solo_asked = true;
             self.review_asked = false;
@@ -6723,6 +6768,11 @@ fn approval_detail(name: &str, args: &Json) -> Option<String> {
         text.push('…');
     }
     Some(text)
+}
+
+/// A message dove wrote for other agents or tasks, not the user's words.
+fn is_briefing(text: &str) -> bool {
+    text.trim_start().starts_with("<flock-briefing>")
 }
 
 /// Paths a call names, before it runs. Reads and searches must name an

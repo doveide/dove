@@ -906,6 +906,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   cross-OS portable `.jsonl` bundle (all sessions, one project, or native-only) or an atomic
   SQLite `.db` snapshot, and restore any `.jsonl` bundle or `dove.db` into Dove with preview and
   deduplication.
+- **Tasks that know of each other** — tasks at work in the same project (its worktrees included)
+  hear of each other, as teammates' agents do over Live Share: at the start of a turn a task is
+  told which others are at work there, what each was asked, what it is doing and the files it
+  changed; `agents` shows the same at any time. When two of them change the same file, the agent
+  that did and the other task's lead are told once, by name, so they can agree with `message`.
+  Tasks in other projects are listed by name only.
 - **Interrupted sessions** — a session that was working when dove closed or crashed is not a
   failure: reopened, it and the agents it had started show as **interrupted** (an amber pill
   in the Flock card, the Agents manager and the Orchestration

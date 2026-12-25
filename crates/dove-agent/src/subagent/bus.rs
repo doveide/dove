@@ -32,12 +32,16 @@
 //!   through a loop on it). Recipients outside the run's [`TalkPolicy`] are
 //!   refused, and rosters list only reachable agents. The user, writing as
 //!   the lead, is never filtered; the built-in flow (no policy) is open.
+//! - **Other tasks.** Sessions working in one project (`neighbors`) hear of
+//!   each other: a lead at the start of its turn, and whoever changes a file
+//!   another working task changed.
 //!
 //! The UI sees `Event::AgentMessage` and `Event::TaskBoard` on the session
 //! of every run involved.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
@@ -49,11 +53,13 @@ use dove_agent_model::{BoardTask, Event, FlowEvent, MessageKind, Pulse, TaskStat
 use dove_llm::{AbortSignal, Content, Message, ToolResultMessage};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use super::neighbors::{Place, Work};
 use crate::{
     agent_loop::{Emit, now_ms},
     flow::{Kin, NodePath, RunId, TalkPolicy},
     session::{Entry, EntryBody, SessionStore},
     team::wire::AgentInfo,
+    tools::util::canonical_key,
 };
 
 /// Undelivered messages kept per agent; the oldest go first beyond it (they
@@ -61,6 +67,10 @@ use crate::{
 pub(crate) const MAILBOX_CAP: usize = 100;
 /// A briefing's size budget, about 1.5k tokens.
 pub(crate) const BRIEFING_CHARS: usize = 6000;
+/// Other tasks of the project described at once; the rest go by name only.
+const NEIGHBORS_SHOWN: usize = 6;
+/// Changed files named at once, of an agent or a task.
+const FILES_SHOWN: usize = 8;
 /// One message's excerpt in a briefing.
 const BRIEFING_ITEM_CHARS: usize = 700;
 /// A result's inline budget in a briefing when it fits cleanly (eliminates an
@@ -982,6 +992,8 @@ struct Seat {
     proxy: Option<Proxy>,
     /// Highest `ContractLedger` sequence already shown to this seat.
     last_contract_seq: u64,
+    /// Other tasks' changes to files it works on too, for its next step.
+    overlaps: Vec<String>,
 }
 
 struct Run {
@@ -1017,6 +1029,8 @@ struct Run {
     adopt: bool,
     /// Monotone contract-superseding ledger for bounded A2A contract digests.
     contracts: super::mailbox_policy::ContractLedger,
+    /// What it is working on, for the other tasks of its project.
+    work: Work,
 }
 
 #[derive(Default)]
@@ -1123,6 +1137,7 @@ impl Hub {
             team: false,
             adopt: false,
             contracts: Default::default(),
+            work: Work::default(),
         };
         // A team run waiting for a store takes this one: ids must be common.
         for team in st.runs.values_mut().filter(|run| run.adopt) {
@@ -1310,6 +1325,7 @@ impl Hub {
             team: true,
             adopt,
             contracts: Default::default(),
+            work: Work::default(),
         };
         st.runs.insert(key, run);
         key
@@ -1450,6 +1466,7 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         alias: None,
         proxy: None,
         last_contract_seq: 0,
+        overlaps: Vec::new(),
     }
 }
 
@@ -1571,6 +1588,36 @@ impl State {
 
     fn live(&self, key: u64) -> bool {
         self.seats.get(&key).is_some_and(|seat| seat.presence != Presence::Done)
+    }
+
+    /// An agent of `run` is at work.
+    fn at_work(&self, run: u64) -> bool {
+        self.seats.values().any(|seat| seat.run == run && matches!(seat.presence, Presence::Working | Presence::Approval))
+    }
+
+    /// The other local tasks in the project of `run`, those at work first.
+    fn neighbors(&self, run: u64) -> Vec<u64> {
+        let Some(mine) = self.runs.get(&run) else { return Vec::new() };
+        let theirs = |(key, other): &(&u64, &Run)| **key != run && !other.team && other.work.same_project(&mine.work);
+        let mut keys: Vec<u64> = self.runs.iter().filter(theirs).map(|(key, _)| *key).collect();
+        keys.sort_unstable_by_key(|key| (!self.at_work(*key), *key));
+        keys
+    }
+
+    /// Another task (a run, whose key is its lead's) as `run`'s agents read
+    /// of it.
+    fn neighbor_line(&self, run: u64, other: u64) -> Option<String> {
+        let (lead, work) = (self.seats.get(&other)?, &self.runs.get(&other)?.work);
+        let agents = self.members(other).into_iter().filter(|key| *key != other && self.live(*key)).count();
+        let mut line = format!("- @{}, {}", lead.name, status_name(lead));
+        if agents > 0 {
+            line.push_str(&format!(", {agents} agent{} running", if agents == 1 { "" } else { "s" }));
+        }
+        line.push_str(&work.elsewhere(&self.runs.get(&run)?.work));
+        let given = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+        line.push_str(&doing(given(&work.ask).as_deref(), given(&work.now).as_deref(), &work.files()));
+        line.push('\n');
+        Some(line)
     }
 
     /// The live agent `name` of the run whose session is `session` (a worker
@@ -2251,6 +2298,91 @@ impl Member {
             log::warn!("flock: can't record @{}'s activity: {error}", self.name);
         }
         self.hub.touch();
+    }
+
+    /// The folder this root's session works in: tasks in the same project
+    /// hear of each other.
+    pub fn set_place(&self, cwd: &Path) {
+        let place = Place::of(cwd);
+        self.with_work(|work| work.place = Some(place));
+    }
+
+    /// The user asked `prompt` of this root.
+    pub fn working_on(&self, prompt: &str) {
+        self.with_work(|work| work.asked(prompt));
+    }
+
+    /// This root's latest tool call (a worker's is [`Self::record_activity`]).
+    pub fn now(&self, activity: &str) {
+        self.with_work(|work| activity.clone_into(&mut work.now));
+    }
+
+    fn with_work(&self, change: impl FnOnce(&mut Work)) {
+        let mut st = self.hub.lock();
+        let run = st.seats.get(&self.key).map(|seat| seat.run);
+        if let Some(run) = run.and_then(|run| st.runs.get_mut(&run)) {
+            change(&mut run.work);
+        }
+    }
+
+    /// It changed `files` in the project itself (not in a copy of its own).
+    /// Where another task at work changed one of them too, both hear of it,
+    /// once a file: this agent, and the other task's lead.
+    pub fn changed(&self, files: &[PathBuf]) {
+        let mut files: Vec<PathBuf> = files.iter().map(|file| canonical_key(file)).collect();
+        files.sort_unstable();
+        files.dedup();
+        let mut st = self.hub.lock();
+        let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        let Some(mine) = st.runs.get_mut(&run) else { return };
+        mine.work.record(&self.name, &files);
+        for other in st.neighbors(run) {
+            if !st.at_work(other) {
+                continue;
+            }
+            let shared = st.runs[&other].work.shared_with(&files, run);
+            if shared.is_empty() {
+                continue;
+            }
+            for (told, reader, about) in [(run, self.key, other), (other, other, run)] {
+                let note = overlap_note(&st, told, about, &shared);
+                if let Some(run) = st.runs.get_mut(&told) {
+                    run.work.note(&shared, about);
+                }
+                if let (Some(note), Some(seat)) = (note, st.seats.get_mut(&reader)) {
+                    seat.overlaps.push(note);
+                }
+            }
+        }
+    }
+
+    /// What [`Self::changed`] left for this agent to read, once.
+    pub fn take_overlaps(&self) -> Option<String> {
+        let notes = std::mem::take(&mut self.hub.lock().seats.get_mut(&self.key)?.overlaps);
+        (!notes.is_empty()).then(|| format!("<flock-briefing>\n{}\n</flock-briefing>", notes.join("\n")))
+    }
+
+    /// For a root at the start of its turn: the other tasks at work in its
+    /// project. `None` when it was told of the same ones before.
+    pub fn meet_neighbors(&self) -> Option<String> {
+        let mut st = self.hub.lock();
+        let run = st.seats.get(&self.key).filter(|seat| seat.parent.is_none())?.run;
+        let others: Vec<u64> = st.neighbors(run).into_iter().filter(|other| st.at_work(*other)).collect();
+        let met: Vec<(Arc<str>, String)> =
+            others.iter().filter_map(|other| Some((st.seats.get(other)?.name.clone(), st.runs.get(other)?.work.ask.clone()))).collect();
+        let work = &mut st.runs.get_mut(&run)?.work;
+        if work.introduced == met {
+            return None;
+        }
+        work.introduced = met;
+        let lines: String = others.iter().take(NEIGHBORS_SHOWN).filter_map(|other| st.neighbor_line(run, *other)).collect();
+        (!lines.is_empty()).then(|| {
+            format!(
+                "<flock-briefing>\nOther tasks are at work in this project now:\n{lines}Don't redo their work or undo their changes: \
+                 before yours would touch the same files, `message` them by name. `agents` shows what they are doing.\n\
+                 </flock-briefing>"
+            )
+        })
     }
 
     /// One entry of its transcript, kept so it can be revived.
@@ -3116,10 +3248,16 @@ impl Member {
                 count(TaskState::Dropped)
             ));
         }
+        let neighbors = st.neighbors(me.run);
+        if !neighbors.is_empty() {
+            out.push_str("Other tasks in this project (`message` one by name before work that would touch its files):\n");
+            out.extend(neighbors.iter().take(NEIGHBORS_SHOWN).filter_map(|other| st.neighbor_line(me.run, *other)));
+        }
+        let shown = &neighbors[..neighbors.len().min(NEIGHBORS_SHOWN)];
         let others: Vec<String> = st
             .seats
             .values()
-            .filter(|seat| seat.parent.is_none() && seat.run != me.run && seat.proxy.is_none())
+            .filter(|seat| seat.parent.is_none() && seat.run != me.run && seat.proxy.is_none() && !shown.contains(&seat.run))
             .map(|seat| format!("@{}", seat.name))
             .collect();
         if !others.is_empty() {
@@ -3136,19 +3274,7 @@ impl Member {
             for (seat, remote) in teammates {
                 let what = if remote.lead { "lead".to_owned() } else { seat.role.to_string() };
                 out.push_str(&format!("- @{} — {}'s {what}, {}", seat.name, remote.owner, remote.status));
-                if let Some(task) = &remote.task {
-                    out.push_str(&format!(" — task: \"{}\"", clip(task, 160)));
-                }
-                if let Some(activity) = &remote.activity {
-                    out.push_str(&format!("; now: {}", clip(activity, 80)));
-                }
-                if !remote.files.is_empty() {
-                    let shown: Vec<&str> = remote.files.iter().take(8).map(String::as_str).collect();
-                    out.push_str(&format!("; changed: {}", shown.join(", ")));
-                    if remote.files.len() > shown.len() {
-                        out.push_str(&format!(" +{} more", remote.files.len() - shown.len()));
-                    }
-                }
+                out.push_str(&doing(remote.task.as_deref(), remote.activity.as_deref(), &remote.files));
                 out.push('\n');
             }
         }
@@ -3301,6 +3427,42 @@ fn result_summary(envelope: &str) -> String {
         .unwrap_or_default();
     let output = envelope.split_once("<output>").map_or(envelope, |(_, rest)| rest.split("</output>").next().unwrap_or(rest));
     format!("{status}{files}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
+}
+
+/// What an agent or a task is doing, after its name in a roster.
+fn doing(task: Option<&str>, activity: Option<&str>, files: &[String]) -> String {
+    let mut text = String::new();
+    if let Some(task) = task {
+        text.push_str(&format!(" — task: \"{}\"", clip(task, 160)));
+    }
+    if let Some(activity) = activity {
+        text.push_str(&format!("; now: {}", clip(activity, 80)));
+    }
+    if !files.is_empty() {
+        text.push_str(&format!("; changed: {}", few(files)));
+    }
+    text
+}
+
+/// The first of `files`, and how many more there are.
+fn few(files: &[String]) -> String {
+    let shown = &files[..files.len().min(FILES_SHOWN)];
+    let more = files.len() - shown.len();
+    let more = if more > 0 { format!(" +{more} more") } else { String::new() };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// For run `told`: the task `about` changed `files`, which it changed too.
+fn overlap_note(st: &State, told: u64, about: u64, files: &[PathBuf]) -> Option<String> {
+    let (lead, ask) = (&st.seats.get(&about)?.name, &st.runs.get(&about)?.work.ask);
+    let mine = &st.runs.get(&told)?.work;
+    let files: Vec<String> = files.iter().map(|file| mine.shown(file)).collect();
+    let about = if ask.is_empty() { String::new() } else { format!(" (\"{}\")", clip(ask, 160)) };
+    Some(format!(
+        "@{lead}, another task in this project{about}, and yours both changed {}. Read the current text before editing there \
+         again, keep what that task wrote, and `message` @{lead} if the changes don't fit together.",
+        few(&files)
+    ))
 }
 
 /// `text` on one line, at most `max` chars, `…` when cut.

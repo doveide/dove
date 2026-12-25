@@ -497,7 +497,8 @@ fn messenger(ctx: &Context) -> (Vec<Content>, StopReason) {
     if matches!(ctx.messages.last(), Some(Message::ToolResult(_))) {
         return say(&results(ctx).pop().unwrap().1);
     }
-    let prompt = user_texts(ctx).pop().unwrap();
+    // What dove says of the other tasks at work follows the prompt.
+    let prompt = user_texts(ctx).into_iter().rfind(|text| text.starts_with("tell ")).unwrap();
     let (to, body) = prompt.trim_start_matches("tell ").split_once(": ").unwrap();
     tool("message", json!({ "to": to, "body": body }))
 }
@@ -537,6 +538,9 @@ fn mail_reaches_busy_agents_at_the_next_step_and_wakes_idle_ones_unless_told_not
     let briefing = user_texts(second).pop().unwrap();
     let name_b = me(&b.requests()[0]);
     assert!(briefing.contains(&format!("from @{name_b}: ping one")), "{briefing}");
+    // B started its turn in the project A was at work in.
+    let met = user_texts(&b.requests()[0]).pop().unwrap();
+    assert!(met.contains(&format!("- @{name_a}, working — task: \"work\"; now: ")), "{met}");
     assert!(results(b.requests().last().unwrap()).pop().unwrap().1.contains("working; sees it at its next step"));
     assert!(a.seen.iter().any(|e| matches!(e, Event::AgentMessage { body, .. } if body == "ping one")));
 
