@@ -400,6 +400,7 @@ fn a_reviews_findings_reach_who_made_the_change() {
     t.lead.changed(&[folder.join("src/lead.rs")]);
     one.changed(&[folder.join("src/a.rs")]);
     two.changed(&[folder.join("src/b.rs")]);
+    two.record_start("worker", None, "b");
     two.finish("", true, End::Done);
     let issue =
         |path: &str, severity: &str| serde_json::json!({ "path": path, "severity": severity, "problem": "It leaks.", "fix": "Close it." });
@@ -418,6 +419,61 @@ fn a_reviews_findings_reach_who_made_the_change() {
     assert_eq!(again.take_findings().unwrap(), "A review of what you changed found:\n- src/b.rs:3:9 (major): It leaks. Fix: Close it.");
     assert_eq!(again.take_findings(), None);
     assert_eq!(t.reviewer.share_findings(&serde_json::json!({ "verdict": "approve", "issues": [] })), None);
+}
+
+/// After a restart the agents that finished still have their names: they can
+/// be asked, are listed in a line and have what a review found in the
+/// meantime. Back at work, one is there once.
+#[test]
+fn finished_agents_are_known_after_a_restart() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-earlier-{}", uuid::Uuid::now_v7()));
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    let folder = std::env::temp_dir().join("dove-earlier-tree");
+    {
+        let lead = Hub::new().join_root(Some(sessions.clone()), Some("s1"), Arc::new(|_| {}));
+        lead.set_place(&folder);
+        let end = |name: &str, end: End| {
+            let agent = lead.join_child(name, "worker", "m", None);
+            agent.record_start("worker", None, "make it");
+            agent.changed(&[folder.join(format!("{name}.rs"))]);
+            agent.finish("", true, end);
+        };
+        end("Maker", End::Done);
+        end("Broken", End::Failed);
+        let review = serde_json::json!({ "issues": [{ "path": "Maker.rs", "severity": "major", "problem": "It leaks." }] });
+        lead.join_child("Reviewer1", "reviewer", "m", None).share_findings(&review).unwrap();
+    }
+
+    let lead = Hub::new().join_root(Some(sessions), Some("s1"), Arc::new(|_| {}));
+    let asked: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let revived = asked.clone();
+    lead.set_reviver(Some(Arc::new(move |revive| revived.lock().unwrap().push((revive.name.to_string(), revive.node.is_none())))));
+    let roster = lead.roster().unwrap();
+    assert!(roster.contains("Finished before dove restarted (`ask_agent` brings one back to answer): @Maker."), "{roster}");
+    let told = lead.send(Some("Maker"), "hello", None, false, &[]).unwrap_err();
+    assert!(told.contains("`ask_agent` brings it back"), "{told}");
+    let ask = |name: &str| lead.ask(name, "Why?", Duration::from_secs(5), &AbortSignal::default()).unwrap_err();
+    assert!(ask("Maker").contains("@Maker finished without answering"));
+    assert!(ask("Broken").contains("No agent `Broken`"));
+    assert_eq!(*asked.lock().unwrap(), [("Maker".to_owned(), true)]);
+
+    let maker = lead.join_child("Maker", "worker", "m", None);
+    maker.set_presence(Presence::Working, None);
+    assert_eq!(maker.take_findings().unwrap(), "A review of what you changed found:\n- Maker.rs (major): It leaks.");
+    assert_eq!(maker.take_findings(), None);
+    let roster = lead.roster().unwrap();
+    assert!(!roster.contains("before dove restarted") && roster.matches("@Maker").count() == 1, "{roster}");
+    drop((maker, lead));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn waiting_for_a_resumed_agent_waits_for_its_new_run() {
+    let t = team();
+    t.workers[0].finish("", true, End::Done);
+    let again = t.lead.join_child("Worker1", "worker", "m", None);
+    let waited = t.lead.wait_agents(&["Worker1".into()], Duration::from_millis(200), &AbortSignal::default()).unwrap();
+    assert!(waited.timed_out && waited.running == [again.name.clone()], "{waited:?}");
 }
 
 #[test]
