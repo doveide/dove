@@ -753,7 +753,7 @@ pub(super) fn read_stream(turn: &mut Turn<'_>, body: impl Read) -> Result<StopRe
                     "incomplete" if response["incomplete_details"]["reason"] == "content_filter" => {
                         Err(Ending::Error("incomplete: content_filter".into()))
                     }
-                    "incomplete" => Ok(if turn.has_tool_calls() { StopReason::ToolUse } else { StopReason::Length }),
+                    "incomplete" => Ok(StopReason::Length),
                     _ => Ok(if turn.has_tool_calls() { StopReason::ToolUse } else { StopReason::Stop }),
                 };
             }
@@ -1207,5 +1207,22 @@ data: {"type":"response.incomplete","response":{"id":"resp_2","status":"incomple
         assert_eq!((answer.usage.input, answer.usage.cache_read, answer.usage.output), (4000, 1000, 80));
         // 4000 at $3/M, 1000 cached at $0.3/M, 80 out at $15/M, one search at $0.01.
         assert!((answer.usage.cost.total - (0.012 + 0.0003 + 0.0012 + 0.01)).abs() < 1e-9, "{}", answer.usage.cost.total);
+    }
+
+    #[test]
+    fn incomplete_response_with_partial_tool_call_reports_length() {
+        let truncated = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"command\\\":\\\"cat << 'PY' > out.py\\nhello\"}\n\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_cut\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":20,\"output_tokens\":10}}}\n\n",
+        );
+        let (base, _requests) = serve(vec![sse(truncated)]);
+        let model = gpt(&base, Api::OpenAiResponses, "openai");
+        let ctx = Context { system: vec![], messages: vec![user("write it")], tools: vec![read_tool()] };
+        let (_, message) = collect(&ResponsesProvider::openai(), &model, &ctx, &StreamOptions::default(), &api_key("k"));
+        assert_eq!(message.stop_reason, StopReason::Length);
+        assert!(
+            matches!(&message.content[0], Content::ToolCall { name, arguments: Value::String(raw), .. } if name == "bash" && raw.contains("cat << 'PY'"))
+        );
     }
 }

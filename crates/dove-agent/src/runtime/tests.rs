@@ -2254,6 +2254,35 @@ fn broken_call_json_is_repaired_or_salvaged_or_located() {
     assert_eq!(records, [json!({ "call": "w0", "tool": "write", "fixes": ["escaped a quote inside a string"] })]);
 }
 
+/// Regression for #758: a tool call cut off mid-string must not be auto-closed
+/// and executed even if the provider sent `StopReason::ToolUse`.
+#[test]
+fn truncated_string_tool_call_is_refused_without_running() {
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            let cut = r#"{"path": "half.py", "content": "def main():\n    x = 1"#;
+            reply(sink, vec![call("w_cut", "write", Json::String(cut.into()))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("done")], StopReason::Stop);
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(crate::tools::write::WriteTool) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "write half.py".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    assert!(!h.cwd.join("half.py").exists(), "truncated write must not touch disk");
+    let last = h.requests().into_iter().rfind(|ctx| !is_title(ctx)).unwrap();
+    let results = results(&last);
+    assert!(results[0].2, "truncated call should be an error result");
+    assert!(results[0].1.contains("truncated JSON") && results[0].1.contains("Nothing ran"), "{:?}", results[0]);
+}
+
 /// The model's turns for the rewind tests: "second" writes notes.txt.
 fn rewinding_writer() -> Harness {
     let mut h = Harness::start(Setup::new(|ctx, _opts, sink| {

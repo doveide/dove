@@ -2,11 +2,12 @@
 //! the raw text (a string, not an object). Before anything runs or is kept,
 //! [`repair`] tries a few conservative fixes of the slips models make: a
 //! `"` inside a string left unescaped (C++'s `'"'`), a raw line break or
-//! tab in a string, a trailing comma, and a call that ends with its last
-//! string or brackets left open. The loop takes a repair only when the
-//! result parses and fits the tool's schema ([`fits`]). What can't be
-//! repaired is reported where it breaks ([`invalid`]); a `write` of several
-//! files keeps every entry that parsed ([`salvage_files`]).
+//! tab in a string, a trailing comma, and brackets left open after complete
+//! values. Unterminated strings (truncated payloads) are never auto-closed.
+//! The loop takes a repair only when the result parses and fits the tool's
+//! schema ([`fits`]). What can't be repaired is reported where it breaks
+//! ([`invalid`]); a `write` of several files keeps every entry that parsed
+//! ([`salvage_files`]).
 
 use dove_llm::Json;
 use serde_json::{Map, json};
@@ -33,13 +34,14 @@ pub(super) fn repair(raw: &str) -> Option<Repaired> {
         if let Ok(value @ Json::Object(_)) = serde_json::from_str::<Json>(inner) {
             return Some(Repaired { value, fixes: vec!["unwrapped markdown JSON fence"] });
         }
-        let (text, mut fixes) = relax(inner);
-        if let Ok(value @ Json::Object(_)) = serde_json::from_str::<Json>(&text) {
+        if let Some((text, mut fixes)) = relax(inner)
+            && let Ok(value @ Json::Object(_)) = serde_json::from_str::<Json>(&text)
+        {
             fixes.insert(0, "unwrapped markdown JSON fence");
             return Some(Repaired { value, fixes });
         }
     }
-    let (text, fixes) = relax(trimmed);
+    let (text, fixes) = relax(trimmed)?;
     if fixes.is_empty() {
         return None;
     }
@@ -379,6 +381,12 @@ pub(super) fn invalid(name: &str, args: &Json) -> String {
         return format!("Invalid arguments for `{name}`: expected a JSON object.");
     };
     match serde_json::from_str::<Json>(raw) {
+        Err(error) if error.is_eof() => format!(
+            "Invalid arguments for `{name}`: truncated JSON ({}) {}. Nothing ran; send the call again in full \
+             (or split a large write into smaller steps).",
+            error_kind(&error),
+            place(raw, offset(raw, &error))
+        ),
         Err(error) => format!(
             "Invalid arguments for `{name}`: not valid JSON ({}) {}. Nothing ran; send the call again with every `\"` \
              and line break inside a string escaped (`\\\"`, `\\n`).",
@@ -530,8 +538,10 @@ fn place(text: &str, at: usize) -> String {
     format!("at character {position} of {}: …{before:?} ⟨here⟩ {after:?}…", text.chars().count())
 }
 
-/// `raw` with the fixes [`repair`] makes, and which it made.
-fn relax(raw: &str) -> (String, Vec<&'static str>) {
+/// `raw` with the fixes [`repair`] makes, and which it made. Returns `None`
+/// when `raw` ends inside an unterminated string literal: auto-closing a cut
+/// string would fabricate and execute a truncated command or file payload.
+fn relax(raw: &str) -> Option<(String, Vec<&'static str>)> {
     let bytes = raw.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 16);
     let mut fixes: Vec<&'static str> = Vec::new();
@@ -554,8 +564,8 @@ fn relax(raw: &str) -> (String, Vec<&'static str>) {
                         out.extend([byte, next]);
                         i += 1;
                     }
-                    // A cut stream's last byte: dropped.
-                    None => fix(&mut fixes, "closed a cut-off string"),
+                    // Cut off mid-escape inside a string: truncated payload.
+                    None => return None,
                 },
                 b'"' if closes(bytes, i, key, stack.last().copied()) => {
                     out.push(byte);
@@ -609,9 +619,7 @@ fn relax(raw: &str) -> (String, Vec<&'static str>) {
         i += 1;
     }
     if string.is_some() {
-        out.push(b'"');
-        last = Some((b'"', out.len() - 1));
-        fix(&mut fixes, "closed a cut-off string");
+        return None;
     }
     if !stack.is_empty() {
         if let Some((b',', at)) = last {
@@ -622,7 +630,7 @@ fn relax(raw: &str) -> (String, Vec<&'static str>) {
         }
         fix(&mut fixes, "closed the brackets left open");
     }
-    (String::from_utf8(out).unwrap_or_default(), fixes)
+    Some((String::from_utf8(out).ok()?, fixes))
 }
 
 /// Whether the `"` at `at` inside a string ends it: what follows must be
@@ -709,14 +717,19 @@ mod tests {
     }
 
     #[test]
-    fn line_breaks_trailing_commas_and_a_cut_end_are_repaired() {
+    fn line_breaks_trailing_commas_and_unclosed_brackets_are_repaired_but_cut_strings_are_refused() {
         let raw = "{\"path\": \"a.py\", \"content\": \"def f():\n\treturn 1\n\",}";
         let repaired = repair(raw).unwrap();
         assert_eq!(repaired.value, json!({ "path": "a.py", "content": "def f():\n\treturn 1\n" }));
         assert_eq!(repaired.fixes, ["escaped a line break inside a string", "escaped a tab inside a string", "dropped a trailing comma"]);
-        let cut = repair("{\"command\": \"cargo test\", \"timeout\": 60, \"cwd\": \"crates/a").unwrap();
-        assert_eq!(cut.value, json!({ "command": "cargo test", "timeout": 60, "cwd": "crates/a" }));
-        assert_eq!(cut.fixes, ["closed a cut-off string", "closed the brackets left open"]);
+        // Unterminated strings mean a truncated payload — never auto-closed and run.
+        assert!(repair("{\"command\": \"cargo test\", \"timeout\": 60, \"cwd\": \"crates/a").is_none());
+        assert!(repair("{\"command\": \"cat << 'PY' > f.py\\nx = 1\\n").is_none());
+        assert!(repair("{\"command\": \"echo hi\\").is_none());
+        // Complete string values with only the outer brackets missing still repair.
+        let unclosed_obj = repair("{\"command\": \"cargo test\", \"timeout\": 60").unwrap();
+        assert_eq!(unclosed_obj.value, json!({ "command": "cargo test", "timeout": 60 }));
+        assert_eq!(unclosed_obj.fixes, ["closed the brackets left open"]);
         let unclosed = repair("{\"files\": [{\"path\": \"a\", \"content\": \"x\"},").unwrap();
         assert_eq!(unclosed.value, json!({ "files": [{ "path": "a", "content": "x" }] }));
         let string = repair("{\"path\": \"a.txt\"}").unwrap();
@@ -765,6 +778,14 @@ mod tests {
         assert!(salvage_files("{\"files\": [{\"path\": \"a\", \"content\": tru}]}").is_none());
         let quiet = salvage_files(&write_call(&[entry("a", "x"), "{\"path\": \"b\", \"content\": \"say \"hi\"\"}".into()])).unwrap();
         assert_eq!(quiet, (json!({ "files": [{ "path": "a", "content": "x" }, { "path": "b", "content": "say \"hi\"" }] }), None));
+        // A multi-file write cut off mid-string keeps the complete earlier file and refuses the truncated one.
+        let cut_second = "{\"files\": [{\"path\": \"a.py\", \"content\": \"ok\\n\"}, {\"path\": \"b.py\", \"content\": \"half";
+        assert!(repair(cut_second).is_none());
+        let (args, note) = salvage_files(cut_second).expect("keeps complete entry");
+        let kept: Vec<&str> = args["files"].as_array().unwrap().iter().map(|entry| entry["path"].as_str().unwrap()).collect();
+        assert_eq!(kept, ["a.py"]);
+        let note = note.expect("reports truncated entry");
+        assert!(note.contains("files[1] (`b.py`)") && note.contains("Wrote the 1 entry that parsed (a.py)"), "{note}");
     }
 
     #[test]
@@ -773,6 +794,10 @@ mod tests {
         let text = invalid("bash", &raw);
         assert!(text.starts_with("Invalid arguments for `bash`: not valid JSON (expected `,` or `}`) at character 20 of 30: …"), "{text}");
         assert!(text.contains("⟨here⟩ \"hi\\\" there\\\"}\"…"), "{text}");
+        let cut = Json::String("{\"command\": \"cat << 'PY' > f.py\\nhalf".into());
+        let cut_text = invalid("bash", &cut);
+        assert!(cut_text.starts_with("Invalid arguments for `bash`: truncated JSON (EOF while parsing a string)"), "{cut_text}");
+        assert!(cut_text.contains("Nothing ran; send the call again in full"), "{cut_text}");
         assert_eq!(invalid("bash", &json!(1)), "Invalid arguments for `bash`: expected a JSON object.");
     }
 

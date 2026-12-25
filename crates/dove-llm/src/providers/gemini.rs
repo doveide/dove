@@ -629,7 +629,7 @@ pub(super) fn read_events(
         ));
     };
     match reason.as_str() {
-        "STOP" | "MAX_TOKENS" if turn.has_tool_calls() => Ok(StopReason::ToolUse),
+        "STOP" if turn.has_tool_calls() => Ok(StopReason::ToolUse),
         "STOP" => Ok(StopReason::Stop),
         "MAX_TOKENS" => Ok(StopReason::Length),
         // Safety, recitation, malformed calls and the rest are failures.
@@ -883,5 +883,15 @@ mod tests {
         let body = build_body(&model, &ctx, &opts);
         assert_eq!(body["generationConfig"]["thinkingConfig"], json!({ "includeThoughts": true, "thinkingLevel": "MEDIUM" }));
         assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], SKIP_THOUGHT_SIGNATURE);
+    }
+
+    #[test]
+    fn max_tokens_with_function_call_reports_length() {
+        let cut = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"command\":\"echo cut\"}}}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n";
+        let (base, _requests) = serve(vec![sse(cut)]);
+        let model = gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget);
+        let ctx = Context { system: vec![], messages: vec![user("run")], tools: vec![] };
+        let (_, message) = collect(&GeminiProvider, &model, &ctx, &StreamOptions::default(), &api_key("k"));
+        assert_eq!(message.stop_reason, StopReason::Length);
     }
 }
