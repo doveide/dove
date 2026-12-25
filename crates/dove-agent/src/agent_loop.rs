@@ -930,7 +930,16 @@ impl Agent {
         self.local_tools = tools;
         self.install_plan();
         self.mcp = agent.map_or(McpAllow::All, |agent| agent.mcp.clone());
-        self.role = agent.filter(|agent| !agent.instructions.is_empty()).map(|agent| role_text(&agent.instructions));
+        self.role = agent.and_then(|agent| {
+            let body = if !agent.instructions.is_empty() {
+                agent.instructions.as_str()
+            } else if !compiled.is_builtin() {
+                agent.def.description.as_str()
+            } else {
+                ""
+            };
+            (!body.is_empty()).then(|| role_text(body))
+        });
         self.node = node;
         self.tools_dirty = true;
         let problems = self.init_guards();
@@ -5556,9 +5565,14 @@ impl Agent {
         if policy::asks_for_solo(text) {
             self.solo_asked = true;
             self.review_asked = false;
-        } else if policy::asks_for_review(text) {
-            self.review_asked = true;
-            self.solo_asked = false;
+        } else {
+            if policy::asks_for_team(text) {
+                self.solo_asked = false;
+            }
+            if policy::asks_for_review(text) {
+                self.review_asked = true;
+                self.solo_asked = false;
+            }
         }
     }
 
