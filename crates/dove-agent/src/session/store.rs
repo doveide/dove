@@ -556,8 +556,13 @@ impl SessionStore {
         }
     }
 
+    /// What a request sends of the active branch ([`build_context`]). Every
+    /// step of a turn asks for it, so only the entries it is made of are
+    /// read: a compacted chat sends the last of thousands.
     pub fn context(&self, session: &str) -> anyhow::Result<SessionContext> {
-        Ok(build_context(&self.branch(session)?))
+        let db = self.db();
+        let Some(leaf) = session_info(&db, session)?.leaf else { return Ok(SessionContext::default()) };
+        Ok(build_context(&context_entries(&db, session, &links_to(&db, session, &leaf)?)?))
     }
 
     /// The user messages on the active branch, oldest first, with their text
@@ -1815,34 +1820,92 @@ fn joined_text(content: &[Content]) -> String {
     texts.join("\n")
 }
 
+/// An entry's place in its session, without its body.
+struct Link {
+    id: String,
+    seq: i64,
+    kind: String,
+}
+
+/// The root → `entry` path in `session` (empty when `entry` isn't in it),
+/// without the bodies: those are nearly all of a long chat's size.
+fn links_to(db: &Connection, session: &str, entry: &str) -> anyhow::Result<Vec<Link>> {
+    let mut statement = db.prepare_cached("SELECT id, parent_id, seq, kind FROM entries WHERE session_id = ?1")?;
+    let rows = statement.query_map([session], |row| {
+        Ok((row.get::<_, String>(0)?, (row.get::<_, Option<String>>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?)))
+    })?;
+    let mut entries: HashMap<String, (Option<String>, i64, String)> = rows.collect::<Result<_, _>>()?;
+    let mut path = Vec::new();
+    let mut next = Some(entry.to_owned());
+    // Each entry is taken once, so a corrupt cycle ends.
+    while let Some((id, (parent, seq, kind))) = next.and_then(|id| entries.remove_entry(&id)) {
+        path.push(Link { id, seq, kind });
+        next = parent;
+    }
+    path.reverse();
+    Ok(path)
+}
+
+/// The entries of `path`, in its order.
+fn read_entries(db: &Connection, session: &str, path: &[Link]) -> anyhow::Result<Vec<Entry>> {
+    let places: HashMap<i64, usize> = path.iter().enumerate().map(|(place, link)| (link.seq, place)).collect();
+    let (Some(first), Some(last)) = (places.keys().min(), places.keys().max()) else { return Ok(Vec::new()) };
+    let mut statement = db.prepare_cached(
+        "SELECT seq, id, parent_id, body, created_at FROM entries WHERE session_id = ?1 AND seq BETWEEN ?2 AND ?3 ORDER BY seq",
+    )?;
+    let mut rows = statement.query(params![session, first, last])?;
+    let mut entries = Vec::with_capacity(path.len());
+    while let Some(row) = rows.next()? {
+        let seq = row.get(0)?;
+        // Another branch's.
+        let Some(place) = places.get(&seq) else { continue };
+        let (id, parent_id): (String, Option<String>) = (row.get(1)?, row.get(2)?);
+        let body = serde_json::from_str(row.get_ref(3)?.as_str()?).with_context(|| format!("decoding entry {id}"))?;
+        entries.push((*place, Entry { id: id.into(), parent_id: parent_id.map(Arc::from), seq, created_at: row.get(4)?, body }));
+    }
+    entries.sort_by_key(|(place, _)| *place);
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+}
+
+/// The entries of `path` that [`build_context`] makes the same context of
+/// as of all of them: from the newest compaction's first kept one on, and
+/// before those the ones that say the model and the effort in force.
+fn context_entries(db: &Connection, session: &str, path: &[Link]) -> anyhow::Result<Vec<Entry>> {
+    let Some(at) = path.iter().rposition(|link| link.kind == "compaction") else { return read_entries(db, session, path) };
+    let one = |place: usize| read_entries(db, session, &path[place..=place]);
+    let from = match one(at)?.pop().map(|entry| entry.body) {
+        Some(EntryBody::Compaction { first_kept_entry_id, .. }) => {
+            path[..at].iter().position(|link| *link.id == *first_kept_entry_id).unwrap_or(at)
+        }
+        _ => at,
+    };
+    let sent = read_entries(db, session, &path[from..])?;
+    let before = |kind: &str| path[..from].iter().rposition(|link| link.kind == kind);
+    let mut entries = Vec::new();
+    if let Some(place) = before("thinking_level_change") {
+        entries.extend(one(place)?);
+    }
+    if let Some(place) = before("model_change") {
+        entries.extend(one(place)?);
+    } else {
+        // No model was chosen by then: the latest reply says which one ran.
+        let replied = |entry: &Entry| matches!(entry.body, EntryBody::Message { message: Message::Assistant(_) });
+        if !sent.iter().any(replied) {
+            for place in (0..from).rev().filter(|place| path[*place].kind == "message") {
+                if let Some(entry) = one(place)?.pop().filter(replied) {
+                    entries.push(entry);
+                    break;
+                }
+            }
+        }
+    }
+    entries.extend(sent);
+    Ok(entries)
+}
+
 /// The root → `entry` path in `session` (empty when `entry` isn't in it).
 fn path_to(db: &Connection, session: &str, entry: &str) -> anyhow::Result<Vec<Entry>> {
-    let mut statement = db.prepare_cached(
-        "WITH RECURSIVE chain(id, parent_id, seq, body, created_at, hop) AS (
-             SELECT id, parent_id, seq, body, created_at, 0 FROM entries WHERE id = ?1 AND session_id = ?2
-             UNION ALL
-             SELECT e.id, e.parent_id, e.seq, e.body, e.created_at, chain.hop + 1
-             FROM entries e JOIN chain ON e.id = chain.parent_id
-             WHERE e.session_id = ?2 AND chain.hop < ?3
-         )
-         SELECT id, parent_id, seq, body, created_at FROM chain ORDER BY hop DESC",
-    )?;
-    let rows = statement.query_map(params![entry, session, MAX_BRANCH_HOPS], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
-    let mut path = Vec::new();
-    for row in rows {
-        let (id, parent_id, seq, body, created_at) = row?;
-        let body = serde_json::from_str(&body).with_context(|| format!("decoding entry {id}"))?;
-        path.push(Entry { id: id.into(), parent_id: parent_id.map(Arc::from), seq, created_at, body });
-    }
-    Ok(path)
+    read_entries(db, session, &links_to(db, session, entry)?)
 }
 
 /// `body` with its references to copied entries renamed to the copies.
@@ -1867,7 +1930,7 @@ mod tests {
     use dove_llm::Effort;
     use serde_json::json;
 
-    use super::{SCHEMA, SavedRun, SessionStore};
+    use super::{SCHEMA, SavedRun, SessionStore, build_context};
     use crate::session::EntryBody;
     use crate::session::testing::{TempDir, assistant, assistant_with, message, text_of, tool_call, tool_result, user};
 
@@ -2374,6 +2437,50 @@ mod tests {
         assert!(texts[0].contains("SUMMARY-OF-OLD"), "{}", texts[0]);
         assert_eq!(texts[1..], ["recent request", "", "fn main() {}", "after compaction"]);
         assert!(!texts.iter().any(|t| t.contains("old request")));
+    }
+
+    /// A request is rebuilt from the entries it sends, not from the whole
+    /// chat; it comes out as the whole branch would have it.
+    #[test]
+    fn context_reads_only_what_a_compacted_chat_sends() {
+        let same = |store: &SessionStore, s: &str| {
+            let context = store.context(s).unwrap();
+            assert_eq!(context, build_context(&store.branch(s).unwrap()));
+            context
+        };
+        let compaction =
+            |kept: &str| EntryBody::Compaction { summary: "SUMMARY".into(), first_kept_entry_id: kept.into(), tokens_before: 9 };
+        let store = memory();
+        let s = store.create(Path::new("/work")).unwrap().id;
+        assert_eq!(same(&store, &s).messages.len(), 0);
+        let first = store.append(&s, message(user("old request"))).unwrap();
+        store.append(&s, message(assistant("old answer"))).unwrap();
+        let kept = store.append(&s, message(user("recent request"))).unwrap();
+        assert_eq!(same(&store, &s).messages.len(), 3);
+
+        // No model was chosen: the replaced reply's, the only one, is in force.
+        store.append(&s, compaction(&kept)).unwrap();
+        assert_eq!(same(&store, &s).model.as_deref(), Some("anthropic/claude-test"));
+        store.append(&s, EntryBody::ModelChange { model: "openai/new".into() }).unwrap();
+        store.append(&s, EntryBody::ThinkingLevelChange { level: Some(Effort::High) }).unwrap();
+        let later = store.append(&s, message(user("later"))).unwrap();
+        store.append(&s, compaction(&later)).unwrap();
+        let context = same(&store, &s);
+        assert_eq!((context.model.as_deref(), context.effort), (Some("openai/new"), Some(Effort::High)));
+        assert_eq!(context.messages.len(), 2);
+
+        // Another branch's entries stay out, and so does a first kept entry
+        // that isn't on this one.
+        store.set_leaf(&s, Some(&first)).unwrap();
+        store.append(&s, message(assistant("another answer"))).unwrap();
+        assert_eq!(same(&store, &s).messages.len(), 2);
+        store.append(&s, compaction(&later)).unwrap();
+        assert_eq!(same(&store, &s).messages.len(), 1);
+
+        // What the summary replaced isn't read: it could be anything.
+        store.db().execute("UPDATE entries SET body = '{}' WHERE id = ?1", [&*first]).unwrap();
+        assert_eq!(store.context(&s).unwrap().messages.len(), 1);
+        assert!(store.branch(&s).is_err());
     }
 
     #[test]
