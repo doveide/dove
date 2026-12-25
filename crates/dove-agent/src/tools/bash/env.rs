@@ -1,9 +1,9 @@
 //! The environment that keeps commands from waiting on a human: no pagers,
 //! no editors, no prompts, no progress animations, no colors.
 
-use std::{process::Command, sync::RwLock};
+use std::{path::Path, process::Command, sync::RwLock};
 
-use super::Shell;
+use super::{PreparedCommand, Shell};
 use crate::tools::Scratch;
 
 /// The user's own variables for every command (dove's Settings › Terminal ›
@@ -150,17 +150,17 @@ pub fn keys_removed() -> String {
 /// starts with: the first Git Bash process running takes `/tmp` for all of
 /// the user's from its own `TMP`, and a session's folder is gone when the
 /// session is, leaving every later one without a `/tmp`.
-pub(crate) fn session_command(shell: &Shell, line: &str, scratch: Option<&Scratch>) -> Command {
+pub(crate) fn session_command(shell: &Shell, line: &str, scratch: Option<&Scratch>, script_dir: Option<&Path>) -> PreparedCommand {
     let scratch = scratch.filter(|scratch| scratch.ensure());
-    let mut command = match scratch {
-        Some(scratch) if shell.is_git_bash() => shell.command(&scratch.git_bash_line(line)),
-        _ => shell.command(line),
+    let mut prepared = match scratch {
+        Some(scratch) if shell.is_git_bash() => shell.prepared_command(&scratch.git_bash_line(line), script_dir),
+        _ => shell.prepared_command(line, script_dir),
     };
-    command.envs(non_interactive_env());
-    scrub_std_command(&mut command);
-    command.envs(USER_ENV.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(k, v)| (k, v)));
+    prepared.command.envs(non_interactive_env());
+    scrub_std_command(&mut prepared.command);
+    prepared.command.envs(USER_ENV.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(k, v)| (k, v)));
     if let Some(scratch) = scratch.filter(|_| !shell.is_git_bash()) {
-        command.envs(scratch.env());
+        prepared.command.envs(scratch.env());
     }
-    command
+    prepared
 }

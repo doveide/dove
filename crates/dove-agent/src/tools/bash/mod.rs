@@ -40,6 +40,7 @@ pub(crate) use checks::outcome as check_outcome;
 pub(crate) use critical::{command_start, shell_script};
 pub use env::set_user_env;
 pub(crate) use env::{keys_removed, session_command};
+pub(crate) use shell::{PreparedCommand, ScriptFile};
 pub use shell::{Shell, ShellKind, shell};
 
 use self::{
@@ -308,7 +309,8 @@ impl Call {
         let instrumented = (shell.kind == ShellKind::Bash).then(|| checks::instrument(&self.line)).flatten();
         let status_file = instrumented.as_ref().map(|_| artifact_path(cx.artifacts_dir, &format!("{id}-checks")));
         let line = instrumented.as_ref().map_or(self.line.as_str(), |(line, _)| line.as_str());
-        let mut process = session_command(shell, line, cx.scratch.map(|scratch| &**scratch));
+        let PreparedCommand { command: mut process, mut script } =
+            session_command(shell, line, cx.scratch.map(|scratch| &**scratch), Some(cx.artifacts_dir));
         process.current_dir(&self.dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (key, value) in cx.env {
             process.env(key, value);
@@ -340,9 +342,13 @@ impl Call {
             _ => None,
         };
         let kept = match (ran.live.take(), services, why) {
-            (Some(running), Some(services), Some(why)) => services.adopt(&self.line, &self.dir, running, why, printed(&captured), cx).ok(),
+            (Some(mut running), Some(services), Some(why)) => {
+                running.script = script.take();
+                services.adopt(&self.line, &self.dir, running, why, printed(&captured), cx).ok()
+            }
             _ => None,
         };
+        drop(script);
         // A silence, or a server up, is news about a command that runs on,
         // not its failure.
         let runs_on = kept.is_some() && matches!(&ran.end, End::Waiting(WaitReason::Stalled { .. }) | End::Serving { .. });
