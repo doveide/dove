@@ -340,6 +340,7 @@ mod tests {
             shows_body: false,
             opened: None,
             time: None,
+            guard_id: None,
         }
     }
 

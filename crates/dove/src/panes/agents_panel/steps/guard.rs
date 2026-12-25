@@ -28,10 +28,27 @@ impl Kind for Guard {
         false
     }
 
-    /// Why it stepped in, muted, under its line.
-    fn body(&self, call: &ToolCall, _: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+    /// Collapsed: muted one-line summary (`reason`), once settled.
+    /// Expanded: full details panel showing what tripped the guard (command,
+    /// arguments, matched excerpt or judge verdict, rule description, sent
+    /// message, and any co-fired guards).
+    fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let source = body.view.source(body.at.from, cx)?;
-        let firing = source.read(cx).guards().iter().find(|firing| acts_on(firing, call))?;
+        let session = source.read(cx);
+        let firing = firing_for(step, call, session.guards())?;
+        let open = step.guard_id.as_ref().is_some_and(|id| body.view.open_guards.contains(&(body.at.from, id.clone())));
+        if open {
+            let details = crate::panes::agent::guard_details(firing, Some(call));
+            if !details.is_empty() {
+                return Some(
+                    div()
+                        .w_full()
+                        .pl(px(body.indent))
+                        .child(crate::panes::agent::render_guard_details(&details, body.t))
+                        .into_any_element(),
+                );
+            }
+        }
         let reason = reason(firing)?;
         let t = body.t;
         Some(
@@ -45,6 +62,17 @@ impl Kind for Guard {
                 .into_any_element(),
         )
     }
+}
+
+/// Look up the exact [`GuardFiring`] for `step`, preferring its `guard_id`
+/// and falling back to matching `call`.
+fn firing_for<'a>(step: &Step, call: &ToolCall, firings: &'a [GuardFiring]) -> Option<&'a GuardFiring> {
+    if let Some(id) = &step.guard_id
+        && let Some(found) = firings.iter().find(|firing| firing.id == *id)
+    {
+        return Some(found);
+    }
+    firings.iter().find(|firing| acts_on(firing, call))
 }
 
 /// Whether `firing` acted on `call`: its step, or one it dropped.
@@ -179,6 +207,7 @@ fn dropped(step: Step, call: &ToolCall) -> Step {
 /// A firing's line: "Guard  tests before push  paused · needs you".
 fn line(item: usize, firing: &GuardFiring, call: &ToolCall) -> Step {
     let tone = if waits(firing) { Tone::Needs } else { Tone::Quiet };
+    let opens = !crate::panes::agent::guard_details(firing, Some(call)).is_empty();
     Step {
         item,
         kind: ID,
@@ -190,10 +219,11 @@ fn line(item: usize, firing: &GuardFiring, call: &ToolCall) -> Step {
         counts: None,
         badge: Some(Badge::pill(crate::panes::agent::guard_outcome(firing, Some(call)), tone)),
         end: End::Took(None),
-        opens: false,
+        opens,
         shows_body: reason(firing).is_some(),
         opened: None,
         time: None,
+        guard_id: Some(firing.id.clone()),
     }
 }
 
@@ -239,6 +269,7 @@ mod tests {
             shows_body: false,
             opened: None,
             time: None,
+            guard_id: None,
         }
     }
 
@@ -286,6 +317,8 @@ mod tests {
         assert_eq!(steps[0].object, Object::Struck("git push origin main".into()));
         assert!(super::super::waits_on_you(&steps[1]), "the log says it waits for you");
         assert!(!steps[1].shows_body, "the pause's card says why");
+        assert!(steps[1].opens, "the guard step can expand to show what triggered it");
+        assert_eq!(steps[1].guard_id.as_deref(), Some("f1"));
     }
 
     #[test]

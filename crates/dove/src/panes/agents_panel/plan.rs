@@ -629,6 +629,72 @@ impl TaskView {
         let countdown = crate::panes::agent::guard_countdown_label(approval.expires_at, crate::panes::agent::guard_now_ms());
         let corner = guard_pause_corner(agent.as_deref(), countdown.as_deref());
         let corner_color = if countdown.is_some() { t.yellow } else { t.text_muted };
+        let call = firing
+            .and_then(|f| f.tool.as_ref().or_else(|| f.dropped.as_ref().and_then(|d| d.items.first())))
+            .or(approval.tool.as_ref())
+            .and_then(|tool_id| {
+                session.items().iter().find_map(|item| match item {
+                    dove_agents::Item::Tool(call) if &call.id == tool_id => Some(call),
+                    _ => None,
+                })
+            });
+        let details = firing
+            .map(|f| crate::panes::agent::guard_details(f, call))
+            .filter(|d| !d.is_empty())
+            .or_else(|| crate::panes::agent::guard_fallback_details(approval.detail.as_deref(), why.as_deref()));
+        let details_open = details.is_some() && self.open_guard_pauses.contains(&approval.id);
+        let toggle_id = approval.id.clone();
+        let hover_bg = t.surface_hover;
+        let summary_row = if details.is_some() {
+            let toggle_label = if details_open { "Hide details" } else { "Details" };
+            let chev_id = SharedString::from(format!("guard-pause-chev-{}", approval.id));
+            Some(
+                h_flex()
+                    .id(SharedString::from(format!("guard-pause-details-toggle-{}", approval.id)))
+                    .relative()
+                    .control(accesskit::Role::Button, format!("{toggle_label} for guard {what}"), t)
+                    .aria_expanded(details_open)
+                    .w_full()
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover_bg))
+                    .child(crate::panes::agent::guard_probe(format!("pause-details-{}", approval.id)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(t.text_secondary)
+                            .child(SharedString::from(why.unwrap_or_default())),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(4.))
+                            .items_center()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .child(div().text_size(px(11.)).text_color(t.text_muted).child(toggle_label))
+                            .child(crate::motion::chevron(chev_id, details_open, 12., t.text_muted)),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.open_guard_pauses.remove(&toggle_id) {
+                            this.open_guard_pauses.insert(toggle_id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            )
+        } else {
+            why.map(|why| {
+                div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(why)).into_any_element()
+            })
+        };
+        let details_panel = details.filter(|_| details_open).map(|details| crate::panes::agent::render_guard_details(&details, t));
         let button = |option: &str, label: &'static str, primary: bool| {
             approval.options.iter().any(|known| known.id.as_ref() == option).then(|| {
                 let (session, id, option): (Entity<AgentSession>, Arc<str>, Arc<str>) =
@@ -664,9 +730,8 @@ impl TaskView {
                     .child(div().flex_1())
                     .child(div().flex_none().text_size(px(11.)).text_color(corner_color).child(SharedString::from(corner))),
             )
-            .children(
-                why.map(|why| div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(why))),
-            )
+            .children(summary_row)
+            .children(details_panel)
             .child(
                 h_flex()
                     .w_full()

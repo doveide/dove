@@ -68,6 +68,7 @@ mod web;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -194,6 +195,10 @@ pub(super) struct Step {
     /// A time beside its end, for a [`Kind::timed`] kind: how long it has
     /// run so far (beside the spinner), or took (beside what failed).
     pub time: Option<Duration>,
+    /// For a [`guard::Guard`] step: its firing id (distinguishing it from the
+    /// tool call that shares `item`, so expanding the guard step never collides
+    /// with the tool call's expansion or element ids).
+    pub guard_id: Option<Arc<str>>,
 }
 
 /// Where a step is drawn: its transcript and item, for unique ids.
@@ -430,6 +435,7 @@ fn base(item: usize, call: &ToolCall, kind: &dyn Kind, facts: &Facts) -> Step {
         shows_body: false,
         opened: None,
         time,
+        guard_id: None,
     }
 }
 

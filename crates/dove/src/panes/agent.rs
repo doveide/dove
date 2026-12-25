@@ -12,8 +12,9 @@ mod guards;
 #[cfg(automation)]
 pub(crate) use guards::automation_targets as guard_targets;
 pub(crate) use guards::{
-    countdown_label as guard_countdown_label, now_unix_ms as guard_now_ms, outcome as guard_outcome, probe as guard_probe,
-    reason as guard_reason, subject as guard_subject,
+    countdown_label as guard_countdown_label, details as guard_details, fallback_details as guard_fallback_details,
+    now_unix_ms as guard_now_ms, outcome as guard_outcome, probe as guard_probe, reason as guard_reason,
+    render_details_box as render_guard_details, subject as guard_subject,
 };
 pub(crate) mod history;
 pub(crate) mod turns;

@@ -54,6 +54,7 @@ pub(super) fn step(item: usize, text: &str, facts: &Facts) -> Step {
         // Opened, its text is under it: the line is the verb alone.
         opened: Some(Object::Nothing),
         time: None,
+        guard_id: None,
     }
 }
 

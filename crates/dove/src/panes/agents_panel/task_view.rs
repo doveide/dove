@@ -166,6 +166,13 @@ pub struct TaskView {
     pub(super) logs_toggled: HashMap<(From, usize), bool>,
     /// The steps opened, by transcript and item.
     pub(super) open_steps: HashSet<(From, usize)>,
+    /// Expanded guard steps in work logs, keyed by transcript and guard firing
+    /// id (separate from `open_steps` because a guard shares `step.item` with
+    /// the tool call it acted on).
+    pub(super) open_guards: HashSet<(From, Arc<str>)>,
+    /// Guard pause cards currently showing their expandable trigger details,
+    /// keyed by approval id.
+    pub(super) open_guard_pauses: HashSet<Arc<str>>,
     /// The kinds opened in long logs: transcript, the log's first item, kind.
     pub(super) open_groups: HashSet<(From, usize, SharedString)>,
     /// The long logs showing every step rather than their kinds.
@@ -303,6 +310,8 @@ impl TaskView {
             reply_tick: 0,
             logs_toggled: HashMap::new(),
             open_steps: HashSet::new(),
+            open_guards: HashSet::new(),
+            open_guard_pauses: HashSet::new(),
             open_groups: HashSet::new(),
             all_steps: HashSet::new(),
             failed_only: HashSet::new(),
@@ -368,6 +377,7 @@ impl TaskView {
             self.editing = None;
             self.open_compactions.clear();
             self.open_compaction_groups.clear();
+            self.open_guard_pauses.clear();
             self.attach(session, window, cx);
         }
     }
@@ -1164,6 +1174,7 @@ impl TaskView {
     fn forget_logs(&mut self) {
         self.logs_toggled.clear();
         self.open_steps.clear();
+        self.open_guards.clear();
         self.open_groups.clear();
         self.all_steps.clear();
         self.failed_only.clear();
@@ -3516,6 +3527,7 @@ mod tests {
             shows_body,
             opened: None,
             time: None,
+            guard_id: None,
         }
     }
 
