@@ -440,6 +440,39 @@ fn a_finished_agent_comes_back_to_answer_a_question() {
     assert_eq!(h.requests_of("Maker").len(), 2);
 }
 
+/// The same after dove restarted: the agent answers from its saved
+/// transcript.
+#[test]
+fn an_agent_that_finished_before_a_restart_comes_back_to_answer() {
+    let dir = scratch();
+    let script = |ctx: &Context| match (me(ctx).as_str(), user_texts(ctx).iter().any(|text| text.contains("And now?"))) {
+        ("Maker", _) if !ran(ctx, "yield") => tool("yield", json!({ "result": "The key is kept in src/keys.rs." })),
+        ("Maker", _) => tool("yield", json!({ "result": "In src/keys.rs, as I reported." })),
+        (_, false) if !ran(ctx, "task") => {
+            tool("task", json!({ "context": "c", "blocking": true, "tasks": [{ "name": "Maker", "task": "Make it." }] }))
+        }
+        (_, true) if !ran(ctx, "ask_agent") => {
+            tool("ask_agent", json!({ "to": "Maker", "question": "Where is the key?", "timeout_seconds": 60 }))
+        }
+        _ => say("Done."),
+    };
+    let mut first = Harness::start(dir.clone(), None, script, lead_tools);
+    first.owns_dir = false;
+    first.send(Command::Prompt { text: "Make the key store of this app".into(), attachments: Vec::new() });
+    first.until_status(Status::Done);
+    let session = first.sessions.list_recent(&dir.join("project"), 1).unwrap()[0].id.to_string().into();
+    drop(first);
+
+    let mut second = Harness::open(dir, None, Some(session), script, lead_tools);
+    second.send(Command::Prompt { text: "And now?".into(), attachments: Vec::new() });
+    second.until_status(Status::Done);
+    let lead = second.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let (_, answer, _) = results(&lead).into_iter().find(|(tool, ..)| tool == "ask_agent").unwrap();
+    assert!(answer.contains("In src/keys.rs, as I reported."), "{answer}");
+    let asked = user_texts(&second.requests_of("Maker")[0]);
+    assert!(asked[0].contains("Make it.") && asked.last().unwrap().contains("Where is the key?"), "{asked:?}");
+}
+
 /// What a worker leaves open goes on the board under its name; the lead
 /// reads it with the result and the next worker starts with it.
 #[test]

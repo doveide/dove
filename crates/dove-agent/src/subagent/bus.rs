@@ -114,9 +114,10 @@ pub(crate) type Relay = Arc<dyn Fn(Outgoing<'_>) + Send + Sync>;
 /// A question for an agent of the run that already finished: the agent
 /// comes back from its own transcript to answer it.
 pub(crate) struct Revive {
-    /// The finished agent's name and its node.
+    /// The finished agent's name and its node (`None`: it finished before
+    /// dove restarted; its definition's in the built-in flow).
     pub name: Arc<str>,
-    pub node: NodePath,
+    pub node: Option<NodePath>,
     /// Who asks, and the question's id and text.
     pub asker: Arc<str>,
     pub question: i64,
@@ -369,6 +370,7 @@ CREATE TABLE IF NOT EXISTS flock_agents (
     peers      TEXT,
     parent     TEXT,
     spec       TEXT,
+    findings   TEXT,
     PRIMARY KEY (session_id, name)
 );
 
@@ -420,6 +422,7 @@ fn create_schema(db: &Connection) -> rusqlite::Result<()> {
         ("flock_agents", "peers"),
         ("flock_agents", "parent"),
         ("flock_agents", "spec"),
+        ("flock_agents", "findings"),
         ("flock_tasks", "cut_from"),
     ];
     for (table, column) in newer {
@@ -648,6 +651,30 @@ impl Store {
         self.db()
             .execute(&format!("UPDATE flock_agents SET {column} = ?3 WHERE session_id = ?1 AND name = ?2"), params![session, name, text])?;
         Ok(())
+    }
+
+    /// Add `findings`, a review's of what the finished agent `name` changed:
+    /// it starts with them when it comes back.
+    fn keep_findings(&self, session: &str, name: &str, findings: &str) -> anyhow::Result<()> {
+        self.db().execute(
+            "UPDATE flock_agents SET findings = COALESCE(findings || char(10), '') || ?3 WHERE session_id = ?1 AND name = ?2",
+            params![session, name, findings],
+        )?;
+        Ok(())
+    }
+
+    /// What [`Self::keep_findings`] kept for `name`, once.
+    fn take_findings(&self, session: &str, name: &str) -> anyhow::Result<Option<String>> {
+        let db = self.db();
+        let row = params![session, name];
+        let found = db
+            .query_row("SELECT findings FROM flock_agents WHERE session_id = ?1 AND name = ?2", row, |row| row.get(0))
+            .optional()?
+            .flatten();
+        if found.is_some() {
+            db.execute("UPDATE flock_agents SET findings = NULL WHERE session_id = ?1 AND name = ?2", row)?;
+        }
+        Ok(found)
     }
 
     /// What it did last, and the files it changed (added to the ones
@@ -1019,6 +1046,9 @@ struct Seat {
     peers: Option<BTreeSet<Arc<str>>>,
     /// It has the team's brief: from now on it is told what is new in it.
     briefed: bool,
+    /// It finished before dove restarted: the seat keeps its name, so it can
+    /// be asked.
+    earlier: bool,
 }
 
 struct Run {
@@ -1043,9 +1073,6 @@ struct Run {
     /// user's flow, over a can-talk wire); `None`: a finished agent can't be
     /// asked.
     reviver: Option<Reviver>,
-    /// What a review found in the changes of agents that had finished, by
-    /// agent: it starts with them when it comes back.
-    findings: HashMap<Arc<str>, Vec<String>>,
     /// Questions asked this flow run over each can-talk wire, by the
     /// asker's node and the asked one's (their limit is the wire's).
     asked: HashMap<(NodePath, NodePath), u32>,
@@ -1170,7 +1197,6 @@ impl Hub {
             talk: None,
             flow_run: None,
             reviver: None,
-            findings: HashMap::new(),
             asked: HashMap::new(),
             team: false,
             adopt: false,
@@ -1191,6 +1217,9 @@ impl Hub {
         lead.last_contract_seq = read;
         let told = lead.told_to_stop.clone();
         st.seats.insert(key, lead);
+        if resumed && recovers {
+            st.seat_finished(key);
+        }
         st.roster += 1;
         drop(st);
         self.changed.notify_all();
@@ -1219,6 +1248,8 @@ impl Hub {
             unique = format!("{base}-{n}").into();
             n += 1;
         }
+        // Back at work: its seat from before the restart goes.
+        st.seats.retain(|_, seat| !(seat.run == run && seat.earlier && seat.name.eq_ignore_ascii_case(&unique)));
         let mut seat = seat(run, unique.clone(), role.into(), Some(parent), model);
         seat.node = node;
         let told = seat.told_to_stop.clone();
@@ -1361,7 +1392,6 @@ impl Hub {
             talk: None,
             flow_run: None,
             reviver: None,
-            findings: HashMap::new(),
             asked: HashMap::new(),
             team: true,
             adopt,
@@ -1510,6 +1540,7 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         overlaps: Vec::new(),
         peers: None,
         briefed: false,
+        earlier: false,
     }
 }
 
@@ -1625,6 +1656,25 @@ impl State {
         let seat = self.seats.get(&key).ok_or("You have left the Flock.")?;
         let run = self.runs.get(&seat.run).ok_or("Your Flock run has ended.")?;
         Ok((seat, run))
+    }
+
+    /// Seat the agents of `run`, a resumed one, that finished before dove
+    /// restarted.
+    fn seat_finished(&mut self, run: u64) {
+        let Some(Run { store, session, .. }) = self.runs.get(&run) else { return };
+        let mut saved = store.saved_agents(session).unwrap_or_default();
+        saved.retain(|agent| agent.status == "done");
+        let first = self.next + 1;
+        self.next += saved.len() as u64;
+        let key_of = |name: &str| (first..).zip(&saved).find(|(_, agent)| same_name(&agent.name, name)).map(|(key, _)| key);
+        for (key, agent) in (first..).zip(&saved) {
+            let parent = agent.parent.as_deref().and_then(key_of).unwrap_or(run);
+            let role = agent.role.as_deref().unwrap_or(&agent.agent);
+            let mut seat = seat(run, agent.name.as_str().into(), role.into(), Some(parent), "");
+            seat.presence = Presence::Done;
+            seat.earlier = true;
+            self.seats.insert(key, seat);
+        }
     }
 
     /// Everyone in `run`, oldest first.
@@ -1775,8 +1825,8 @@ impl State {
         }
         let key = *named.last()?;
         let seat = &self.seats[&key];
-        let node = seat.node.clone()?;
-        if seat.proxy.is_some() || run.talk.as_ref().is_some_and(|policy| !policy.allows(me.node.as_ref(), Some(&node), Kin::Other)) {
+        let node = seat.node.clone();
+        if seat.proxy.is_some() || run.talk.as_ref().is_some_and(|policy| !policy.allows(me.node.as_ref(), node.as_ref(), Kin::Other)) {
             return None;
         }
         let saved = run.store.saved_agents(&run.session).ok()?;
@@ -2164,7 +2214,8 @@ impl Member {
             let children: Vec<u64> = st.members(me.run).into_iter().filter(|key| st.seats[key].parent == Some(self.key)).collect();
             let mut targets = Vec::new();
             for name in names.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
-                let found = children.iter().find(|key| same_name(&st.seats[*key].name, name));
+                // (The newest: one that was resumed left a finished seat.)
+                let found = children.iter().rfind(|key| same_name(&st.seats[*key].name, name));
                 targets.push(*found.ok_or(format!("`{name}` isn't one of your workers (`agents` lists them)."))?);
             }
             if names.is_empty() {
@@ -2489,8 +2540,11 @@ impl Member {
                 }
                 None if seats.is_empty() => {}
                 None => {
-                    st.runs.get_mut(&run_key)?.findings.entry(author).or_default().extend(findings);
-                    kept.push(named);
+                    let run = st.runs.get(&run_key)?;
+                    match run.store.keep_findings(&run.session, &author, &findings.join("\n")) {
+                        Ok(()) => kept.push(named),
+                        Err(error) => log::warn!("flock: can't keep the findings for @{author}: {error:#}"),
+                    }
                 }
             }
         }
@@ -2510,10 +2564,11 @@ impl Member {
 
     /// What reviews found in this agent's changes after it finished, once.
     pub fn take_findings(&self) -> Option<String> {
-        let mut st = self.hub.lock();
-        let run = st.seats.get(&self.key)?.run;
-        let findings = st.runs.get_mut(&run)?.findings.remove(&self.name)?;
-        Some(format!("A review of what you changed found:\n{}", findings.join("\n")))
+        let findings = self.with_run(|run| run.store.take_findings(&run.session, &self.name)).unwrap_or_else(|error| {
+            log::warn!("flock: can't read the findings for @{}: {error}", self.name);
+            None
+        });
+        Some(format!("A review of what you changed found:\n{}", findings?))
     }
 
     /// What [`Self::changed`] left for this agent to read, once.
@@ -3248,6 +3303,8 @@ impl Member {
         let spawned = std::thread::Builder::new().name("dove-flock-revive".into()).spawn(move || {
             reviver(revive);
             finished.store(true, Ordering::SeqCst);
+            // (So the asker's wait looks again.)
+            hub.lock().version += 1;
             hub.changed.notify_all();
         });
         if let Err(error) = spawned {
@@ -3528,8 +3585,13 @@ impl Member {
         let mut out = format!("You are @{}.\n", self.name);
         let saved = run.store.saved_agents(&run.session).unwrap_or_default();
         // Only whom its flow lets it reach (everyone in the built-in flow).
+        let mut earlier = Vec::new();
         for key in st.members(me.run).into_iter().filter(|key| *key == self.key || st.may_talk(self.key, *key)) {
             let seat = &st.seats[&key];
+            if seat.earlier {
+                earlier.push(format!("@{}", seat.name));
+                continue;
+            }
             let relation = if key == self.key {
                 " (you)"
             } else if Some(key) == me.parent {
@@ -3562,6 +3624,11 @@ impl Member {
                 out.push_str(&doing(task.as_deref(), now.as_deref(), &files));
             }
             out.push('\n');
+        }
+        // (In a user's flow they can't be asked.)
+        if !earlier.is_empty() && run.talk.is_none() {
+            earlier.reverse();
+            out.push_str(&format!("Finished before dove restarted (`ask_agent` brings one back to answer): {}.\n", few(&earlier)));
         }
         out.push_str("Channels: #flock (everyone)");
         for (name, members) in &run.channels {

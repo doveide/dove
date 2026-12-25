@@ -1001,13 +1001,13 @@ impl Spawner {
         self.run_jobs(&jobs, context, &Arc::default(), 0, abort, true).pop().expect("one job ran")
     }
 
-    /// `revive.name`, a finished agent of flow node `revive.node`, comes
+    /// `revive.name`, a finished agent (of flow node `revive.node`), comes
     /// back from its own transcript to answer `revive.question`: it answers
     /// on the bus (or its result does), its result goes to nobody else and
     /// nothing after its node runs again. Blocking.
     pub fn answer_finished(&self, revive: Revive) {
         let spec = TaskSpec { task: answer_prompt(&revive), resume: Some(revive.name.to_string()), ..TaskSpec::default() };
-        let Some(mut job) = self.prepare_items(vec![(spec, None)], Some(&revive.node)).pop() else { return };
+        let Some(mut job) = self.prepare_items(vec![(spec, None)], revive.node.as_ref()).pop() else { return };
         job.answers = Some(revive.question);
         let abort = self.background_abort.clone();
         self.run_seated(&job, "", &Arc::default(), false, &abort, true);

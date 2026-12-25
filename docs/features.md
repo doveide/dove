@@ -926,7 +926,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   a message; finished, at the start of their next assignment (`task` with `resume`), so the lead
   doesn't write them out again. An agent can decline its assignment (`yield` with `declined`);
   that, or its model refusing, reaches the lead as `declined` with the reason, for the user to
-  decide, instead of as a failure to try again.
+  decide, instead of as a failure to try again. All of this holds after dove restarts: in a
+  reopened chat the agents that finished can be asked, `agents` names them, and findings for them
+  are kept.
 - **Loose ends go on the board** — an agent hands in what someone should still pick up (work undone
   or unchecked, a problem outside its assignment) as `open` beside its `yield` result. Each becomes
   an open item on the task board that names who left it; the lead reads them with the result, and
