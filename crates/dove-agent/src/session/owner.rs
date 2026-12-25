@@ -17,6 +17,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, PoisonError},
+    time::Duration,
 };
 
 /// The locks this process holds, with how many sessions hold each.
@@ -25,6 +26,18 @@ static HELD: LazyLock<Mutex<HashMap<PathBuf, (File, usize)>>> = LazyLock::new(Mu
 /// Another live process has the session open.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Elsewhere;
+
+/// How long [`own`] waits before it believes a lock is another process's:
+/// [`holder`] holds one for an instant to see whether it can.
+const PROBE: Duration = Duration::from_millis(20);
+
+/// Who has a session open ([`holder`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Holder {
+    Nobody,
+    ThisProcess,
+    AnotherProcess,
+}
 
 /// The session is this process's until this is dropped.
 #[derive(Debug)]
@@ -59,7 +72,14 @@ pub(crate) fn own(agent_dir: &Path, session: &str) -> Result<Owned, Elsewhere> {
             return Ok(Owned { path: None });
         }
     };
-    match file.try_lock() {
+    let locked = file.try_lock().or_else(|error| match error {
+        TryLockError::WouldBlock => {
+            std::thread::sleep(PROBE);
+            file.try_lock()
+        }
+        error => Err(error),
+    });
+    match locked {
         Ok(()) => {
             held.insert(path.clone(), (file, 1));
             Ok(Owned { path: Some(path) })
@@ -69,6 +89,20 @@ pub(crate) fn own(agent_dir: &Path, session: &str) -> Result<Owned, Elsewhere> {
             log::warn!("can't lock {}: {error}", path.display());
             Ok(Owned { path: None })
         }
+    }
+}
+
+/// Which process has `session` open now.
+pub(crate) fn holder(agent_dir: &Path, session: &str) -> Holder {
+    let path = lock_path(agent_dir, session);
+    if HELD.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&path) {
+        return Holder::ThisProcess;
+    }
+    // Shared, so that two processes looking at once don't take each other
+    // for the owner.
+    match OpenOptions::new().read(true).write(true).open(&path).map(|file| file.try_lock_shared()) {
+        Ok(Err(TryLockError::WouldBlock)) => Holder::AnotherProcess,
+        _ => Holder::Nobody,
     }
 }
 
@@ -159,10 +193,12 @@ mod tests {
         let dir = scratch();
         let other = AnotherProcess::holding(&dir, "s1");
         assert_eq!(own(&dir, "s1").map(|_| ()), Err(Elsewhere), "held by a live process");
+        assert_eq!((holder(&dir, "s1"), holder(&dir, "s2")), (Holder::AnotherProcess, Holder::Nobody));
         // Other sessions are nobody's.
         let mine = own(&dir, "s2").expect("free");
         // The process that holds one opens it again as the same owner.
         let again = own(&dir, "s2").expect("this process's already");
+        assert_eq!(holder(&dir, "s2"), Holder::ThisProcess);
         drop(mine);
         assert!(another_process_would_fail(&dir, "s2"), "still held through the second");
         drop(again);

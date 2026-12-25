@@ -430,6 +430,11 @@ impl SessionStore {
         Ok(Self { path: Some(path), ..store })
     }
 
+    /// The folder of the database's file; `None` in memory.
+    pub(crate) fn agent_dir(&self) -> Option<&Path> {
+        self.path.as_deref()?.parent()
+    }
+
     fn init(mut db: Connection) -> anyhow::Result<Self> {
         db.busy_timeout(Duration::from_secs(5))?;
         // Every transaction here reads, then writes. A deferred one takes the write lock only at

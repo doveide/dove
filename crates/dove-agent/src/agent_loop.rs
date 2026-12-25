@@ -5808,10 +5808,10 @@ impl Agent {
                     {
                         log::warn!("can't keep the session's approval mode: {error:#}");
                     }
+                    self.owned = owner::own(&self.shared.agent_dir, &id).ok();
                     if let Some(flock) = &self.flock {
                         flock.set_session(&id);
                     }
-                    self.owned = owner::own(&self.shared.agent_dir, &id).ok();
                     (self.emit)(Event::SessionId(id.to_string().into()));
                     *session = Some(id);
                 }

@@ -1090,6 +1090,66 @@ fn only_the_tasks_doves_closing_took_from_an_agent_are_its_own_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two dove processes (dove and the `flock` command) share the database: a
+/// task at work in one reads of those at work in the other, for as long as
+/// that process has their session open.
+#[test]
+fn a_task_hears_of_one_at_work_in_another_dove_process() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-distant-{}", uuid::Uuid::now_v7()));
+    let place = dir.join("project");
+    std::fs::create_dir_all(&place).unwrap();
+    // Each with a hub and a connection of its own.
+    let dove = |session: &str| {
+        let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+        let lead = Hub::new().join_root(Some(sessions), None, Arc::new(|_| {}));
+        lead.set_place(&place);
+        lead.set_presence(Presence::Working, None);
+        lead.working_on(&format!("Fix the parser for {session}"));
+        lead.set_session(session);
+        lead
+    };
+    let (here, there) = (dove("s1"), dove("s2"));
+    let helper = there.join_child("Helper", "worker", "m", None);
+    helper.set_presence(Presence::Working, None);
+    helper.changed(&[place.join("parser.rs")]);
+
+    // The other process holds its session (a handle of its own stands in).
+    let lock = crate::session::owner::lock_path(&dir, "s2");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).unwrap();
+    held.try_lock().expect("nobody else holds it");
+    let line = "- a task, 1 agent running — task: \"Fix the parser for s2\"; changed: parser.rs\n";
+    let met = here.meet_neighbors().unwrap();
+    assert!(met.contains(line) && met.contains("another dove") && !met.contains("by name"), "{met}");
+    assert_eq!(here.meet_neighbors(), None, "told once");
+    assert!(here.roster().unwrap().contains(line));
+    // Both changed a file: whoever does so second hears of it, once.
+    here.changed(&[place.join("lexer.rs")]);
+    assert_eq!(here.take_overlaps(), None);
+    here.changed(&[place.join("parser.rs")]);
+    let note = here.take_overlaps().unwrap();
+    assert!(note.contains("(\"Fix the parser for s2\") and yours both changed parser.rs"), "{note}");
+    here.changed(&[place.join("parser.rs")]);
+    assert_eq!(here.take_overlaps(), None);
+
+    // Its turn is over: nobody is at work there.
+    helper.finish("", true, End::Done);
+    there.set_presence(Presence::Idle, None);
+    assert!(!here.roster().unwrap().contains("another dove"));
+    // At work again, then gone without a word (a crash drops the lock).
+    there.set_presence(Presence::Working, None);
+    assert!(here.roster().unwrap().contains("another dove"));
+    drop(held);
+    // (A process another test starts keeps a copy of the handle for a moment.)
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        !here.roster().unwrap().contains("another dove")
+    });
+    assert!(gone, "{}", here.roster().unwrap());
+    drop((helper, there, here));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two tasks at work in `one`, and one at work in `two`.
 fn tasks_in(one: &Path, two: &Path) -> [Arc<Member>; 3] {
     let hub = Hub::new();

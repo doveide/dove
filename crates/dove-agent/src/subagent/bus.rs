@@ -34,7 +34,8 @@
 //!   the lead, is never filtered; the built-in flow (no policy) is open.
 //! - **Other tasks.** Sessions working in one project (`neighbors`) hear of
 //!   each other: a lead at the start of its turn, and whoever changes a file
-//!   another working task changed.
+//!   another working task changed. Those of another dove process are read
+//!   from the database, and can't be messaged.
 //!
 //! The UI sees `Event::AgentMessage` and `Event::TaskBoard` on the session
 //! of every run involved.
@@ -53,11 +54,14 @@ use dove_agent_model::{BoardTask, Event, FlowEvent, MessageKind, Pulse, TaskStat
 use dove_llm::{AbortSignal, Content, Message, ToolResultMessage};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::neighbors::{Place, Work};
+use super::neighbors::{Distant, Place, Posting, Work};
 use crate::{
     agent_loop::{Emit, now_ms},
     flow::{Kin, NodePath, RunId, TalkPolicy},
-    session::{Entry, EntryBody, SessionStore},
+    session::{
+        Entry, EntryBody, SessionStore,
+        owner::{self, Holder},
+    },
     team::wire::AgentInfo,
     tools::util::canonical_key,
 };
@@ -372,6 +376,16 @@ CREATE TABLE IF NOT EXISTS flock_agents (
     spec       TEXT,
     findings   TEXT,
     PRIMARY KEY (session_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS flock_presence (
+    session_id TEXT PRIMARY KEY,
+    project    TEXT NOT NULL,
+    folder     TEXT NOT NULL,
+    ask        TEXT NOT NULL,
+    files      TEXT NOT NULL,
+    agents     INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS flock_entries (
@@ -820,6 +834,54 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// What `session` says of itself to other dove processes; `None`: it
+    /// isn't at work.
+    fn publish(&self, session: &str, posting: Option<&Posting>) -> anyhow::Result<()> {
+        let db = self.db();
+        match posting {
+            Some(it) => db.execute(
+                "INSERT OR REPLACE INTO flock_presence (session_id, project, folder, ask, files, agents, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![session, it.project, it.folder, it.ask, it.files, it.agents as i64, now_ms()],
+            )?,
+            None => db.execute("DELETE FROM flock_presence WHERE session_id = ?1", [session])?,
+        };
+        Ok(())
+    }
+
+    /// The tasks at work on `project` in other dove processes. What a
+    /// process that is gone left goes.
+    fn distant(&self, project: &Path) -> anyhow::Result<Vec<Distant>> {
+        let Store::Sessions(sessions) = self else { return Ok(Vec::new()) };
+        let Some(agent_dir) = sessions.agent_dir() else { return Ok(Vec::new()) };
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT session_id, project, folder, ask, files, agents, updated_at FROM flock_presence WHERE project = ?1 \
+             ORDER BY session_id",
+        )?;
+        let rows = statement.query_map([project.to_string_lossy()], |row| {
+            let posting = Posting {
+                project: row.get(1)?,
+                folder: row.get(2)?,
+                ask: row.get(3)?,
+                files: row.get(4)?,
+                agents: row.get::<_, i64>(5)?.try_into().unwrap_or(0),
+            };
+            Ok((Distant::new(row.get(0)?, posting), row.get::<_, i64>(6)?))
+        })?;
+        let mut distant = Vec::new();
+        for (task, at) in rows.collect::<Result<Vec<_>, _>>()? {
+            match owner::holder(agent_dir, &task.session) {
+                Holder::AnotherProcess => distant.push(task),
+                Holder::ThisProcess => {}
+                Holder::Nobody => {
+                    db.execute("DELETE FROM flock_presence WHERE session_id = ?1 AND updated_at = ?2", params![task.session, at])?;
+                }
+            }
+        }
+        Ok(distant)
+    }
+
     /// The open ones, and who put each on the board.
     fn open_tasks(&self, session: &str) -> anyhow::Result<Vec<(BoardTask, String)>> {
         let db = self.db();
@@ -1100,6 +1162,11 @@ struct Run {
     contracts: super::mailbox_policy::ContractLedger,
     /// What it is working on, for the other tasks of its project.
     work: Work,
+    /// Its session is saved, and this process's: other dove processes read
+    /// of it.
+    posts: bool,
+    /// What they read now.
+    posted: Option<Posting>,
 }
 
 /// Longest title of a loose end on the board, in characters; the item's
@@ -1198,7 +1265,12 @@ impl Hub {
         }
         let resumed = session.is_some();
         let session = session.map_or_else(|| format!("run-{}", uuid::Uuid::now_v7()), str::to_owned);
-        let recovered = if resumed && recovers { recover(&store, &session) } else { None };
+        let posts = resumed && recovers;
+        let recovered = if posts { recover(&store, &session) } else { None };
+        // What a crash left there.
+        if posts && let Err(error) = store.publish(&session, None) {
+            log::warn!("flock: can't take back what the run said of itself: {error:#}");
+        }
         let contracts = if resumed { saved_brief(&store, &session) } else { Default::default() };
         let read = contracts.latest_seq();
         let run = Run {
@@ -1217,6 +1289,8 @@ impl Hub {
             adopt: false,
             contracts,
             work: Work::default(),
+            posts,
+            posted: None,
         };
         // A team run waiting for a store takes this one: ids must be common.
         for team in st.runs.values_mut().filter(|run| run.adopt) {
@@ -1296,7 +1370,11 @@ impl Hub {
                 }
             }
         } else if seat.parent.is_none() {
-            st.runs.remove(&run);
+            if let Some(Run { store, session, posted: Some(_), .. }) = st.runs.remove(&run)
+                && let Err(error) = store.publish(&session, None)
+            {
+                log::warn!("flock: can't take back what the run said of itself: {error:#}");
+            }
             st.seats.retain(|_, seat| seat.run != run);
             st.roster += 1;
         } else {
@@ -1341,6 +1419,7 @@ impl Hub {
                     log::warn!("flock: can't record how @{name} ended: {error:#}");
                 }
             }
+            st.publish(run);
         }
         st.version += 1;
         self.changed.notify_all();
@@ -1413,6 +1492,8 @@ impl Hub {
             adopt,
             contracts: Default::default(),
             work: Work::default(),
+            posts: false,
+            posted: None,
         };
         st.runs.insert(key, run);
         key
@@ -1733,20 +1814,55 @@ impl State {
         keys
     }
 
+    /// Tell other dove processes what `run` is at work on, where that
+    /// changed.
+    fn publish(&mut self, run: u64) {
+        let (at_work, agents) = (self.at_work(run), self.running(run));
+        let Some(run) = self.runs.get_mut(&run).filter(|run| run.posts) else { return };
+        let posting = if at_work { run.work.posting(agents) } else { None };
+        if posting == run.posted {
+            return;
+        }
+        match run.store.publish(&run.session, posting.as_ref()) {
+            Ok(()) => run.posted = posting,
+            Err(error) => log::warn!("flock: can't tell other doves what the run is doing: {error:#}"),
+        }
+    }
+
+    /// The tasks at work in the project of `run` in other dove processes.
+    fn distant(&self, run: u64) -> Vec<Distant> {
+        let Some(run) = self.runs.get(&run) else { return Vec::new() };
+        let Some(place) = &run.work.place else { return Vec::new() };
+        let mut distant = run.store.distant(&place.project).unwrap_or_else(|error| {
+            log::warn!("flock: can't read what other doves are doing: {error:#}");
+            Vec::new()
+        });
+        // (This chat itself, open there too.)
+        distant.retain(|task| task.session != run.session);
+        distant
+    }
+
+    /// How many live agents the lead of `run` has.
+    fn running(&self, run: u64) -> usize {
+        self.members(run).into_iter().filter(|key| *key != run && self.live(*key)).count()
+    }
+
     /// Another task (a run, whose key is its lead's) as `run`'s agents read
     /// of it.
     fn neighbor_line(&self, run: u64, other: u64) -> Option<String> {
         let (lead, work) = (self.seats.get(&other)?, &self.runs.get(&other)?.work);
-        let agents = self.members(other).into_iter().filter(|key| *key != other && self.live(*key)).count();
-        let mut line = format!("- @{}, {}", lead.name, status_name(lead));
-        if agents > 0 {
-            line.push_str(&format!(", {agents} agent{} running", if agents == 1 { "" } else { "s" }));
-        }
-        line.push_str(&work.elsewhere(&self.runs.get(&run)?.work));
-        let given = |text: &str| (!text.is_empty()).then(|| text.to_owned());
-        line.push_str(&doing(given(&work.ask).as_deref(), given(&work.now).as_deref(), &work.files()));
-        line.push('\n');
-        Some(line)
+        let who = format!("@{}, {}", lead.name, status_name(lead));
+        Some(task_line(&who, self.running(other), work, &self.runs.get(&run)?.work))
+    }
+
+    /// Those of `distant`, as `run`'s agents read of them; empty for none.
+    fn distant_lines(&self, run: u64, distant: &[Distant]) -> String {
+        let Some(mine) = self.runs.get(&run).filter(|_| !distant.is_empty()) else { return String::new() };
+        let mut text = "At work in this project from another dove or the `flock` command (you can't message these: tell the user \
+                        if your changes would meet theirs):\n"
+            .to_owned();
+        text.extend(distant.iter().take(NEIGHBORS_SHOWN).map(|task| task_line("a task", task.agents, &task.work, &mine.work)));
+        text
     }
 
     /// The live agent `name` of the run whose session is `session` (a worker
@@ -2450,11 +2566,21 @@ impl Member {
     pub fn set_place(&self, cwd: &Path) {
         let place = Place::of(cwd);
         self.with_work(|work| work.place = Some(place));
+        self.publish();
     }
 
     /// The user asked `prompt` of this root.
     pub fn working_on(&self, prompt: &str) {
         self.with_work(|work| work.asked(prompt));
+        self.publish();
+    }
+
+    /// Other dove processes read what its run is at work on now.
+    fn publish(&self) {
+        let mut st = self.hub.lock();
+        if let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) {
+            st.publish(run);
+        }
     }
 
     /// This root's latest tool call (a worker's is [`Self::record_activity`]).
@@ -2473,7 +2599,8 @@ impl Member {
     /// It changed `files` in the project itself (not in a copy of its own).
     /// Where another task at work changed one of them too, both hear of it,
     /// once a file: this agent, and the other task's lead. Where another
-    /// agent of its own team changed one last, that agent does.
+    /// agent of its own team changed one last, that agent does. A task of
+    /// another dove process hears of it when it changes that file again.
     pub fn changed(&self, files: &[PathBuf]) {
         let mut files: Vec<PathBuf> = files.iter().map(|file| canonical_key(file)).collect();
         files.sort_unstable();
@@ -2514,6 +2641,20 @@ impl Member {
                 }
             }
         }
+        for other in st.distant(run) {
+            let Some(mine) = st.runs.get_mut(&run).map(|run| &mut run.work) else { continue };
+            let shared: Vec<String> = mine.meet(&files, &other).iter().map(|file| mine.shown(file)).collect();
+            if let Some(seat) = st.seats.get_mut(&self.key).filter(|_| !shared.is_empty()) {
+                seat.overlaps.push(format!(
+                    "A task in another dove or the `flock` command{} and yours both changed {}. Read the current text before \
+                     editing there again and keep what that task wrote. You can't message it: tell the user if the changes \
+                     don't fit together.",
+                    asked_of(&other.work.ask),
+                    few(&shared)
+                ));
+            }
+        }
+        st.publish(run);
     }
 
     /// Send what `review` (a result with `issues`, each with its `path`,
@@ -2719,21 +2860,24 @@ impl Member {
         let mut st = self.hub.lock();
         let run = st.seats.get(&self.key).filter(|seat| seat.parent.is_none())?.run;
         let others: Vec<u64> = st.neighbors(run).into_iter().filter(|other| st.at_work(*other)).collect();
-        let met: Vec<(Arc<str>, String)> =
+        let distant = st.distant(run);
+        let mut met: Vec<(Arc<str>, String)> =
             others.iter().filter_map(|other| Some((st.seats.get(other)?.name.clone(), st.runs.get(other)?.work.ask.clone()))).collect();
+        met.extend(distant.iter().map(|task| (task.session.as_str().into(), task.work.ask.clone())));
         let work = &mut st.runs.get_mut(&run)?.work;
         if work.introduced == met {
             return None;
         }
         work.introduced = met;
         let lines: String = others.iter().take(NEIGHBORS_SHOWN).filter_map(|other| st.neighbor_line(run, *other)).collect();
-        (!lines.is_empty()).then(|| {
-            format!(
-                "<flock-briefing>\nOther tasks are at work in this project now:\n{lines}Don't redo their work or undo their changes: \
-                 before yours would touch the same files, `message` them by name. `agents` shows what they are doing.\n\
-                 </flock-briefing>"
-            )
-        })
+        let mut text = st.distant_lines(run, &distant);
+        if !lines.is_empty() {
+            text = format!(
+                "Other tasks are at work in this project now:\n{lines}Don't redo their work or undo their changes: before yours \
+                 would touch the same files, `message` them by name. `agents` shows what they are doing.\n{text}"
+            );
+        }
+        (!text.is_empty()).then(|| format!("<flock-briefing>\n{text}</flock-briefing>"))
     }
 
     /// One entry of its transcript, kept so it can be revived.
@@ -2809,7 +2953,7 @@ impl Member {
         if seat.presence == Presence::Done {
             return;
         }
-        let changed = seat.presence != presence;
+        let (run, changed) = (seat.run, seat.presence != presence);
         seat.presence = presence;
         if let Some(model) = model
             && *seat.model != *model
@@ -2818,6 +2962,7 @@ impl Member {
         }
         if changed {
             st.roster += 1;
+            st.publish(run);
             drop(st);
             self.hub.changed.notify_all();
         }
@@ -2838,8 +2983,8 @@ impl Member {
     /// move to it.
     pub fn set_session(&self, session: &str) {
         let mut st = self.hub.lock();
-        let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
-        let Some(run) = st.runs.get_mut(&run) else { return };
+        let Some(key) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        let Some(run) = st.runs.get_mut(&key) else { return };
         if run.session == session {
             return;
         }
@@ -2847,6 +2992,8 @@ impl Member {
             log::warn!("flock: can't move the run to session {session}: {error:#}");
         }
         run.session = session.to_owned();
+        run.posts = true;
+        st.publish(key);
     }
 
     /// Mail is waiting for this agent's next step.
@@ -3702,6 +3849,7 @@ impl Member {
             out.push_str("Other tasks in this project (`message` one by name before work that would touch its files):\n");
             out.extend(neighbors.iter().take(NEIGHBORS_SHOWN).filter_map(|other| st.neighbor_line(me.run, *other)));
         }
+        out.push_str(&st.distant_lines(me.run, &st.distant(me.run)));
         let shown = &neighbors[..neighbors.len().min(NEIGHBORS_SHOWN)];
         let others: Vec<String> = st
             .seats
@@ -3922,6 +4070,25 @@ fn doing(task: Option<&str>, activity: Option<&str>, files: &[String]) -> String
     text
 }
 
+/// `who`, the lead of another task with `agents` of its own, and what that
+/// task is doing (`theirs`), as one that does `mine` reads of it.
+fn task_line(who: &str, agents: usize, theirs: &Work, mine: &Work) -> String {
+    let mut line = format!("- {who}");
+    if agents > 0 {
+        line.push_str(&format!(", {agents} agent{} running", if agents == 1 { "" } else { "s" }));
+    }
+    line.push_str(&theirs.elsewhere(mine));
+    let given = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    line.push_str(&doing(given(&theirs.ask).as_deref(), given(&theirs.now).as_deref(), &theirs.files()));
+    line.push('\n');
+    line
+}
+
+/// ` ("<ask>")`: what the user asked of a task, when that is known.
+fn asked_of(ask: &str) -> String {
+    if ask.is_empty() { String::new() } else { format!(" (\"{}\")", clip(ask, 160)) }
+}
+
 /// The first of `files`, and how many more there are.
 fn few(files: &[String]) -> String {
     let shown = &files[..files.len().min(FILES_SHOWN)];
@@ -3935,7 +4102,7 @@ fn overlap_note(st: &State, told: u64, about: u64, files: &[PathBuf]) -> Option<
     let (lead, ask) = (&st.seats.get(&about)?.name, &st.runs.get(&about)?.work.ask);
     let mine = &st.runs.get(&told)?.work;
     let files: Vec<String> = files.iter().map(|file| mine.shown(file)).collect();
-    let about = if ask.is_empty() { String::new() } else { format!(" (\"{}\")", clip(ask, 160)) };
+    let about = asked_of(ask);
     Some(format!(
         "@{lead}, another task in this project{about}, and yours both changed {}. Read the current text before editing there \
          again, keep what that task wrote, and `message` @{lead} if the changes don't fit together.",
