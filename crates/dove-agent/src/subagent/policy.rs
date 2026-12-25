@@ -45,7 +45,15 @@ static ASKS: LazyLock<Regex> =
 /// A prompt asking the lead to work alone without spawning a team or subagents.
 static SOLO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:no\s+(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)|(?:do|handle|work|build|write|fix)\s+(?:it\s+|this\s+)?(?:all\s+)?(?:by\s+)?yourself|work\s+alone|don'?t\s+(?:spawn|start|use|spin\s+up|create)\s+(?:any\s+)?(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)|without\s+(?:a\s+)?(?:team|sub-?agents?|workers?|helpers?|reviewers?))\b",
+        r"(?i)\b(?:no\s+(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)|(?:do|handle|work|build|write|fix)\s+(?:it\s+|this\s+)?(?:all\s+)?(?:by\s+)?yourself|work\s+alone|don'?t\s+(?:spawn|start|use|spin\s+up|create)\s+(?:a\s+|any\s+)?(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)|without\s+(?:a\s+)?(?:team|sub-?agents?|workers?|helpers?|reviewers?))\b",
+    )
+    .expect("valid regex")
+});
+/// A prompt asking the lead to use a team or subagents (clears a previous
+/// solo-only flag so subsequent delegation is allowed again).
+static TEAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:use|spawn|start|spin\s+up|delegate(?:\s+(?:it|this|work))?\s+to|hand(?:\s+(?:it|this|work))?\s+(?:off|out)\s+to|run\s+with)\s+(?:a\s+|your\s+|the\s+)?(?:team|sub-?agents?|workers?|runners?|agents?|helpers?)\b|\bwith\s+a\s+team\b",
     )
     .expect("valid regex")
 });
@@ -66,6 +74,12 @@ pub(crate) fn asks_for_review(text: &str) -> bool {
 /// subagents (for example "Do it all yourself, no team").
 pub(crate) fn asks_for_solo(text: &str) -> bool {
     SOLO.is_match(text)
+}
+
+/// Whether `text`, a prompt, explicitly asks the lead to use a team or
+/// subagents (for example "Use a team" or "Delegate this to workers").
+pub(crate) fn asks_for_team(text: &str) -> bool {
+    TEAM.is_match(text)
 }
 
 /// Whether `spec` starts (or revives) an agent that reviews: the
@@ -495,6 +509,15 @@ mod tests {
         let large = Change { files: REVIEW_MIN_FILES + 2, added: REVIEW_MIN_LINES + 100, ..Change::default() };
         assert!(!reviews_on_its_own(&large, false, true));
         assert!(!reviews_on_its_own(&large, true, true));
+
+        assert!(asks_for_team("Use a team to split up the work"));
+        assert!(asks_for_team("Spawn workers for the parallel modules"));
+        assert!(asks_for_team("Delegate this to subagents"));
+        assert!(asks_for_team("Run with a team from here"));
+        assert!(!asks_for_team("Add a team roster view"));
+        assert!(!asks_for_team("Fix the worker thread leak"));
+        // Negated team requests still trigger solo precedence over team.
+        assert!(asks_for_solo("Don't use a team on this"));
     }
 
     #[test]

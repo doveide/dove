@@ -397,25 +397,27 @@ fn tools_section(s: &mut String, p: &PromptInputs) {
 
 fn agents_section(s: &mut String, p: &PromptInputs) {
     let max = p.max_agents.unwrap_or(MAX_CONCURRENCY as u16);
-    let _ = write!(
-        s,
-        "{AGENTS}\n\
-         `task` starts agents that work alongside you, up to {max} agents at once. Work alone by default: every \
-         agent starts from nothing, reads the project again, runs its own checks and costs as much as many of your \
-         own steps, so most tasks are done fastest and cheapest by you. Delegate only:\n\
-         - independent parts big enough to pay for their brief (separate files or modules, each many steps of \
-         work), so they run in parallel;\n\
-         - a broad search that would flood your context with detail you won't need.\n"
-    );
     if p.flow {
-        s.push_str(
-            "This run follows the user's flow: `task` lists the agents it lets you hand work to and what each is \
-             for. Give each only work that fits its purpose.\n",
+        let _ = write!(
+            s,
+            "{AGENTS}\n\
+             `task` starts the agents wired to you in the user's Flock flow, up to {max} agents at once. \
+             `task` lists each agent you can hand work to and what it is for: use them according to your flow's \
+             role and instructions rather than doing their work yourself, and give each only work that fits its \
+             purpose.\n"
         );
     } else {
         let _ = write!(
             s,
-            "Pick the agent for the job: `runner` reads the code and answers questions about it (read-only, quick); \
+            "{AGENTS}\n\
+             `task` starts agents that work alongside you, up to {max} agents at once. Work alone by default on \
+             small, self-contained tasks: every agent starts from nothing, reads the project again, runs its own \
+             checks and costs as much as many of your own steps. Delegate when:\n\
+             - the user asks you to use a team, workers, or subagents;\n\
+             - independent parts are big enough to pay for their brief (separate files or modules, or parallel \
+             investigation tracks, each many steps of work), so they run in parallel;\n\
+             - a broad search or deep investigation would flood your context with detail you won't need.\n\
+             Pick the agent for the job: `runner` reads the code and answers questions about it (read-only, quick); \
              `worker` makes changes; `reviewer` reads a change and returns a verdict with concrete issues.\n\
              Start a review agent (a `reviewer`, or any agent sent to review, probe or audit the work) only when the \
              user asked for a review, or when the change is large and risky: it changes or adds \
@@ -661,13 +663,21 @@ mod tests {
         assert_eq!(worker.len(), 2, "no lead block");
         assert!([&lead[0], &lead[2]].into_iter().chain(&worker).all(|block| section(block, AGENTS).is_none()));
         let builtin = section(&lead[1], AGENTS).unwrap();
-        assert!(builtin.contains("up to 32 agents") && builtin.contains("Work alone by default"));
+        assert!(
+            builtin.contains("up to 32 agents")
+                && builtin.contains("Work alone by default")
+                && builtin.contains("the user asks you to use a team")
+        );
         assert!(["`runner`", "`worker`", "`reviewer`"].iter().all(|agent| builtin.contains(agent)), "{builtin}");
         assert!(builtin.contains(&format!("{REVIEW_MIN_FILES} or more files")) && builtin.contains("declines a review agent"));
         let flow = PromptInputs { flow: true, max_agents: Some(5), ..inputs("/w", true) };
         let prompt = build_system_prompt(&flow).remove(1);
         let agents = section(&prompt, AGENTS).unwrap();
         assert!(agents.contains("up to 5 agents") && !agents.contains("declines"), "a user's flow reviews as it was built to");
+        assert!(
+            !agents.contains("Work alone by default") && agents.contains("rather than doing their work yourself"),
+            "a user's flow must not tell its lead to work alone by default: {agents}"
+        );
         assert!(!agents.contains("`runner`") && !agents.contains("`worker`") && !agents.contains("`reviewer`"));
         // A flow's lead may pick models, but is never told what each role runs on.
         let roles = vec![("lead".into(), "anthropic/opus".into())];

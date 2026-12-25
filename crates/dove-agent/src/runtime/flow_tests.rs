@@ -1751,3 +1751,67 @@ fn stress_test_2_to_60_teams_end_to_end_runtime() {
         assert_eq!(flow_reqs, expected_agents, "teams={teams}: zero duplicate activations (exactly 1 req per flow agent)");
     }
 }
+
+/// A custom Flock flow's lead is not told "Work alone by default" and receives
+/// its node purpose as `# Role` when explicit instructions are blank.
+#[test]
+fn custom_flow_lead_prompt_encourages_delegation_and_falls_back_to_purpose() {
+    let dir = scratch();
+    let path = team_flow(&dir, 2);
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, |_| say("ok"));
+    h.until_idle();
+    h.prompt("split up the work");
+    h.until("run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    let lead = h.last_of("Flock");
+    let lead_block = &lead.system[1];
+    assert!(!lead_block.contains("Work alone by default"), "custom flow lead must not be told to work alone by default: {lead_block}");
+    assert!(
+        lead_block.contains("rather than doing their work yourself"),
+        "custom flow lead should be told to use its wired agents: {lead_block}"
+    );
+    assert!(
+        lead.system.iter().any(|block| block.contains("# Your role") && block.contains("Plans the work.")),
+        "entry node purpose should surface as # Your role when instructions are blank: {:?}",
+        lead.system
+    );
+}
+
+/// On Default team, asking the lead to work alone blocks `task`, and a later
+/// prompt explicitly asking for a team clears solo mode so `task` works again.
+#[test]
+fn asking_for_a_team_clears_earlier_solo_mode() {
+    let dir = scratch();
+    let mut h = Harness::start(dir, None, None, |ctx| match me(ctx).as_str() {
+        "Flock" => {
+            let prompts = user_texts(ctx);
+            let done = results(ctx);
+            if prompts.len() == 1 && done.is_empty() {
+                tool(
+                    "task",
+                    json!({ "context": "", "blocking": true, "tasks": [{ "agent": "runner", "task": "look", "name": "Finder1" }] }),
+                )
+            } else if prompts.len() == 2 && done.len() == 1 {
+                tool(
+                    "task",
+                    json!({ "context": "", "blocking": true, "tasks": [{ "agent": "runner", "task": "look again", "name": "Finder2" }] }),
+                )
+            } else {
+                say("done")
+            }
+        }
+        _ => tool("yield", json!({ "result": "found it" })),
+    });
+    h.until_idle();
+
+    h.prompt("Do it all yourself, no team");
+    h.until_idle();
+    h.prompt("Actually, use a team to split up the work");
+    h.until_idle();
+
+    let lead = h.last_of("Flock");
+    let calls = results(&lead);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].1.contains("asked you to work alone"), "first prompt should decline task: {:?}", calls[0]);
+    assert!(calls[1].1.contains("found it") && !calls[1].2, "second prompt asking for a team should allow task again: {:?}", calls[1]);
+}
