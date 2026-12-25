@@ -1,6 +1,8 @@
 //! What a task (a session's run on the Flock bus) is working on, as the
 //! other tasks of the same project hear of it: what the user asked, what it
 //! is doing and the files it changed. Kept in memory: only live tasks count.
+//! A second dove process (the `flock` command, `--new-instance`) reads the
+//! [`Posting`] a task at work leaves in the database they share.
 
 use std::{
     collections::HashSet,
@@ -60,11 +62,66 @@ pub(super) struct Work {
     changed: Vec<(PathBuf, Arc<str>)>,
     /// Files it was told another task (its run) changed too.
     noted: HashSet<(PathBuf, u64)>,
+    /// And a task of another dove process (its session).
+    noted_distant: HashSet<(PathBuf, String)>,
     /// The other tasks its lead was last told of, and what they were asked.
     pub introduced: Vec<(Arc<str>, String)>,
 }
 
+/// What a task at work says of itself to the tasks of other dove processes.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Posting {
+    pub project: String,
+    pub folder: String,
+    pub ask: String,
+    /// The files it changed, a line each.
+    pub files: String,
+    /// Its agents at work, without its lead.
+    pub agents: usize,
+}
+
+/// A task at work in another dove process.
+pub(super) struct Distant {
+    pub session: String,
+    pub agents: usize,
+    pub work: Work,
+}
+
+impl Distant {
+    pub fn new(session: String, posting: Posting) -> Self {
+        let by: Arc<str> = session.as_str().into();
+        let work = Work {
+            place: Some(Place { folder: posting.folder.into(), project: posting.project.into() }),
+            ask: posting.ask,
+            changed: posting.files.lines().map(|file| (file.into(), by.clone())).collect(),
+            ..Work::default()
+        };
+        Self { session, agents: posting.agents, work }
+    }
+}
+
 impl Work {
+    /// What the tasks of other dove processes read of it.
+    pub fn posting(&self, agents: usize) -> Option<Posting> {
+        let place = self.place.as_ref()?;
+        let files: Vec<_> = self.changed.iter().map(|(file, _)| file.to_string_lossy()).collect();
+        Some(Posting {
+            project: place.project.to_string_lossy().into_owned(),
+            folder: place.folder.to_string_lossy().into_owned(),
+            ask: self.ask.clone(),
+            files: files.join("\n"),
+            agents,
+        })
+    }
+
+    /// Those of `files`, which it changed, that `other` changed too and that
+    /// it hasn't been told of; now it is.
+    pub fn meet(&mut self, files: &[PathBuf], other: &Distant) -> Vec<PathBuf> {
+        let mut shared = other.work.shared_with(files, 0);
+        shared.retain(|file| self.noted_distant.insert((file.clone(), other.session.clone())));
+        shared
+    }
+
     /// The user asked `prompt` of it.
     pub fn asked(&mut self, prompt: &str) {
         if self.ask.is_empty() || prompt.split_whitespace().nth(ASK_WORDS - 1).is_some() {

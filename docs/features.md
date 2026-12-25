@@ -913,7 +913,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   told which others are at work there, what each was asked, what it is doing and the files it
   changed; `agents` shows the same at any time. When two of them change the same file, the agent
   that did and the other task's lead are told once, by name, so they can agree with `message`.
-  Tasks in other projects are listed by name only.
+  Tasks in other projects are listed by name only. A task run by the `flock` command or a second
+  dove (`--new-instance`) is shown too, while it is at work; it can't be messaged, and of a file
+  both changed, each hears when it changes that file.
 - **A team that keeps up with itself** — `agents` shows each agent's assignment, what it is doing
   now and the files it changed. An agent at work is told at its next step which peers it can
   reach joined or finished (and what those changed), and when another agent changed a file after
