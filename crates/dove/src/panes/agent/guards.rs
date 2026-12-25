@@ -2,7 +2,11 @@
 //! rewound the edit") and where the guard controls were painted, for the
 //! automation harness.
 
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use dove_agents::{GuardAnswer, GuardFiring, GuardKind, GuardResponse, GuardTrigger, ToolCall, ToolKind};
 use gpui_kit::*;
@@ -58,7 +62,11 @@ pub(crate) fn outcome(firing: &GuardFiring, call: Option<&ToolCall>) -> String {
         },
         GuardResponse::Pause => match &firing.answer {
             None => "paused · needs you".into(),
-            Some(GuardAnswer::Continue) => "paused · you let it go on".into(),
+            Some(GuardAnswer::Continue) => match firing.auto_continued_secs {
+                Some(0) => "paused · continued (no answer)".into(),
+                Some(secs) => format!("paused · continued after {secs} s (no answer)"),
+                None => "paused · you let it go on".into(),
+            },
             Some(GuardAnswer::ChangeApproach(_)) => "paused · you changed its approach".into(),
             Some(GuardAnswer::Message) => "paused · your message answered it".into(),
             Some(GuardAnswer::Stop) => "paused · you stopped it".into(),
@@ -90,6 +98,20 @@ pub(crate) fn reason(firing: &GuardFiring) -> String {
     }
 }
 
+/// Current wall-clock time as Unix milliseconds, matching [`dove_agents::Approval::expires_at`].
+pub(crate) fn now_unix_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
+/// Live countdown label for a guard pause that continues on its own at
+/// `expires_at_ms` (`None` when the pause waits indefinitely).
+pub(crate) fn countdown_label(expires_at_ms: Option<i64>, now_ms: i64) -> Option<String> {
+    let expires = expires_at_ms?;
+    let remaining_ms = expires.saturating_sub(now_ms).max(0) as u64;
+    let secs = remaining_ms.div_ceil(1000);
+    Some(if secs == 0 { "Continuing…".to_owned() } else { format!("Continuing in {secs} s") })
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -114,6 +136,7 @@ mod tests {
             dropped: None,
             pause: Some("a1".into()),
             answer: None,
+            auto_continued_secs: None,
             agent: None,
             tokens_saved: None,
             tokens_wasted: 0,
@@ -136,5 +159,26 @@ mod tests {
         let trigger = GuardTrigger::Pattern { stream: dove_agents::GuardStream::Tool, excerpt: "git push".into(), tool: None, path: None };
         let push = firing(GuardKind::Pattern, trigger, "matched `git push`", "2 tests fail on this branch.");
         assert_eq!(reason(&push), "2 tests fail on this branch.");
+    }
+
+    #[test]
+    fn countdown_label_counts_down_in_whole_seconds() {
+        assert_eq!(countdown_label(None, 10_000), None);
+        assert_eq!(countdown_label(Some(40_000), 10_000).as_deref(), Some("Continuing in 30 s"));
+        assert_eq!(countdown_label(Some(40_000), 15_500).as_deref(), Some("Continuing in 25 s"));
+        assert_eq!(countdown_label(Some(40_000), 40_000).as_deref(), Some("Continuing…"));
+        assert_eq!(countdown_label(Some(40_000), 45_000).as_deref(), Some("Continuing…"));
+    }
+
+    #[test]
+    fn auto_continued_outcome_is_distinguished_from_user_continue() {
+        let trigger = GuardTrigger::Behaviour { detector: Detector::SameCall, count: 3, detail: "cargo test".into() };
+        let mut f = firing(GuardKind::Behaviour, trigger, "same call ×3", "");
+        f.answer = Some(GuardAnswer::Continue);
+        assert_eq!(outcome(&f, None), "paused · you let it go on");
+        f.auto_continued_secs = Some(30);
+        assert_eq!(outcome(&f, None), "paused · continued after 30 s (no answer)");
+        f.auto_continued_secs = Some(0);
+        assert_eq!(outcome(&f, None), "paused · continued (no answer)");
     }
 }

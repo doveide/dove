@@ -613,6 +613,9 @@ impl TaskView {
     /// reason the board's card says too), and Stop, then Change approach
     /// and Continue.
     fn render_guard_pause(&self, approval: &Approval, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if approval.expires_at.is_some() {
+            self.redraw_in(std::time::Duration::from_secs(1), cx);
+        }
         let session = self.session.read(cx);
         let firing = session.guard_pause(&approval.id);
         let what = firing
@@ -623,7 +626,9 @@ impl TaskView {
         let agent = tasks::request_parts(&approval.title, None)
             .agent
             .and_then(|name| tasks::find_agent(session.subagents(), &name).map(|agent| agent.name.clone()));
-        let corner = guard_pause_corner(agent.as_deref());
+        let countdown = crate::panes::agent::guard_countdown_label(approval.expires_at, crate::panes::agent::guard_now_ms());
+        let corner = guard_pause_corner(agent.as_deref(), countdown.as_deref());
+        let corner_color = if countdown.is_some() { t.yellow } else { t.text_muted };
         let button = |option: &str, label: &'static str, primary: bool| {
             approval.options.iter().any(|known| known.id.as_ref() == option).then(|| {
                 let (session, id, option): (Entity<AgentSession>, Arc<str>, Arc<str>) =
@@ -657,7 +662,7 @@ impl TaskView {
                             .child(SharedString::from(format!("Guard · {what}"))),
                     )
                     .child(div().flex_1())
-                    .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(corner))),
+                    .child(div().flex_none().text_size(px(11.)).text_color(corner_color).child(SharedString::from(corner))),
             )
             .children(
                 why.map(|why| div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(why))),
@@ -956,12 +961,15 @@ pub(super) fn run_outcome(output: &str, status: ToolStatus) -> String {
     }
 }
 
-/// Corner label on a guard pause card: names the paused subagent, or just
-/// `"paused"` for the lead / solo task (never `"paused AI"`).
-fn guard_pause_corner(agent: Option<&str>) -> String {
-    match agent {
-        Some(name) => format!("paused {name}"),
-        None => "paused".to_owned(),
+/// Corner label on a guard pause card: names the paused subagent and live
+/// auto-continue countdown when active, or `"paused"` for the lead / solo task
+/// (never `"paused AI"`).
+fn guard_pause_corner(agent: Option<&str>, countdown: Option<&str>) -> String {
+    match (agent, countdown) {
+        (Some(name), Some(countdown)) => format!("paused {name} · {countdown}"),
+        (Some(name), None) => format!("paused {name}"),
+        (None, Some(countdown)) => countdown.to_owned(),
+        (None, None) => "paused".to_owned(),
     }
 }
 
@@ -1026,7 +1034,9 @@ mod tests {
 
     #[test]
     fn guard_pause_corner_names_subagents_without_saying_paused_ai() {
-        assert_eq!(super::guard_pause_corner(None), "paused");
-        assert_eq!(super::guard_pause_corner(Some("Worker")), "paused Worker");
+        assert_eq!(super::guard_pause_corner(None, None), "paused");
+        assert_eq!(super::guard_pause_corner(Some("Worker"), None), "paused Worker");
+        assert_eq!(super::guard_pause_corner(None, Some("Continuing in 24 s")), "Continuing in 24 s");
+        assert_eq!(super::guard_pause_corner(Some("Worker"), Some("Continuing in 24 s")), "paused Worker · Continuing in 24 s");
     }
 }

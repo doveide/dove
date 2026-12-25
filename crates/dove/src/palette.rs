@@ -2927,6 +2927,7 @@ mod tests {
             detail: detail.map(|detail| detail.to_string().into()),
             waits: tasks::Waits::Permission,
             offers: Vec::new(),
+            expires_at: None,
         };
         assert_eq!(
             request_label(Role::Reviewer, &request("[Reviewer1] $ cargo test -p dove-git gutter::", None)),

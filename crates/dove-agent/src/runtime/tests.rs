@@ -221,6 +221,8 @@ struct Setup {
     dove_tools: bool,
     /// When a silent command counts as waiting, or as a server up.
     wait_limits: Option<crate::tools::waiting::Limits>,
+    /// Override how long a paused guard waits before auto-continuing.
+    guard_auto_continue: Option<Duration>,
 }
 
 impl Setup {
@@ -240,6 +242,7 @@ impl Setup {
             try_every: None,
             dove_tools: false,
             wait_limits: None,
+            guard_auto_continue: None,
         }
     }
 }
@@ -297,6 +300,7 @@ impl Harness {
         if let Some(every) = setup.try_every {
             hooks.try_every = every;
         }
+        hooks.guard_auto_continue = setup.guard_auto_continue;
         let refreshes = Arc::new(Mutex::new(Vec::new()));
         let sent = refreshes.clone();
         hooks.refreshing = Arc::new(move |ctx: &Context, idle| sent.lock().unwrap().push((ctx.clone(), idle)));
@@ -5013,6 +5017,153 @@ fn a_message_sent_during_a_guard_pause_answers_it_and_is_delivered_at_once() {
         .collect();
     use dove_agent_model::{GuardAnswer, GuardResponse::Pause};
     assert_eq!(firings, [("no-rm-rf".to_owned(), Pause, None), ("no-rm-rf".to_owned(), Pause, Some(GuardAnswer::Message))]);
+}
+
+/// Issue #157: in default `auto_continue` mode, a paused guard emits a deadline
+/// (`expires_at`) and continues on its own once it passes with no answer; the
+/// held step runs and the firing records `auto_continued_secs` and increments
+/// `auto_continues` in `guards.db`.
+#[test]
+fn a_paused_guard_continues_automatically_after_timeout_and_records_auto_continue() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("rm", "bash", json!({ "command": "rm -rf tmp" }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    setup.guard_auto_continue = Some(Duration::from_millis(80));
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(
+            ".dove/guards/no-rm-rf.md",
+            "---\ncondition: 'rm\\s+-rf'\nscope: tool:bash\nladder: [pause]\n---\nDon't delete with `rm -rf`.\n",
+        )],
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "clean tmp".into(), attachments: Vec::new() });
+    let Event::ApprovalRequested(approval) =
+        h.until("the guard's pause", |event| matches!(event, Event::ApprovalRequested(a) if a.id.starts_with("guard-")))
+    else {
+        unreachable!()
+    };
+    assert!(approval.expires_at.is_some(), "auto_continue pause emits expires_at");
+    h.until_status(Status::Done);
+
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "held command ran after auto-continue");
+    let answered = h
+        .seen
+        .iter()
+        .find_map(|event| match event {
+            Event::Guard(firing) if firing.answer.is_some() => Some(firing),
+            _ => None,
+        })
+        .expect("answered guard firing");
+    assert_eq!(answered.answer, Some(dove_agent_model::GuardAnswer::Continue));
+    assert!(answered.auto_continued_secs.is_some(), "auto-continue is flagged on the firing");
+    let stats = crate::guards::stats(&h.dir.join("agent"));
+    let row = stats.iter().find(|s| &*s.guard == "no-rm-rf").expect("guard stats");
+    assert_eq!(row.auto_continues, 1);
+}
+
+/// Issue #157: in `wait` mode, a paused guard emits no `expires_at` and waits
+/// until the user explicitly answers it.
+#[test]
+fn a_paused_guard_in_wait_mode_has_no_deadline_and_waits_for_answer() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("rm", "bash", json!({ "command": "rm -rf tmp" }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" }, "guards": { "pauseMode": "wait" } }));
+    setup.guard_auto_continue = Some(Duration::from_millis(50));
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(
+            ".dove/guards/no-rm-rf.md",
+            "---\ncondition: 'rm\\s+-rf'\nscope: tool:bash\nladder: [pause]\n---\nDon't delete with `rm -rf`.\n",
+        )],
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "clean tmp".into(), attachments: Vec::new() });
+    let Event::ApprovalRequested(approval) =
+        h.until("the guard's pause", |event| matches!(event, Event::ApprovalRequested(a) if a.id.starts_with("guard-")))
+    else {
+        unreachable!()
+    };
+    assert_eq!(approval.expires_at, None, "wait mode sets no auto-continue deadline");
+    std::thread::sleep(Duration::from_millis(120));
+    h.drain();
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "still waiting in wait mode");
+    h.send(Command::GuardAnswer { approval: approval.id, answer: dove_agent_model::GuardAnswer::Stop });
+    h.until_status(Status::Idle);
+}
+
+/// Never-pause (`pauseMode: "nudge"`) downgrades Pause rungs to Nudge: no pause
+/// approval is raised, the agent keeps running, and it still receives the
+/// guard's reminder message.
+#[test]
+fn never_pause_mode_downgrades_guard_pause_to_nudge_and_keeps_running() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("rm", "bash", json!({ "command": "rm -rf tmp" }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" }, "guards": { "pauseMode": "nudge" } }));
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(
+            ".dove/guards/no-rm-rf.md",
+            "---\ncondition: 'rm\\s+-rf'\nscope: tool:bash\nladder: [pause]\n---\nDon't delete with `rm -rf`.\n",
+        )],
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "clean tmp".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "tool ran without pausing");
+    assert!(
+        !h.seen.iter().any(|event| matches!(event, Event::ApprovalRequested(a) if a.id.starts_with("guard-"))),
+        "no guard pause approval emitted in nudge mode"
+    );
+    let nudged = h
+        .seen
+        .iter()
+        .find_map(|event| match event {
+            Event::Guard(firing) if &*firing.guard == "no-rm-rf" => Some(firing),
+            _ => None,
+        })
+        .expect("guard fired as nudge");
+    assert_eq!(nudged.response, dove_agent_model::GuardResponse::Nudge);
+    let requests = h.requests();
+    let second_results = results(&requests[1]);
+    assert!(
+        second_results.iter().any(|(_, text, _)| text.contains("Don't delete with `rm -rf`.")),
+        "nudge reminder attached to tool result: {second_results:?}"
+    );
 }
 
 /// The light model's draft of a guard from the user's correction.

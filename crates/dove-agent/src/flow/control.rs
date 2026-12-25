@@ -151,7 +151,8 @@ pub(super) fn ask_me_first(
         choices: choices.clone(),
         wait_mins: *wait_mins,
     });
-    let approval = Approval { id, title, detail: (!detail.is_empty()).then_some(detail), tool: None, options, request: None };
+    let approval =
+        Approval { id, title, detail: (!detail.is_empty()).then_some(detail), tool: None, options, request: None, expires_at: None };
     run.set_node(path, NodeState::NeedsYou, None);
     // The step that asks is done with its work while you answer (its copy
     // only ends after this continuation).

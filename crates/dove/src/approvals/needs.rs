@@ -206,7 +206,14 @@ pub fn render_needs(cx: &App) -> AnyElement {
         // A pause says what it stopped ("Paused: same failing command
         // ×3"); a question waits in the chat.
         let what = match &task.request {
-            Some(request) => request.paused().unwrap_or_else(|| crate::palette::request_label(role, request)),
+            Some(request) => match (
+                request.paused(),
+                crate::panes::agent::guard_countdown_label(request.expires_at, crate::panes::agent::guard_now_ms()),
+            ) {
+                (Some(paused), Some(countdown)) => format!("{paused} · {countdown}"),
+                (Some(paused), None) => paused,
+                (None, _) => crate::palette::request_label(role, request),
+            },
             None => "Waiting for your answer".to_owned(),
         };
         // A pause's own answers (Stop · Change approach · Continue), as

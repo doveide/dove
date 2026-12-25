@@ -22,8 +22,8 @@ pub use card::{
 pub use flow::{BudgetState, ChosenBy, FlowChoice, FlowEvent, NodePath, NodeState, Pulse, RunId, RunOutcome, TriggerPayload};
 pub use guards::{
     AlsoFired, CorrectionKind, Detector, DroppedPartial, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring, GuardId,
-    GuardKind, GuardOrigin, GuardProblem, GuardResponse, GuardSource, GuardStats, GuardStream, GuardSuggestion, GuardTrigger,
-    SuggestionStatus,
+    GuardKind, GuardOrigin, GuardPauseMode, GuardProblem, GuardResponse, GuardSource, GuardStats, GuardStream, GuardSuggestion,
+    GuardTrigger, SuggestionStatus,
 };
 pub use tools::{GATEWAY, first_line, gateway_call, is_internal_url, str_arg, tool_kind, tool_title};
 
@@ -336,6 +336,10 @@ pub struct Approval {
     /// a question, a guard's pause or a budget's offer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<Box<PermissionRequest>>,
+    /// When an unattended approval (a guard's pause) continues on its own, as
+    /// Unix milliseconds; `None` when it waits indefinitely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 /// A call asking permission, read for its card: the kind of action, what

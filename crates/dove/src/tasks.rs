@@ -101,6 +101,7 @@ pub struct Request {
     pub detail: Option<SharedString>,
     pub waits: Waits,
     pub offers: Vec<Offer>,
+    pub expires_at: Option<i64>,
 }
 
 impl Request {
@@ -419,6 +420,7 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         detail: approval.detail.clone().map(SharedString::from),
         waits: Waits::of(approval),
         offers: offers::offers(approval),
+        expires_at: approval.expires_at,
     });
     // Held, it is no answer yet: nothing has read its prompt. Commits on a
     // branch of its own are work, whatever made them.
@@ -2530,6 +2532,7 @@ mod tests {
             detail: None,
             tool: None,
             request: None,
+            expires_at: None,
             options: vec![
                 option("allow", ApprovalKind::AllowOnce),
                 option("allow-always", ApprovalKind::AllowAlways),
@@ -2865,6 +2868,7 @@ mod tests {
             let approval = dove_agents::Approval {
                 id: "guard-1".into(),
                 request: None,
+                expires_at: None,
                 title: "Guard · Spend spiking: 120000 output tokens ($1.80) in one step, 9× the average".into(),
                 detail: None,
                 tool: None,
@@ -2941,6 +2945,7 @@ mod tests {
             detail: Some(detail.to_owned().into()),
             waits: super::Waits::Permission,
             offers: Vec::new(),
+            expires_at: None,
         };
         assert!(super::fits_a_line(&request("$ cargo test", "cargo test")));
         assert!(!super::fits_a_line(&request("$ git status", "git status\nrm -rf ~")));

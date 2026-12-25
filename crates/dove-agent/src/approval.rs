@@ -412,7 +412,7 @@ pub fn approval_request(id: &str, tool: &str, title: &str, detail: Option<String
         (Some(reason), None) => Some(reason.to_owned()),
         (None, detail) => detail,
     };
-    Approval { id: id.into(), title: title.to_owned(), detail, tool: item, options, request: None }
+    Approval { id: id.into(), title: title.to_owned(), detail, tool: item, options, request: None, expires_at: None }
 }
 
 #[cfg(test)]

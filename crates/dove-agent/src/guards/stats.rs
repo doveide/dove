@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS firings (
     tokens_wasted INTEGER NOT NULL DEFAULT 0,
     judge_cost_usd REAL NOT NULL DEFAULT 0,
     false_alarm INTEGER NOT NULL DEFAULT 0,
+    auto_continue INTEGER NOT NULL DEFAULT 0,
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS firings_guard ON firings (guard);
@@ -53,6 +54,21 @@ pub(crate) fn open(agent_dir: &Path) -> anyhow::Result<Connection> {
     let db = Connection::open(&path).with_context(|| format!("can't open {}", path.display()))?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     db.execute_batch(SCHEMA)?;
+    let has_auto_continue: bool = {
+        let mut stmt = db.prepare("PRAGMA table_info(firings)")?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(1)?.eq_ignore_ascii_case("auto_continue") {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_auto_continue {
+        db.execute("ALTER TABLE firings ADD COLUMN auto_continue INTEGER NOT NULL DEFAULT 0", [])?;
+    }
     Ok(db)
 }
 
@@ -68,10 +84,11 @@ pub(crate) fn record(agent_dir: &Path, session: Option<&str>, firing: &GuardFiri
         GuardTrigger::Judge { cost_usd, .. } => *cost_usd,
         _ => 0.0,
     };
+    let auto_continue = i64::from(firing.auto_continued_secs.is_some());
     db.execute(
-        "INSERT INTO firings (id, guard, session, response, tokens_saved, tokens_wasted, judge_cost_usd, at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT (id) DO UPDATE SET response = ?4, tokens_saved = ?5, tokens_wasted = ?6, judge_cost_usd = ?7",
+        "INSERT INTO firings (id, guard, session, response, tokens_saved, tokens_wasted, judge_cost_usd, auto_continue, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (id) DO UPDATE SET response = ?4, tokens_saved = ?5, tokens_wasted = ?6, judge_cost_usd = ?7, auto_continue = ?8",
         params![
             &*firing.id,
             &*firing.guard,
@@ -80,6 +97,7 @@ pub(crate) fn record(agent_dir: &Path, session: Option<&str>, firing: &GuardFiri
             firing.tokens_saved.unwrap_or(0) as i64,
             firing.tokens_wasted as i64,
             judge,
+            auto_continue,
             firing.at
         ],
     )?;
@@ -102,7 +120,7 @@ pub fn stats(agent_dir: &Path) -> Vec<GuardStats> {
         let mut statement = db.prepare(
             "SELECT guard, COUNT(*),
                     SUM(response = 'nudge'), SUM(response = 'rewind'), SUM(response = 'pause'),
-                    SUM(false_alarm), SUM(tokens_saved), SUM(tokens_wasted), SUM(judge_cost_usd), MAX(at)
+                    SUM(auto_continue), SUM(false_alarm), SUM(tokens_saved), SUM(tokens_wasted), SUM(judge_cost_usd), MAX(at)
              FROM firings GROUP BY guard ORDER BY MAX(at) DESC",
         )?;
         let rows = statement.query_map([], |row| {
@@ -112,11 +130,12 @@ pub fn stats(agent_dir: &Path) -> Vec<GuardStats> {
                 nudges: row.get::<_, i64>(2)? as u64,
                 rewinds: row.get::<_, i64>(3)? as u64,
                 pauses: row.get::<_, i64>(4)? as u64,
-                false_alarms: row.get::<_, i64>(5)? as u64,
-                tokens_saved: row.get::<_, i64>(6)? as u64,
-                tokens_wasted: row.get::<_, i64>(7)? as u64,
-                judge_cost_usd: row.get(8)?,
-                last_at: row.get(9)?,
+                auto_continues: row.get::<_, i64>(5)? as u64,
+                false_alarms: row.get::<_, i64>(6)? as u64,
+                tokens_saved: row.get::<_, i64>(7)? as u64,
+                tokens_wasted: row.get::<_, i64>(8)? as u64,
+                judge_cost_usd: row.get(9)?,
+                last_at: row.get(10)?,
                 ..GuardStats::default()
             })
         })?;

@@ -236,7 +236,7 @@ pub const SETTINGS: &[Setting] = &[
     .desc("Import from Pi, Claude Code, Codex, or OpenCode, or back up Dove history.")
     .words("import sessions pi claude codex opencode backup export restore migrate"),
     Setting::new("agents.guards", Page::Agents, "", "Guards", Def::Null, Control::Block(embedded::guards))
-        .words("guards conflicts teammates protect files"),
+        .words("guards conflicts teammates protect files pause continue nudge timeout"),
     Setting::new("agents.dock", Page::Agents, "", "Desktop dock", Def::Null, Control::Block(embedded::dock))
         .words("desktop dock notifications toasts")
         .when(dock_supported),

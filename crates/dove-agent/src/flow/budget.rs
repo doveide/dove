@@ -380,6 +380,7 @@ impl Budget {
         let approval = Approval {
             id: id.clone(),
             request: None,
+            expires_at: None,
             title: format!("{copy} reached its {} task budget. Continue?", usd_exact(limit)),
             detail: Some(format!("Flock flow ‘{}’: the other agents of the run go on meanwhile.", meter.flow)),
             tool: None,
@@ -453,6 +454,7 @@ impl Meter {
         let approval = Approval {
             id,
             request: None,
+            expires_at: None,
             title: format!("‘{}’ reached its {} limit for a run.", meter.flow, usd_exact(limit)),
             detail: Some(format!(
                 "The run has spent {} of {}. Its agents wait before their next request until you answer.\n\n{card}",

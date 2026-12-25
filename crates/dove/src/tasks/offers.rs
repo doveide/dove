@@ -189,6 +189,7 @@ mod tests {
                 .map(|(id, label, kind)| ApprovalOption { id: (*id).into(), label: (*label).into(), kind: *kind })
                 .collect(),
             request: None,
+            expires_at: None,
         }
     }
 
