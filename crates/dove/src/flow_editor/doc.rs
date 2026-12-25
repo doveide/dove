@@ -214,14 +214,18 @@ impl FlowDoc {
         &self.save
     }
 
-    #[cfg(automation)]
     pub fn can_undo(&self) -> bool {
         self.history.can_undo()
     }
 
-    #[cfg(automation)]
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
+    }
+
+    /// Whether the flow has edits not yet written to disk (unsaved flow,
+    /// pending/in-flight/failed save, or unkept Build with AI changes).
+    pub fn is_dirty(&self) -> bool {
+        self.place.is_none() || self.ai.is_some() || !matches!(self.save, SaveState::Saved)
     }
 
     pub fn node(&self, id: &NodeId) -> Option<&Node> {
@@ -735,6 +739,16 @@ impl FlowDoc {
         Ok(())
     }
 
+    /// Auto-layout the shown graph using each card's real size, as one undo
+    /// step. Returns `true` if any node or wire moved.
+    pub fn tidy(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(edit) = edit::tidy(&self.flow, &self.scope, geometry::card_size) else {
+            return false;
+        };
+        self.apply(edit, cx);
+        true
+    }
+
     // Saving.
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -805,6 +819,8 @@ impl FlowDoc {
                 self.flow.rev = flow.rev;
                 self.save = SaveState::Saved;
                 self.wrote(text);
+                cx.emit(DocEvent::Saved);
+                cx.notify();
                 Some(Ok(()))
             }
             // Changed on disk: the edits go on top of that change and are

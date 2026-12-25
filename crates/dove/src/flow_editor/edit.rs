@@ -999,3 +999,150 @@ impl Fragment {
 
 #[cfg(test)]
 mod tests;
+
+// Auto-layout (Tidy).
+
+/// Minimum horizontal and vertical gaps between tidied cards, snapped to the
+/// 40px canvas grid so cards with tall bodies, helper bars, or error banners
+/// never overlap.
+const TIDY_GRID: f32 = dove_flow::layout::GRID;
+const TIDY_H_GAP: f32 = 100.;
+const TIDY_V_GAP: f32 = 64.;
+
+fn snap_up(v: f32) -> f32 {
+    (v / TIDY_GRID).ceil() * TIDY_GRID
+}
+
+fn snap_nearest(v: f32) -> f32 {
+    (v / TIDY_GRID).round() * TIDY_GRID
+}
+
+/// Lay out the graph at `scope` with deterministic topological ordering (or
+/// canonical Lead-over-Members layout inside a team) and height/width-aware
+/// spacing from `size_of`, returning one invertible [`Edit`] (node moves +
+/// cleared wire `via` waypoints), or `None` when nothing changes.
+pub fn tidy(flow: &Flow, scope: &[NodeId], size_of: impl Fn(&Flow, &Node) -> [f32; 2]) -> Option<Edit> {
+    let before = graph(flow, scope)?;
+    if before.nodes.is_empty() {
+        return None;
+    }
+    // Measure card sizes against `before` (before layout mutates `node.at`,
+    // which `geometry::card_size` uses to locate each node in `flow`).
+    let sizes: Vec<[f32; 2]> = before.nodes.iter().map(|node| size_of(flow, node)).collect();
+    let mut laid = before.clone();
+    let is_lead_swarm = !scope.is_empty() && has_lead_members(&laid);
+    if is_lead_swarm {
+        dove_flow::layout::layout_swarm_graph(&mut laid);
+        space_rows_by_size(&mut laid, &sizes);
+    } else {
+        dove_flow::layout::layout_graph(&mut laid);
+        space_columns_by_size(&mut laid, &sizes);
+    }
+
+    let moves: Vec<(NodeId, Pos, Pos)> = before
+        .nodes
+        .iter()
+        .zip(&laid.nodes)
+        .filter(|(old, new)| (old.at[0] - new.at[0]).abs() > 0.5 || (old.at[1] - new.at[1]).abs() > 0.5)
+        .map(|(old, new)| (old.id.clone(), old.at, new.at))
+        .collect();
+    let mut edits: Vec<Edit> = Vec::new();
+    if !moves.is_empty() {
+        edits.push(Edit::Move { scope: scope.to_vec(), moves });
+    }
+    for wire in &before.wires {
+        if !wire.via.is_empty() {
+            let mut cleared = wire.clone();
+            cleared.via.clear();
+            edits.push(Edit::SetWire { scope: scope.to_vec(), before: wire.clone(), after: cleared });
+        }
+    }
+    match edits.len() {
+        0 => None,
+        1 => edits.pop(),
+        _ => Some(Edit::Batch(edits)),
+    }
+}
+
+fn has_lead_members(graph: &Graph) -> bool {
+    let Some(lead) = graph.nodes.iter().find(|n| matches!(n.kind, NodeKind::TeamLead(_))) else {
+        return false;
+    };
+    graph.wires.iter().any(|w| w.kind == WireKind::HandsWorkTo && w.from.node == lead.id && w.from.port.as_str() == "hands")
+}
+
+/// Adjust layered DAG columns from `dove_flow::layout::layout_graph` using
+/// actual card dimensions so tall or wide cards never collide.
+fn space_columns_by_size(graph: &mut Graph, sizes: &[[f32; 2]]) {
+    let mut cols: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let key = (node.at[0] / TIDY_GRID).round() as i32;
+        cols.entry(key).or_default().push(idx);
+    }
+    for indices in cols.values_mut() {
+        indices.sort_by(|&a, &b| graph.nodes[a].at[1].total_cmp(&graph.nodes[b].at[1]).then(a.cmp(&b)));
+    }
+    // Compute each column's stacked height so shorter columns center cleanly.
+    let col_heights: Vec<f32> = cols
+        .values()
+        .map(|indices| {
+            let mut h = 0.0f32;
+            for (pos, &idx) in indices.iter().enumerate() {
+                if pos > 0 {
+                    h = snap_up(h + TIDY_V_GAP);
+                }
+                h += sizes[idx][1];
+            }
+            h
+        })
+        .collect();
+    let max_col_h = col_heights.iter().copied().fold(0.0f32, f32::max);
+
+    let mut cur_x = dove_flow::layout::ORIGIN_X;
+    for (indices, col_h) in cols.values().zip(col_heights) {
+        let max_w = indices.iter().map(|&idx| sizes[idx][0]).fold(0.0f32, f32::max);
+        let mut cur_y = snap_nearest(dove_flow::layout::ORIGIN_Y + (max_col_h - col_h) * 0.5).max(dove_flow::layout::ORIGIN_Y);
+        for &idx in indices {
+            graph.nodes[idx].at = [cur_x, cur_y];
+            cur_y = snap_up(cur_y + sizes[idx][1] + TIDY_V_GAP);
+        }
+        cur_x = snap_up(cur_x + max_w + TIDY_H_GAP);
+    }
+}
+
+/// Adjust row-oriented TeamLead-over-Members layout using actual card sizes.
+fn space_rows_by_size(graph: &mut Graph, sizes: &[[f32; 2]]) {
+    let mut rows: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let key = (node.at[1] / TIDY_GRID).round() as i32;
+        rows.entry(key).or_default().push(idx);
+    }
+    for indices in rows.values_mut() {
+        indices.sort_by(|&a, &b| graph.nodes[a].at[0].total_cmp(&graph.nodes[b].at[0]).then(a.cmp(&b)));
+    }
+    // Preserve horizontal column slots across rows while preventing overlap.
+    let mut col_max_w: BTreeMap<i32, f32> = BTreeMap::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let col = (node.at[0] / TIDY_GRID).round() as i32;
+        col_max_w.entry(col).and_modify(|w| *w = w.max(sizes[idx][0])).or_insert(sizes[idx][0]);
+    }
+    let mut col_x: BTreeMap<i32, f32> = BTreeMap::new();
+    let mut cur_x = dove_flow::layout::ORIGIN_X;
+    for (col, max_w) in col_max_w {
+        col_x.insert(col, cur_x);
+        cur_x = snap_up(cur_x + max_w + TIDY_H_GAP);
+    }
+
+    let mut cur_y = dove_flow::layout::ORIGIN_Y;
+    for indices in rows.values() {
+        let max_h = indices.iter().map(|&idx| sizes[idx][1]).fold(0.0f32, f32::max);
+        let mut min_next_x = dove_flow::layout::ORIGIN_X;
+        for &idx in indices {
+            let col = (graph.nodes[idx].at[0] / TIDY_GRID).round() as i32;
+            let x = col_x.get(&col).copied().unwrap_or(min_next_x).max(min_next_x);
+            graph.nodes[idx].at = [x, cur_y];
+            min_next_x = snap_up(x + sizes[idx][0] + TIDY_H_GAP);
+        }
+        cur_y = snap_up(cur_y + max_h + TIDY_V_GAP);
+    }
+}

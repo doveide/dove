@@ -560,3 +560,76 @@ fn dropped_agents_get_names_of_their_own_and_the_name_field_renames_them() {
     set_name(&mut command, "Lint".into());
     assert_eq!(command.name, "Lint");
 }
+
+#[test]
+fn tidy_arranges_overlapping_tall_cards_and_undoes_in_one_step() {
+    use super::super::geometry;
+    let mut flow: Flow = dove_flow::parse(REVERSE).unwrap();
+    // Pile every node on top of the origin and add a bent wire dot.
+    for node in &mut flow.graph.nodes {
+        node.at = [12., 12.];
+    }
+    flow.graph.wires[0].via = vec![[120., 40.], [240., 80.]];
+    let messy = flow.clone();
+
+    let edit = tidy(&flow, &[], geometry::card_size).expect("messy graph should tidy");
+    edit.apply(&mut flow);
+
+    // Every wire's manual bend was cleared and no two cards overlap.
+    assert!(flow.graph.wires.iter().all(|wire| wire.via.is_empty()));
+    let rects: Vec<geometry::Rect> = flow
+        .graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let [w, h] = geometry::card_size(&flow, node);
+            geometry::Rect { x: node.at[0], y: node.at[1], w, h }
+        })
+        .collect();
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            assert!(!rects[i].intersects(&rects[j]), "cards {i} and {j} overlap: {:?} vs {:?}", rects[i], rects[j]);
+        }
+    }
+
+    // Running tidy a second time is a no-op (doesn't add an empty undo step).
+    assert!(tidy(&flow, &[], geometry::card_size).is_none());
+
+    // One undo restores every node position and manual wire waypoint identically.
+    edit.inverse().apply(&mut flow);
+    assert_eq!(flow, messy);
+}
+
+#[test]
+fn tidy_inside_a_team_lays_out_lead_and_members_without_overlap() {
+    use super::super::geometry;
+    let mut flow: Flow = dove_flow::parse(RESEARCH).unwrap();
+    let scope = vec![NodeId::new("n3")];
+    let team_id = scope_swarm(&flow, &scope).unwrap();
+    for node in &mut flow.swarms.get_mut(&team_id).unwrap().graph.nodes {
+        node.at = [0., 0.];
+    }
+    let messy = flow.clone();
+
+    let edit = tidy(&flow, &scope, geometry::card_size).expect("messy team should tidy");
+    edit.apply(&mut flow);
+
+    let team_graph = &flow.swarms[&team_id].graph;
+    let rects: Vec<geometry::Rect> = team_graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let [w, h] = geometry::card_size(&flow, node);
+            geometry::Rect { x: node.at[0], y: node.at[1], w, h }
+        })
+        .collect();
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            assert!(!rects[i].intersects(&rects[j]), "team cards {i} and {j} overlap: {:?} vs {:?}", rects[i], rects[j]);
+        }
+    }
+    assert!(tidy(&flow, &scope, geometry::card_size).is_none());
+
+    edit.inverse().apply(&mut flow);
+    assert_eq!(flow, messy);
+}

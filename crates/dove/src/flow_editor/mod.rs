@@ -151,6 +151,19 @@ enum Popover {
     Comment { at: Point<Pixels>, title: Entity<InputState>, _subscription: Subscription },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenameTarget {
+    Flow,
+    Swarm(dove_flow::model::SwarmId),
+}
+
+struct TitleRename {
+    target: RenameTarget,
+    original: String,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
 pub struct FlowEditor {
     open: bool,
     focus_handle: FocusHandle,
@@ -169,6 +182,7 @@ pub struct FlowEditor {
     search: Option<SearchOpen>,
     menu: Option<(Entity<Menu>, Subscription)>,
     popover: Option<Popover>,
+    title_rename: Option<TitleRename>,
     notice: Option<SharedString>,
     notice_task: Option<Task<()>>,
     /// The project it was opened from (its MCP servers, Save flow's place).
@@ -264,6 +278,7 @@ impl FlowEditor {
             search: None,
             menu: None,
             popover: None,
+            title_rename: None,
             notice: None,
             notice_task: None,
             cwd: None,
@@ -355,6 +370,9 @@ impl FlowEditor {
                         versions.update(cx, |versions, cx| versions.refresh(cx));
                     }
                 }
+                if matches!(event, DocEvent::ScopeChanged) {
+                    this.title_rename = None;
+                }
                 if matches!(event, DocEvent::Changed) {
                     this.check_environment(cx);
                 }
@@ -402,6 +420,7 @@ impl FlowEditor {
         self.menu = None;
         close_picker(cx);
         self.popover = None;
+        self.title_rename = None;
         self.notice = None;
         self.open = true;
         if crate::flow_runs::runs_view::wants_runs(&flow_id, cx) {
@@ -593,6 +612,7 @@ impl FlowEditor {
         self.menu = None;
         close_picker(cx);
         self.popover = None;
+        self.title_rename = None;
         if let Some(previous) = self.restore_focus.take() {
             previous.focus(window, cx);
         }
@@ -717,6 +737,42 @@ impl FlowEditor {
     /// Versions, for "See what changed" on a flow someone else changed.
     pub fn show_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_mode(Mode::Versions, window, cx);
+    }
+
+    /// Save immediately (the action pill's Save or Ctrl+S): keeps pending
+    /// Build with AI changes, adopts an unsaved flow, or flushes pending edits
+    /// to disk without waiting for the autosave debounce.
+    fn save_now(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let has_ai = session.doc.read(cx).ai().is_some();
+        let unsaved_flow = session.doc.read(cx).place().is_none();
+        if has_ai {
+            let saved = session.doc.update(cx, |doc, cx| doc.keep_ai(cx));
+            if !unsaved_flow {
+                match saved {
+                    Some(Ok(())) => FlowLibrary::refresh_global(cx),
+                    Some(Err(err)) => self.show_notice(format!("The flow couldn't be saved: {err}").into(), cx),
+                    None => {}
+                }
+                cx.notify();
+                return;
+            }
+        }
+        if unsaved_flow {
+            self.save_flow(cx);
+        } else {
+            let result = session.doc.update(cx, |doc, cx| doc.flush(cx));
+            match result {
+                Some(Ok(())) => FlowLibrary::refresh_global(cx),
+                Some(Err(err)) => self.show_notice(format!("The flow couldn't be saved: {err}").into(), cx),
+                None => {
+                    if let SaveState::Failed(err) = session.doc.read(cx).save_state().clone() {
+                        self.show_notice(format!("The flow couldn't be saved: {err}").into(), cx);
+                    }
+                }
+            }
+            cx.notify();
+        }
     }
 
     /// Save flow: a flow that isn't saved yet goes to the project's
@@ -1027,6 +1083,7 @@ impl FlowEditor {
             }
             CanvasEvent::Comment { id, screen } => self.open_comment(id.clone(), *screen, window, cx),
             CanvasEvent::InstallServer => cx.emit(FlowEditorEvent::OpenMcpSettings),
+            CanvasEvent::Save => self.save_now(cx),
             // A paused node's Fix ("Paused: Anthropic key not valid"): that node, and where keys are fixed.
             CanvasEvent::Fix(path) => {
                 if let Some(session) = &self.session {
@@ -1545,8 +1602,62 @@ impl FlowEditor {
         cx.notify();
     }
 
+    fn start_title_rename(&mut self, target: RenameTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let original = {
+            let doc = session.doc.read(cx);
+            match &target {
+                RenameTarget::Flow => doc.flow().name.clone(),
+                RenameTarget::Swarm(swarm) => doc.flow().swarms.get(swarm).map(|s| s.name.clone()).unwrap_or_default(),
+            }
+        };
+        let placeholder = match &target {
+            RenameTarget::Flow => "Flow name",
+            RenameTarget::Swarm(_) => "Team name",
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(original.clone()));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.commit_title_rename(true, window, cx),
+            InputEvent::Blur => this.commit_title_rename(false, window, cx),
+            _ => {}
+        });
+        self.title_rename = Some(TitleRename { target, original, input, _subscription: subscription });
+        cx.notify();
+    }
+
+    fn commit_title_rename(&mut self, refocus_canvas: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.title_rename.take() else { return };
+        let next = rename.input.read(cx).value().trim().to_owned();
+        if let Some(session) = &self.session {
+            if !next.is_empty() && next != rename.original {
+                session.doc.update(cx, |doc, cx| match rename.target {
+                    RenameTarget::Flow => doc.update_meta(None, |meta| meta.name = next, cx),
+                    RenameTarget::Swarm(swarm) => doc.rename_swarm(&swarm, next, cx),
+                });
+            }
+            if refocus_canvas {
+                let focus = session.canvas.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key != "escape" {
+            return;
+        }
+        if self.title_rename.take().is_some() {
+            if let Some(session) = &self.session {
+                let focus = session.canvas.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         // This listens before anything inside (capture), so it closes what
@@ -1671,22 +1782,67 @@ impl FlowEditor {
                         .child(flow.name.clone()),
                 );
                 let depth = names.len();
+                let current_swarm = doc.scope_swarm();
                 for (ix, name) in names.iter().enumerate() {
                     let last = ix + 1 == depth;
-                    crumb = crumb.child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)).child(
+                    let editing_swarm = last
+                        && current_swarm.as_ref().is_some_and(|swarm| {
+                            self.title_rename.as_ref().is_some_and(|r| r.target == RenameTarget::Swarm(swarm.clone()))
+                        });
+                    let crumb_el: AnyElement = if editing_swarm && let Some(rename) = &self.title_rename {
+                        h_flex()
+                            .id("flow-title-input")
+                            .h(px(24.))
+                            .w(px(190.))
+                            .px(px(6.))
+                            .rounded(px(5.))
+                            .bg(t.input_bg)
+                            .border_1()
+                            .border_color(t.accent)
+                            .child(Input::new(&rename.input).appearance(false).px_0().py_0().text_size(px(13.5)))
+                            .into_any_element()
+                    } else if last {
+                        let hover = t.surface_hover;
+                        let swarm_target = current_swarm.clone();
+                        h_flex()
+                            .id(("flow-crumb", ix))
+                            .group("flow-title")
+                            .h(px(22.))
+                            .px(px(5.))
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .when_some(swarm_target, |row, swarm| {
+                                row.cursor_pointer()
+                                    .hover(move |style| style.bg(hover))
+                                    .managed_tooltip(|window, cx| Tooltip::new("Click to rename team").build(window, cx))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        this.start_title_rename(RenameTarget::Swarm(swarm.clone()), window, cx);
+                                    }))
+                            })
+                            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .opacity(0.4)
+                                    .group_hover("flow-title", |style| style.opacity(1.))
+                                    .child(Icon::new(IconName::Pencil).size(px(11.)).text_color(t.text_muted)),
+                            )
+                            .into_any_element()
+                    } else {
                         div()
                             .id(("flow-crumb", ix))
                             .text_size(px(14.))
-                            .when(last, |label| label.font_weight(FontWeight::SEMIBOLD).text_color(t.text))
-                            .when(!last, |label| {
-                                label.text_color(t.text_muted).cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if let Some(session) = &this.session {
-                                        session.doc.update(cx, |doc, cx| doc.leave_to(ix + 1, cx));
-                                    }
-                                }))
-                            })
-                            .child(name.clone()),
-                    );
+                            .text_color(t.text_muted)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(session) = &this.session {
+                                    session.doc.update(cx, |doc, cx| doc.leave_to(ix + 1, cx));
+                                }
+                            }))
+                            .child(name.clone())
+                            .into_any_element()
+                    };
+                    crumb = crumb.child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)).child(crumb_el);
                 }
                 let from = names.last().cloned().unwrap_or_default();
                 v_flex()
@@ -1702,16 +1858,66 @@ impl FlowEditor {
                     )
                     .into_any_element()
             }
-            None => v_flex()
-                .min_w_0()
-                .gap(px(1.))
-                .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(flow.name.clone()))
-                .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(if template {
-                    "Your copy of a Dove template".to_owned()
-                } else {
-                    flow.summary.clone()
-                }))
-                .into_any_element(),
+            None => {
+                let name_row: AnyElement = match self.title_rename.as_ref().filter(|r| r.target == RenameTarget::Flow) {
+                    Some(rename) => h_flex()
+                        .id("flow-title-input")
+                        .h(px(24.))
+                        .w(px(220.))
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .bg(t.input_bg)
+                        .border_1()
+                        .border_color(t.accent)
+                        .child(Input::new(&rename.input).appearance(false).px_0().py_0().text_size(px(13.5)))
+                        .into_any_element(),
+                    None => {
+                        let hover = t.surface_hover;
+                        h_flex()
+                            .id("flow-title")
+                            .group("flow-title")
+                            .min_w_0()
+                            .h(px(22.))
+                            .px(px(5.))
+                            .ml(px(-5.))
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .managed_tooltip(|window, cx| Tooltip::new("Click to rename flow").build(window, cx))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.start_title_rename(RenameTarget::Flow, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(flow.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .opacity(0.4)
+                                    .group_hover("flow-title", |style| style.opacity(1.))
+                                    .child(Icon::new(IconName::Pencil).size(px(11.)).text_color(t.text_muted)),
+                            )
+                            .into_any_element()
+                    }
+                };
+                v_flex()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(h_flex().min_w_0().w_full().child(name_row))
+                    .child(div().w_full().truncate().text_size(px(11.5)).text_color(t.text_muted).child(if template {
+                        "Your copy of a Dove template".to_owned()
+                    } else {
+                        flow.summary.clone()
+                    }))
+                    .into_any_element()
+            }
         };
 
         let mode_ix = match self.mode {
@@ -2312,6 +2518,7 @@ impl FlowEditor {
             "menu": self.menu.is_some(),
             "picker": picker::open_key(cx).is_some_and(|key| key.starts_with(MODEL_KEY)),
             "popover": self.popover.is_some(),
+            "renaming_title": self.title_rename.is_some(),
             "notice": self.notice.as_ref().map(|text| text.to_string()),
             "palette": self.palette.read(cx).row_centers().into_iter().map(|(id, at)| (id.to_owned(), serde_json::json!(at))).collect::<serde_json::Map<_, _>>(),
             "inspector": session.inspector.read(cx).automation_state(cx),
