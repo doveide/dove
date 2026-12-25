@@ -13,8 +13,11 @@ use std::{
 
 use dove_flow::{
     Problem, Severity, Target,
+    ai_session::{apply_make_safe, compute_highlights, scope_survives},
     model::{Comment, Flow, Graph, Node, NodeId, NodeKind, SwarmId, Wire, WireId},
+    ops::FlowOp,
     store::FlowStore,
+    verify::{ProofReport, VerifyPolicy, Violation, repair_ops, verify_flow},
 };
 use gpui_kit::component::history::UndoHistory;
 use gpui_kit::*;
@@ -36,8 +39,18 @@ pub enum Place {
 #[derive(Clone, Debug)]
 pub struct AiChange {
     pub before: Flow,
-    pub nodes: BTreeSet<NodeId>,
-    pub wires: BTreeSet<WireId>,
+    pub nodes: BTreeSet<(Option<SwarmId>, NodeId)>,
+    pub wires: BTreeSet<(Option<SwarmId>, WireId)>,
+}
+
+impl AiChange {
+    pub fn contains_node(&self, scope: Option<&SwarmId>, id: &NodeId) -> bool {
+        self.nodes.contains(&(scope.cloned(), id.clone()))
+    }
+
+    pub fn contains_wire(&self, scope: Option<&SwarmId>, id: &WireId) -> bool {
+        self.wires.contains(&(scope.cloned(), id.clone()))
+    }
 }
 
 /// Saving waits this long after the last change.
@@ -131,6 +144,10 @@ pub struct FlowDoc {
     ids: Ids,
     /// Structural problems, recomputed on every change.
     problems: Vec<Problem>,
+    /// Formal static verification certificate (V01–V04), recomputed on every change.
+    proof: ProofReport,
+    /// Deterministic $0 repair operations for current safety violations, cached on revalidate.
+    cached_repairs: Vec<FlowOp>,
     /// The environment's (models signed in, MCP servers set up), merged in.
     env_problems: Vec<Problem>,
     place: Option<Place>,
@@ -172,6 +189,8 @@ impl FlowDoc {
             typing: None,
             ids,
             problems: Vec::new(),
+            proof: ProofReport { violations: Vec::new(), tainted_nodes: Default::default(), dominators: Default::default() },
+            cached_repairs: Vec::new(),
             env_problems: Vec::new(),
             place,
             ai: None,
@@ -294,6 +313,45 @@ impl FlowDoc {
 
     fn revalidate(&mut self) {
         self.problems = dove_flow::validate(&self.flow);
+        self.proof = verify_flow(&self.flow, VerifyPolicy::default());
+        self.cached_repairs = if self.proof.is_safe() { Vec::new() } else { repair_ops(&self.flow, &self.proof) };
+        self.problems.extend(verification_problems(&self.flow, &self.proof));
+    }
+
+    /// Formal safety proof certificate (V01–V04) for the current flow.
+    pub fn proof(&self) -> &ProofReport {
+        &self.proof
+    }
+
+    /// Cached deterministic `$0` repair operations for the current flow.
+    pub fn cached_repairs(&self) -> &[FlowOp] {
+        &self.cached_repairs
+    }
+
+    /// Whether the flow has V01–V04 safety warnings that can be fixed deterministically at $0.
+    pub fn can_make_safe(&self) -> bool {
+        !self.proof.is_safe() && !self.cached_repairs.is_empty()
+    }
+
+    /// Apply deterministic `$0` V01–V04 safety repairs as one undoable step.
+    pub fn make_safe(&mut self, cx: &mut Context<Self>) -> Result<String, String> {
+        let repairs = self.cached_repairs.clone();
+        if repairs.is_empty() {
+            return Err("No automatic safety repair is available for this flow.".to_owned());
+        }
+        let mut repaired = apply_make_safe(&self.flow, &repairs)?;
+        repaired.flow.id = self.flow.id.clone();
+        repaired.flow.rev = self.flow.rev;
+        if same_flow(&self.flow, &repaired.flow) {
+            return Err("No automatic safety repair changed this flow.".to_owned());
+        }
+        let edit = Edit::Replace { before: Box::new(self.flow.clone()), after: Box::new(repaired.flow.clone()) };
+        if !self.scope.is_empty() && !scope_survives(&repaired.flow, &self.scope) {
+            self.scope.clear();
+            cx.emit(DocEvent::ScopeChanged);
+        }
+        self.apply(edit, cx);
+        Ok(repaired.note)
     }
 
     // Changes.
@@ -442,6 +500,12 @@ impl FlowDoc {
 
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.version += 1;
+        self.ids.see(&self.flow);
+        if let Some(ai) = &mut self.ai {
+            let hl = compute_highlights(&ai.before, &self.flow);
+            ai.nodes = hl.all_nodes();
+            ai.wires = hl.all_wires();
+        }
         self.revalidate();
         self.prune_selection(cx);
         self.schedule_save(cx);
@@ -958,28 +1022,14 @@ impl FlowDoc {
     }
 
     /// Build with AI's `after`: shown at once as one undo step, marked as
-    /// AI's (what it added) and not saved until [`Self::keep_ai`].
+    /// AI's (what it added or modified) and not saved until [`Self::keep_ai`].
     pub fn apply_ai(&mut self, after: Flow, cx: &mut Context<Self>) {
         let before = self.ai.as_ref().map_or_else(|| self.flow.clone(), |ai| ai.before.clone());
-        let ids = |flow: &Flow| -> (BTreeSet<NodeId>, BTreeSet<WireId>) {
-            let mut nodes = BTreeSet::new();
-            let mut wires = BTreeSet::new();
-            for graph in std::iter::once(&flow.graph).chain(flow.swarms.values().map(|swarm| &swarm.graph)) {
-                nodes.extend(graph.nodes.iter().map(|node| node.id.clone()));
-                wires.extend(graph.wires.iter().map(|wire| wire.id.clone()));
-            }
-            (nodes, wires)
-        };
-        let (old_nodes, old_wires) = ids(&before);
-        let (new_nodes, new_wires) = ids(&after);
-        let change = AiChange {
-            before,
-            nodes: new_nodes.difference(&old_nodes).cloned().collect(),
-            wires: new_wires.difference(&old_wires).cloned().collect(),
-        };
+        let hl = compute_highlights(&before, &after);
+        let change = AiChange { before, nodes: hl.all_nodes(), wires: hl.all_wires() };
         self.ai = Some(change);
-        let edit = Edit::Replace { before: Box::new(self.flow.clone()), after: Box::new(after) };
-        if !self.scope.is_empty() {
+        let edit = Edit::Replace { before: Box::new(self.flow.clone()), after: Box::new(after.clone()) };
+        if !self.scope.is_empty() && !scope_survives(&after, &self.scope) {
             self.scope.clear();
             cx.emit(DocEvent::ScopeChanged);
         }
@@ -1200,6 +1250,67 @@ fn free_position(graph: &Graph, mut at: geometry::Pos) -> geometry::Pos {
     at
 }
 
+/// Convert formal static verification violations (`V01`–`V04`) into clickable
+/// editor warning [`Problem`]s with human-readable node titles.
+pub fn verification_problems(flow: &Flow, report: &ProofReport) -> Vec<Problem> {
+    let split = |raw: &NodeId| -> (Option<SwarmId>, NodeId) {
+        if let Some((swarm, node)) = raw.as_str().split_once('/')
+            && flow.swarms.contains_key(&SwarmId::new(swarm))
+        {
+            return (Some(SwarmId::new(swarm)), NodeId::new(node));
+        }
+        (None, raw.clone())
+    };
+    let target = |raw: &NodeId| -> Target {
+        let (scope, node) = split(raw);
+        Target::Node { scope, node }
+    };
+    let title = |raw: &NodeId| -> String {
+        let (scope, node_id) = split(raw);
+        let graph = match &scope {
+            None => Some(&flow.graph),
+            Some(swarm) => flow.swarms.get(swarm).map(|s| &s.graph),
+        };
+        graph
+            .and_then(|g| g.node(&node_id))
+            .map(|node| geometry::node_title(&flow.swarms, node))
+            .unwrap_or_else(|| node_id.as_str().to_owned())
+    };
+    let mut out = Vec::with_capacity(report.violations.len());
+    for violation in &report.violations {
+        let (message, at) = match violation {
+            Violation::TaintedSink { sink, sources, .. } => {
+                let srcs = sources.iter().map(title).collect::<Vec<_>>().join(", ");
+                (
+                    format!("Safety (V01): untrusted input from {srcs} can reach ‘{}’ without an Ask me or test gate.", title(sink)),
+                    vec![target(sink)],
+                )
+            }
+            Violation::MissingApprovalDominance { sink, .. } => {
+                (format!("Safety (V02): ‘{}’ can run without an Ask me approval gate in front of it.", title(sink)), vec![target(sink)])
+            }
+            Violation::ApprovalReplay { gate, reason } => {
+                (format!("Safety (V02b): ‘{}’ approval reaches multiple destructive steps ({reason}).", title(gate)), vec![target(gate)])
+            }
+            Violation::AliasedWorktree { parallel, agents } => {
+                let names = agents.iter().map(title).collect::<Vec<_>>().join(", ");
+                let mut at: Vec<Target> = agents.iter().map(target).collect();
+                let par_target = target(parallel);
+                if !at.contains(&par_target) {
+                    at.push(par_target);
+                }
+                (format!("Safety (V03): parallel writers ({names}) share the same working tree; turn on Own worktree."), at)
+            }
+            Violation::StaleTestWitness { sink, mutator, .. } => (
+                format!("Safety (V04): ‘{}’ edits files after tests before ‘{}’ without re-running tests.", title(mutator), title(sink)),
+                vec![target(mutator), target(sink)],
+            ),
+        };
+        out.push(Problem { severity: Severity::Warning, code: violation.code(), message, at });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -1219,5 +1330,94 @@ mod tests {
         });
         assert_eq!(free_position(&graph, [160., 120.]), [200., 160.]);
         assert_eq!(free_position(&graph, [300., 120.]), [300., 120.]);
+    }
+
+    #[test]
+    fn verification_problems_surface_v03_and_v01_v02_with_make_safe_repair() {
+        use dove_flow::model::{AgentNode, Ask, Builtin, PortId, PortRef, ToolGrants, WireKind};
+        let mut flow = dove_flow::templates::template("blank").expect("blank template");
+        let trig = flow.graph.nodes[0].id.clone();
+        let make_writer = |id: &str, role: &str| {
+            Node::new(
+                NodeId::new(id),
+                [200.0, 200.0],
+                NodeKind::Agent(AgentNode {
+                    role: role.into(),
+                    purpose: format!("{role} work"),
+                    tools: ToolGrants { builtin: BTreeSet::from([Builtin::EditFiles]), ..Default::default() },
+                    ..Default::default()
+                }),
+            )
+        };
+        let lead = Node::new(
+            NodeId::new("lead"),
+            [200.0, 200.0],
+            NodeKind::TeamLead(AgentNode { role: "Lead engineer".into(), ..Default::default() }),
+        );
+        flow.graph.nodes.extend([lead, make_writer("e1", "Engineer 1"), make_writer("e2", "Engineer 2")]);
+        flow.graph.wires.push(Wire::new(
+            WireId::new("w1"),
+            WireKind::RunsNext,
+            PortRef { node: trig, port: PortId::new("then") },
+            PortRef { node: NodeId::new("lead"), port: PortId::new("start") },
+        ));
+        for (ix, id) in ["e1", "e2"].into_iter().enumerate() {
+            let mut ask_w = Wire::new(
+                WireId::new(format!("a{ix}")),
+                WireKind::HandsWorkTo,
+                PortRef { node: NodeId::new("lead"), port: PortId::new("hands") },
+                PortRef { node: NodeId::new(id), port: PortId::new("task") },
+            );
+            ask_w.ask = Some(Ask::default());
+            flow.graph.wires.push(ask_w);
+        }
+
+        let doc = FlowDoc::new(flow.clone(), None);
+        assert!(doc.can_make_safe(), "V03 aliased worktree should be flagged and repairable");
+        assert!(doc.problems().any(|p| p.code == "V03" && p.severity == Severity::Warning));
+        assert!(doc.node_problems(&NodeId::new("e1")).iter().any(|p| p.code == "V03"));
+
+        let repairs = repair_ops(doc.flow(), doc.proof());
+        let repaired = apply_make_safe(doc.flow(), &repairs).expect("repair succeeds");
+        assert!(repaired.verify_report.is_safe(), "repaired flow should be safe: {:?}", repaired.verify_report.violations);
+    }
+
+    #[test]
+    fn tidy_layout_edit_removes_card_overlaps_and_inverts_cleanly() {
+        use dove_flow::model::{AgentNode, PortId, PortRef, WireKind};
+        let mut flow = dove_flow::templates::template("blank").expect("blank template");
+        let trig = flow.graph.nodes[0].id.clone();
+        // Stack 3 agents on top of the trigger at the exact same coordinates.
+        for i in 1..=3 {
+            flow.graph.nodes.push(Node::new(
+                NodeId::new(format!("a{i}")),
+                flow.graph.nodes[0].at,
+                NodeKind::Agent(AgentNode { role: format!("Engineer {i}"), ..Default::default() }),
+            ));
+            flow.graph.wires.push(Wire::new(
+                WireId::new(format!("w{i}")),
+                WireKind::RunsNext,
+                PortRef { node: trig.clone(), port: PortId::new("then") },
+                PortRef { node: NodeId::new(format!("a{i}")), port: PortId::new("start") },
+            ));
+        }
+
+        let original = flow.clone();
+        let edit = edit::tidy(&flow, &[], geometry::card_size).expect("stacked cards must produce a tidy edit");
+        edit.apply(&mut flow);
+
+        // Verify zero rendered card overlaps using Dove's own geometry::card.
+        let cards = geometry::cards(&flow, &flow.graph, false);
+        for (i, (na, ca)) in cards.iter().enumerate() {
+            let ra = geometry::node_rect(na, ca);
+            for (nb, cb) in cards.iter().skip(i + 1) {
+                let rb = geometry::node_rect(nb, cb);
+                assert!(!ra.intersects(&rb), "overlap after tidy: {} {:?} vs {} {:?}", na.id, ra, nb.id, rb);
+            }
+        }
+
+        // Verify Undo restores original positions byte-for-byte.
+        edit.inverse().apply(&mut flow);
+        assert_eq!(flow, original);
     }
 }

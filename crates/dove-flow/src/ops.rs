@@ -6,7 +6,7 @@
 //! [`crate::ports::connect`] so invalid port pairings (like `branch.then`) are
 //! structurally unrepresentable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,7 @@ use crate::{
     layout,
     model::{
         AfterLimit, AgentLimits, AgentNode, Ask, Builtin, CommitMessage, Condition, Effort, Flow, Graph, McpGrants, MergeMode, Node,
-        NodeId, NodeKind, PortId, PortRef, ReportNode, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId, WireKind,
+        NodeId, NodeKind, PortId, PortRef, ReportNode, ReportWhen, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId, WireKind,
     },
     ports::{self, PortDir, PortType},
     validate::{self, Severity},
@@ -146,6 +146,8 @@ pub struct NodePatch {
     pub push: Option<bool>,
     #[serde(default)]
     pub draft: Option<bool>,
+    #[serde(default)]
+    pub report_when: Option<ReportWhen>,
 }
 
 /// Peer consultation spec inside [`FlowOp::AddTeam`], [`FlowOp::AddSquad`], or [`FlowOp::FanOutParallel`].
@@ -261,6 +263,8 @@ pub enum FlowOp {
         from: String,
         to: String,
         #[serde(default)]
+        from_port: Option<String>,
+        #[serde(default)]
         scope: Option<String>,
         step: StepSpec,
     },
@@ -357,12 +361,16 @@ pub fn apply_ops(flow: &mut Flow, ops: &[FlowOp]) -> Result<LowerReport, String>
 }
 
 /// Atomically lower `ops` into `flow` using **selective incremental layout**:
-/// preserves manual `[x, y]` positions and `wire.via` on untouched nodes unless
-/// a [`FlowOp::Reset`] op appears in the batch.
+/// preserves manual `[x, y]` positions and `wire.via` on untouched nodes (including
+/// inside existing swarms) unless a [`FlowOp::Reset`] op appears in the batch.
 pub fn apply_ops_incremental(flow: &mut Flow, ops: &[FlowOp]) -> Result<LowerReport, String> {
     let has_reset = ops.iter().any(|op| matches!(op, FlowOp::Reset { .. }));
     let pinned_top: BTreeSet<NodeId> = if has_reset { BTreeSet::new() } else { flow.graph.nodes.iter().map(|n| n.id.clone()).collect() };
-    let pinned_swarms: BTreeSet<SwarmId> = if has_reset { BTreeSet::new() } else { flow.swarms.keys().cloned().collect() };
+    let pinned_swarms: BTreeMap<SwarmId, BTreeSet<NodeId>> = if has_reset {
+        BTreeMap::new()
+    } else {
+        flow.swarms.iter().map(|(sid, sw)| (sid.clone(), sw.graph.nodes.iter().map(|n| n.id.clone()).collect())).collect()
+    };
 
     let mut scratch = flow.clone();
     for op in ops {
@@ -378,6 +386,10 @@ pub fn apply_ops_incremental(flow: &mut Flow, ops: &[FlowOp]) -> Result<LowerRep
         LowerReport { ops_applied: ops.len(), nodes: scratch.graph.nodes.len(), wires: scratch.graph.wires.len(), validation_errors };
     *flow = scratch;
     Ok(report)
+}
+
+pub(crate) fn apply_one_op(flow: &mut Flow, op: &FlowOp) -> Result<(), String> {
+    apply_one(flow, op)
 }
 
 fn collect_errors(flow: &Flow) -> Vec<String> {
@@ -790,11 +802,23 @@ fn apply_one(flow: &mut Flow, op: &FlowOp) -> Result<(), String> {
                         *draft = d;
                     }
                 }
+                NodeKind::ReportToYou(report) => {
+                    if let Some(when) = patch.report_when {
+                        report.when = when;
+                        if when == ReportWhen::OnSuccess {
+                            for dest in &mut report.destinations {
+                                if dest.enabled && dest.when.is_some_and(|w| w != ReportWhen::OnSuccess) {
+                                    dest.when = Some(ReportWhen::OnSuccess);
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             Ok(())
         }
-        FlowOp::InsertBetween { from, to, scope, step } => {
+        FlowOp::InsertBetween { from, to, from_port, scope, step } => {
             let swarms_snap = flow.swarms.clone();
             let graph = target_graph_mut(flow, scope.as_deref())?;
             let from_id = NodeId::new(from.clone());
@@ -805,16 +829,119 @@ fn apply_one(flow: &mut Flow, op: &FlowOp) -> Result<(), String> {
             if graph.node(&to_id).is_none() {
                 return Err(format!("`InsertBetween`: missing `to` node `{to}`."));
             }
+            let matching_exec: Vec<(PortId, PortId)> = graph
+                .wires
+                .iter()
+                .filter(|w| {
+                    w.from.node == from_id
+                        && w.to.node == to_id
+                        && w.retry.is_none()
+                        && w.kind == WireKind::RunsNext
+                        && from_port.as_deref().is_none_or(|p| w.from.port.as_str() == p)
+                })
+                .map(|w| (w.from.port.clone(), w.to.port.clone()))
+                .collect();
+            let matching_work: Vec<(PortId, PortId)> = graph
+                .wires
+                .iter()
+                .filter(|w| {
+                    w.from.node == from_id
+                        && w.to.node == to_id
+                        && w.retry.is_none()
+                        && w.kind == WireKind::HandsWorkTo
+                        && from_port.as_deref().is_none_or(|p| w.from.port.as_str() == p)
+                })
+                .map(|w| (w.from.port.clone(), w.to.port.clone()))
+                .collect();
+            let matching_results: Vec<(PortId, PortId)> = graph
+                .wires
+                .iter()
+                .filter(|w| w.from.node == from_id && w.to.node == to_id && w.retry.is_none() && w.kind == WireKind::Results)
+                .map(|w| (w.from.port.clone(), w.to.port.clone()))
+                .collect();
+
+            if matching_exec.is_empty() && matching_work.is_empty() {
+                return Err(format!("`InsertBetween`: no forward control wire from `{from}` to `{to}`."));
+            }
+
             let mid = add_step(graph, step)?;
-            // Remove direct forward edges (`RunsNext`, `HandsWorkTo`, `Results`) from -> to and rewire through mid.
-            graph.wires.retain(|w| {
-                !(w.from.node == from_id
-                    && w.to.node == to_id
-                    && w.retry.is_none()
-                    && matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo | WireKind::Results))
-            });
-            wire_chain_in(graph, &swarms_snap, &from_id, &mid)?;
-            wire_chain_in(graph, &swarms_snap, &mid, &to_id)?;
+            let mid_kind = graph.node(&mid).expect("just added").kind.clone();
+            let mid_ports = ports::ports(&mid_kind, &swarms_snap);
+            let mid_exec_in = mid_ports.iter().find(|p| p.dir == PortDir::In && p.ty == PortType::Exec).map(|p| p.id.as_str().to_owned());
+            let mid_exec_out = primary_exec_out_in(graph, &swarms_snap, &mid);
+            let mid_task_in = mid_ports.iter().find(|p| p.dir == PortDir::In && p.ty == PortType::Task).map(|p| p.id.as_str().to_owned());
+            let mid_is_agent = matches!(mid_kind, NodeKind::Agent(_) | NodeKind::TeamLead(_));
+
+            if !matching_exec.is_empty() {
+                let (Some(in_e), Some(out_e)) = (&mid_exec_in, &mid_exec_out) else {
+                    return Err(format!("`InsertBetween`: `{mid}` cannot splice a RunsNext wire from `{from}` to `{to}`."));
+                };
+                // Remove ONLY the matched `RunsNext` wires (preserving exact branch polarity and keeping
+                // unrelated `HandsWorkTo` task wires and pass-through `Results` wires intact).
+                graph.wires.retain(|w| {
+                    !(w.from.node == from_id
+                        && w.to.node == to_id
+                        && w.retry.is_none()
+                        && w.kind == WireKind::RunsNext
+                        && from_port.as_deref().is_none_or(|p| w.from.port.as_str() == p))
+                });
+                for (orig_from_port, orig_to_port) in &matching_exec {
+                    connect_ports(graph, &swarms_snap, &from_id, orig_from_port.as_str(), &mid, in_e)?;
+                    connect_ports(graph, &swarms_snap, &mid, out_e, &to_id, orig_to_port.as_str())?;
+                }
+                if mid_is_agent {
+                    // An inserted Agent transforms `Results` (e.g. reviewer/formatter between two steps),
+                    // and if `from` handed `task` work directly to `to`, also pass `task` work to `mid`.
+                    if let Some(task_in) = &mid_task_in {
+                        for (wf, _) in &matching_work {
+                            let _ = connect_ports(graph, &swarms_snap, &from_id, wf.as_str(), &mid, task_in);
+                        }
+                    }
+                    if !matching_results.is_empty() {
+                        graph.wires.retain(|w| {
+                            !(w.from.node == from_id && w.to.node == to_id && w.retry.is_none() && w.kind == WireKind::Results)
+                        });
+                        for (rf, rt) in &matching_results {
+                            let _ = connect_ports(graph, &swarms_snap, &from_id, rf.as_str(), &mid, "inputs");
+                            let _ = connect_ports(graph, &swarms_snap, &mid, "result", &to_id, rt.as_str());
+                        }
+                    }
+                } else if matches!(mid_kind, NodeKind::AskMeFirst { .. }) {
+                    // Feed context to AskMeFirst without disconnecting `from -> to` Results wires
+                    // (e.g. `Coder.result -> PR.changes` or `Synthesizer.result -> ReportToYou.results`).
+                    if let Some(data_out) = preferred_data_out_in(graph, &swarms_snap, &from_id, Some(&mid_kind)) {
+                        let _ = connect_ports(graph, &swarms_snap, &from_id, &data_out, &mid, "context");
+                    }
+                }
+            } else {
+                // Only `HandsWorkTo` existed (e.g. trigger/Parallel lane -> Agent without `start` wired).
+                let (Some(task_in), Some(out_e)) = (&mid_task_in, &mid_exec_out) else {
+                    return Err(format!("`InsertBetween`: `{mid}` cannot splice a HandsWorkTo wire from `{from}` to `{to}`."));
+                };
+                let to_exec_in = graph
+                    .node(&to_id)
+                    .and_then(|n| {
+                        ports::ports(&n.kind, &swarms_snap)
+                            .into_iter()
+                            .find(|p| p.dir == PortDir::In && p.ty == PortType::Exec)
+                            .map(|p| p.id.as_str().to_owned())
+                    })
+                    .ok_or_else(|| format!("`InsertBetween`: `{to}` has no Exec input to continue after `{mid}`."))?;
+                graph.wires.retain(|w| {
+                    !(w.from.node == from_id
+                        && w.to.node == to_id
+                        && w.retry.is_none()
+                        && w.kind == WireKind::HandsWorkTo
+                        && from_port.as_deref().is_none_or(|p| w.from.port.as_str() == p))
+                });
+                for (orig_from_port, _) in &matching_work {
+                    connect_ports(graph, &swarms_snap, &from_id, orig_from_port.as_str(), &mid, task_in)?;
+                }
+                connect_ports(graph, &swarms_snap, &mid, out_e, &to_id, &to_exec_in)?;
+                if mid_is_agent {
+                    let _ = connect_ports(graph, &swarms_snap, &mid, "result", &to_id, "inputs");
+                }
+            }
             Ok(())
         }
         FlowOp::SetConsult { from, to, scope, purpose, max, both_ways } => {
@@ -1363,8 +1490,8 @@ Available FlowOp objects (tagged by \"op\"):\n\
 10. {{\"op\":\"set_consult\",\"from\":\"<node id>\",\"to\":\"<node id>\",\"scope\":null,\"purpose\":\"...\",\"max\":3,\"both_ways\":true}}\n\
 11. {{\"op\":\"remove\",\"ids\":[\"<node id>\"],\"bridge\":true}}\n\n\
 StepSpec variants (tagged by \"type\"):\n\
-- {{\"type\":\"agent\",\"id\":\"<optional>\",\"role\":\"<Name>\",\"purpose\":\"<short purpose>\",\"instructions\":\"<concrete task>\",\"builtin\":[\"editFiles\",\"terminal\"],\"own_worktree\":true,\"model\":\"@worker\"}}\n\
-- {{\"type\":\"team_lead\",\"id\":\"<optional>\",\"role\":\"<Name>\",\"instructions\":\"...\",\"model\":\"@lead\"}}\n\
+- {{\"type\":\"agent\",\"id\":\"<optional>\",\"role\":\"<Name>\",\"purpose\":\"<short purpose>\",\"instructions\":\"<concrete task>\",\"builtin\":[\"editFiles\",\"terminal\"],\"own_worktree\":true,\"copies\":1,\"model\":\"@worker\"}}\n\
+- {{\"type\":\"team_lead\",\"id\":\"<optional>\",\"role\":\"<Name>\",\"instructions\":\"...\",\"builtin\":[],\"model\":\"@lead\"}}\n\
 - {{\"type\":\"run_tests\",\"id\":\"<optional>\",\"title\":\"Run tests\",\"command\":\"cargo test\"}}\n\
 - {{\"type\":\"build\",\"id\":\"<optional>\",\"title\":\"Build\",\"check_only\":false}}\n\
 - {{\"type\":\"run_command\",\"id\":\"<optional>\",\"title\":\"Run shell\",\"command\":\"...\"}}\n\
@@ -1372,7 +1499,7 @@ StepSpec variants (tagged by \"type\"):\n\
 - {{\"type\":\"open_pull_request\",\"id\":\"<optional>\",\"title\":\"\",\"draft\":true}}\n\
 - {{\"type\":\"commit\",\"id\":\"<optional>\",\"push\":false}}\n\
 - {{\"type\":\"report_to_you\",\"id\":\"<optional>\"}}\n\n\
-Rules: never invent coordinates or port names; use surgical ops (update_node, insert_between, set_consult, remove) when editing an existing flow; give mutating agents builtin [\"editFiles\",\"terminal\"] and read-only planners/reviewers [].\n\n{}",
+Rules: never invent coordinates or port names; use surgical ops (update_node, insert_between, set_consult, remove) when editing an existing flow; prefer \"copies\": N with \"own_worktree\": true on one agent over duplicating N identical workers; omit \"editFiles\" on a coordinating team_lead that delegates coding to child agents; give mutating agents builtin [\"editFiles\",\"terminal\"] and read-only planners/reviewers [].\n\n{}",
         known.describe()
     )
 }
@@ -1387,99 +1514,228 @@ pub fn ops_user_prompt(flow: &Flow, selected: &[String], request: &str) -> Strin
     prompt
 }
 
-/// Parse a model response containing prose + JSONL (or JSON array) of [`FlowOp`]s.
+/// Parse a model response containing prose + JSONL (or JSON array / pretty-printed
+/// JSON objects) of [`FlowOp`]s.
 pub fn parse_ops_response(raw: &str) -> Result<(String, Vec<FlowOp>), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty response".into());
     }
-    let (prose, payload) = if let Some(fence_start) = trimmed.find("```") {
-        let before = trimmed[..fence_start].trim().to_owned();
-        let after_fence = &trimmed[fence_start + 3..];
-        let body_start = after_fence.find('\n').map_or(0, |i| i + 1);
-        let body = &after_fence[body_start..];
-        let body = match body.rfind("```") {
-            Some(end) => &body[..end],
-            None => body,
-        };
-        (before, body.trim())
-    } else if let Some(first_json) = trimmed.lines().position(|l| l.trim_start().starts_with('{') || l.trim_start().starts_with('[')) {
+    // Scan all fenced code blocks; prefer the last valid `jsonl`/`json` (or untagged) fence
+    // so an earlier prose code fence doesn't shadow the actual FlowOps block.
+    let fences = extract_fences(trimmed);
+    if !fences.is_empty() {
+        let mut last_err: Option<String> = None;
+        // Prefer tagged `jsonl`/`json` blocks from last to first, then untagged blocks.
+        let ordered = fences
+            .iter()
+            .rev()
+            .filter(|f| matches!(f.lang.as_str(), "jsonl" | "json" | "ndjson"))
+            .chain(fences.iter().rev().filter(|f| f.lang.is_empty()));
+        for fence in ordered {
+            match parse_ops_payload(trimmed[..fence.start].trim().to_owned(), fence.body) {
+                Ok((prose, ops)) if !ops.is_empty() => return Ok((prose, ops)),
+                Ok(_) => {}
+                Err(err) => {
+                    if last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        // Only non-JSON prose fences (or an empty JSONL fence) were present.
+        if let Some(empty_json) = fences
+            .iter()
+            .rev()
+            .find(|f| matches!(f.lang.as_str(), "jsonl" | "json" | "ndjson"))
+            .or_else(|| fences.iter().rev().find(|f| f.lang.is_empty()))
+        {
+            return Ok((trimmed[..empty_json.start].trim().to_owned(), Vec::new()));
+        }
+        return Ok((trimmed.to_owned(), Vec::new()));
+    }
+
+    if let Some(first_json) = trimmed.lines().position(|l| l.trim_start().starts_with('{') || l.trim_start().starts_with('[')) {
         let lines: Vec<&str> = trimmed.lines().collect();
         let before = lines[..first_json].join("\n").trim().to_owned();
         let body = lines[first_json..].join("\n");
         return parse_ops_payload(before, &body);
-    } else {
-        return Ok((trimmed.to_owned(), Vec::new()));
-    };
-    parse_ops_payload(prose, payload)
+    }
+    Ok((trimmed.to_owned(), Vec::new()))
+}
+
+struct Fence<'a> {
+    start: usize,
+    lang: String,
+    body: &'a str,
+    closed: bool,
+}
+
+fn extract_fences(text: &str) -> Vec<Fence<'_>> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find("```") {
+        let start = offset + rel;
+        let after = &text[start + 3..];
+        let header_end = after.find('\n').unwrap_or(after.len());
+        let lang = after[..header_end].trim().to_ascii_lowercase();
+        let body_start = start + 3 + (header_end + usize::from(header_end < after.len()));
+        let rest = &text[body_start..];
+        match rest.find("```") {
+            Some(close_rel) => {
+                out.push(Fence { start, lang, body: rest[..close_rel].trim(), closed: true });
+                offset = body_start + close_rel + 3;
+            }
+            None => {
+                out.push(Fence { start, lang, body: rest.trim(), closed: false });
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn ops_may_be_truncated(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let fences = extract_fences(trimmed);
+    if !fences.is_empty() {
+        let selected = fences
+            .iter()
+            .rev()
+            .find(|f| matches!(f.lang.as_str(), "jsonl" | "json" | "ndjson"))
+            .or_else(|| fences.iter().rev().find(|f| f.lang.is_empty()));
+        return selected.is_none_or(|f| !f.closed);
+    }
+    true
 }
 
 fn parse_ops_payload(prose: String, payload: &str) -> Result<(String, Vec<FlowOp>), String> {
-    let p = payload.trim();
+    // Strip full-line `//` comments while preserving multi-line pretty-printed JSON objects.
+    let cleaned: String = payload.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let p = cleaned.trim();
     if p.is_empty() {
         return Ok((prose, Vec::new()));
     }
     if p.starts_with('[') {
-        let ops: Vec<FlowOp> = serde_json::from_str(p).map_err(|e| format!("invalid FlowOp JSON array: {e}"))?;
+        let mut stream = serde_json::Deserializer::from_str(p).into_iter::<Vec<FlowOp>>();
+        let ops = match stream.next() {
+            Some(Ok(ops)) => ops,
+            Some(Err(e)) => return Err(format!("invalid FlowOp JSON array: {e}")),
+            None => Vec::new(),
+        };
+        let tail = p[stream.byte_offset()..].trim_start();
+        if tail.starts_with('{') || tail.starts_with('[') {
+            return Err(format!("FlowOp #{} invalid: unexpected trailing JSON after array", ops.len() + 1));
+        }
         return Ok((prose, ops));
     }
-    if let Ok(single) = serde_json::from_str::<FlowOp>(p) {
-        return Ok((prose, vec![single]));
-    }
+    // Stream-deserialize one or more JSON objects (supports single-line JSONL AND pretty-printed
+    // multi-line objects, and tolerates trailing plain-text prose after valid ops).
+    let mut stream = serde_json::Deserializer::from_str(p).into_iter::<FlowOp>();
     let mut ops = Vec::new();
-    for (idx, line) in p.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
+    loop {
+        let start_offset = stream.byte_offset();
+        let Some(item) = stream.next() else { break };
+        match item {
+            Ok(op) => ops.push(op),
+            Err(err) => {
+                let tail = p[start_offset..].trim_start();
+                if !ops.is_empty() && !tail.starts_with('{') && !tail.starts_with('[') {
+                    break;
+                }
+                return Err(format!("FlowOp #{} invalid: {err}", ops.len() + 1));
+            }
         }
-        let op: FlowOp = serde_json::from_str(line).map_err(|e| format!("FlowOp line {} invalid: {e}", idx + 1))?;
-        ops.push(op);
     }
     Ok((prose, ops))
 }
 
-/// Multi-turn `FlowOp` build loop mirroring [`crate::answer::build`] with validation repair.
+/// Multi-turn `FlowOp` build loop mirroring [`crate::answer::build`] with model/MCP
+/// validation and repair.
 pub fn build_ops<E>(
     prompt: String,
     before: &Flow,
+    known: &crate::answer::Known,
+    ask: impl FnMut(&[String]) -> Result<(String, bool), E>,
+) -> Result<crate::answer::Answer, E> {
+    build_ops_with_tries(prompt, before, known, crate::answer::TRIES, ask)
+}
+
+/// Same as [`build_ops`] with an explicit attempt cap (used when a fallback path follows).
+pub fn build_ops_with_tries<E>(
+    prompt: String,
+    before: &Flow,
+    known: &crate::answer::Known,
+    max_tries: usize,
     mut ask: impl FnMut(&[String]) -> Result<(String, bool), E>,
 ) -> Result<crate::answer::Answer, E> {
+    let max_tries = max_tries.max(1);
     let mut turns = vec![prompt];
-    let mut last_text = String::new();
-    let mut last_flow = None;
-    let mut last_faults = Vec::new();
-    for attempt in 0..crate::answer::TRIES {
+    let mut best: Option<crate::answer::Answer> = None;
+    for attempt in 0..max_tries {
         let (reply, cut_off) = ask(&turns)?;
         let parsed = parse_ops_response(&reply);
         match parsed {
             Ok((text, ops)) => {
-                last_text = text;
-                if ops.is_empty() && !cut_off {
-                    return Ok(crate::answer::Answer { text: last_text, flow: None, faults: Vec::new() });
+                if ops.is_empty() {
+                    let clean_text = crate::answer::without_ids(&text, &[before]);
+                    if !cut_off {
+                        return Ok(crate::answer::Answer { text: clean_text, flow: None, faults: Vec::new() });
+                    }
+                    let fault = crate::answer::cut();
+                    let detail = fault.detail.clone();
+                    if best.as_ref().is_none_or(|b| b.flow.is_none()) {
+                        best = Some(crate::answer::Answer { text: clean_text, flow: None, faults: vec![fault] });
+                    }
+                    if attempt + 1 < max_tries {
+                        turns.push(reply);
+                        turns.push(format!("{detail} Output compact ```jsonl FlowOps (one JSON object per line)."));
+                    }
+                    continue;
+                }
+                if cut_off && ops_may_be_truncated(&reply) {
+                    let clean_text = crate::answer::without_ids(&text, &[before]);
+                    let fault = crate::answer::cut();
+                    let detail = fault.detail.clone();
+                    if best.as_ref().is_none_or(|b| b.flow.is_none()) {
+                        best = Some(crate::answer::Answer { text: clean_text, flow: None, faults: vec![fault] });
+                    }
+                    if attempt + 1 < max_tries {
+                        turns.push(reply);
+                        turns.push(format!("{detail} Output compact ```jsonl FlowOps (one JSON object per line)."));
+                    }
+                    continue;
                 }
                 let mut candidate = before.clone();
                 match apply_ops_incremental(&mut candidate, &ops) {
                     Ok(_) => {
-                        let diags = validate::validate(&candidate);
-                        let errors: Vec<String> = diags
-                            .into_iter()
-                            .filter(|d| d.severity == Severity::Error)
-                            .map(|d| format!("[{}] {}", d.code, d.message))
-                            .collect();
-                        if errors.is_empty() {
-                            return Ok(crate::answer::Answer { text: last_text, flow: Some(candidate), faults: Vec::new() });
+                        let mut faults = crate::answer::check_models(&mut candidate, before, known);
+                        faults.extend(crate::answer::check_servers(&mut candidate, before, known));
+                        faults.extend(crate::answer::new_problems(before, &candidate));
+                        let clean_text = crate::answer::without_ids(&text, &[before, &candidate]);
+                        if faults.is_empty() {
+                            return Ok(crate::answer::Answer { text: clean_text, flow: Some(candidate), faults: Vec::new() });
                         }
-                        last_flow = Some(candidate);
-                        let msg = errors.join("; ");
-                        last_faults = vec![crate::answer::Fault { says: msg.clone(), detail: msg.clone() }];
-                        if attempt + 1 < crate::answer::TRIES {
+                        let msg = faults.iter().map(|f| f.detail.as_str()).collect::<Vec<_>>().join("; ");
+                        best = Some(crate::answer::Answer { text: clean_text, flow: Some(candidate), faults });
+                        if attempt + 1 < max_tries {
                             turns.push(reply);
-                            turns.push(format!("Those FlowOps produced validation errors: {msg}. Output corrected ```jsonl FlowOps."));
+                            turns.push(format!("Those FlowOps produced issues: {msg}. Output corrected ```jsonl FlowOps."));
                         }
                     }
                     Err(err) => {
-                        last_faults = vec![crate::answer::Fault { says: err.clone(), detail: err.clone() }];
-                        if attempt + 1 < crate::answer::TRIES {
+                        let clean_text = crate::answer::without_ids(&text, &[before]);
+                        if best.as_ref().is_none_or(|b| b.flow.is_none()) {
+                            best = Some(crate::answer::Answer {
+                                text: clean_text,
+                                flow: None,
+                                faults: vec![crate::answer::Fault { says: err.clone(), detail: err.clone() }],
+                            });
+                        }
+                        if attempt + 1 < max_tries {
                             turns.push(reply);
                             turns.push(format!("FlowOp lowering failed: {err}. Output corrected ```jsonl FlowOps."));
                         }
@@ -1487,16 +1743,20 @@ pub fn build_ops<E>(
                 }
             }
             Err(err) => {
-                let err = if cut_off { format!("response cut off: {err}") } else { err };
-                last_faults = vec![crate::answer::Fault { says: err.clone(), detail: err.clone() }];
-                if attempt + 1 < crate::answer::TRIES {
+                let fault = if cut_off { crate::answer::cut() } else { crate::answer::Fault { says: err.clone(), detail: err.clone() } };
+                let detail = fault.detail.clone();
+                if best.as_ref().is_none_or(|b| b.flow.is_none()) {
+                    best = Some(crate::answer::Answer { text: String::new(), flow: None, faults: vec![fault] });
+                }
+                if attempt + 1 < max_tries {
                     turns.push(reply);
-                    turns.push(format!("Could not parse FlowOp JSONL: {err}. Output valid ```jsonl FlowOps (one JSON object per line)."));
+                    turns
+                        .push(format!("Could not parse FlowOp JSONL: {detail}. Output valid ```jsonl FlowOps (one JSON object per line)."));
                 }
             }
         }
     }
-    Ok(crate::answer::Answer { text: last_text, flow: last_flow, faults: last_faults })
+    Ok(best.expect("asked at least once"))
 }
 
 #[cfg(test)]
@@ -1593,5 +1853,147 @@ mod ops_chain_tests {
             ],
         );
         assert!(err.is_err(), "FanOutParallel must fail loudly when lane 1 has no `task` port");
+    }
+
+    #[test]
+    fn parse_ops_response_handles_multiline_prose_fences_and_build_ops_checks_known_and_cutoff() {
+        // Earlier prose fence + pretty-printed multi-line JSONL objects in final jsonl fence.
+        let reply = "Run ```bash\ncargo test\n``` after the step.\n```jsonl\n{\n  \"op\": \"update_node\",\n  \"id\": \"n1\",\n  \"patch\": { \"off\": false }\n}\n{\n  \"op\": \"remove\",\n  \"ids\": [\"x\"],\n  \"bridge\": false\n}\n```";
+        let (prose, ops) = parse_ops_response(reply).expect("parses multi-line jsonl after prose fence");
+        assert_eq!(ops.len(), 2);
+        assert!(prose.contains("cargo test"));
+
+        // Truncated reply with empty ops must fail rather than return `flow: Some(before)`.
+        let blank = crate::templates::template("blank").expect("blank template");
+        let known = crate::answer::Known {
+            models: vec![crate::answer::KnownModel {
+                selector: "anthropic/claude-opus-5-5".into(),
+                name: "Opus 5.5".into(),
+                provider: "Anthropic".into(),
+            }],
+            roles: vec![("worker".into(), "anthropic/claude-opus-5-5".into())],
+            servers: Some(vec![("github".into(), vec!["create_pr".into()])]),
+        };
+        let cut_ans =
+            build_ops_with_tries("add coder".into(), &blank, &known, 1, |_| Ok::<_, String>(("Adding a coder...\n".to_owned(), true)))
+                .unwrap();
+        assert!(cut_ans.flow.is_none(), "cut-off empty reply must not masquerade as valid flow");
+        assert!(!cut_ans.faults.is_empty(), "cut-off empty reply must record a fault");
+
+        // Unknown model in FlowOp must be caught via `Known`.
+        let trig = blank.graph.nodes[0].id.as_str().to_owned();
+        let bad_model = format!(
+            "Added coder.\n```jsonl\n{{\"op\":\"build_pipeline\",\"after\":\"{trig}\",\"steps\":[{{\"type\":\"agent\",\"id\":\"c1\",\"role\":\"Coder\",\"instructions\":\"Code\",\"model\":\"bogus/no-such-model\"}}]}}\n```"
+        );
+        let bad_ans = build_ops_with_tries("add coder".into(), &blank, &known, 1, |_| Ok::<_, String>((bad_model.clone(), false))).unwrap();
+        assert!(
+            bad_ans.faults.iter().any(|f| f.detail.contains("bogus/no-such-model")),
+            "build_ops must reject unknown models via Known: {:?}",
+            bad_ans.faults
+        );
+
+        // Prose fence followed by an empty jsonl fence trims at the empty jsonl fence.
+        let empty_after_prose = "Run ```bash\ncargo test\n``` first.\n```jsonl\n```";
+        let (prose, ops) = parse_ops_response(empty_after_prose).expect("empty jsonl after prose fence");
+        assert!(ops.is_empty());
+        assert_eq!(prose, "Run ```bash\ncargo test\n``` first.");
+
+        // Malformed, unknown, or truncated FlowOp #2+ MUST fail rather than silently dropping ops.
+        let bad_second = "Editing.\n```jsonl\n{\"op\":\"remove\",\"ids\":[\"x\"],\"bridge\":false}\n{\"op\":\"bogus_op\"}\n```";
+        assert!(parse_ops_response(bad_second).is_err(), "unknown FlowOp #2 must return Err");
+
+        let truncated_second = "Editing.\n```jsonl\n{\"op\":\"remove\",\"ids\":[\"x\"],\"bridge\":false}\n{\"op\":\"remove\",\"ids\":";
+        assert!(parse_ops_response(truncated_second).is_err(), "truncated FlowOp #2 must return Err");
+
+        let trailing_array = "Editing.\n```json\n[{\"op\":\"remove\",\"ids\":[\"x\"],\"bridge\":false}]\n[{\"op\":\"remove\",\"ids\":[\"y\"],\"bridge\":false}]\n```";
+        assert!(parse_ops_response(trailing_array).is_err(), "trailing array after JSON array must return Err");
+
+        // Trailing non-JSON prose after valid ops still succeeds.
+        let trailing_prose = "Editing.\n```jsonl\n{\"op\":\"remove\",\"ids\":[\"x\"],\"bridge\":false}\nDone!\n```";
+        let (_, ops) = parse_ops_response(trailing_prose).expect("trailing prose after valid op");
+        assert_eq!(ops.len(), 1);
+
+        // `cut_off: true` inside an unclosed fence after a complete op #1 must be rejected/retried.
+        let cut_between_lines = "Editing.\n```jsonl\n{\"op\":\"remove\",\"ids\":[\"x\"],\"bridge\":false}\n";
+        let cut_multi =
+            build_ops_with_tries("edit".into(), &blank, &known, 1, |_| Ok::<_, String>((cut_between_lines.to_owned(), true))).unwrap();
+        assert!(cut_multi.flow.is_none(), "cut-off unclosed fence must not apply partial ops");
+        assert!(!cut_multi.faults.is_empty(), "cut-off unclosed fence must record cut fault");
+    }
+
+    #[test]
+    fn insert_between_respects_from_port_disambiguation() {
+        let mut flow = Flow {
+            id: FlowId::new("branch-insert"),
+            name: "Branch insert".into(),
+            summary: String::new(),
+            rev: 1,
+            limits: Default::default(),
+            talk: TalkMode::Wired,
+            graph: Graph {
+                nodes: vec![
+                    Node::new(NodeId::new("p"), [0.0, 0.0], NodeKind::OnPrompt),
+                    Node::new(NodeId::new("chk"), [0.0, 0.0], NodeKind::Branch { condition: Condition::Passed }),
+                    Node::new(
+                        NodeId::new("rep"),
+                        [0.0, 0.0],
+                        NodeKind::ReportToYou(ReportNode { chat: true, destinations: Vec::new(), when: ReportWhen::Always }),
+                    ),
+                ],
+                wires: vec![
+                    Wire::new(
+                        WireId::new("w1"),
+                        WireKind::RunsNext,
+                        PortRef { node: NodeId::new("p"), port: PortId::new("then") },
+                        PortRef { node: NodeId::new("chk"), port: PortId::new("check") },
+                    ),
+                    Wire::new(
+                        WireId::new("w_yes"),
+                        WireKind::RunsNext,
+                        PortRef { node: NodeId::new("chk"), port: PortId::new("yes") },
+                        PortRef { node: NodeId::new("rep"), port: PortId::new("report") },
+                    ),
+                    Wire::new(
+                        WireId::new("w_no"),
+                        WireKind::RunsNext,
+                        PortRef { node: NodeId::new("chk"), port: PortId::new("no") },
+                        PortRef { node: NodeId::new("rep"), port: PortId::new("report") },
+                    ),
+                ],
+                comments: Vec::new(),
+            },
+            swarms: Default::default(),
+            template: None,
+            guards: Vec::new(),
+            origin: None,
+        };
+        apply_ops(
+            &mut flow,
+            &[FlowOp::InsertBetween {
+                from: "chk".into(),
+                to: "rep".into(),
+                from_port: Some("no".into()),
+                scope: None,
+                step: StepSpec::RunCommand { id: Some("notify".into()), title: "Notify".into(), command: "echo fail".into() },
+            }],
+        )
+        .expect("InsertBetween with from_port succeeds");
+
+        // `chk.yes -> rep` stays intact, while `chk.no` now routes through `notify`.
+        assert!(
+            flow.graph.wires.iter().any(|w| w.from.node.as_str() == "chk" && w.from.port.as_str() == "yes" && w.to.node.as_str() == "rep"),
+            "yes wire must remain untouched"
+        );
+        assert!(
+            flow.graph
+                .wires
+                .iter()
+                .any(|w| w.from.node.as_str() == "chk" && w.from.port.as_str() == "no" && w.to.node.as_str() == "notify"),
+            "no wire must route into inserted step"
+        );
+        assert!(
+            !flow.graph.wires.iter().any(|w| w.from.node.as_str() == "chk" && w.from.port.as_str() == "no" && w.to.node.as_str() == "rep"),
+            "direct chk.no -> rep wire must be replaced"
+        );
     }
 }
