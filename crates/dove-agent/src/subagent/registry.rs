@@ -48,7 +48,7 @@ use crate::{
     session::Entry,
     tools::{
         EditStore, Hosted, Scratch, Tool,
-        task::{is_read_only, result_envelope, roster_agent},
+        task::{is_read_only, missing_files, result_envelope, roster_agent},
         yield_::YieldTool,
     },
 };
@@ -807,6 +807,9 @@ impl Spawner {
                         if let Some(peers) = &peers {
                             seat.revive_prompt_block(peers);
                         }
+                        if revival.is_some() {
+                            seat.goes_on();
+                        }
                         seat.record_start(&plan.def.name, plan.role.as_deref(), &spec.task);
                         match serde_json::to_string(&StartedAs::of(&spec, plan.def.isolated, self.merge_mode(&spec, plan))) {
                             Ok(how) => seat.record_spec(&how),
@@ -964,6 +967,7 @@ impl Spawner {
             model: Some(model_id(&plan.model).to_string()),
             exit_code: 1,
             stopped: false,
+            nothing_to_do: false,
             output: why,
             structured_output: None,
             files: Vec::new(),
@@ -1051,6 +1055,7 @@ impl Spawner {
                     model: None,
                     exit_code: 1,
                     stopped: false,
+                    nothing_to_do: false,
                     output: error.clone(),
                     structured_output: None,
                     files: Vec::new(),
@@ -1075,6 +1080,7 @@ impl Spawner {
                 model: Some(model_id(&plan.model).to_string()),
                 exit_code: 1,
                 stopped: false,
+                nothing_to_do: false,
                 output: "Aborted.".to_owned(),
                 structured_output: None,
                 files: Vec::new(),
@@ -1121,6 +1127,7 @@ impl Spawner {
                         model: Some(model_id(&plan.model).to_string()),
                         exit_code: 1,
                         stopped: false,
+                        nothing_to_do: false,
                         output: format!("{failure}: {error}"),
                         structured_output: None,
                         files: Vec::new(),
@@ -1330,6 +1337,14 @@ impl Spawner {
                     );
                     base = format!("{pack}\n\n{base}");
                 }
+                let missing = missing_files(&cwd, &spec.files);
+                if !missing.is_empty() {
+                    base.push_str(&format!(
+                        "\n\nNot in the project: {}. Your parent listed them for you: unless you are to create them, tell it \
+                         instead of guessing what they hold.",
+                        missing.join(", ")
+                    ));
+                }
                 base
             }
         };
@@ -1340,6 +1355,7 @@ impl Spawner {
             model: Some(model_id(&plan.model).to_string()),
             exit_code: outcome.exit_code,
             stopped: outcome.stopped_by_user,
+            nothing_to_do: outcome.nothing_to_do,
             output: outcome.output.clone(),
             structured_output: outcome.structured.clone(),
             files: collect_files(),

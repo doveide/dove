@@ -112,6 +112,8 @@ pub struct TaskResult {
     /// The user stopped it before it finished (`output` says why): not a
     /// failure; its parent may set it going again.
     pub stopped: bool,
+    /// Its assignment called for no work (`output` says why).
+    pub nothing_to_do: bool,
     /// Text output (the yielded data rendered, or the last assistant turn).
     pub output: String,
     pub structured_output: Option<Json>,

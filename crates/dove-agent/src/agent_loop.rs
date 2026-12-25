@@ -199,6 +199,8 @@ pub(crate) struct ChildOutcome {
     pub usage: Usage,
     /// The user stopped its turn ([`Command::StopWorker`]): `output` says so.
     pub stopped_by_user: bool,
+    /// Its assignment called for no work (`output` says why).
+    pub nothing_to_do: bool,
     /// Its transcript, to go on from (a flow continuation's retry).
     pub history: Vec<Entry>,
 }
@@ -943,7 +945,9 @@ impl Agent {
             } else {
                 ""
             };
-            (!body.is_empty()).then(|| role_text(body))
+            let steps = !compiled.is_builtin() && compiled.steps_follow(&agent.path);
+            let body = if steps { format!("{body}\n\n{}", yield_::ENTRY_IDLE) } else { body.to_owned() };
+            (!body.is_empty()).then(|| role_text(&body))
         });
         self.node = node;
         self.tools_dirty = true;
@@ -2861,12 +2865,14 @@ impl Agent {
             Json::Object(map)
         });
         // Stopped by the user before a terminal yield: what they said.
-        let terminal = matches!(state.yielded, Some(Yielded::Error(_) | Yielded::Data(_) | Yielded::LastTurn));
+        let terminal = matches!(state.yielded, Some(Yielded::Error(_) | Yielded::Nothing(_) | Yielded::Data(_) | Yielded::LastTurn));
+        let nothing_to_do = matches!(state.yielded, Some(Yielded::Nothing(_)));
         let stopped = state.stopped.filter(|_| !terminal);
         let stopped_by_user = stopped.is_some();
         let (exit_code, output, structured) = match (state.yielded, end, stopped) {
             (_, _, Some(reason)) => (1, reason, None),
             (Some(Yielded::Error(error)), _, _) => (1, error, None),
+            (Some(Yielded::Nothing(why)), _, _) => (0, yield_::nothing_to_do(&why), None),
             (Some(Yielded::Data(data)), _, _) => (0, render_json(&data), Some(data)),
             (Some(Yielded::LastTurn), _, _) => (0, last_text, sections),
             (Some(Yielded::Section { .. }), _, _) | (None, TurnEnd::Done, _) => (0, last_text, sections),
@@ -2877,7 +2883,7 @@ impl Agent {
             Log::Memory { entries } => entries,
             Log::Store { .. } => Vec::new(),
         };
-        ChildOutcome { exit_code, output, structured, usage, stopped_by_user, history }
+        ChildOutcome { exit_code, output, structured, usage, stopped_by_user, nothing_to_do, history }
     }
 
     /// Where its loop's messages go: [`Command`]s for it reach it there.
@@ -2962,7 +2968,7 @@ impl Agent {
         }
         let flock = self.flock.as_ref();
         let met = flock.filter(|_| asked).and_then(|flock| flock.meet_neighbors());
-        let others = [met, flock.and_then(|flock| flock.take_overlaps())];
+        let others = [met, flock.and_then(|flock| flock.take_overlaps()), flock.and_then(|flock| flock.take_brief())];
         for note in others.into_iter().flatten() {
             self.add_user(note);
         }
@@ -3128,13 +3134,14 @@ impl Agent {
                 self.add_user_input(input);
                 continue;
             }
-            // Another task changed a file this one did: said while it still
-            // works, not to a turn that is over.
-            if ran
-                && !closed_with_reply
-                && let Some(note) = self.flock.as_ref().and_then(|flock| flock.take_overlaps())
-            {
-                self.add_user(note);
+            // Another task changed a file this one did, or the team's brief
+            // grew: said while it still works, not to a turn that is over.
+            if ran && !closed_with_reply {
+                let flock = self.flock.as_ref();
+                let news = [flock.and_then(|flock| flock.take_overlaps()), flock.and_then(|flock| flock.take_brief())];
+                for note in news.into_iter().flatten() {
+                    self.add_user(note);
+                }
             }
             // Mail from other agents, as a digest at the step boundary
             // (it keeps a turn that would end going).

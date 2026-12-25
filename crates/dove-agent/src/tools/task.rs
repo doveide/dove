@@ -93,7 +93,8 @@ fn description(agents: &[AgentDef], pick_models: bool, flow: bool) -> String {
          returns the results instead. Write `context` first and the longest task first: an agent starts as soon \
          as its entry is written.\n\n\
          # Fields\n\
-         - `context`: what every agent needs once: the goal, shared interfaces, who owns which files.\n\
+         - `context`: what every agent needs once: the goal, shared interfaces, who owns which files. Paste what \
+         they can't look up (an error, a message, a hash) and name files by path.\n\
          - `task`: a self-contained assignment: the files it may touch, the change, how to tell it is done.\n\
          {agent}\
          {models}\
@@ -292,6 +293,24 @@ fn parse_tasks(args: &Json) -> Result<(String, Vec<(TaskSpec, bool)>), String> {
     }
     let specs = tasks.into_iter().enumerate().map(|(index, task)| parse_item(index, task, all_blocking)).collect::<Result<_, _>>()?;
     Ok((context, specs))
+}
+
+/// Those of `files` that don't exist in the project at `cwd`, in backticks.
+pub(crate) fn missing_files(cwd: &Path, files: &[String]) -> Vec<String> {
+    files.iter().filter(|file| !cwd.join(file).exists()).map(|file| format!("`{file}`")).collect()
+}
+
+/// Which `files` of the call's items don't exist, and whose they are.
+fn missing_note(cwd: &Path, specs: &[TaskSpec]) -> Option<String> {
+    let missing: Vec<String> = specs
+        .iter()
+        .filter_map(|spec| {
+            let files = missing_files(cwd, &spec.files);
+            (!files.is_empty()).then(|| format!("{} ({})", files.join(", "), spec.name.as_deref().unwrap_or("unnamed")))
+        })
+        .collect();
+    (!missing.is_empty())
+        .then(|| format!("Not in the project: {}. Unless the agent is to create it, `message` it the right path.", missing.join(", ")))
 }
 
 /// Auto-enable `isolated = true` on concurrent tasks whose declared `owns` paths overlap.
@@ -592,6 +611,7 @@ impl Tool for TaskTool {
         if let Some(note) = spawner.declined(&specs) {
             return util::err(note);
         }
+        let missing = missing_note(cx.cwd, &specs);
         // Agents that started while this call streamed are its own; the
         // rest start now.
         let mut started = spawner.adopt(cx.call_id, &context, &specs);
@@ -634,6 +654,7 @@ impl Tool for TaskTool {
             failed &= results.iter().all(|result| result.exit_code != 0 && !result.stopped);
             parts.extend(results.iter().map(|result| render_result(result, cx)));
         }
+        parts.extend(missing);
         let text = parts.join("\n\n");
         if failed { util::err(text) } else { util::ok(text) }
     }
@@ -682,6 +703,7 @@ mod tests {
                     model: task.model.clone(),
                     exit_code: 0,
                     stopped: false,
+                    nothing_to_do: false,
                     output: self.output.clone(),
                     structured_output: None,
                     files: Vec::new(),
@@ -753,6 +775,22 @@ mod tests {
         let names: Vec<_> = spawned[0].1.iter().map(|task| task.name.clone().unwrap()).collect();
         assert_eq!(names, ["Worker1", "Worker3"], "named by position in the whole call");
         assert_eq!(spawner.seen.lock().unwrap()[0].1[0].name.as_deref(), Some("Worker2"));
+    }
+
+    #[test]
+    fn files_that_do_not_exist_are_named_with_their_agent() {
+        let harness = Harness::new();
+        std::fs::write(harness.root.join("here.rs"), "").unwrap();
+        let output = harness.run_with_spawner(
+            &TaskTool::new(&[], false),
+            &FakeSpawner::new(""),
+            json!({"context": "c", "tasks": [
+                {"name": "Fine", "task": "a", "files": ["here.rs"]},
+                {"name": "Lost", "task": "b", "files": ["here.rs", "./src/gone.rs"]}
+            ]}),
+        );
+        let text = harness.text(&output);
+        assert!(!output.is_error && text.contains("Not in the project: `src/gone.rs` (Lost). Unless"), "{text}");
     }
 
     #[test]
@@ -876,6 +914,7 @@ mod tests {
             model: None,
             exit_code: 1,
             stopped: false,
+            nothing_to_do: false,
             output: "  \n".into(),
             structured_output: None,
             files: Vec::new(),

@@ -82,6 +82,47 @@ fn team() -> Team {
     Team { ui, lead, workers, reviewer }
 }
 
+#[test]
+fn the_brief_reaches_agents_at_work_and_later_ones_and_survives_a_restart() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-brief-{}", uuid::Uuid::now_v7()));
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    let ui = Ui::default();
+    let lead = Hub::new().join_root(Some(sessions.clone()), Some("s1"), ui.emit());
+    lead.working_on("Add a dark theme to the settings page");
+    let early = lead.join_child("Early", "worker", "m", None);
+    early.set_presence(Presence::Working, None);
+    let pings = pinged(&early);
+    let first = early.take_brief().unwrap();
+    assert!(first.contains("the user asked of the whole team: \"Add a dark theme to the settings page\""), "{first}");
+    assert_eq!(early.take_brief(), None);
+
+    let sent = lead.send(Some("#brief"), "tests: never run them against the real config", None, false, &[]).unwrap();
+    assert_eq!((sent.channel.as_deref(), sent.receipts.len()), (Some("#brief"), 0));
+    early.send(Some("#Brief"), "[CONTRACT:theme] Theme::load(name) in src/theme.rs", None, false, &[]).unwrap();
+    assert_eq!(pings.load(Ordering::SeqCst), 0, "nobody is woken for it");
+    assert_eq!(
+        early.take_brief().unwrap(),
+        "<flock-briefing>\nNew in the team's brief:\n- tests: never run them against the real config (@Flock)\n</flock-briefing>"
+    );
+    let late = lead.join_child("Late", "worker", "m", None).take_brief().unwrap();
+    assert!(
+        late.contains("The team's brief, settled for everyone:\n- tests: never") && late.contains("in src/theme.rs (@Early)"),
+        "{late}"
+    );
+    assert!(lead.take_brief().unwrap().contains("- theme: Theme::load(name)"));
+    assert_eq!(ui.messages()[0].1, "#brief", "the user sees it");
+    let long = lead.send(Some("#brief"), &"x".repeat(500), None, false, &[]).unwrap_err();
+    assert!(long.contains("at most 400 characters (this one has 500)"), "{long}");
+    drop((early, lead));
+
+    let lead = Hub::new().join_root(Some(sessions), Some("s1"), ui.emit());
+    assert_eq!(lead.take_brief(), None, "its transcript has it");
+    let next = lead.join_child("Next", "worker", "m", None).take_brief().unwrap();
+    assert!(next.contains("- tests: never run them") && next.contains("- theme: Theme::load(name)"), "{next}");
+    drop(lead);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `member`'s messages as the database has them, without reading them.
 fn stored(member: &Member) -> Vec<Stored> {
     let st = member.hub.lock();
