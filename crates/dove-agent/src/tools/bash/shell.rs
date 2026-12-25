@@ -5,7 +5,7 @@
 //! PowerShell.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{LazyLock, Once},
     thread,
@@ -31,6 +31,60 @@ pub struct Shell {
 const POWERSHELL_UTF8: &str = "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}; \
      $OutputEncoding = New-Object System.Text.UTF8Encoding $false; ";
 
+/// Conservative maximum command-line length (in bytes, counting `"` and `\`
+/// twice because Windows `CreateProcessW` escapes them) passed inline to
+/// `-c` / `-Command`.
+///
+/// MSYS2 (`msys-2.0.dll`, used by Git Bash on Windows) silently truncates any
+/// single quoted command-line argument at 8,186 bytes — leaving a long
+/// heredoc to print an EOF warning and exit 0 with a half-written file.
+/// Windows `CreateProcessW` fails outright at 32,767 UTF-16 code units, and
+/// Linux `MAX_ARG_STRLEN` fails with `E2BIG` at 128 KiB. Running longer lines
+/// from a temporary script file avoids all of those limits on every platform
+/// while keeping ordinary short commands zero-overhead.
+pub(crate) const INLINE_LIMIT: usize = 4 * 1024;
+
+/// A temporary script file holding a command line too long to pass inline as
+/// a shell argument. Deleted when dropped (after the process finishes, or
+/// when an adopted/started service owning it ends).
+#[derive(Debug)]
+pub(crate) struct ScriptFile {
+    path: PathBuf,
+}
+
+impl ScriptFile {
+    fn write(dir: Option<&Path>, extension: &str, bytes: &[u8]) -> std::io::Result<Self> {
+        let write_in = |folder: &Path| -> std::io::Result<Self> {
+            std::fs::create_dir_all(folder)?;
+            let path = folder.join(format!("dove-cmd-{}.{extension}", uuid::Uuid::now_v7()));
+            std::fs::write(&path, bytes)?;
+            Ok(Self { path })
+        };
+        let fallback = || std::env::temp_dir().join("dove-scripts");
+        match dir {
+            Some(dir) => write_in(dir).or_else(|_| write_in(&fallback())),
+            None => write_in(&fallback()),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScriptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A prepared [`Command`] together with any temporary [`ScriptFile`] that must
+/// stay on disk while the shell reads it.
+pub(crate) struct PreparedCommand {
+    pub command: Command,
+    pub script: Option<ScriptFile>,
+}
+
 static SHELL: LazyLock<Shell> = LazyLock::new(detect);
 
 /// The shell for this process (detected on first use).
@@ -39,7 +93,17 @@ pub fn shell() -> &'static Shell {
 }
 
 impl Shell {
-    /// The arguments that run `line`.
+    /// Whether `line` is too long to pass inline as a single shell argument.
+    pub(crate) fn needs_script(&self, line: &str) -> bool {
+        let prefix = match self.kind {
+            ShellKind::Bash => 0,
+            ShellKind::PowerShell => POWERSHELL_UTF8.len(),
+        };
+        let escaped = prefix + line.len() + line.bytes().filter(|&b| matches!(b, b'"' | b'\\')).count();
+        escaped > INLINE_LIMIT
+    }
+
+    /// The arguments that run `line` inline.
     pub(crate) fn args(&self, line: &str) -> Vec<String> {
         match self.kind {
             ShellKind::Bash => vec!["-c".to_owned(), line.to_owned()],
@@ -51,12 +115,89 @@ impl Shell {
         }
     }
 
-    /// A command that runs `line` in this shell; the caller sets the
-    /// directory, pipes and environment.
+    /// Writes `line` to a temporary script file in `script_dir` (falling back
+    /// to the system temp folder) and returns the arguments that execute it.
+    pub(crate) fn script_args_for(&self, line: &str, script_dir: Option<&Path>) -> Option<(Vec<String>, ScriptFile)> {
+        let (ext, bytes) = self.script_contents(line);
+        match ScriptFile::write(script_dir, ext, &bytes) {
+            Ok(script) => {
+                let path = script.path().to_string_lossy().into_owned();
+                let args = match self.kind {
+                    ShellKind::Bash => vec!["--".to_owned(), path],
+                    ShellKind::PowerShell => {
+                        let mut args: Vec<String> = ["-NoLogo", "-NoProfile", "-NonInteractive"].into_iter().map(str::to_owned).collect();
+                        if cfg!(windows) {
+                            args.extend(["-ExecutionPolicy".to_owned(), "Bypass".to_owned()]);
+                        }
+                        args.extend(["-File".to_owned(), path]);
+                        args
+                    }
+                };
+                Some((args, script))
+            }
+            Err(error) => {
+                log::warn!("failed to write shell script file, falling back to inline command: {error}");
+                None
+            }
+        }
+    }
+
+    /// A command that runs `line` inline; the caller sets the directory, pipes
+    /// and environment.
     pub(crate) fn command(&self, line: &str) -> Command {
         let mut command = Command::new(&self.program);
         command.args(self.args(line));
         command
+    }
+
+    /// A command that runs `line`, writing it to a temporary script file in
+    /// `script_dir` when it exceeds [`INLINE_LIMIT`].
+    pub(crate) fn prepared_command(&self, line: &str, script_dir: Option<&Path>) -> PreparedCommand {
+        if !self.needs_script(line) {
+            return PreparedCommand { command: self.command(line), script: None };
+        }
+        let (ext, bytes) = self.script_contents(line);
+        match ScriptFile::write(script_dir, ext, &bytes) {
+            Ok(script) => {
+                let mut command = Command::new(&self.program);
+                match self.kind {
+                    ShellKind::Bash => {
+                        command.arg("--").arg(script.path());
+                    }
+                    ShellKind::PowerShell => {
+                        command.args(["-NoLogo", "-NoProfile", "-NonInteractive"]);
+                        if cfg!(windows) {
+                            command.args(["-ExecutionPolicy", "Bypass"]);
+                        }
+                        command.arg("-File").arg(script.path());
+                    }
+                }
+                PreparedCommand { command, script: Some(script) }
+            }
+            Err(error) => {
+                log::warn!("failed to write shell script file, falling back to inline command: {error}");
+                PreparedCommand { command: self.command(line), script: None }
+            }
+        }
+    }
+
+    fn script_contents(&self, line: &str) -> (&'static str, Vec<u8>) {
+        match self.kind {
+            ShellKind::Bash => ("sh", line.as_bytes().to_vec()),
+            ShellKind::PowerShell => {
+                // UTF-8 BOM so Windows PowerShell 5 decodes non-ASCII text as
+                // UTF-8, UTF-8 output encoding preamble matching inline
+                // `-Command`, and a trailing `$?` check so failing cmdlets and
+                // native commands exit 1 instead of `-File`'s default exit 0.
+                let mut bytes = Vec::with_capacity(3 + POWERSHELL_UTF8.len() + line.len() + 32);
+                bytes.extend_from_slice(b"\xEF\xBB\xBF");
+                bytes.extend_from_slice(POWERSHELL_UTF8.as_bytes());
+                bytes.push(b'\n');
+                bytes.extend_from_slice(line.as_bytes());
+                bytes.extend_from_slice(b"\nif (-not $?) { exit 1 }\n");
+                ("ps1", bytes)
+            }
+        }
     }
 
     /// Git Bash, which converts `/x`-looking arguments into Windows paths.

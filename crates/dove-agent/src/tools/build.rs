@@ -150,7 +150,7 @@ impl Tool for BuildTool {
 
         if let Some(command) = util::str_arg(&args, "command").filter(|command| !command.trim().is_empty()) {
             let cwd = if start.is_dir() { start } else { start.parent().map_or_else(|| cx.cwd.to_path_buf(), Path::to_path_buf) };
-            let plan = custom_plan(job, command, &cwd, cx.env);
+            let (plan, _script) = custom_plan(job, command, &cwd, cx.env, Some(cx.artifacts_dir));
             run.plan(plan, &cwd);
             return run.finish(cx);
         }
@@ -274,7 +274,13 @@ fn add_filter(plan: &mut Plan, filter: &str) {
 
 /// `command` through the bash tool's shell, read by the parser of the tool
 /// it starts with; cargo gets its JSON diagnostics.
-fn custom_plan(job: Job, command: &str, cwd: &Path, env: &[(String, String)]) -> Plan {
+fn custom_plan(
+    job: Job,
+    command: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+    script_dir: Option<&Path>,
+) -> (Plan, Option<super::bash::ScriptFile>) {
     let first = command.split_whitespace().next().unwrap_or_default();
     let program = Path::new(first).file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
     let tool = match program.as_str() {
@@ -297,15 +303,23 @@ fn custom_plan(job: Job, command: &str, cwd: &Path, env: &[(String, String)]) ->
         }
     }
     let shell = shell();
-    let args = match shell.kind {
+    let inline_args = |line: String| match shell.kind {
         ShellKind::Bash => vec!["-c".to_owned(), line],
         ShellKind::PowerShell => {
             ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"].into_iter().map(str::to_owned).chain([line]).collect()
         }
     };
+    let (args, script) = if shell.needs_script(&line) {
+        match shell.script_args_for(&line, script_dir) {
+            Some((args, script)) => (args, Some(script)),
+            None => (inline_args(line), None),
+        }
+    } else {
+        (inline_args(line), None)
+    };
     let step =
         Step { program: shell.program.clone(), args, cwd: cwd.to_path_buf(), display: command.trim().to_owned(), tool, env: env.to_vec() };
-    Plan { job, command: step.display.clone(), steps: vec![step] }
+    (Plan { job, command: step.display.clone(), steps: vec![step] }, script)
 }
 
 /// How a run ended early.
@@ -923,7 +937,7 @@ mod tests {
 
     #[test]
     fn custom_cargo_commands_get_json_diagnostics_before_the_test_arguments() {
-        let plan = custom_plan(Job::Test, "cargo test -p a -- --nocapture", Path::new("."), &[]);
+        let (plan, _) = custom_plan(Job::Test, "cargo test -p a -- --nocapture", Path::new("."), &[], None);
         let step = &plan.steps[0];
         assert_eq!(step.tool, dove_build::Tool::Cargo);
         assert!(
@@ -932,9 +946,9 @@ mod tests {
             step.args
         );
         assert_eq!(step.display, "cargo test -p a -- --nocapture");
-        let npm = custom_plan(Job::Test, "npm test", Path::new("."), &[]);
+        let (npm, _) = custom_plan(Job::Test, "npm test", Path::new("."), &[], None);
         assert_eq!(npm.steps[0].tool, dove_build::Tool::Node);
-        let ninja = custom_plan(Job::Build, "ninja -C build", Path::new("."), &[]);
+        let (ninja, _) = custom_plan(Job::Build, "ninja -C build", Path::new("."), &[], None);
         assert_eq!(ninja.steps[0].tool, dove_build::Tool::CFamily);
     }
 

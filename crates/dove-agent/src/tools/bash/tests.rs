@@ -454,7 +454,7 @@ fn a_git_bash_started_for_a_session_leaves_tmp_to_the_others() {
     let bash = Shell { program: copy.join("usr/bin/bash.exe"), kind: ShellKind::Bash };
     let scratch = Scratch::new(&harness.root, "session-1");
     // Running until its input closes.
-    let mut first = super::session_command(&bash, "echo up; read -r", Some(&scratch));
+    let mut first = super::session_command(&bash, "echo up; read -r", Some(&scratch), None).command;
     first.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     let mut first = first.spawn().unwrap();
     let mut up = [0u8; 2];
@@ -474,7 +474,7 @@ fn git_bash_never_starts_with_the_scratch_folder_as_its_temp_folder() {
     let harness = Harness::new();
     let scratch = Scratch::new(&harness.root, "session-1");
     let started_with = |shell: &Shell| -> Vec<String> {
-        let command = super::session_command(shell, "echo hi", Some(&scratch));
+        let command = super::session_command(shell, "echo hi", Some(&scratch), None).command;
         let mut names: Vec<String> = command.get_envs().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
         names.retain(|name| ["TMPDIR", "TMP", "TEMP"].contains(&name.as_str()));
         names.sort();
@@ -485,7 +485,7 @@ fn git_bash_never_starts_with_the_scratch_folder_as_its_temp_folder() {
     assert_eq!(started_with(&powershell), ["TEMP", "TMP", "TMPDIR"]);
     if bash.is_git_bash() {
         assert_eq!(started_with(&bash), [""; 0]);
-        let command = super::session_command(&bash, "echo hi", Some(&scratch));
+        let command = super::session_command(&bash, "echo hi", Some(&scratch), None).command;
         let line = command.get_args().last().unwrap().to_string_lossy().into_owned();
         assert!(line.starts_with("export TMPDIR='") && line.ends_with("; echo hi"), "{line}");
     } else {
@@ -1566,4 +1566,101 @@ fn critical_patterns_look_past_wrapper_options_and_values() {
     }
     assert_eq!(super::command_start(&["sudo", "-u", "bob", "env", "X=1", "git", "push"]), 5);
     assert_eq!(super::command_start(&["git", "push"]), 0);
+}
+
+#[test]
+fn long_commands_run_through_a_temp_script_file_and_clean_up() {
+    let harness = Harness::new();
+    let scripts_dir = harness.root.join("scripts");
+
+    let bash = Shell { program: PathBuf::from("bash"), kind: ShellKind::Bash };
+    let short = bash.prepared_command("echo hi", Some(&scripts_dir));
+    assert!(short.script.is_none());
+    let short_args: Vec<String> = short.command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(short_args, ["-c", "echo hi"]);
+
+    // Exceeds INLINE_LIMIT: written to a `.sh` file and cleaned up on Drop.
+    let big = format!("echo '{}'", "a".repeat(shell::INLINE_LIMIT + 64));
+    let prepared = bash.prepared_command(&big, Some(&scripts_dir));
+    let script = prepared.script.as_ref().expect("long command uses a script file");
+    let script_path = script.path().to_path_buf();
+    assert!(script_path.is_file() && script_path.extension().and_then(|e| e.to_str()) == Some("sh"));
+    assert_eq!(std::fs::read_to_string(&script_path).unwrap(), big);
+    let args: Vec<String> = prepared.command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(args, ["--", &script_path.to_string_lossy()]);
+    drop(prepared);
+    assert!(!script_path.exists(), "script file is removed when dropped");
+
+    // Dense quotes count toward escaping overhead so CreateProcessW / MSYS2
+    // limits cannot be exceeded by quote-heavy commands below INLINE_LIMIT.
+    let quotes = "\"".repeat(shell::INLINE_LIMIT / 2 + 16);
+    assert!(bash.needs_script(&quotes));
+
+    // PowerShell script gets UTF-8 BOM, UTF-8 preamble, `$?` exit guard and
+    // `-ExecutionPolicy Bypass` on Windows.
+    let ps = Shell { program: PathBuf::from("powershell.exe"), kind: ShellKind::PowerShell };
+    let ps_line = format!("Write-Output '{}'", "b".repeat(shell::INLINE_LIMIT + 64));
+    let prepared = ps.prepared_command(&ps_line, Some(&scripts_dir));
+    let ps_script = prepared.script.as_ref().expect("long PowerShell command uses a script file");
+    let ps_path = ps_script.path().to_path_buf();
+    let bytes = std::fs::read(&ps_path).unwrap();
+    assert!(bytes.starts_with(b"\xEF\xBB\xBF"), "UTF-8 BOM for Windows PowerShell");
+    let text = std::str::from_utf8(&bytes[3..]).unwrap();
+    assert!(text.contains(&ps_line) && text.ends_with("\nif (-not $?) { exit 1 }\n"), "{text}");
+    let ps_args: Vec<String> = prepared.command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert!(ps_args.contains(&"-File".to_owned()) && ps_args.last().unwrap() == &ps_path.to_string_lossy());
+    if cfg!(windows) {
+        assert!(ps_args.windows(2).any(|w| w == ["-ExecutionPolicy", "Bypass"]), "{ps_args:?}");
+    }
+    drop(prepared);
+    assert!(!ps_path.exists(), "PowerShell script file is removed when dropped");
+}
+
+/// Regression for #757: MSYS2 / Git Bash silently truncates any quoted `-c`
+/// argument at 8,186 bytes (leaving a heredoc to exit 0 with an EOF warning),
+/// and Windows `CreateProcessW` rejects command lines above 32,767 UTF-16
+/// code units. Running long commands via a script file keeps both a >10 KB
+/// heredoc and a >35 KB heredoc intact, preserves `$TMPDIR`, and leaves no
+/// temp script files behind.
+#[test]
+fn long_bash_heredocs_execute_without_truncation() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let scratch = Arc::new(Scratch::new(&harness.root.join("scratch-parent"), "long-cmd-session"));
+    let mut cx = harness.cx();
+    cx.scratch = Some(&scratch);
+
+    for (name, lines) in [("ten_kb.py", 160), ("forty_kb.py", 520)] {
+        let mut payload = String::from("DATA = \"\"\"\n");
+        for i in 0..lines {
+            payload.push_str(&format!("line_{i:04}: {}\n", "x".repeat(70)));
+        }
+        payload.push_str("\"\"\"\n");
+        assert!(payload.len() > 10 * 1024, "payload for {name} should exceed MSYS2's 8 KB limit");
+        let command = format!("cat << 'PY' > {name}\n{payload}PY\nprintf '%s' \"$TMPDIR\" > {name}.tmp\n");
+        let output = BashTool.run(json!({ "command": command }), &cx);
+        let text = harness.text(&output);
+        assert!(!output.is_error, "{name}: {text}");
+        assert!(!text.contains("delimited by end-of-file"), "{name} truncated: {text}");
+        assert_eq!(harness.read_file(name), payload, "{name} content mismatch");
+        assert_eq!(
+            util::canonical_key(&PathBuf::from(harness.read_file(&format!("{name}.tmp")).trim())),
+            util::canonical_key(scratch.dir()),
+            "{name} should still receive the session TMPDIR"
+        );
+    }
+
+    // No temp script files leaked into artifacts or the scratch folder.
+    let leftover = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("dove-cmd-"))
+            .count()
+    };
+    assert_eq!(leftover(cx.artifacts_dir), 0, "temp script files must be cleaned up from artifacts");
+    assert_eq!(leftover(scratch.dir()), 0, "temp script files must never land in $TMPDIR");
 }

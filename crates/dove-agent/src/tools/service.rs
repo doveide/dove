@@ -37,7 +37,7 @@ use serde_json::json;
 
 use super::{
     Scratch, Tier, Tool, ToolCx, ToolOutput, ToolTier,
-    bash::{keys_removed, session_command, shell},
+    bash::{PreparedCommand, ScriptFile, keys_removed, session_command, shell},
     util,
     waiting::{FirstPage, Limits, Lookout, Reach, WaitReason, first_page},
 };
@@ -321,6 +321,8 @@ struct State {
     dialog: Option<WaitReason>,
     /// Ended by `stop` (or `restart`).
     stopped: bool,
+    /// Temporary script file for a long command, removed once it exits.
+    script: Option<ScriptFile>,
 }
 
 impl State {
@@ -521,6 +523,7 @@ impl Service {
         if let Some(log) = state.log.as_mut() {
             let _ = log.flush();
         }
+        state.script = None;
         for subscriber in state.subscribers.drain(..) {
             let _ = subscriber.send(FeedEvent::Exited(code));
         }
@@ -774,7 +777,8 @@ impl Drop for Services {
 /// Start `spec` as service `name`.
 fn spawn(name: &str, spec: Spec, artifacts_dir: &Path, limits: Limits) -> Result<Arc<Service>, String> {
     let (reader, stdin) = Stdin::pipe().map_err(|error| format!("Failed to start the command: {error}"))?;
-    let mut process = session_command(shell(), &spec.command, spec.scratch.as_deref());
+    let PreparedCommand { command: mut process, script } =
+        session_command(shell(), &spec.command, spec.scratch.as_deref(), Some(artifacts_dir));
     process.current_dir(&spec.cwd).stdin(reader).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (key, value) in &spec.env {
         process.env(key, value);
@@ -792,7 +796,7 @@ fn spawn(name: &str, spec: Spec, artifacts_dir: &Path, limits: Limits) -> Result
             return Err(format!("Failed to start the command: {error}"));
         }
     };
-    let service = Service::new(name, spec, child.id(), Instant::now(), tree, Some(stdin), artifacts_dir, limits);
+    let service = Service::new(name, spec, child.id(), Instant::now(), tree, Some(stdin), script, artifacts_dir, limits);
     let readers: Vec<_> = [
         child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
         child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
@@ -832,6 +836,7 @@ impl Service {
         started: Instant,
         tree: ProcessTree,
         stdin: Option<Stdin>,
+        script: Option<ScriptFile>,
         artifacts_dir: &Path,
         limits: Limits,
     ) -> Arc<Self> {
@@ -850,7 +855,7 @@ impl Service {
             kept,
             limits,
             log_path,
-            state: Mutex::new(State { log, ..State::default() }),
+            state: Mutex::new(State { log, script, ..State::default() }),
             changed: Condvar::new(),
             spec,
         });
@@ -896,6 +901,8 @@ pub(crate) struct Running {
     /// What its pipes deliver from here on: the stream (0 stdout, 1
     /// stderr) and the bytes.
     pub output: mpsc::Receiver<(usize, Vec<u8>)>,
+    /// Temporary script file for a long command, kept alive until the service ends.
+    pub script: Option<ScriptFile>,
 }
 
 /// Why `bash` stopped waiting for a command it hands over as a service.
@@ -921,7 +928,7 @@ impl Services {
         printed: &str,
         cx: &ToolCx,
     ) -> Result<String, String> {
-        let Running { child, tree, started, output } = running;
+        let Running { child, tree, started, output, script } = running;
         let spec = Spec {
             command: command.to_owned(),
             cwd: cwd.to_path_buf(),
@@ -945,7 +952,7 @@ impl Services {
             .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
             .find(|name| !map.get(name).is_some_and(|service| service.running()))
             .unwrap_or(base);
-        let service = Service::new(&name, spec, child.id(), started, tree, None, cx.artifacts_dir, self.limits);
+        let service = Service::new(&name, spec, child.id(), started, tree, None, script, cx.artifacts_dir, self.limits);
         // As if it had been a service all along: its output so far, last
         // printed when it was, and already said to be waiting, or ready.
         let quiet = match &why {

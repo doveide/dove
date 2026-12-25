@@ -218,7 +218,7 @@ pub(crate) fn execute(
     let spawned = tree.spawned();
     if kept {
         output.finish(cx, sink);
-        let live = Running { child, tree, started, output: output.rx };
+        let live = Running { child, tree, started, output: output.rx, script: None };
         return Ok(Ran { end, elapsed, stopped: None, spawned, live: Some(live) });
     }
 
