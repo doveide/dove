@@ -5,11 +5,11 @@
 use std::{collections::HashMap, path::Path};
 
 use chrono::{DateTime, Utc};
+use dove_git::board::{LocalBranch, LocalRepo};
 use serde::{Deserialize, Serialize};
 
 use super::{
     gh::{Check, CheckState, Issue, Pr, PrState, summary, task_list},
-    git::{LocalBranch, LocalRepo},
     todo::{TodoEntry, slug},
 };
 

@@ -11,6 +11,7 @@
 
 use std::{path::PathBuf, time::Duration};
 
+use dove_git::board;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::component::{
@@ -25,7 +26,7 @@ use gpui_kit::*;
 use super::describe::{self, RunFacts};
 use crate::{
     motion,
-    panes::flow::{gh, git},
+    panes::flow::gh,
     project::NoticeLevel,
     theme::{Tokens, tokens},
     workspace::notify,
@@ -83,7 +84,7 @@ pub fn start(root: PathBuf) -> Result<Start, String> {
         }
         gh::GhStatus::Ready { login, repo: Some(repo) } => (login.clone(), repo.clone()),
     };
-    let local = git::load(&root, repo.default_branch.as_deref()).map_err(|err| format!("Reading the repository failed: {err:#}"))?;
+    let local = board::load(&root, repo.default_branch.as_deref()).map_err(|err| format!("Reading the repository failed: {err:#}"))?;
     let Some(remote) = local.remote.clone() else {
         return Err("This repository has no remote to push the branch to.".into());
     };
@@ -93,7 +94,7 @@ pub fn start(root: PathBuf) -> Result<Start, String> {
     let mut branches = vec![local.default_branch.clone()];
     branches.extend(local.branches.iter().map(|branch| branch.name.clone()).filter(|name| *name != local.default_branch));
     let into = local.default_branch.clone();
-    let commits = git::commits(&root, &into, &from, 20).into_iter().map(|commit| commit.subject).collect();
+    let commits = board::commits(&root, &into, &from, 20).into_iter().map(|commit| commit.subject).collect();
     let collaborators = gh::collaborators(&root, &repo.name_with_owner, &login);
     Ok(Start { root, branches, from, into, remote, collaborators, commits })
 }
@@ -254,7 +255,7 @@ impl PrSheet {
         cx.notify();
         let generation = self.generation;
         let work = cx.background_executor().spawn(async move {
-            git::push(&root, &remote, &from)?;
+            board::push(&root, &remote, &from)?;
             gh::create_pr(&root, &from, &into, &title, &body, draft, &reviewers)
         });
         self._task = Some(cx.spawn_in(window, async move |this, cx| {

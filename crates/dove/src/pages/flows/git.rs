@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use dove_flow::versions::{Commit, Me};
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let mut full = vec!["--no-optional-locks", "-c", "core.quotepath=false"];
-    full.extend_from_slice(args);
-    crate::panes::flow::run::output("git", &full, Some(root)).ok()
+    dove_git::cli::git_read(root, args).ok()
 }
 
 /// The repository root holding `path` (`None` outside git).
@@ -184,27 +182,56 @@ pub fn last_change(root: &Path, range: &str, rel: &str) -> Option<Commit> {
 }
 
 /// A unified diff of two texts (git's own, on temporary files).
-pub fn diff_texts(old: &str, new: &str, old_name: &str, new_name: &str) -> Option<String> {
-    let dir = std::env::temp_dir().join(format!("dove-flow-diff-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
+pub fn diff_texts(old: &str, new: &str, old_name: &str, new_name: &str) -> anyhow::Result<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("dove-flow-diff-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    diff_texts_in(&dir, old, new, old_name, new_name)
+}
+
+fn diff_texts_in(dir: &Path, old: &str, new: &str, old_name: &str, new_name: &str) -> anyhow::Result<String> {
+    use anyhow::{Context as _, ensure};
+    std::fs::create_dir(dir).with_context(|| format!("creating temporary diff folder {}", dir.display()))?;
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.to_path_buf());
     let (a, b) = (dir.join(old_name), dir.join(new_name));
-    std::fs::write(&a, old).ok()?;
-    std::fs::write(&b, new).ok()?;
-    // `--no-index` exits 1 when the files differ: read its output either way.
-    let mut command = std::process::Command::new("git");
-    command.args(["diff", "--no-index", "--no-color", "-U4"]).arg(&a).arg(&b).current_dir(&dir);
-    dove_os::spawn::quiet(&mut command);
-    let out = command.output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let _ = std::fs::remove_file(&a);
-    let _ = std::fs::remove_file(&b);
-    Some(text)
+    ensure!(a.parent() == Some(dir) && b.parent() == Some(dir), "invalid diff operand name");
+    std::fs::write(&a, old).with_context(|| format!("writing {}", a.display()))?;
+    std::fs::write(&b, new).with_context(|| format!("writing {}", b.display()))?;
+    dove_git::cli::diff_no_index(dir, &a, &b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::prelude::rust_2024::test;
+
+    #[test]
+    fn no_index_equal_and_different_texts() {
+        assert_eq!(diff_texts("same\n", "same\n", "a.json", "b.json").unwrap(), "");
+        let patch = diff_texts("old\n", "new\n", "a.json", "b.json").unwrap();
+        assert!(patch.starts_with("diff --git "), "{patch}");
+        assert!(patch.contains("-old") && patch.contains("+new"), "{patch}");
+    }
+
+    #[test]
+    fn no_index_invalid_operand_reports_error_and_cleans_temporary_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "dove-test-diff-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let result = diff_texts_in(&dir, "old", "new", "old.json", "missing/subdir.json");
+        assert!(result.is_err(), "{result:?}");
+        assert!(!dir.exists(), "temporary operands removed on error");
+        assert_eq!(diff_texts_in(&dir, "same", "same", "old.json", "new.json").unwrap(), "");
+        assert!(!dir.exists(), "temporary operands removed on success");
+    }
 
     #[test]
     fn log_lines_and_remotes_read() {

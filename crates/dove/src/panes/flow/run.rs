@@ -1,4 +1,4 @@
-//! Running `git` and `gh` without a console window.
+//! Running `gh` without a console window.
 
 use std::{
     path::Path,
@@ -20,11 +20,6 @@ fn command(program: &str, args: &[&str], cwd: Option<&Path>) -> Command {
         .env("NO_COLOR", "1")
         .env("GH_PAGER", "")
         .env("GIT_TERMINAL_PROMPT", "0");
-    // Git's messages in English, as they are read here ("would be
-    // overwritten"), whatever language the system is in.
-    if Path::new(program).file_stem().is_some_and(|stem| stem == "git") {
-        command.env("LC_ALL", "C");
-    }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -77,50 +72,4 @@ fn failure(text: &str) -> String {
         return "failed".into();
     }
     lines[lines.len().saturating_sub(FAILURE_LINES)..].join("\n")
-}
-
-/// `git -C root args…` (no optional locks, so a refresh never blocks a commit).
-pub fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let mut full = Vec::with_capacity(args.len() + 4);
-    full.extend_from_slice(&["--no-optional-locks", "-c", "core.quotepath=false"]);
-    full.extend_from_slice(args);
-    output("git", &full, Some(root))
-}
-
-/// A git command that changes the repository.
-pub fn git_checked(root: &Path, args: &[&str]) -> Result<String> {
-    run_checked("git", args, Some(root))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_failure_keeps_gits_reason_not_only_its_last_line() {
-        let switch = "error: Your local changes to the following files would be overwritten by checkout:\n\tsrc/new_name.rs\nPlease commit your changes or stash them before you switch branches.\nAborting\n";
-        let message = failure(switch);
-        assert_eq!(message, switch.trim_end());
-        assert!(crate::shell::branches::is_blocked_by_changes(&message));
-
-        let fetch = "Receiving objects:  10%\rReceiving objects: 100%\nhint: try again\n\nfatal: could not read from remote\n";
-        assert_eq!(failure(fetch), "Receiving objects: 100%\nfatal: could not read from remote");
-
-        let long: String = (1..=20).map(|n| format!("line {n}\n")).collect();
-        assert_eq!(failure(&long).lines().collect::<Vec<_>>(), (13..=20).map(|n| format!("line {n}")).collect::<Vec<_>>());
-        assert_eq!(failure(" \n"), "failed");
-    }
-
-    #[test]
-    fn git_answers_in_english_whatever_the_systems_language() {
-        let locale = |program: &str| {
-            command(program, &[], None)
-                .get_envs()
-                .find(|(key, _)| *key == "LC_ALL")
-                .and_then(|(_, value)| value.map(|value| value.to_owned()))
-        };
-        assert_eq!(locale("git").as_deref(), Some(std::ffi::OsStr::new("C")));
-        assert_eq!(locale("/usr/bin/git").as_deref(), Some(std::ffi::OsStr::new("C")));
-        assert_eq!(locale("gh"), None);
-    }
 }

@@ -21,6 +21,8 @@ pub(crate) fn command(program: &str, root: &Path) -> Command {
         .env("GIT_SEQUENCE_EDITOR", "true")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .env("GH_PAGER", "")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -74,6 +76,67 @@ pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 /// Run `git args` in `root`, returning stdout as text.
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {
     git_bytes(root, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Query Git without optional locks so readers do not block writers.
+pub fn git_read(root: &Path, args: &[&str]) -> Result<String> {
+    let output =
+        command("git", root).arg("--no-optional-locks").args(args).output().context("running git (is it installed and on PATH?)")?;
+    finish("git", args, output).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Run a Git mutation, retaining both output streams on success.
+pub fn git_checked(root: &Path, args: &[&str]) -> Result<String> {
+    let output = command("git", root).args(args).output().context("running git (is it installed and on PATH?)")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(anyhow!("{}", failure(if stderr.trim().is_empty() { &stdout } else { &stderr })));
+    }
+    Ok(format!("{stdout}\n{stderr}"))
+}
+
+/// Preserve the refusal and filenames before Git's final "Aborting" line.
+fn failure(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.rsplit('\r').find(|part| !part.trim().is_empty()).unwrap_or_default().trim_end())
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("hint:"))
+        .collect();
+    if lines.is_empty() {
+        return "failed".into();
+    }
+    if text.contains("would be overwritten") { lines.join("\n") } else { lines[lines.len().saturating_sub(8)..].join("\n") }
+}
+
+/// Return an actual no-index patch, distinguishing different files from a
+/// Git error (which may also exit 1).
+pub fn diff_no_index(root: &Path, old: &Path, new: &Path) -> Result<String> {
+    let output = command("git", root)
+        .args(["diff", "--no-index", "--no-color", "-U4", "--"])
+        .arg(old)
+        .arg(new)
+        .output()
+        .context("running git diff --no-index (is it installed and on PATH?)")?;
+    for operand in [old, new] {
+        let metadata = std::fs::metadata(operand).with_context(|| format!("reading diff operand {}", operand.display()))?;
+        if !metadata.is_file() {
+            return Err(anyhow!("diff operand {} is not a file", operand.display()));
+        }
+        std::fs::File::open(operand).with_context(|| format!("opening diff operand {}", operand.display()))?;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let patch = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !stderr.trim().is_empty()
+        || !(output.status.success() && patch.is_empty()
+            || output.status.code() == Some(1) && patch.starts_with("diff --git ") && patch.contains("\n@@"))
+    {
+        return Err(anyhow!(
+            "git diff --no-index: {}",
+            if stderr.trim().is_empty() { format!("exit {}: {}", output.status, patch.trim()) } else { stderr.trim().to_owned() }
+        ));
+    }
+    Ok(patch)
 }
 
 /// How long a git command that talks to a remote (fetch, pull, push) may
@@ -157,6 +220,89 @@ pub(crate) fn git_version(root: &Path) -> Option<(u32, u32)> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_and_checked_return_success_output_and_preserve_spawn_cause() {
+        let root = std::env::temp_dir();
+        assert!(git_read(&root, &["--version"]).unwrap().starts_with("git version"));
+        assert!(git_checked(&root, &["--version"]).unwrap().contains("git version"));
+        let missing = root.join(format!("dove-no-git-cwd-{}-{}", std::process::id(), "not-present"));
+        let error = format!("{:#}", git_read(&missing, &["--version"]).unwrap_err());
+        assert!(error.contains("No such file") || error.contains("not found"), "{error}");
+        let error = format!("{:#}", git_checked(&missing, &["--version"]).unwrap_err());
+        assert!(error.contains("No such file") || error.contains("not found"), "{error}");
+    }
+
+    #[test]
+    fn read_needs_no_index_lock_and_keeps_unicode_path() {
+        let root = std::env::temp_dir().join(format!(
+            "dove-read-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join("café.txt"), "untracked\n").unwrap();
+        std::fs::write(repo.path().join("index.lock"), "writer").unwrap();
+        assert_eq!(git_read(&root, &["status", "--porcelain"]).unwrap(), "?? café.txt\n");
+        assert_eq!(std::fs::read_to_string(repo.path().join("index.lock")).unwrap(), "writer");
+        drop(repo);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_success_keeps_both_streams_and_failure_has_reason() {
+        let root = std::env::temp_dir();
+        let success = git_checked(&root, &["-c", "alias.both=!printf result; printf diagnostic >&2", "both"]).unwrap();
+        assert_eq!(success, "result\ndiagnostic");
+        let error =
+            git_checked(&root, &["-c", "alias.refused=!printf 'reason\\nAborting\\n' >&2; exit 1", "refused"]).unwrap_err().to_string();
+        assert!(error.contains("reason") && error.contains("Aborting"), "{error}");
+    }
+
+    #[test]
+    fn no_index_equal_different_and_missing_operand() {
+        let dir = std::env::temp_dir().join(format!(
+            "dove-no-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, "before\n").unwrap();
+        std::fs::write(&b, "before\n").unwrap();
+        assert_eq!(diff_no_index(&dir, &a, &b).unwrap(), "");
+        std::fs::write(&b, "after\n").unwrap();
+        let patch = diff_no_index(&dir, &a, &b).unwrap();
+        assert!(patch.starts_with("diff --git "), "{patch}");
+        assert!(patch.contains("-before") && patch.contains("+after"), "{patch}");
+        std::fs::remove_file(&b).unwrap();
+        let error = format!("{:#}", diff_no_index(&dir, &a, &b).unwrap_err());
+        assert!(error.contains("b.txt"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn long_switch_refusal_preserves_overwritten_file_reason() {
+        let mut reason = String::from("error: Your local changes to the following files would be overwritten by checkout:\n");
+        for i in 0..24 {
+            reason.push_str(&format!("\tsrc/file-{i}.rs\n"));
+        }
+        reason.push_str("Please commit your changes or stash them before you switch branches.\nAborting\n");
+        let error = failure(&reason);
+        assert!(error.contains("would be overwritten"), "{error}");
+        assert!(error.contains("src/file-0.rs"), "{error}");
+        assert!(error.contains("Aborting"), "{error}");
+    }
+
+    #[test]
+    fn no_index_spawn_error_preserves_os_cause() {
+        let root = std::env::temp_dir();
+        let missing = root.join(format!("dove-missing-diff-cwd-{}-{}", std::process::id(), "not-present"));
+        let error = format!("{:#}", diff_no_index(&missing, &root.join("a"), &root.join("b")).unwrap_err());
+        assert!(error.contains("No such file") || error.contains("not found"), "{error}");
+    }
 
     /// A git that never answers is stopped at its limit, with what it
     /// started.

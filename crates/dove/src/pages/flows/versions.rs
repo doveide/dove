@@ -240,19 +240,16 @@ impl VersionsView {
         let slug = project::slug(&a.flow.name);
         let (old_name, new_name) =
             (format!("{slug} B {}.json", project::slug(&label(b, now))), format!("{slug} A {}.json", project::slug(&label(a, now))));
-        let work = cx.background_executor().spawn(async move {
-            let text = git::diff_texts(&old, &new, &old_name, &new_name)?;
-            let path = std::env::temp_dir().join(format!("{slug}.diff"));
-            std::fs::write(&path, text).ok()?;
-            Some(path)
-        });
+        let work = cx.background_executor().spawn(async move { see_as_text_file(&old, &new, &old_name, &new_name, &slug) });
         cx.spawn_in(window, async move |_, cx| {
-            if let Some(path) = work.await {
-                let _ = cx.update(|window, cx| {
+            let result = see_as_text_outcome(work.await);
+            let _ = cx.update(|window, cx| match result {
+                SeeTextOutcome::Open(path) => {
                     window.dispatch_action(Box::new(crate::actions::ShowCodeView), cx);
                     crate::pages::changes::reveal_file(&path, None, window, cx);
-                });
-            }
+                }
+                SeeTextOutcome::Notify(message) => notify(window, cx, NoticeLevel::Error, message),
+            });
         })
         .detach();
     }
@@ -611,6 +608,38 @@ impl VersionsView {
     }
 }
 
+#[derive(Debug)]
+enum SeeTextOutcome {
+    Open(PathBuf),
+    Notify(String),
+}
+
+fn see_as_text_outcome(result: anyhow::Result<PathBuf>) -> SeeTextOutcome {
+    match result {
+        Ok(path) => SeeTextOutcome::Open(path),
+        Err(error) => SeeTextOutcome::Notify(format!("It couldn't show the flow as text: {error:#}")),
+    }
+}
+
+/// Build the text diff off the UI thread. Errors cannot create an editor file.
+fn see_as_text_file(old: &str, new: &str, old_name: &str, new_name: &str, slug: &str) -> anyhow::Result<PathBuf> {
+    see_as_text_file_with(slug, || git::diff_texts(old, new, old_name, new_name))
+}
+
+fn see_as_text_file_with(slug: &str, diff: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Result<PathBuf> {
+    use anyhow::Context as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let text = diff()?;
+    let path = std::env::temp_dir().join(format!("{slug}-{}-{}.diff", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&path, text)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })
+        .with_context(|| format!("writing text diff {}", path.display()))?;
+    Ok(path)
+}
+
 /// Writes `flow` back as the flow at `at`, keeping what it was as a save
 /// first so the version restored over stays in the list.
 fn write_back(at: &FlowRef, flow: &Flow, current: Option<&Flow>, label: &str) -> std::io::Result<()> {
@@ -640,6 +669,55 @@ impl Render for VersionsView {
 mod tests {
     use super::*;
     use std::prelude::rust_2024::test;
+
+    #[test]
+    fn see_as_text_equal_and_different_have_real_diff_contents() {
+        let equal = see_as_text_file("same\n", "same\n", "old.json", "new.json", "equal").unwrap();
+        assert!(matches!(see_as_text_outcome(Ok(equal.clone())), SeeTextOutcome::Open(path) if path == equal));
+        assert_eq!(std::fs::read_to_string(&equal).unwrap(), "");
+        std::fs::remove_file(equal).unwrap();
+        let different = see_as_text_file("old\n", "new\n", "old.json", "new.json", "different").unwrap();
+        assert!(matches!(see_as_text_outcome(Ok(different.clone())), SeeTextOutcome::Open(path) if path == different));
+        let patch = std::fs::read_to_string(&different).unwrap();
+        assert!(patch.starts_with("diff --git ") && patch.contains("-old") && patch.contains("+new"), "{patch}");
+        std::fs::remove_file(different).unwrap();
+    }
+
+    #[test]
+    fn see_as_text_missing_operand_returns_error_without_editor_file() {
+        let slug = format!("missing-operand-{}", std::process::id());
+        let result = see_as_text_file("old", "new", "old.json", "missing/new.json", &slug);
+        assert!(result.is_err());
+        let prefix = format!("{slug}-{}-", std::process::id());
+        assert!(
+            !std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)),
+            "an error must not leave a diff file for the editor"
+        );
+    }
+
+    #[test]
+    fn see_as_text_missing_operand_and_spawn_failure_notify_instead_of_opening() {
+        let slug = format!("notice-{}", std::process::id());
+        let missing = see_as_text_file("old", "new", "old.json", "missing/new.json", &slug);
+        let outcome = see_as_text_outcome(missing);
+        assert!(matches!(&outcome, SeeTextOutcome::Notify(message) if message.contains("invalid diff operand name")), "{outcome:?}");
+        let root = std::env::temp_dir();
+        let nonexistent = root.join(format!("no-diff-root-{}-{}", std::process::id(), "missing"));
+        let spawned = see_as_text_file_with(&slug, || dove_git::cli::diff_no_index(&nonexistent, &root.join("old"), &root.join("new")));
+        let outcome = see_as_text_outcome(spawned);
+        assert!(
+            matches!(&outcome, SeeTextOutcome::Notify(message) if message.contains("No such file") || message.contains("not found")),
+            "{outcome:?}"
+        );
+        let prefix = format!("{slug}-{}-", std::process::id());
+        assert!(
+            !std::fs::read_dir(&root).unwrap().filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)),
+            "a spawn failure must not leave a diff file for the editor"
+        );
+    }
 
     #[test]
     fn times_read_as_the_design() {

@@ -11,6 +11,7 @@ publish.workspace = true
 dove-os.workspace = true
 git2.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # The one rule for "is this text" ([`compare::Content`]), shared with the diff.

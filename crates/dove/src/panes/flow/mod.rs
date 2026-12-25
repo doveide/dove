@@ -15,7 +15,6 @@
 
 mod card;
 pub(crate) mod gh;
-pub(crate) mod git;
 mod model;
 pub(crate) mod run;
 mod store;
@@ -25,6 +24,7 @@ mod view;
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 use chrono::{DateTime, Local, Utc};
+use dove_git::board;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
@@ -377,7 +377,7 @@ impl FlowPanel {
                 self.store.update(cx, |store, cx| store.add_item(value, github, window, cx));
             }
             ComposerKind::Branch => {
-                if !git::is_valid_branch_name(&value) {
+                if !board::is_valid_branch_name(&value) {
                     notify(window, cx, NoticeLevel::Error, format!("“{value}” isn't a valid branch name"));
                     return;
                 }

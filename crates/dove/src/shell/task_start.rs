@@ -20,7 +20,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::panes::flow::run::{git, git_checked};
+use dove_git::cli::{git_checked, git_read};
 
 /// The ref naming the starting state of task branch `branch` (git keeps
 /// what a ref names).
@@ -81,10 +81,10 @@ impl std::fmt::Display for LeftOut {
 /// too many or too large ([`LeftOut`], returned). A symbolic link is
 /// copied as a link.
 pub fn copy_uncommitted(from: &Path, tree: &Path) -> Result<Option<LeftOut>> {
-    let from = PathBuf::from(git(from, &["rev-parse", "--show-toplevel"])?.trim());
+    let from = PathBuf::from(git_read(from, &["rev-parse", "--show-toplevel"])?.trim());
     let caches = not_caches();
-    let changed = git(&from, &with_work_paths(&["diff", "HEAD", "--name-only", "--no-renames", "-z"], &caches))?;
-    let untracked = git(&from, &with_work_paths(&["ls-files", "--others", "--exclude-standard", "-z"], &caches))?;
+    let changed = git_read(&from, &with_work_paths(&["diff", "HEAD", "--name-only", "--no-renames", "-z"], &caches))?;
+    let untracked = git_read(&from, &with_work_paths(&["ls-files", "--others", "--exclude-standard", "-z"], &caches))?;
     let untracked: Vec<&str> = untracked.split('\0').filter(|path| !path.is_empty()).collect();
     let left_out = LeftOut::of(untracked.iter().map(|path| fs::symlink_metadata(from.join(path)).map_or(0, |meta| meta.len())));
     let untracked = if left_out.is_some() { &[][..] } else { &untracked[..] };
@@ -153,7 +153,7 @@ pub fn record(tree: &Path, branch: &str) -> Result<()> {
 
 /// The starting state kept for `branch` (a tree id), if one was.
 pub fn start_of(dir: &Path, branch: &str) -> Option<String> {
-    git(dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{tree}}", start_ref(branch))])
+    git_read(dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{tree}}", start_ref(branch))])
         .ok()
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty())
@@ -161,14 +161,14 @@ pub fn start_of(dir: &Path, branch: &str) -> Option<String> {
 
 /// Forget `branch`'s starting state (it is merged or thrown away).
 pub fn forget(dir: &Path, branch: &str) {
-    let _ = git(dir, &["update-ref", "-d", &start_ref(branch)]);
+    let _ = git_checked(dir, &["update-ref", "-d", &start_ref(branch)]);
 }
 
 /// Every file of the worktree at `dir` as it is now, committed or not
 /// (ignored ones aside), as a git tree; its own index is left alone.
 pub fn snapshot(dir: &Path) -> Result<String> {
     static TAKEN: AtomicUsize = AtomicUsize::new(0);
-    let index = PathBuf::from(git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim());
+    let index = PathBuf::from(git_read(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim());
     let scratch = index.with_file_name(format!("dove-snapshot-{}-{}", std::process::id(), TAKEN.fetch_add(1, Ordering::Relaxed)));
     // Starting from the worktree's index, only what changed is read again;
     // preserving its mtime keeps git's racy-git check intact.
@@ -194,13 +194,13 @@ fn with_index(dir: &Path, index: &Path, args: &[&str]) -> Result<String> {
 
 /// The blob `path` has in the tree `state`; none when it has no such file.
 fn blob_in(dir: &Path, state: &str, path: &str) -> Option<String> {
-    git(dir, &["rev-parse", "--verify", "--quiet", &format!("{state}:{path}")]).ok().map(|id| id.trim().to_owned())
+    git_read(dir, &["rev-parse", "--verify", "--quiet", &format!("{state}:{path}")]).ok().map(|id| id.trim().to_owned())
 }
 
 /// The blob `path` of the checkout at `checkout` would be; none when the
 /// file isn't there.
 fn blob_now(checkout: &Path, path: &str) -> Option<String> {
-    checkout.join(path).is_file().then(|| git(checkout, &["hash-object", "--", path]).ok().map(|id| id.trim().to_owned())).flatten()
+    checkout.join(path).is_file().then(|| git_read(checkout, &["hash-object", "--", path]).ok().map(|id| id.trim().to_owned())).flatten()
 }
 
 /// The files of the checkout at `checkout` a merge of `branch` would
@@ -209,7 +209,7 @@ fn blob_now(checkout: &Path, path: &str) -> Option<String> {
 /// (`same`, by its starting state `start`), and the rest (`changed`, all of
 /// them with no starting state kept).
 pub fn in_the_way(checkout: &Path, tree: &Path, base: &str, branch: &str, start: Option<&str>) -> Result<(Vec<String>, Vec<String>)> {
-    let touched = git(tree, &["diff", "--name-only", "--no-renames", "-z", &format!("{base}...{branch}")])?;
+    let touched = git_read(tree, &["diff", "--name-only", "--no-renames", "-z", &format!("{base}...{branch}")])?;
     let touched: Vec<&str> = touched.split('\0').filter(|path| !path.is_empty()).collect();
     let (mut same, mut changed) = (Vec::new(), Vec::new());
     for path in dove_git::worktree::uncommitted_paths(checkout).into_iter().filter(|path| touched.contains(&path.as_str())) {
@@ -282,10 +282,10 @@ impl Aside {
             fs::copy(&file, orig)?;
         }
         self.files.push((path.to_owned(), there, orig));
-        if git(&self.checkout, &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok() {
+        if git_read(&self.checkout, &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok() {
             git_checked(&self.checkout, &["checkout", "-q", "HEAD", "--", path])?;
         } else {
-            let _ = git(&self.checkout, &["rm", "-q", "--cached", "--ignore-unmatch", "--", path]);
+            let _ = git_checked(&self.checkout, &["rm", "-q", "--cached", "--ignore-unmatch", "--", path]);
             if there {
                 fs::remove_file(&file)?;
             }
