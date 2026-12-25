@@ -277,7 +277,9 @@ impl Harness {
                 smol::Timer::after(left).await;
                 None
             }));
-            let Some(event) = event else { panic!("timed out waiting for {what}; flow events: {:#?}", self.flow()) };
+            let Some(event) = event else {
+                panic!("timed out waiting for {what}; notices: {:#?}; flow events: {:#?}", self.notices(), self.flow())
+            };
             self.seen.push(event.clone());
             if done(&event) {
                 return event;
@@ -974,6 +976,69 @@ fn one_then_into_two_agents_runs_both_and_the_judge_waits_for_both() {
     let judge =
         h.requests().into_iter().find(|ctx| me(ctx).starts_with("Judge")).and_then(|ctx| user_texts(&ctx).first().cloned()).unwrap();
     assert!(judge.contains("ALPHA: use a ring buffer") && judge.contains("BETA: use a linked list"), "{judge}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A step with nothing to do ends its branch, the chat's own agent as any
+/// other: the steps after it don't run, and the run says why. Where a step
+/// waits for it, the flow goes on.
+#[test]
+fn a_step_with_nothing_to_do_ends_its_branch() {
+    let script = |ctx: &Context| match me(ctx).trim_end_matches(|c: char| c.is_ascii_digit()) {
+        "Fixer" => tool("yield", json!({ "nothing": "The bug is gone." })),
+        "Tester" => tool("yield", json!({ "result": "tested" })),
+        _ if user_texts(ctx).last().is_some_and(|asked| asked.contains("empty")) => answer("Nothing to do: the log is empty."),
+        _ => answer("One bug."),
+    };
+    let agent =
+        |id: &str, role: &str| json!({ "id": id, "at": [0, 0], "kind": "agent", "role": role, "model": "anthropic/claude-opus-5-5" });
+    let nodes = json!([
+        { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+        agent("f", "Finder"),
+        agent("x", "Fixer"),
+        agent("t", "Tester"),
+        report_node("r", "always", json!([])),
+    ]);
+    let mut wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("f", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("f", "task")),
+        wire("w3", "runsNext", ("f", "then"), ("x", "start")),
+        wire("w4", "results", ("f", "result"), ("x", "inputs")),
+        wire("w5", "runsNext", ("x", "then"), ("t", "start")),
+        wire("w6", "results", ("x", "result"), ("t", "inputs")),
+        wire("w7", "runsNext", ("t", "then"), ("r", "report")),
+    ];
+    let dir = flows_dir();
+    let run = |name: &str, wires: &[Json], prompt: &str| {
+        let flow = small_flow(name, nodes.clone(), json!(wires));
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.mcp = false;
+        let mut h = Harness::start(setup);
+        h.prompt(prompt);
+        assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+        h
+    };
+    let asked = |h: &Harness, name: &str| h.requests().iter().any(|ctx| me(ctx).starts_with(name));
+
+    let h = run("First", &wires, "Fix what the empty log shows");
+    assert!(!asked(&h, "Fixer") && !asked(&h, "Tester"));
+    for id in ["x", "t"] {
+        assert_eq!(skipped(&h, id).as_deref(), Some("Finder had nothing to do"), "{id}: {:#?}", h.flow());
+    }
+    assert!(system(&h.requests()[0]).contains(crate::tools::yield_::ENTRY_IDLE), "it is told how to say so");
+    drop(h);
+
+    let h = run("Second", &wires, "Fix what the log shows");
+    assert!(asked(&h, "Fixer") && !asked(&h, "Tester"));
+    assert_eq!(skipped(&h, "t").as_deref(), Some("Fixer had nothing to do"));
+    let said = "• Fixer: Nothing to do: The bug is gone.; the steps after it didn't run";
+    assert!(h.notices().iter().any(|notice| notice.contains(said)), "{:#?}", h.notices());
+    drop(h);
+
+    // Tester waits for Finder and Fixer both.
+    wires.push(wire("w8", "runsNext", ("f", "then"), ("t", "start")));
+    let h = run("Joined", &wires, "Fix what the log shows");
+    assert!(asked(&h, "Fixer") && asked(&h, "Tester"));
     let _ = std::fs::remove_dir_all(dir);
 }
 

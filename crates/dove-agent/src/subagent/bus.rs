@@ -78,6 +78,10 @@ const BRIEFING_ITEM_CHARS: usize = 700;
 const RESULT_INLINE_BRIEFING_CHARS: usize = 2_800;
 /// A result's short summary when many results compete for the briefing budget.
 const RESULT_SUMMARY_CHARS: usize = 300;
+/// Where what everyone in a run must know is recorded ([`Member::take_brief`]).
+pub(crate) const BRIEF: &str = "#brief";
+/// Longest part of the user's request an agent starts with.
+const ASK_CHARS: usize = 600;
 /// The channel of everyone in a run.
 pub(crate) const FLOCK_CHANNEL: &str = "#flock";
 /// The name roots take (`Flock`, `Flock-2`, ...).
@@ -565,6 +569,16 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// What was recorded in the brief of `session`'s team, oldest first.
+    fn brief(&self, session: &str) -> anyhow::Result<Vec<Stored>> {
+        let sql =
+            format!("SELECT {COLUMNS}, NULL, NULL, NULL FROM messages m WHERE m.session_id = ?1 AND m.conversation = ?2 ORDER BY m.id");
+        let db = self.db();
+        let mut statement = db.prepare_cached(&sql)?;
+        let rows = statement.query_map(params![session, BRIEF], stored_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Whether `agent` received message `id`.
     fn is_recipient(&self, session: &str, agent: &str, id: i64) -> anyhow::Result<bool> {
         Ok(self
@@ -994,6 +1008,8 @@ struct Seat {
     last_contract_seq: u64,
     /// Other tasks' changes to files it works on too, for its next step.
     overlaps: Vec<String>,
+    /// It has the team's brief: from now on it is told what is new in it.
+    briefed: bool,
 }
 
 struct Run {
@@ -1123,6 +1139,8 @@ impl Hub {
         let resumed = session.is_some();
         let session = session.map_or_else(|| format!("run-{}", uuid::Uuid::now_v7()), str::to_owned);
         let recovered = if resumed && recovers { recover(&store, &session) } else { None };
+        let contracts = if resumed { saved_brief(&store, &session) } else { Default::default() };
+        let read = contracts.latest_seq();
         let run = Run {
             session,
             store,
@@ -1136,7 +1154,7 @@ impl Hub {
             asked: HashMap::new(),
             team: false,
             adopt: false,
-            contracts: Default::default(),
+            contracts,
             work: Work::default(),
         };
         // A team run waiting for a store takes this one: ids must be common.
@@ -1148,7 +1166,9 @@ impl Hub {
             emit_board(&run);
         }
         st.runs.insert(key, run);
-        let lead = seat(key, name.clone(), "lead".into(), None, "");
+        let mut lead = seat(key, name.clone(), "lead".into(), None, "");
+        // Its transcript has what was in the brief already.
+        lead.last_contract_seq = read;
         let told = lead.told_to_stop.clone();
         st.seats.insert(key, lead);
         st.roster += 1;
@@ -1467,6 +1487,7 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         proxy: None,
         last_contract_seq: 0,
         overlaps: Vec::new(),
+        briefed: false,
     }
 }
 
@@ -2362,6 +2383,84 @@ impl Member {
         (!notes.is_empty()).then(|| format!("<flock-briefing>\n{}\n</flock-briefing>", notes.join("\n")))
     }
 
+    /// What the team's brief says that this agent hasn't read: all of it, and
+    /// what the user asked of the team, when it has just started. In a
+    /// user's flow, whose wires say who tells whom what, nothing.
+    pub fn take_brief(&self) -> Option<String> {
+        let mut st = self.hub.lock();
+        let (seat, run) = st.run_of(self.key).ok()?;
+        if run.talk.is_some() {
+            return None;
+        }
+        let (facts, read) = run.contracts.brief_since(seat.last_contract_seq, &self.name);
+        let starts = !seat.briefed;
+        let mut text = String::new();
+        if starts && seat.parent.is_some() && !run.work.ask.is_empty() {
+            text.push_str(&format!(
+                "For orientation, the user asked of the whole team: \"{}\" Your assignment says which part is yours.\n",
+                clip(&run.work.ask, ASK_CHARS)
+            ));
+        }
+        if !facts.is_empty() {
+            text.push_str(if starts { "The team's brief, settled for everyone:\n" } else { "New in the team's brief:\n" });
+            text.push_str(&facts);
+        }
+        let seat = st.seats.get_mut(&self.key)?;
+        seat.last_contract_seq = read;
+        seat.briefed = true;
+        (!text.is_empty()).then(|| format!("<flock-briefing>\n{text}</flock-briefing>"))
+    }
+
+    /// This agent is revived: its transcript has the user's request already.
+    pub fn goes_on(&self) {
+        if let Some(seat) = self.hub.lock().seats.get_mut(&self.key) {
+            seat.briefed = true;
+        }
+    }
+
+    /// Record `body` in the team's brief: agents at work read it at their
+    /// next step, later ones as they start. Nobody is woken for it.
+    fn record(&self, st: &mut State, body: &str) -> Result<Sent, String> {
+        use super::mailbox_policy::{MAX_PAYLOAD_CHARS, MailIntent, brief_topic};
+        let length = body.trim().chars().count();
+        if length > MAX_PAYLOAD_CHARS {
+            return Err(format!(
+                "An entry of the brief is at most {MAX_PAYLOAD_CHARS} characters (this one has {length}): every agent reads it. \
+                 Keep the fact, and name the file that has the rest."
+            ));
+        }
+        let (me, run) = st.run_of(self.key)?;
+        if run.talk.is_some() {
+            return Err("This flow's wires say who tells whom what, so it has no shared brief: `message` the agents you can reach.".into());
+        }
+        let (key, at) = (me.run, now_ms());
+        let message = NewMessage {
+            session: &run.session,
+            conversation: BRIEF,
+            from: &self.name,
+            to: BRIEF,
+            kind: MessageKind::Message,
+            body,
+            reply_to: None,
+            requires_ack: false,
+            at,
+        };
+        let id = run.store.insert(&message, &[]).map_err(db_error)?;
+        (run.emit)(Event::AgentMessage {
+            id: id.to_string().into(),
+            from: self.name.clone(),
+            to: BRIEF.into(),
+            body: body.to_owned(),
+            at,
+            kind: MessageKind::Message,
+            reply_to: None,
+        });
+        if let Some(run) = st.runs.get_mut(&key) {
+            run.contracts.post(&*self.name, MailIntent::Contract, brief_topic(body), body)?;
+        }
+        Ok(Sent { id, channel: Some(BRIEF.into()), receipts: Vec::new() })
+    }
+
     /// For a root at the start of its turn: the other tasks at work in its
     /// project. `None` when it was told of the same ones before.
     pub fn meet_neighbors(&self) -> Option<String> {
@@ -2643,6 +2742,9 @@ impl Member {
             return Ok(Sent { id: 0, channel: None, receipts: Vec::new() });
         }
         let mut st = self.hub.lock();
+        if to.is_some_and(|to| to.trim().eq_ignore_ascii_case(BRIEF)) {
+            return self.record(&mut st, body);
+        }
         let target = match (to.map(str::trim).filter(|to| !to.is_empty()), reply_to) {
             (Some(to), _) => st.resolve(self.key, to, members, filtered)?,
             (None, Some(parent)) => self.thread_target(&mut st, parent, filtered)?,
@@ -3300,6 +3402,15 @@ impl Member {
     fn build_prompt_block(&self, saved_peers: Option<&str>) -> String {
         let st = self.hub.lock();
         let Ok((me, run)) = st.run_of(self.key) else { return String::new() };
+        let brief = match run.talk {
+            Some(_) => "",
+            None => {
+                "\n- What everyone must know goes in the team's brief: `message` `#brief` with `topic: fact` when you learn a \
+                 rule from the user, settle an interface or a decision, or find the path others will need. Agents at work \
+                 read it at their next step and later ones start with it, so don't repeat it to each; a topic's newer entry \
+                 replaces the older one."
+            }
+        };
         let Some(parent) = me.parent else {
             return format!(
                 "You are @{name}, the lead of this Flock run: the user talks to you, and the agents you start report to \
@@ -3311,7 +3422,7 @@ impl Member {
                  - The board (`task_add`) is for work not assigned one-to-one: a queue several agents `task_claim` \
                  from, or items found along the way.\n\
                  - An agent leaves the run when it yields, and messages to it fail after that; to give it more work, \
-                 `resume` it with `task`.",
+                 `resume` it with `task`.{brief}",
                 name = self.name
             );
         };
@@ -3346,7 +3457,7 @@ impl Member {
              - On the board you hold one item at a time: `task_claim` it before you start, then `task_done`, or \
              `task_release` if you stop; `handoff` passes it on to another agent with a summary.\n\
              - When you `yield` you leave the run: messages to you fail, and agents you started are stopped. Collect \
-             them with `wait_agents` first.",
+             them with `wait_agents` first.{brief}",
             name = self.name,
             role = me.role,
         )
@@ -3427,6 +3538,22 @@ fn result_summary(envelope: &str) -> String {
         .unwrap_or_default();
     let output = envelope.split_once("<output>").map_or(envelope, |(_, rest)| rest.split("</output>").next().unwrap_or(rest));
     format!("{status}{files}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
+}
+
+/// The brief a resumed session's team had recorded.
+fn saved_brief(store: &Store, session: &str) -> super::mailbox_policy::ContractLedger {
+    use super::mailbox_policy::{ContractLedger, MailIntent, brief_topic};
+    let mut ledger = ContractLedger::default();
+    let rows = store.brief(session).unwrap_or_else(|error| {
+        log::warn!("flock: can't read the team's brief: {error:#}");
+        Vec::new()
+    });
+    for row in rows {
+        if let Err(error) = ledger.post(row.from, MailIntent::Contract, brief_topic(&row.body), &row.body) {
+            log::debug!("flock: left out of the brief: {error}");
+        }
+    }
+    ledger
 }
 
 /// What an agent or a task is doing, after its name in a roster.

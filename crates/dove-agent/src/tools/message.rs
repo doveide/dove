@@ -14,7 +14,7 @@ use dove_llm::{Json, ToolSpec};
 use serde_json::json;
 
 use super::{Tier, Tool, ToolCx, ToolOutput, ToolTier, task::fit_report, util};
-use crate::subagent::bus::{AgentsWaited, Asked, Member, Sent, Stored, parse_message_ref};
+use crate::subagent::bus::{AgentsWaited, Asked, BRIEF, Member, Sent, Stored, parse_message_ref};
 
 /// `inbox`'s longest wait.
 pub(crate) const MAX_INBOX_WAIT_SECS: u64 = 60;
@@ -92,7 +92,9 @@ what you found or changed, to hand a result to the agent who needs it, or to rep
 progress chatter.\n\n\
 - `to`: an agent's name (`Worker2`), several separated by commas, `@parent`, `@children` (your workers), a role \
 (`@worker`, `@runner`, `@reviewer`, `@lead`), `#flock` (everyone in the run; `@all` is the same) or a team \
-channel (`#api`). Leave `to` out when replying with `reply_to`: the reply goes to the same conversation.\n\
+channel (`#api`), or `#brief`: a fact, rule or decision everyone must know, as `topic: fact`; agents at work read \
+it at their next step, later ones start with it, and nobody is woken. Leave `to` out when replying with `reply_to`: \
+the reply goes to the same conversation.\n\
 - `reply_to`: the id of the message you answer (`12` or `#12`), keeping the thread together.\n\
 - `requires_ack`: ask recipients to confirm with `ack` (for instructions they must not miss).\n\
 - `members`: create or extend the `to` team channel with these agents (leads only).\n\n\
@@ -161,7 +163,7 @@ impl Tool for FlockTool {
                 json!({
                     "type": "object",
                     "properties": {
-                        "to": { "type": "string", "description": "Agent name(s), @parent, @children, @<role>, #flock, #<channel>" },
+                        "to": { "type": "string", "description": "Agent name(s), @parent, @children, @<role>, #flock, #brief, #<channel>" },
                         "body": { "type": "string" },
                         "reply_to": { "type": ["integer", "string"], "description": "Id of the message this replies to" },
                         "requires_ack": { "type": "boolean" },
@@ -454,6 +456,12 @@ fn ref_arg(args: &Json, key: &str) -> Result<Option<i64>, String> {
 fn render_sent(verb: &str, sent: &Sent) -> String {
     if sent.id == 0 && sent.receipts.is_empty() {
         return "Suppressed low-signal acknowledgement (Zero-Ack Law); no peer woken — continue working.".to_owned();
+    }
+    if sent.channel.as_deref() == Some(BRIEF) {
+        return format!(
+            "Recorded in the team's brief (#{}): agents at work read it at their next step, later ones start with it.",
+            sent.id
+        );
     }
     let receipts: Vec<String> = sent.receipts.iter().map(|(name, receipt)| format!("@{name} ({})", receipt.describe())).collect();
     match &sent.channel {

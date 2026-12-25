@@ -13,15 +13,41 @@ use super::{Concurrency, Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, 
 pub const NAME: &str = "yield";
 
 /// What a call hands in, as the chat shows it: its `result` (JSON
-/// pretty-printed), or why it can't be done (`failed`); empty when its last
-/// message is the answer (`{}`, or a `part` without `result`).
+/// pretty-printed), or why it can't be done (`failed`) or needs no work
+/// (`nothing`); empty when its last message is the answer (`{}`, or a
+/// `part` without `result`).
 pub fn handed_in(args: &Json) -> String {
     let field = |key: &str| args.get(key).filter(|value| !value.is_null());
+    if let Some(why) = nothing(args) {
+        return nothing_to_do(why);
+    }
     match field("failed").or_else(|| field("result")) {
         Some(Json::String(text)) => text.trim().to_owned(),
         Some(other) => serde_json::to_string_pretty(other).unwrap_or_default(),
         None => String::new(),
     }
+}
+
+/// Why the assignment calls for no work, when the call says so.
+fn nothing(args: &Json) -> Option<&str> {
+    args.get("nothing").and_then(Json::as_str).map(str::trim).filter(|why| !why.is_empty())
+}
+
+const NOTHING: &str = "Nothing to do:";
+
+/// The result of an agent that had nothing to do.
+pub(crate) fn nothing_to_do(why: &str) -> String {
+    format!("{NOTHING} {why}")
+}
+
+/// For the chat's own agent at the start of a flow, which has no `yield`:
+/// how it says the same.
+pub(crate) const ENTRY_IDLE: &str = "When you finish, the next steps of the user's flow run on your answer. When there is \
+nothing for them to work on, start your answer with `Nothing to do:` and why: they are then left out.";
+
+/// Whether the answer of a flow's first agent says so ([`ENTRY_IDLE`]).
+pub(crate) fn said_nothing_to_do(answer: &str) -> bool {
+    answer.trim_start().starts_with(NOTHING)
 }
 
 /// What a call handed in.
@@ -31,6 +57,8 @@ pub enum Yielded {
     Data(Json),
     /// The assignment can't be done (`failed`).
     Error(String),
+    /// The assignment calls for no work (`nothing`: why).
+    Nothing(String),
     /// `{}` without a schema: the last assistant message is the answer.
     LastTurn,
     /// A piece handed in early (`part`); `data: None` takes the last
@@ -38,12 +66,15 @@ pub enum Yielded {
     Section { labels: Vec<String>, data: Option<Json> },
 }
 
-const DESCRIPTION: &str = "Hand your work back to the agent that started you. A call with `result` \
-or `failed` ends your assignment.\n\n\
+const DESCRIPTION: &str = "Hand your work back to the agent that started you. A call with `result`, \
+`failed` or `nothing` ends your assignment.\n\n\
 - `result`: your answer. If this parameter has a schema, match it exactly and send JSON, not JSON \
 inside a string; otherwise text or JSON.\n\
 - `failed`: instead of a result, the obstacle that ends the assignment, and the attempts it \
 defeated.\n\
+- `nothing`: instead of a result, why the assignment calls for no work: there is nothing to work on, \
+or it is already done. The steps that would follow yours in a flow are then left out. Work you did that \
+found nothing is a `result`.\n\
 - `part`: labels for a piece of a long answer handed in early, with the piece in `result` (or your \
 last message when `result` is left out). You keep working after it.\n\
 - `{}`: only when `result` has no schema. The answer is then your last message as it stands, so \
@@ -87,6 +118,10 @@ impl YieldTool {
                     "type": "string",
                     "description": "The obstacle that ends the assignment, and the attempts it defeated.",
                 },
+                "nothing": {
+                    "type": "string",
+                    "description": "Why the assignment calls for no work.",
+                },
                 "part": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -104,7 +139,7 @@ impl YieldTool {
             Json::Object(object) => object,
             _ => return Err("Send an object, e.g. {\"result\": \"…\"}.".into()),
         };
-        if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "result" | "failed" | "part")) {
+        if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "result" | "failed" | "nothing" | "part")) {
             return Err(match key.as_str() {
                 "data" => "Unknown argument `data`: send your answer as `result`.".into(),
                 "error" => "Unknown argument `error`: send why it can't be done as `failed`.".into(),
@@ -120,6 +155,12 @@ impl YieldTool {
             }
             let why = failed.as_str().map(str::trim).filter(|why| !why.is_empty()).ok_or("`failed` must say why, as text.")?;
             return Ok((Yielded::Error(why.to_owned()), "Reported as failed.".into()));
+        }
+        if let Some(why) = nothing(args) {
+            if result.is_some() || part.is_some() {
+                return Err("Send `nothing` on its own: it says there was no work to do.".into());
+            }
+            return Ok((Yielded::Nothing(why.to_owned()), "Reported as nothing to do.".into()));
         }
         if let Some(part) = part {
             let labels = labels(part).ok_or("`part` must be a label or a list of labels, e.g. [\"findings\"].")?;
@@ -448,6 +489,18 @@ mod tests {
         assert!(yielded.is_none() && text.contains("on its own"), "{text}");
         let (yielded, _) = call(&tool, json!({ "failed": "  " }));
         assert_eq!(yielded, None);
+    }
+
+    #[test]
+    fn nothing_says_there_was_no_work_whatever_the_schema() {
+        let tool = YieldTool::new(Some(schema()));
+        let args = json!({ "nothing": " The diff is empty. " });
+        assert_eq!(handed_in(&args), "Nothing to do: The diff is empty.");
+        assert_eq!(call(&tool, args).0, Some(Yielded::Nothing("The diff is empty.".into())));
+        let (yielded, text) = call(&tool, json!({ "nothing": "x", "result": { "summary": "s" } }));
+        assert!(yielded.is_none() && text.contains("`nothing` on its own"), "{text}");
+        // Left blank beside a result, it says nothing.
+        assert_eq!(call(&YieldTool::new(None), json!({ "nothing": "", "result": "r" })).0, Some(Yielded::Data(json!("r"))));
     }
 
     #[test]

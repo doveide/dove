@@ -35,6 +35,7 @@ use crate::{
         TaskResult,
         registry::{Desk, Spawner},
     },
+    tools::yield_,
 };
 
 /// How often `Spend` may go out per run (≤ 4/s).
@@ -215,6 +216,8 @@ struct State {
     /// The last state per node, as sent.
     nodes: BTreeMap<NodePath, NodeState>,
     reported: bool,
+    /// Steps that had nothing to do, which ended their branch.
+    idle: Vec<IdleStep>,
     /// Activations that failed with nothing wired to take the failure.
     failures: Vec<String>,
     spend: HashMap<Option<NodePath>, f64>,
@@ -232,6 +235,16 @@ struct State {
     /// zero-token `p-ddmin` fault localization when a downstream `RunTests` fails.
     patch_base: BTreeMap<String, Vec<u8>>,
     worker_patches: BTreeMap<String, crate::tools::graph::patch::Patch>,
+}
+
+/// A step that had nothing to do ([`FlowRun::ends_idle`]).
+#[derive(Clone, Debug)]
+pub(super) struct IdleStep {
+    pub node: NodePath,
+    /// `Nothing to do: …`.
+    pub said: String,
+    /// The steps after it, left out for it.
+    after: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -476,8 +489,10 @@ impl FlowRun {
         if outcome.ok {
             self.set_node(&entry, NodeState::Done, None);
             let payload = Payload { from: Some(entry.clone()), text: outcome.answer, ok: Some(true), ..Payload::default() };
-            self.fire(&entry, "result", &payload);
-            self.fire(&entry, "then", &payload);
+            if !(yield_::said_nothing_to_do(&payload.text) && self.ends_idle(&entry, &payload, true)) {
+                self.fire(&entry, "result", &payload);
+                self.fire(&entry, "then", &payload);
+            }
         } else {
             let reason = first_line(&outcome.answer, "The agent stopped before it finished.");
             self.set_node(&entry, NodeState::Failed(reason.as_str().into()), None);
@@ -578,6 +593,9 @@ impl FlowRun {
             }
             return result;
         }
+        if result.nothing_to_do && self.ends_idle(&node, &Payload::from_result(&node, &result), flow_run) {
+            return result;
+        }
         self.enter(&node);
         let mut cont = Cont { copy: &copy, spawner, flow_run, result, notes: Vec::new(), retries: HashMap::new(), siblings: Vec::new() };
         let payload = Payload::from_result(&node, &cont.result);
@@ -592,6 +610,72 @@ impl FlowRun {
             add_usage(&mut result.usage, &sibling.usage);
         }
         result
+    }
+
+    /// A copy of `node` had nothing to do: the steps after it would have
+    /// nothing to go on either, so its branch of the run ends here and only
+    /// Report to you gets its result. `false` where something waits for it
+    /// (a join, a loop, the chat's agent, a check that sent it back, the
+    /// team it is in): its result goes on as any other.
+    fn ends_idle(&self, node: &NodePath, result: &Payload, flow_run: bool) -> bool {
+        let Some(after) = self.after(node) else { return false };
+        self.settle_step(node);
+        for hop in self.hops(node, "result") {
+            if self.node(&hop.to).is_some_and(|to| matches!(to.kind, NodeKind::ReportToYou(_))) {
+                self.deliver(&hop, result);
+            }
+        }
+        if flow_run {
+            self.lock().idle.push(IdleStep { node: node.clone(), said: result.text.clone(), after });
+        }
+        true
+    }
+
+    /// The steps that run after `node`, by node id; `None` when one of them
+    /// waits for it, or a check sent it back.
+    fn after(&self, node: &NodePath) -> Option<HashSet<String>> {
+        if !split(node).0.is_empty() {
+            return None;
+        }
+        let graph = &self.compiled.flow.graph;
+        let runs_next = || graph.wires.iter().filter(|wire| wire.kind == WireKind::RunsNext);
+        let sent_back = {
+            let state = self.lock();
+            runs_next().any(|wire| wire.to.node.as_str() == &**node && state.retries.contains_key(wire.id.as_str()))
+        };
+        if sent_back {
+            return None;
+        }
+        let joins = |id: &str| {
+            runs_next().filter(|wire| wire.retry.is_none() && wire.from.port.as_str() == "then" && wire.to.node.as_str() == id).count() >= 2
+        };
+        let mut after: HashSet<String> = HashSet::new();
+        let mut next = vec![node.to_string()];
+        while let Some(from) = next.pop() {
+            let wires = graph.wires.iter().filter(|wire| matches!(wire.kind, WireKind::RunsNext | WireKind::Results));
+            for wire in wires.filter(|wire| wire.retry.is_none() && wire.from.node.as_str() == from) {
+                let to = wire.to.node.as_str();
+                let kind = graph.nodes.iter().find(|node| node.id.as_str() == to).map(|node| &node.kind);
+                let waits = match kind {
+                    Some(NodeKind::WaitForAll { .. }) => true,
+                    // It is in the loop's body.
+                    Some(NodeKind::LoopUntil { .. }) => wire.to.port.as_str() == "again" && !after.contains(to),
+                    _ => joins(to) || self.compiled.entry.as_deref() == Some(to),
+                };
+                if waits {
+                    return None;
+                }
+                if after.insert(to.to_owned()) {
+                    next.push(to.to_owned());
+                }
+            }
+        }
+        Some(after)
+    }
+
+    /// The steps that had nothing to do and ended their branch.
+    pub(super) fn idle_steps(&self) -> Vec<IdleStep> {
+        self.lock().idle.clone()
     }
 
     /// A copy's result goes out on its `result` wires, then its `then` fires.
@@ -1282,7 +1366,10 @@ impl FlowRun {
                 .collect()
         };
         for path in unreached {
-            let why = self.not_handed_work(&path);
+            let why = self.not_handed_work(&path).or_else(|| {
+                let step = self.idle_steps().into_iter().find(|step| step.after.contains(&*path))?;
+                Some(format!("{} had nothing to do", self.title(&step.node)))
+            });
             self.set_node(&path, NodeState::Skipped, why);
         }
         self.flush_spend(true);
@@ -1463,7 +1550,7 @@ impl FlowRun {
             return RunOutcome::Failure(failure.as_str().into());
         }
         let has_report = self.report_nodes().next().is_some();
-        if has_report && !state.reported {
+        if has_report && !state.reported && state.idle.is_empty() {
             return RunOutcome::Failure("The run ended before it reached Report to you.".into());
         }
         RunOutcome::Success

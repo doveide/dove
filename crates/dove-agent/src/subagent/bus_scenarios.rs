@@ -391,6 +391,28 @@ fn worker(ctx: &Context) -> (Vec<Content>, StopReason) {
     }
 }
 
+/// The lead records a rule, then starts an agent that finds nothing to do.
+#[test]
+fn an_agent_starts_with_the_rule_its_lead_recorded() {
+    let script = |ctx: &Context| match (me(ctx).as_str(), ran(ctx, "message"), ran(ctx, "task")) {
+        ("Looker", ..) => tool("yield", json!({ "nothing": "The folder is empty." })),
+        (_, false, _) => tool("message", json!({ "to": "#brief", "body": "style: no emoji in the docs" })),
+        (_, _, false) => tool("task", json!({ "context": "c", "blocking": true, "tasks": [{ "name": "Looker", "task": "Look." }] })),
+        _ => say("Done."),
+    };
+    let mut h = Harness::start(scratch(), None, script, lead_tools);
+    h.send(Command::Prompt { text: "Tidy the docs folder of this project".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let first = user_texts(&h.requests_of("Looker")[0]).join("\n");
+    assert!(
+        first.contains("- style: no emoji in the docs (@Flock") && first.contains("\"Tidy the docs folder of this project\""),
+        "{first}"
+    );
+    let lead = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let report = results(&lead).pop().unwrap().1;
+    assert!(report.contains("Nothing to do: The folder is empty."), "{report}");
+}
+
 /// The lead: seed the board, start three workers in the background, wait
 /// for them (staying reachable), check the board.
 fn lead(ctx: &Context) -> (Vec<Content>, StopReason) {
@@ -1086,6 +1108,8 @@ fn a_finished_worker_sent_a_failed_check_continues_from_the_cached_prompt() {
         user_texts(resumed),
         [
             "Your assignment:\n\nfix a",
+            "<flock-briefing>\nFor orientation, the user asked of the whole team: \"go\" Your assignment says which part is \
+             yours.\n</flock-briefing>",
             "Your lead read your result and has more for you. Your work so far is above.\n\ntest_a fails: fix it\n\n\
              Every agent in this batch got this context:\n\nThe build is green now.",
         ]
@@ -1093,7 +1117,7 @@ fn a_finished_worker_sent_a_failed_check_continues_from_the_cached_prompt() {
     assert!(ran(resumed, "yield"), "what it handed in is part of what it knows");
     let last = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
     let result = results(&last).into_iter().rfind(|(tool, _, _)| tool == "task").unwrap().1;
-    assert!(result.starts_with("<agent-report from=\"Fixer\"") && result.contains("done after 2 messages"), "{result}");
+    assert!(result.starts_with("<agent-report from=\"Fixer\"") && result.contains("done after 3 messages"), "{result}");
     // What it used the first time stays in its total: each request reports 20 output tokens.
     let Some(Event::Subagents(agents)) = h.seen.iter().rev().find(|e| matches!(e, Event::Subagents(_))) else { panic!("no subagents") };
     let output = |name: &str| agents.iter().find(|agent| &*agent.id == name).map(|agent| agent.usage.output_tokens);

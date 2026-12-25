@@ -403,9 +403,13 @@ fn full_report(run: &FlowRun, outcome: &RunOutcome, changes: Option<&str>) -> St
     }
     if let Some(answer) = run.entry_answer().filter(|answer| !answer.trim().is_empty()) {
         let entry = run.compiled.entry.as_ref().map_or_else(|| "Answer".to_owned(), |entry| run.title(entry));
-        if !out.contains(answer.trim()) {
+        let idle = run.idle_steps().iter().any(|step| Some(&step.node) == run.compiled.entry.as_ref());
+        if !idle && !out.contains(answer.trim()) {
             out.push_str(&format!("\n## {entry}\n{}\n", answer.trim()));
         }
+    }
+    for step in run.idle_steps() {
+        out.push_str(&format!("\n{}: {}\nThe steps after it didn't run.\n", run.title(&step.node), step.said));
     }
     if let Some(changes) = changes {
         out.push_str(&format!("\nChanges: {changes}\n"));
@@ -420,6 +424,9 @@ fn chat_report(run: &FlowRun, path: &NodePath, outcome: &RunOutcome, changes: Op
     for payload in run.arrived(path, "results") {
         let from = payload.from.as_ref().map_or_else(|| "Result".to_owned(), |from| run.title(from));
         out.push_str(&format!("\n• {from}: {}", super::run::first_line(&payload.text, "done")));
+    }
+    for step in run.idle_steps() {
+        out.push_str(&format!("\n• {}: {}; the steps after it didn't run", run.title(&step.node), super::run::first_line(&step.said, "")));
     }
     if let Some(changes) = changes {
         out.push_str(&format!("\n• Changes: {changes}"));

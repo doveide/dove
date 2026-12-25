@@ -132,6 +132,14 @@ impl Compiled {
         self.agents.get(path)
     }
 
+    /// Whether steps run after `node`, other than Report to you.
+    pub fn steps_follow(&self, node: &str) -> bool {
+        let graph = &self.flow.graph;
+        let reports = |id: &str| graph.nodes.iter().any(|node| node.id.as_str() == id && matches!(node.kind, NodeKind::ReportToYou(_)));
+        let mut next = graph.wires.iter().filter(|wire| wire.kind == WireKind::RunsNext && wire.retry.is_none());
+        next.any(|wire| wire.from.node.as_str() == node && !reports(wire.to.node.as_str()))
+    }
+
     /// The agents `parent` may hand work to, in wire order (`None`: the
     /// conductor, which hands work only through the graph).
     pub fn children_of(&self, parent: Option<&NodePath>) -> Vec<&CompiledAgent> {

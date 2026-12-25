@@ -769,10 +769,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   reads one result. Swarms are scopes of the same run. Report to you runs once when the run
   settles, filtered by its outcome, and posts to MCP destinations (a Test run only shows what
   it would post); its Changes line counts what the run changed since it began, the new files it
-  created too, not what was uncommitted before. Other triggers fire runs with `Command::Fire`
-  (queued behind a running one).
-  The run's live state goes out as `Event::Flow` and its nodes' last states are kept with the
-  chat, so a resumed chat draws its last run. **Flow per task**: the chat box's "+" menu ends
+  created too, not what was uncommitted before. A step that says it had nothing to do (`yield`
+  with `nothing`; the chat's own agent, by starting its answer with `Nothing to do:`) ends its
+  branch: the steps after it are skipped with that reason and the report says so, unless one of
+  them also waits for another step. Other triggers fire runs with `Command::Fire` (queued
+  behind a running one). The run's live state goes out as `Event::Flow` and its nodes' last
+  states are kept with the chat, so a resumed chat draws its last run. **Flow per task**: the chat box's "+" menu ends
   with a Flow row (its detail names the flow in use) whose submenu lists the default flow and
   the saved ones, a flow a chat can't run greyed with why ("no On prompt", "2 problems",
   "couldn't open"). In the new-task box it picks the flow the task starts on (first row "The
@@ -912,6 +914,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   changed; `agents` shows the same at any time. When two of them change the same file, the agent
   that did and the other task's lead are told once, by name, so they can agree with `message`.
   Tasks in other projects are listed by name only.
+- **The team's brief** — what everyone in a task must know is said once: any of its agents records a
+  rule, decision, interface or path with `message` to `#brief` (`topic: fact`, at most 400
+  characters; a topic's newer entry replaces the older one). Agents at work read it at their next
+  step without being woken, later ones start with it and with what you asked of the task, and it is
+  kept with the chat. A flow of your own has none: its wires say who tells whom what. `task` names
+  the `files` it was given that don't exist, to the lead and to the agent.
 - **Interrupted sessions** — a session that was working when dove closed or crashed is not a
   failure: reopened, it and the agents it had started show as **interrupted** (an amber pill
   in the Flock card, the Agents manager and the Orchestration
