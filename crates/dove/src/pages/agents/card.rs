@@ -208,6 +208,10 @@ impl AgentsPage {
                 )
             })
             .child(self.render_top(card, hovered, &t, cx));
+        #[cfg(test)]
+        {
+            body = body.relative().child(track_bounds(&self.test_bounds, id, "task-card"));
+        }
         let has_flow_line = flow_line.is_some();
         if let Some(branch) = crate::tasks::branch::of(&session, cx)
             && !crate::tasks::branch::merged(&session, cx)
@@ -318,7 +322,9 @@ impl AgentsPage {
         body.into_any_element()
     }
 
-    /// Title and age; on hover, Open in Code and ⋯ in the age's place.
+    /// Title, Graph pill (persistent when a task has agents or talks, shown on
+    /// hover otherwise), and age; on hover, Open in Code and ⋯ in the age's
+    /// place.
     fn render_top(&self, card: &Card, hovered: bool, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let session = card.task.session.clone();
         let title = match self.renaming.as_ref().filter(|(id, ..)| *id == card.id) {
@@ -339,17 +345,52 @@ impl AgentsPage {
                 .child(card.task.title.clone())
                 .into_any_element(),
         };
-        let right = if hovered {
-            let more = session.clone();
-            let graph_session = session.clone();
-            let controls = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(2.))
-                .child(
+        let msg_count = session.read(cx).messages().len();
+        let show_graph_pill = !card.agents.is_empty() || msg_count > 0;
+        let show_graph = hovered || show_graph_pill;
+        let more = session.clone();
+        let graph_session = session.clone();
+        // Keep the Graph button mounted with one stable ID right beside the
+        // age/⋯ slot so hovering the card does not teleport Graph under the
+        // pointer or unmount it mid-click, and stop Left MouseDown propagation
+        // on action buttons so pressing them never arms the parent card's
+        // click or causes GPUI's hover listener to drop `hovered` on MouseMove.
+        let right = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .when(hovered, |row| {
+                let open_code = div()
+                    .id(("open-in-code", card.id.as_u64()))
+                    .control(gpui_kit::accesskit::Role::Button, "Open in Code", t)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pt(px(1.))
+                    .pb(px(1.))
+                    .pl(px(5.))
+                    .pr(px(6.))
+                    .rounded(px(5.))
+                    .bg(t.surface_active)
+                    .hover(|this| this.bg(t.border_strong))
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::FileText).size(px(13.)).text_color(t.text_secondary))
+                    .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("Open in Code"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_in_code(session.clone(), window, cx)
+                    }));
+                row.child(crate::motion::pop_in(ElementId::NamedInteger("card-top-actions".into(), card.id.as_u64()), open_code, -2., cx))
+            })
+            .when(show_graph, |row| {
+                let graph_color = if msg_count > 0 { t.purple } else { t.blue };
+                let label = if msg_count > 0 { format!("💬 {msg_count} · Graph") } else { "Graph".to_owned() };
+                row.child(
                     div()
                         .id(("open-card-graph", card.id.as_u64()))
+                        .relative()
                         .control(gpui_kit::accesskit::Role::Button, "Open live graph", t)
                         .flex()
                         .items_center()
@@ -359,37 +400,32 @@ impl AgentsPage {
                         .pl(px(5.))
                         .pr(px(6.))
                         .rounded(px(5.))
-                        .bg(with_alpha(t.blue, 0x20))
-                        .hover(|this| this.bg(with_alpha(t.blue, 0x33)))
-                        .child(Icon::new(IconName::Workflow).size(px(12.5)).text_color(t.blue))
-                        .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.blue).child("Graph"))
+                        .bg(with_alpha(graph_color, if hovered { 0x20 } else { 0x1c }))
+                        .border_1()
+                        .border_color(with_alpha(graph_color, if hovered { 0x44 } else { 0x38 }))
+                        .hover(move |this| this.bg(with_alpha(graph_color, 0x33)))
+                        .cursor_pointer()
+                        .when(msg_count == 0, |btn| btn.child(Icon::new(IconName::Workflow).size(px(12.5)).text_color(graph_color)))
+                        .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(graph_color).child(label))
+                        .map(|this| {
+                            #[cfg(test)]
+                            {
+                                this.child(track_bounds(&self.test_bounds, card.id, "card-graph"))
+                            }
+                            #[cfg(not(test))]
+                            {
+                                this
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             this.open_graph(graph_session.clone(), window, cx)
                         })),
                 )
-                .child(
-                    div()
-                        .id("open-in-code")
-                        .control(gpui_kit::accesskit::Role::Button, "Open in Code", t)
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .pt(px(1.))
-                        .pb(px(1.))
-                        .pl(px(5.))
-                        .pr(px(6.))
-                        .rounded(px(5.))
-                        .bg(t.surface_active)
-                        .hover(|this| this.bg(t.surface_active))
-                        .child(Icon::new(IconName::FileText).size(px(13.)).text_color(t.text_secondary))
-                        .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("Open in Code"))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_in_code(session.clone(), window, cx)
-                        })),
-                )
-                .child(more_button(
+            })
+            .child(if hovered {
+                more_button(
                     card.id,
                     matches!(self.popup, Some(Popup::CardMenu { ref session, .. }) if session.entity_id() == card.id),
                     t,
@@ -398,49 +434,27 @@ impl AgentsPage {
                         this.popup = Some(Popup::CardMenu { session: more.clone(), anchor: event.position() });
                         cx.notify();
                     }),
-                ));
-            crate::motion::pop_in(ElementId::NamedInteger("card-top-actions".into(), card.id.as_u64()), controls, -2., cx)
-        } else {
-            let msg_count = session.read(cx).messages().len();
-            let show_graph_pill = !card.agents.is_empty() || msg_count > 0;
-            let graph_session = session.clone();
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .when(show_graph_pill, |row| {
-                    let pill_label = if msg_count > 0 { format!("💬 {msg_count} · Graph") } else { "Graph".to_owned() };
-                    row.child(
-                        div()
-                            .id(("card-graph-pill", card.id.as_u64()))
-                            .control(gpui_kit::accesskit::Role::Button, "Open live graph", t)
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(5.))
-                            .bg(with_alpha(if msg_count > 0 { t.purple } else { t.blue }, 0x1c))
-                            .border_1()
-                            .border_color(with_alpha(if msg_count > 0 { t.purple } else { t.blue }, 0x44))
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if msg_count > 0 { t.purple } else { t.blue })
-                                    .child(pill_label),
-                            )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.open_graph(graph_session.clone(), window, cx)
-                            })),
-                    )
+                )
+                .map(|this| {
+                    #[cfg(test)]
+                    {
+                        this.relative().child(track_bounds(&self.test_bounds, card.id, "card-more"))
+                    }
+                    #[cfg(not(test))]
+                    {
+                        this
+                    }
                 })
-                .child(age(crate::tasks::age(card.started.elapsed().unwrap_or_default(), false), t.text_muted))
                 .into_any_element()
-        };
+            } else {
+                div()
+                    .flex()
+                    .flex_none()
+                    .min_w(px(22.))
+                    .justify_end()
+                    .child(age(crate::tasks::age(card.started.elapsed().unwrap_or_default(), false), t.text_muted))
+                    .into_any_element()
+            });
         div()
             .flex()
             .w_full()
@@ -563,6 +577,7 @@ impl AgentsPage {
                             .bg(t.input_bg)
                             .border(px(1.5))
                             .border_color(t.blue)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(|_, _, cx| cx.stop_propagation())
                             // The input's own 4px padding and 10px caret margin sit
                             // outside the text column: reach past both so the text
@@ -603,7 +618,14 @@ impl AgentsPage {
             {
                 return Some(
                     section(7., 9.)
-                        .child(div().id("request-card").w_full().on_click(|_, _, cx| cx.stop_propagation()).child(request))
+                        .child(
+                            div()
+                                .id("request-card")
+                                .w_full()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(request),
+                        )
                         .into_any_element(),
                 );
             }
@@ -707,6 +729,7 @@ impl AgentsPage {
                             .text_color(t.blue)
                             .cursor_pointer()
                             .child("See what happened")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.open_task(see.clone(), window, cx)
@@ -1000,6 +1023,7 @@ impl AgentsPage {
                                         .cursor_pointer()
                                         .hover(|this| this.underline())
                                         .child("Resume")
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.resume_stopped(&resume, cx);
@@ -1130,6 +1154,7 @@ impl AgentsPage {
                     .bg(t.surface_active)
                     .hover(|this| this.bg(t.border_strong))
                     .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.popup = Some(Popup::PastMenu { past: menu.clone(), anchor: event.position() });
@@ -1215,6 +1240,7 @@ fn more_button(id: EntityId, open: bool, t: &Tokens, on_click: impl Fn(&ClickEve
         .bg(if open { t.surface_step(0.16) } else { t.surface_active })
         .hover(|this| this.bg(t.border_strong))
         .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
 }
 
@@ -1249,4 +1275,22 @@ fn compacting_bar(id: EntityId, done: Option<f32>, t: &Tokens, cx: &App) -> AnyE
             .into_any_element()
     };
     track.child(fill).into_any_element()
+}
+
+#[cfg(test)]
+fn track_bounds(
+    bounds_map: &std::rc::Rc<std::cell::RefCell<std::collections::HashMap<(EntityId, &'static str), Bounds<Pixels>>>>,
+    id: EntityId,
+    key: &'static str,
+) -> AnyElement {
+    let map = bounds_map.clone();
+    canvas(
+        move |bounds, _, _| {
+            map.borrow_mut().insert((id, key), bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
 }

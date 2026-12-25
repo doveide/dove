@@ -223,6 +223,8 @@ pub struct AgentsPage {
     hovered_past: Option<Arc<str>>,
     /// Past tasks taken off the board (Clear).
     cleared_past: HashSet<Arc<str>>,
+    #[cfg(test)]
+    pub(super) test_bounds: std::rc::Rc<std::cell::RefCell<HashMap<(EntityId, &'static str), Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
     _ticker: Task<()>,
 }
@@ -342,6 +344,8 @@ impl AgentsPage {
             drawn: false,
             hovered_past: None,
             cleared_past: HashSet::new(),
+            #[cfg(test)]
+            test_bounds: std::rc::Rc::default(),
             _subscriptions: subscriptions,
             _ticker: ticker,
         };
@@ -649,6 +653,7 @@ impl AgentsPage {
     /// Agents tab (`‹ Board` returns to the board; `Chat` opens its chat).
     pub(super) fn open_graph(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
+        self.hovered = None;
         self.selected = Some(session.entity_id());
         if let Some((current, _, _)) = &self.graph
             && *current == session
@@ -2051,5 +2056,216 @@ mod tests {
                 assert!(!page.board_tabs(window));
             })
             .expect("the window is open");
+    }
+
+    #[test]
+    fn clicking_card_graph_and_hover_actions_works_on_first_click() {
+        let cx = gpui_test::TestAppContext::single();
+        let (handle, page, with_worker, solo) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            let with_worker = cx.new(|_| crate::agents::tests::session_in("/work/graph-click-demo"));
+            let solo = cx.new(|_| crate::agents::tests::session_in("/work/graph-click-demo"));
+            let worker = dove_agents::Subagent {
+                id: "w1".into(),
+                name: "Builder".into(),
+                task: "implement graph".into(),
+                status: dove_agents::Status::Working,
+                usage: dove_agents::Usage::default(),
+                role: None,
+                model: None,
+                activity: None,
+                parent: None,
+                agent: Some("worker".into()),
+                node: None,
+                isolated: false,
+                ran_ms: None,
+            };
+            with_worker.update(cx, |session, _| {
+                crate::agents::tests::apply(
+                    session,
+                    vec![dove_agents::Event::Status(dove_agents::Status::Working), dove_agents::Event::Subagents(vec![worker])],
+                );
+            });
+            solo.update(cx, |session, _| {
+                crate::agents::tests::apply(session, vec![dove_agents::Event::Status(dove_agents::Status::Working)]);
+            });
+            crate::agents::tests::install_store_with(vec![with_worker.clone(), solo.clone()], cx);
+            let project = cx.new(|cx| crate::project::Project::new(PathBuf::from("/work/graph-click-demo"), cx));
+            cx.set_global(PaneDeps { project: project.clone(), workspace: WeakEntity::new_invalid() });
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
+                ..WindowOptions::default()
+            };
+            let mut page_entity = None;
+            let handle = cx
+                .open_window(options, |window, cx| {
+                    let view = cx.new(|cx| {
+                        let mut page = AgentsPage::new(PaneDeps { project, workspace: WeakEntity::new_invalid() }, window, cx);
+                        page.past_read = true;
+                        page.past_load = None;
+                        page
+                    });
+                    page_entity = Some(view.clone());
+                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+                })
+                .expect("the test platform opens windows");
+            (handle, page_entity.expect("window built AgentsPage"), with_worker, solo)
+        });
+
+        let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+        let draw = |vcx: &mut gpui_test::VisualTestContext| {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let bounds_of = |vcx: &mut gpui_test::VisualTestContext, id: EntityId, key: &'static str| -> Bounds<Pixels> {
+            vcx.update(|_, cx| *page.read(cx).test_bounds.borrow().get(&(id, key)).unwrap_or_else(|| panic!("missing bounds for {key}")))
+        };
+        let clear_bounds = |vcx: &mut gpui_test::VisualTestContext| {
+            vcx.update(|_, cx| page.read(cx).test_bounds.borrow_mut().clear());
+        };
+        draw(&mut vcx);
+        draw(&mut vcx);
+
+        // 1. A card with workers already shows its Graph button before hover.
+        // Clicking it directly from an unhovered state (even if hover activates
+        // and MouseMove fires between MouseDown and MouseUp) must not jump the
+        // button away or drop the click.
+        let pill_before = bounds_of(&mut vcx, with_worker.entity_id(), "card-graph");
+        let click_at = pill_before.center();
+
+        vcx.simulate_mouse_down(click_at, MouseButton::Left, Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_move(click_at, Some(MouseButton::Left), Modifiers::default());
+        clear_bounds(&mut vcx);
+        draw(&mut vcx);
+        draw(&mut vcx);
+
+        let pill_during = bounds_of(&mut vcx, with_worker.entity_id(), "card-graph");
+        assert!(
+            pill_during.contains(&click_at),
+            "Graph button jumped away on press/hover: before={pill_before:?}, during={pill_during:?}, cursor={click_at:?}"
+        );
+
+        vcx.simulate_mouse_up(click_at, MouseButton::Left, Modifiers::default());
+        draw(&mut vcx);
+
+        vcx.update(|_, cx| {
+            let p = page.read(cx);
+            assert!(p.graph.is_some(), "clicking Graph straight from unhovered state must open the graph on the first click");
+            assert!(p.open.is_none(), "clicking Graph must not open the side task column instead");
+        });
+
+        // 1b. Hovering the card first and then clicking Graph with MouseMove
+        // while Left is held (Windows synthetic WM_MOUSEMOVE / 1 px jitter)
+        // must also keep Graph in place and open it on the first click.
+        vcx.update(|_, cx| {
+            page.update(cx, |p, cx| {
+                p.graph = None;
+                p.hovered = None;
+                cx.notify();
+            });
+        });
+        clear_bounds(&mut vcx);
+        draw(&mut vcx);
+
+        let pill_before = bounds_of(&mut vcx, with_worker.entity_id(), "card-graph");
+        let click_at = pill_before.center();
+
+        vcx.simulate_mouse_move(click_at, None, Modifiers::default());
+        clear_bounds(&mut vcx);
+        draw(&mut vcx);
+        draw(&mut vcx);
+
+        let pill_hovered = bounds_of(&mut vcx, with_worker.entity_id(), "card-graph");
+        assert!(
+            pill_hovered.contains(&click_at),
+            "Graph button jumped away on hover: before={pill_before:?}, hovered={pill_hovered:?}, cursor={click_at:?}"
+        );
+
+        vcx.simulate_mouse_down(click_at, MouseButton::Left, Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_move(click_at, Some(MouseButton::Left), Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_up(click_at, MouseButton::Left, Modifiers::default());
+        draw(&mut vcx);
+
+        vcx.update(|_, cx| {
+            let p = page.read(cx);
+            assert!(p.graph.is_some(), "clicking Graph on a hovered card with workers must open the graph on the first click");
+            assert!(p.open.is_none(), "clicking Graph must not open the side task column instead");
+        });
+
+        // 2. Return to the board and test a solo card whose Graph button
+        // appears only on hover: pressing it with MouseMove before MouseUp must
+        // keep the card hovered and open the graph on the first click.
+        vcx.update(|_, cx| {
+            page.update(cx, |p, cx| {
+                p.graph = None;
+                p.hovered = None;
+                cx.notify();
+            });
+        });
+        clear_bounds(&mut vcx);
+        draw(&mut vcx);
+
+        let solo_card = bounds_of(&mut vcx, solo.entity_id(), "task-card");
+        vcx.simulate_mouse_move(solo_card.center(), None, Modifiers::default());
+        clear_bounds(&mut vcx);
+        draw(&mut vcx);
+        draw(&mut vcx);
+
+        let solo_graph = bounds_of(&mut vcx, solo.entity_id(), "card-graph");
+        let pos = solo_graph.center();
+        vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_move(point(pos.x + px(1.), pos.y), Some(MouseButton::Left), Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_up(point(pos.x + px(1.), pos.y), MouseButton::Left, Modifiers::default());
+        draw(&mut vcx);
+
+        vcx.update(|_, cx| {
+            let p = page.read(cx);
+            assert!(p.graph.is_some(), "clicking hover-only Graph must open the graph on the first click");
+            assert!(p.open.is_none(), "clicking hover-only Graph must not open the side task column instead");
+        });
+
+        // 3. Hover-only ⋯ menu button on the card must also open on the first
+        // click even when MouseMove arrives between MouseDown and MouseUp.
+        vcx.update(|_, cx| {
+            page.update(cx, |p, cx| {
+                p.graph = None;
+                p.hovered = None;
+                cx.notify();
+            });
+        });
+        clear_bounds(&mut vcx);
+        draw(&mut vcx);
+
+        let solo_card = bounds_of(&mut vcx, solo.entity_id(), "task-card");
+        vcx.simulate_mouse_move(solo_card.center(), None, Modifiers::default());
+        clear_bounds(&mut vcx);
+        draw(&mut vcx);
+        draw(&mut vcx);
+
+        let more_bounds = bounds_of(&mut vcx, solo.entity_id(), "card-more");
+        let more_pos = more_bounds.center();
+        vcx.simulate_mouse_move(more_pos, None, Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_down(more_pos, MouseButton::Left, Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_move(more_pos, Some(MouseButton::Left), Modifiers::default());
+        draw(&mut vcx);
+        vcx.simulate_mouse_up(more_pos, MouseButton::Left, Modifiers::default());
+        draw(&mut vcx);
+
+        vcx.update(|_, cx| {
+            let p = page.read(cx);
+            assert!(matches!(p.popup, Some(Popup::CardMenu { .. })), "clicking ⋯ must open the card menu on the first click");
+            assert!(p.open.is_none(), "clicking ⋯ must not open the side task column instead");
+        });
     }
 }
