@@ -153,7 +153,7 @@ impl NewTask {
         });
         let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
         let mut items =
-            super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), Some(project), pick, cx);
+            super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), None, Some(project), pick, cx);
         items.push(MenuItem::separator());
         items.push(MenuItem::new("Edit flows").on_select(crate::pages::flows::open));
         let anchor = self.composer.read(cx).flow_anchor();
@@ -330,6 +330,7 @@ impl NewTask {
                 let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
                 items.push(super::flow_pick::flow_row(
                     self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(),
+                    None,
                     Some(project),
                     pick,
                     cx,

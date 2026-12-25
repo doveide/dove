@@ -410,6 +410,23 @@ impl Shared {
         inputs.resolve(&options, None)
     }
 
+    /// Human-readable name of `choice` for a deferred-switch notice, without
+    /// compiling or validating it yet.
+    pub fn flow_choice_name(&self, choice: &FlowChoice) -> Option<String> {
+        let non_empty = |name: String| (!name.trim().is_empty()).then_some(name);
+        match choice {
+            FlowChoice::Builtin => Some("Default team".into()),
+            FlowChoice::Saved(id) if &**id == dove_flow::BUILTIN_ID => Some("Default team".into()),
+            FlowChoice::File(path) | FlowChoice::TestRun { file: Some(path), .. } => {
+                dove_flow::project::read(path).ok().and_then(|flow| non_empty(flow.name))
+            }
+            FlowChoice::Saved(id) | FlowChoice::TestRun { flow: id, .. } => dove_flow::FlowStore::open(&self.agent_dir)
+                .load(&dove_flow::FlowId::new(id.as_ref()))
+                .ok()
+                .and_then(|flow| non_empty(flow.name)),
+        }
+    }
+
     /// The MCP surface of an agent granted `allow`: none, the session's
     /// whole frozen snapshot, or a view of it (one per grant, shared).
     /// `model` is the asking agent's: the first request's model sets the

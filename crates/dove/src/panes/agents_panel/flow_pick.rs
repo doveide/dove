@@ -34,17 +34,27 @@ pub(super) type OnPick = Rc<dyn Fn(Option<FlowChoice>, &mut Window, &mut App)>;
 #[derive(Debug, PartialEq, Eq)]
 struct Choice {
     id: Arc<str>,
+    /// The flow's own id inside its file (for project flows, where `id` is
+    /// `project:<slug>` while `FlowEvent::Loaded` names the file's UUID).
+    flow_id: Option<Arc<str>>,
     name: String,
     /// Why a chat can't run it.
     refused: Option<String>,
 }
 
+impl Choice {
+    fn matches(&self, id: &str) -> bool {
+        &*self.id == id || self.flow_id.as_deref() == Some(id)
+    }
+}
+
 /// The default flow, then the project's own (`.dove/flows`), then the
 /// user's saved ones, as the library lists them.
 fn choices(library: &[LibraryFlow], own: &[LibraryFlow]) -> Vec<Choice> {
-    let mut out = vec![Choice { id: BUILTIN_ID.into(), name: DEFAULT.into(), refused: None }];
+    let mut out = vec![Choice { id: BUILTIN_ID.into(), flow_id: None, name: DEFAULT.into(), refused: None }];
     out.extend(own.iter().chain(library).map(|saved| Choice {
         id: saved.id.as_str().into(),
+        flow_id: saved.flow.as_ref().map(|flow| flow.id.as_str().into()),
         name: saved.name.clone(),
         refused: refusal(saved),
     }));
@@ -106,16 +116,27 @@ fn listed(cx: &App) -> (Vec<Choice>, Option<PathBuf>) {
     (choices(library.flows(), own), root)
 }
 
+/// The "Flow" row's detail text: the flow in use, or `"Current → Next"`
+/// while a switch to another flow waits for the current turn to end.
+fn row_detail(choices: &[Choice], current: Option<&str>, pending: Option<&str>, project: Option<&SharedString>) -> Option<String> {
+    let cur = current.and_then(|id| choices.iter().find(|choice| choice.matches(id)));
+    let next = pending.and_then(|id| choices.iter().find(|choice| choice.matches(id)));
+    match (cur, next) {
+        (Some(cur), Some(next)) if cur.id != next.id => Some(format!("{} → {}", cur.name, next.name)),
+        (Some(cur), _) => Some(cur.name.clone()),
+        (None, Some(next)) if project.is_none() => Some(next.name.clone()),
+        (None, _) => project.map(|_| PROJECT.to_string()),
+    }
+}
+
 /// The "Flow" row and its submenu. `current` is the flow in use (`None`:
-/// the project's, or not known yet); `project`, the name of the flow the
-/// project runs, adds "The project's flow" as the first choice (the
-/// new-task box, where nothing runs yet).
-pub(super) fn flow_row(current: Option<&str>, project: Option<SharedString>, on_pick: OnPick, cx: &App) -> MenuItem {
-    let shown = match current {
-        Some(id) => listed(cx).0.into_iter().find(|choice| &*choice.id == id).map(|choice| choice.name),
-        None => project.as_ref().map(|_| PROJECT.to_string()),
-    };
-    let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu(flow_items(current, project, on_pick, cx));
+/// the project's, or not known yet); `pending`, a flow queued to take effect
+/// after the current turn; `project`, the name of the flow the project runs,
+/// adds "The project's flow" as the first choice (the new-task box, where
+/// nothing runs yet).
+pub(super) fn flow_row(current: Option<&str>, pending: Option<&str>, project: Option<SharedString>, on_pick: OnPick, cx: &App) -> MenuItem {
+    let shown = row_detail(&listed(cx).0, current, pending, project.as_ref());
+    let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu(flow_items(current, pending, project, on_pick, cx));
     match shown {
         Some(name) => row.detail(name),
         None => row,
@@ -128,16 +149,18 @@ struct Row {
     /// The flow picking it runs; `None`: the project's.
     id: Option<Arc<str>>,
     name: String,
-    /// The flow the project runs, or why a chat can't run this one.
+    /// The flow the project runs, why a chat can't run this one, or
+    /// `"after this turn"` while a switch waits for the turn to end.
     detail: Option<String>,
     checked: bool,
     refused: bool,
 }
 
-/// The menu's rows, `current` checked (`None`: the project's flow). With
-/// `project`, the name of the flow the project runs (what the chip says
+/// The menu's rows, `current` checked (`None`: the project's flow) and
+/// `pending` marked `"after this turn"` when it differs from `current`.
+/// With `project`, the name of the flow the project runs (what the chip says
 /// while nothing is picked), "The project's flow" comes first and names it.
-fn rows(choices: Vec<Choice>, current: Option<&str>, project: Option<SharedString>) -> Vec<Row> {
+fn rows(choices: Vec<Choice>, current: Option<&str>, pending: Option<&str>, project: Option<SharedString>) -> Vec<Row> {
     let project = project.map(|runs| Row {
         id: None,
         name: PROJECT.into(),
@@ -145,23 +168,28 @@ fn rows(choices: Vec<Choice>, current: Option<&str>, project: Option<SharedStrin
         checked: current.is_none(),
         refused: false,
     });
-    let saved = choices.into_iter().map(|choice| Row {
-        checked: current == Some(&*choice.id),
-        refused: choice.refused.is_some(),
-        detail: choice.refused,
-        id: Some(choice.id),
-        name: choice.name,
+    let saved = choices.into_iter().map(|choice| {
+        let checked = current.is_some_and(|id| choice.matches(id));
+        let queued = !checked && pending.is_some_and(|id| choice.matches(id));
+        let detail = choice.refused.clone().or_else(|| queued.then(|| "after this turn".into()));
+        Row { checked, refused: choice.refused.is_some(), detail, id: Some(choice.id), name: choice.name }
     });
     project.into_iter().chain(saved).collect()
 }
 
 /// The flows to pick from, the one in use checked: the Flow row's
-/// submenu, and the menu of the Agents tab's flow chip. `project`: as
-/// [`flow_row`]'s.
-pub(super) fn flow_items(current: Option<&str>, project: Option<SharedString>, on_pick: OnPick, cx: &App) -> Vec<MenuItem> {
+/// submenu, and the menu of the Agents tab's flow chip. `pending` and
+/// `project`: as [`flow_row`]'s.
+pub(super) fn flow_items(
+    current: Option<&str>,
+    pending: Option<&str>,
+    project: Option<SharedString>,
+    on_pick: OnPick,
+    cx: &App,
+) -> Vec<MenuItem> {
     let (choices, root) = listed(cx);
     let mut items = Vec::with_capacity(choices.len() + 2);
-    for row in rows(choices, current, project) {
+    for row in rows(choices, current, pending, project) {
         let pick = on_pick.clone();
         let mut item = MenuItem::new(row.name).check_icon(row.checked);
         if let Some(detail) = row.detail {
@@ -316,7 +344,7 @@ mod tests {
         let library = [saved("review", "Review first", true, 0, true)];
         let chip = named(None, &[], &library);
         let checked = |current: Option<&str>| -> Vec<(String, Option<String>)> {
-            rows(choices(&library, &[]), current, Some(chip.clone().into()))
+            rows(choices(&library, &[]), current, None, Some(chip.clone().into()))
                 .into_iter()
                 .filter(|row| row.checked)
                 .map(|row| (row.name, row.detail))
@@ -326,7 +354,7 @@ mod tests {
         assert_eq!(checked(Some(BUILTIN_ID)), [(DEFAULT.to_string(), None)]);
         assert_eq!(checked(Some("review")), [("Review first".to_string(), None)]);
         // A task's own box lists no project row.
-        assert!(rows(choices(&library, &[]), None, None).iter().all(|row| row.id.is_some() && !row.checked));
+        assert!(rows(choices(&library, &[]), None, None, None).iter().all(|row| row.id.is_some() && !row.checked));
     }
 
     /// When a project flow isn't yet cached in `own` (for example right after
@@ -343,5 +371,30 @@ mod tests {
         let id = dove_flow::project::reference(&path);
         assert_eq!(named_with_disk(Some(id.as_str()), &[], &[], Some(&root), None), "Planner fan-out");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A flow switch queued during a turn shows `Current → Next` on the Flow
+    /// row and marks the queued target with `"after this turn"` in the submenu,
+    /// while keeping the currently running flow checked. Project flows match
+    /// both their `project:<slug>` reference and their file's internal UUID.
+    #[test]
+    fn pending_flow_shows_transition_on_row_and_after_this_turn_in_menu() {
+        let own = [saved("project:triage", "Triage new issues", true, 0, true)];
+        let project_uuid = own[0].flow.as_ref().unwrap().id.as_str().to_string();
+        let library = [saved("review", "Review first", true, 0, true)];
+        let list = choices(&library, &own);
+
+        assert_eq!(row_detail(&list, Some(BUILTIN_ID), Some("review"), None), Some("Default team → Review first".into()));
+        assert_eq!(row_detail(&list, Some(BUILTIN_ID), Some(BUILTIN_ID), None), Some("Default team".into()));
+        assert_eq!(row_detail(&list, Some(&project_uuid), Some("project:triage"), None), Some("Triage new issues".into()));
+        assert_eq!(row_detail(&list, Some(&project_uuid), Some("review"), None), Some("Triage new issues → Review first".into()));
+
+        let menu = rows(list, Some(BUILTIN_ID), Some("review"), None);
+        let summary: Vec<(&str, bool, Option<&str>)> =
+            menu.iter().map(|row| (row.name.as_str(), row.checked, row.detail.as_deref())).collect();
+        assert_eq!(
+            summary,
+            [("Default team", true, None), ("Triage new issues", false, None), ("Review first", false, Some("after this turn")),]
+        );
     }
 }

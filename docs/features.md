@@ -766,7 +766,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   the saved ones, a flow a chat can't run greyed with why ("no On prompt", "2 problems",
   "couldn't open"). In the new-task box it picks the flow the task starts on (first row "The
   project's flow", Settings' mapping); in a task's chat the task runs on the pick from its
-  next prompt, keeping its history.
+  next prompt, keeping its history. Picking a different flow while a turn or flow run is active
+  queues the switch (shown on the Flow row and its submenu) and applies it automatically once
+  the turn settles, before any queued follow-up prompt or trigger runs.
 - **An agent's own chat** — clicking an agent in a task's team card or plan shows its own
   chat in the agents panel: its assignment, its transcript and work logs, its pending
   approval, and a chat box that writes to it. Every other place that names an agent opens

@@ -651,7 +651,8 @@ pub enum Command {
         held: bool,
     },
     /// Run the session on another flow from its next prompt; the chat keeps
-    /// its history. Refused with a notice while a turn runs.
+    /// its history. Queued and installed once the turn settles when a turn
+    /// or flow run is active.
     SetFlow {
         flow: FlowChoice,
     },

@@ -42,9 +42,9 @@ use std::{
 };
 
 use dove_agents::{
-    AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, GuardAnswer, GuardFiring,
-    InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel, RunId, SideThread, StartOptions, Status, Subagent,
-    ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
+    AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, FlowEvent, GuardAnswer,
+    GuardFiring, InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel, RunId, SideThread, StartOptions,
+    Status, Subagent, ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
     auto_resume::AutoResumed,
     mcp::{self, McpServer},
 };
@@ -893,6 +893,9 @@ pub struct AgentSession {
     /// The flow it was given (at start or by the chip since); `None`: the
     /// one the project resolves to.
     flow_choice: Option<FlowChoice>,
+    /// A Flock flow switch queued for after the current turn, until
+    /// `FlowEvent::Loaded` confirms it.
+    pending_flow: Option<FlowChoice>,
     /// Guard firings, in the order they first fired; a firing sent again
     /// (its pause answered) replaces itself.
     guards: Vec<GuardFiring>,
@@ -1148,6 +1151,7 @@ impl AgentSession {
             work: SessionWork::default(),
             flow: None,
             flow_choice: None,
+            pending_flow: None,
             guards: Vec::new(),
             resumes_itself: false,
             resume_asked: false,
@@ -1696,12 +1700,23 @@ impl AgentSession {
         self.flow_choice.as_ref()
     }
 
+    /// A Flock flow switch queued for after the current turn, if one hasn't
+    /// loaded yet.
+    pub fn pending_flow(&self) -> Option<&FlowChoice> {
+        self.pending_flow.as_ref()
+    }
+
     /// Run the task on `flow` from its next prompt, keeping the history
-    /// (the task's ⋯ › Flow). The backend answers with the new snapshot, or
-    /// a notice while a turn runs.
+    /// (the task's + › Flow). While a turn runs, the backend queues the
+    /// switch and installs it once the turn settles.
     pub fn set_flow(&mut self, flow: FlowChoice, cx: &mut Context<Self>) {
-        self.flow_choice = Some(flow.clone());
-        self.send_core(Command::SetFlow { flow });
+        if self.send_core(Command::SetFlow { flow: flow.clone() }) {
+            self.flow_choice = Some(flow.clone());
+            if self.flow.is_some() || self.starting {
+                self.pending_flow = Some(flow);
+            }
+            self.outbox.push(AgentSessionEvent::FlowChanged);
+        }
         self.flush(cx);
     }
 
@@ -2485,8 +2500,9 @@ impl AgentSession {
             }
             // A Flock flow's snapshot and its run's live state (flow-design.md §3.11).
             Event::Flow(event) => {
+                let cleared_pending = matches!(event, FlowEvent::Loaded { .. }) && self.pending_flow.take().is_some();
                 let needed_you = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(RunView::needs_you);
-                applied.flow = FlowView::apply(&mut self.flow, event, Instant::now());
+                applied.flow = FlowView::apply(&mut self.flow, event, Instant::now()) || cleared_pending;
                 let needs_you = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(RunView::needs_you);
                 // A paused budget or an Ask me first is something to look at.
                 applied.activity |= needs_you != needed_you;
@@ -2514,6 +2530,7 @@ impl AgentSession {
             Event::Exited { code, error } => {
                 self.held = false;
                 self.session = None;
+                self.pending_flow = None;
                 self.approvals.clear();
                 // Workers end with the lead: their transcripts stop running.
                 for agent in self.subagents.iter().filter(|agent| is_running(&agent.status)) {
@@ -4665,6 +4682,60 @@ pub(crate) mod tests {
             assert!(!read.is_unpromoted_side_thread());
             assert_eq!(read.side_thread_root(), None);
             assert!(read.items().is_empty(), "promoting an exited side thread must not append a send-error notice");
+        });
+    }
+
+    #[test]
+    fn set_flow_tracks_pending_flow_until_loaded_and_ignores_exited_sessions() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let (mut s, cmd_rx) = live_session();
+            s.status = Status::Working;
+            let s = cx.new(|_| s);
+            let builtin = dove_flow::to_json(&dove_flow::default_flow(&[], false));
+            feed(
+                &s,
+                vec![Event::Flow(FlowEvent::Loaded {
+                    flow: dove_flow::BUILTIN_ID.into(),
+                    name: "Default team".into(),
+                    rev: 1,
+                    chosen_by: dove_agents::ChosenBy::Builtin,
+                    file: builtin.into(),
+                })],
+                cx,
+            );
+            assert_eq!(s.read(cx).pending_flow(), None);
+
+            let target = FlowChoice::Saved("review".into());
+            s.update(cx, |s, cx| s.set_flow(target.clone(), cx));
+            assert_eq!(s.read(cx).flow_choice(), Some(&target));
+            assert_eq!(s.read(cx).pending_flow(), Some(&target));
+            assert!(matches!(cmd_rx.try_recv(), Ok(Command::SetFlow { flow }) if flow == target));
+
+            let mut review_flow = dove_flow::default_flow(&[], false);
+            review_flow.id = dove_flow::model::FlowId::new("review");
+            review_flow.name = "Review first".into();
+            feed(
+                &s,
+                vec![Event::Flow(FlowEvent::Loaded {
+                    flow: "review".into(),
+                    name: "Review first".into(),
+                    rev: 2,
+                    chosen_by: dove_agents::ChosenBy::Chat,
+                    file: dove_flow::to_json(&review_flow).into(),
+                })],
+                cx,
+            );
+            assert_eq!(s.read(cx).pending_flow(), None);
+            assert_eq!(s.read(cx).flow().map(|flow| &*flow.id), Some("review"));
+
+            // Exited session: failed send must not overwrite flow_choice or pending_flow.
+            let mut exited = session();
+            exited.status = Status::Exited;
+            let exited = cx.new(|_| exited);
+            exited.update(cx, |s, cx| s.set_flow(target, cx));
+            assert_eq!(exited.read(cx).flow_choice(), None);
+            assert_eq!(exited.read(cx).pending_flow(), None);
         });
     }
 }
