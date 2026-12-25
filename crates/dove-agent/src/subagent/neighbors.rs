@@ -1,0 +1,160 @@
+//! What a task (a session's run on the Flock bus) is working on, as the
+//! other tasks of the same project hear of it: what the user asked, what it
+//! is doing and the files it changed. Kept in memory: only live tasks count.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use crate::tools::util::canonical_key;
+
+/// Fewer words than this ("yes, go on") don't say what a task is about: the
+/// prompt before them does.
+const ASK_WORDS: usize = 4;
+
+/// Where a task works.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Place {
+    /// Its working folder.
+    pub folder: PathBuf,
+    /// The repository the folder is of, the same for all its worktrees; the
+    /// folder itself outside one.
+    pub project: PathBuf,
+}
+
+impl Place {
+    pub fn of(cwd: &Path) -> Self {
+        let folder = canonical_key(cwd);
+        let project = repository(&folder).unwrap_or_else(|| folder.clone());
+        Self { folder, project }
+    }
+}
+
+/// The git directory shared by every worktree of the repository holding
+/// `folder`.
+fn repository(folder: &Path) -> Option<PathBuf> {
+    let dot_git = folder.ancestors().map(|dir| dir.join(".git")).find(|dot_git| dot_git.exists())?;
+    if dot_git.is_dir() {
+        return Some(canonical_key(&dot_git));
+    }
+    // A worktree's `.git` is a file naming its git directory, whose
+    // `commondir` names the repository's.
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let git_dir = dot_git.parent()?.join(text.trim().strip_prefix("gitdir:")?.trim());
+    let common = std::fs::read_to_string(git_dir.join("commondir")).map_or_else(|_| git_dir.clone(), |dir| git_dir.join(dir.trim()));
+    Some(canonical_key(&common))
+}
+
+/// What a task is working on.
+#[derive(Default)]
+pub(super) struct Work {
+    pub place: Option<Place>,
+    /// What the user asked of it last.
+    pub ask: String,
+    /// Its lead's latest tool call.
+    pub now: String,
+    /// The files its agents changed, by canonical path, and who changed
+    /// each last.
+    changed: Vec<(PathBuf, Arc<str>)>,
+    /// Files it was told another task (its run) changed too.
+    noted: HashSet<(PathBuf, u64)>,
+    /// The other tasks its lead was last told of, and what they were asked.
+    pub introduced: Vec<(Arc<str>, String)>,
+}
+
+impl Work {
+    /// The user asked `prompt` of it.
+    pub fn asked(&mut self, prompt: &str) {
+        if self.ask.is_empty() || prompt.split_whitespace().nth(ASK_WORDS - 1).is_some() {
+            self.ask = prompt.trim().to_owned();
+        }
+    }
+
+    /// `by` changed `files` (canonical paths).
+    pub fn record(&mut self, by: &Arc<str>, files: &[PathBuf]) {
+        for file in files {
+            match self.changed.iter_mut().find(|(path, _)| path == file) {
+                Some((_, last)) => last.clone_from(by),
+                None => self.changed.push((file.clone(), by.clone())),
+            }
+        }
+    }
+
+    /// Those of `files` it changed and hasn't been told that `other` did.
+    pub fn shared_with(&self, files: &[PathBuf], other: u64) -> Vec<PathBuf> {
+        let shared =
+            |file: &&PathBuf| self.changed.iter().any(|(path, _)| path == *file) && !self.noted.contains(&((*file).clone(), other));
+        files.iter().filter(shared).cloned().collect()
+    }
+
+    /// It is told that `other` changed `files` too.
+    pub fn note(&mut self, files: &[PathBuf], other: u64) {
+        self.noted.extend(files.iter().map(|file| (file.clone(), other)));
+    }
+
+    /// The files it changed, as [`Self::shown`].
+    pub fn files(&self) -> Vec<String> {
+        self.changed.iter().map(|(path, _)| self.shown(path)).collect()
+    }
+
+    /// `file` relative to its working folder, with `/`.
+    pub fn shown(&self, file: &Path) -> String {
+        let inside = self.place.as_ref().and_then(|place| file.strip_prefix(&place.folder).ok());
+        inside.unwrap_or(file).to_string_lossy().replace('\\', "/")
+    }
+
+    /// Whether it works on the same project as `other`.
+    pub fn same_project(&self, other: &Self) -> bool {
+        matches!((&self.place, &other.place), (Some(mine), Some(theirs)) if mine.project == theirs.project)
+    }
+
+    /// `, in <folder>` when it works in another folder of the project than
+    /// `other` (a worktree).
+    pub fn elsewhere(&self, other: &Self) -> String {
+        match (&self.place, &other.place) {
+            (Some(mine), Some(theirs)) if mine.folder != theirs.folder => {
+                format!(", in {}", mine.folder.to_string_lossy().replace('\\', "/"))
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    #[test]
+    fn a_short_reply_does_not_hide_what_a_task_is_about() {
+        let mut work = Work::default();
+        work.asked("ok");
+        assert_eq!(work.ask, "ok", "better than nothing");
+        work.asked("Add a dark theme to the settings page");
+        work.asked("yes, go on");
+        assert_eq!(work.ask, "Add a dark theme to the settings page");
+        work.asked("Now write the tests for it");
+        assert_eq!(work.ask, "Now write the tests for it");
+    }
+
+    #[test]
+    fn worktrees_of_one_repository_are_one_project() {
+        let dir = std::env::temp_dir().join(format!("dove-place-{}", uuid::Uuid::now_v7()));
+        let (main, tree, plain) = (dir.join("main"), dir.join("tree"), dir.join("plain"));
+        let git_dir = main.join(".git/worktrees/tree");
+        for folder in [&git_dir, &main.join("src"), &tree, &plain] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", git_dir.display())).unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        let (at_main, at_src, at_tree) = (Place::of(&main), Place::of(&main.join("src")), Place::of(&tree));
+        assert_eq!(at_main.project, at_tree.project);
+        assert_eq!(at_main.project, at_src.project);
+        assert_ne!(at_main.folder, at_tree.folder);
+        assert_eq!(Place::of(&plain).project, Place::of(&plain).folder, "no repository: the folder is the project");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

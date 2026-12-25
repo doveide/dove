@@ -1224,6 +1224,11 @@ impl Spawner {
                             );
                         }
                         seat.record_activity(&call.title, &files);
+                        // In a copy of its own it changes nobody's files
+                        // until they are merged.
+                        if !files.is_empty() && emit_paths.is_none() {
+                            seat.changed(&call.locations);
+                        }
                     }
                     // A worker's file changes join the session's changes
                     // (`held` ones once the user merges them).
@@ -1414,6 +1419,11 @@ impl Spawner {
                         }
                     }
                     _ => {}
+                }
+                if let Merged::Clean { root, files } | Merged::Conflict { root, files, markers: true, .. } = &merged
+                    && let Some(seat) = &seat
+                {
+                    seat.changed(&files.iter().map(|file| root.join(file)).collect::<Vec<_>>());
                 }
                 let in_tree = matches!(merged, Merged::Nothing | Merged::Clean { .. } | Merged::Conflict { markers: true, .. });
                 if !in_tree {
