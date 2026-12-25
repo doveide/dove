@@ -16,6 +16,7 @@ pub mod page;
 pub mod popover;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
@@ -128,8 +129,11 @@ const KEPT: &str = "spend-tasks.json";
 /// What was read, and what has been said about it today.
 #[derive(Default)]
 pub struct Spend {
-    pub uses: Vec<Use>,
+    uses: Vec<Use>,
     pub read: bool,
+    /// One day's sums over `uses`, kept until they are read again: the
+    /// status bar shows today's on every frame.
+    summed: Cell<Option<Summed>>,
     warned: Option<NaiveDate>,
     reached: Option<NaiveDate>,
     /// What was decided about the open tasks' limits.
@@ -143,6 +147,39 @@ pub struct Spend {
 }
 
 impl Global for Spend {}
+
+/// What the answers of a day come to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Summed {
+    day: NaiveDate,
+    cost: f64,
+    /// [`unpriced`]'s models.
+    unpriced: usize,
+}
+
+impl Spend {
+    /// Take the answers read, for what was read before.
+    fn take_in(&mut self, uses: Vec<Use>) {
+        self.uses = uses;
+        self.summed.set(None);
+        self.read = true;
+    }
+
+    /// `day`'s sums, walked over the answers once.
+    fn summed(&self, day: NaiveDate) -> Summed {
+        if let Some(summed) = self.summed.get().filter(|summed| summed.day == day) {
+            return summed;
+        }
+        let summed = Summed { day, cost: total(&self.uses, day, day), unpriced: unpriced(&self.uses, day) };
+        self.summed.set(Some(summed));
+        summed
+    }
+}
+
+/// Today's sums over the answers read.
+fn summed_today(cx: &App) -> Option<Summed> {
+    Some(cx.try_global::<Spend>()?.summed(Local::now().date_naive()))
+}
 
 /// The answers read (empty until the first read).
 pub fn uses(cx: &App) -> &[Use] {
@@ -214,8 +251,7 @@ pub fn refresh(cx: &mut App) {
                 })
                 .collect();
             let spend = cx.default_global::<Spend>();
-            spend.uses = uses;
-            spend.read = true;
+            spend.take_in(uses);
             spend.marks = marks;
             crate::ai::budget::spend_read(cx);
             check(cx);
@@ -359,7 +395,7 @@ pub fn raise_for_today(cx: &mut App) {
 
 /// Spent today: the answers read, and what the open tasks spent since.
 pub fn today(cx: &App) -> f64 {
-    total(uses(cx), Local::now().date_naive(), Local::now().date_naive()) + unread(cx)
+    summed_today(cx).map_or(0., |summed| summed.cost) + unread(cx)
 }
 
 /// What `session`'s task and its agents cost so far, as they report it.
@@ -427,7 +463,7 @@ pub fn unpriced(uses: &[Use], day: NaiveDate) -> usize {
 
 /// [`unpriced`] today.
 pub fn unpriced_today(cx: &App) -> usize {
-    unpriced(uses(cx), Local::now().date_naive())
+    summed_today(cx).map_or(0, |summed| summed.unpriced)
 }
 
 /// "1 model not priced", "2 models not priced".
@@ -749,6 +785,21 @@ mod tests {
             cost,
             first_prompt: None,
         }
+    }
+
+    /// The status bar's sums are kept between frames, but never past a new
+    /// read or a new day.
+    #[test]
+    fn a_days_sums_follow_the_answers_read_and_the_day() {
+        let day = |day| NaiveDate::from_ymd_opt(2026, 3, day).unwrap();
+        let unknown = Use { unknown: true, ..used(10, "b", None, "new", 0.) };
+        let mut spend = Spend::default();
+        assert_eq!(spend.summed(day(10)), Summed { day: day(10), cost: 0., unpriced: 0 });
+        spend.take_in(vec![used(9, "a", None, "opus", 1.), used(10, "a", None, "opus", 2.), unknown]);
+        assert_eq!(spend.summed(day(10)), Summed { day: day(10), cost: 2., unpriced: 1 });
+        assert_eq!(spend.summed(day(9)), Summed { day: day(9), cost: 1., unpriced: 0 });
+        spend.take_in(vec![used(9, "a", None, "opus", 1.5)]);
+        assert_eq!(spend.summed(day(9)).cost, 1.5);
     }
 
     /// A task the model gave no title (or whose title request failed) is

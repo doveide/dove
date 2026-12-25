@@ -16,7 +16,7 @@ use crate::{
     actions::ShowAgentsView,
     agents::AgentSession,
     kit::{Btn, IconBtn, Role, role_icon},
-    tasks::{self, Answer, Column, Does},
+    tasks::{self, Answer, Does},
     theme::{tokens, with_alpha},
 };
 
@@ -91,9 +91,9 @@ impl Global for UnderPointer {}
 pub fn needs_you_notice(root: &std::path::Path, away: bool, shown: Option<EntityId>, beside: Pixels, cx: &mut App) -> Option<AnyElement> {
     let dismissed = cx.try_global::<Dismissed>();
     let here = tasks::in_project(root);
-    let waiting: Vec<_> = tasks::all_tasks(cx)
+    let waiting: Vec<_> = tasks::asking(cx)
         .into_iter()
-        .filter(|task| task.column == Column::NeedsYou && Some(task.session.entity_id()) != shown)
+        .filter(|task| Some(task.session.entity_id()) != shown)
         .filter(|task| show_for_project(here(task.session.read(cx).cwd()), away))
         .filter(|task| task.request.as_ref().is_some_and(|request| !dismissed.is_some_and(|dismissed| dismissed.0.contains(&request.id))))
         .collect();

@@ -194,7 +194,7 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
             // project while it isn't open.
             let needs_you = rows
                 .iter()
-                .map(|row| crate::approvals::cards_or_one(row.session.read(cx), crate::tasks::summarize(&row.session, cx).column))
+                .map(|row| crate::approvals::cards_or_one(row.session.read(cx), crate::tasks::column_of(&row.session, cx)))
                 .sum::<usize>()
                 + super::unopened::count(source.root, cx);
             let running = rows.iter().filter(|row| row.state.is_running()).count();

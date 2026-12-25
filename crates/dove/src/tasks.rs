@@ -170,25 +170,34 @@ impl TaskSummary {
         let agents = self.agents.iter().filter(|agent| agent.working || agent.waiting).count();
         if agents == 0 && self.column == Column::Working && !self.queued { 1 } else { agents }
     }
+}
 
-    /// The agents at work on it, split into those working and those you
-    /// paused (`held`, by their line's name; the lead alone by an empty
-    /// one): (working, paused). On a working task, [`Self::agents_on_it`];
-    /// on one waiting for you, those still at work but the one asking (the
-    /// gutter task's Worker while its Reviewer asks).
-    pub fn at_work(&self, held: impl Fn(&str) -> bool) -> (usize, usize) {
-        let on_it: Vec<&AgentLine> = match self.column {
-            Column::Working => self.agents.iter().filter(|agent| agent.working || agent.waiting).collect(),
-            Column::NeedsYou => self.agents.iter().filter(|agent| agent.working && !agent.needs_you).collect(),
-            Column::ReadyToReview | Column::Done => return (0, 0),
-        };
-        if on_it.is_empty() {
-            let lead = usize::from(self.column == Column::Working && !self.queued);
-            return if held("") { (0, lead) } else { (lead, 0) };
-        }
-        let paused = on_it.iter().filter(|agent| held(&agent.name)).count();
-        (on_it.len() - paused, paused)
+/// The agents at work on `session`'s task, in `column`, split into those
+/// working and those you paused (`held`, by their line's name; the lead
+/// alone by an empty one): (working, paused). On a working task,
+/// [`TaskSummary::agents_on_it`]; on one waiting for you, those still at
+/// work but the one asking (the gutter task's Worker while its Reviewer
+/// asks).
+fn at_work(session: &AgentSession, column: Column, queued: bool, held: impl Fn(&str) -> bool) -> (usize, usize) {
+    let agents = session.subagents();
+    let mut on_it: Vec<Arc<str>> = match column {
+        Column::Working => agents
+            .iter()
+            .filter(|agent| matches!(agent.status, Status::Working | Status::NeedsYou | Status::Starting | Status::Idle))
+            .map(|agent| agent.id.clone())
+            .collect(),
+        Column::NeedsYou => agents.iter().filter(|agent| matches!(agent.status, Status::Working)).map(|agent| agent.id.clone()).collect(),
+        Column::ReadyToReview | Column::Done => return (0, 0),
+    };
+    if column == Column::Working {
+        on_it.extend(planned(session.items(), agents, None).into_iter().map(|line| line.name));
     }
+    if on_it.is_empty() {
+        let lead = usize::from(column == Column::Working && !queued);
+        return if held("") { (0, lead) } else { (lead, 0) };
+    }
+    let paused = on_it.iter().filter(|agent| held(agent)).count();
+    (on_it.len() - paused, paused)
 }
 
 /// Tasks you marked reviewed: they leave Ready to review for Done even
@@ -233,7 +242,8 @@ pub fn tasks(cx: &App) -> Vec<TaskSummary> {
 /// [`tasks`] of the project at `root` (none: every task): a window's own
 /// project, which a window behind another doesn't find in `PaneDeps`.
 pub fn tasks_of(root: Option<&std::path::Path>, cx: &App) -> Vec<TaskSummary> {
-    sorted(cx, project_filter(root))
+    let ours = project_filter(root);
+    sorted(cx, |session| ours(session.read(cx)))
 }
 
 /// Every task of every project, as [`tasks`] orders them: the tray's, which
@@ -242,14 +252,17 @@ pub fn all_tasks(cx: &App) -> Vec<TaskSummary> {
     sorted(cx, |_| true)
 }
 
-fn sorted(cx: &App, keep: impl Fn(&AgentSession) -> bool) -> Vec<TaskSummary> {
+/// Those of [`all_tasks`] that wait on you with a request to answer: the
+/// "needs you" notice asks on every frame, so no other task is summed up.
+pub fn asking(cx: &App) -> Vec<TaskSummary> {
+    sorted(cx, |session| session.read(cx).approvals().next().is_some() && column_of(session, cx) == Column::NeedsYou)
+}
+
+fn sorted(cx: &App, keep: impl Fn(&Entity<AgentSession>) -> bool) -> Vec<TaskSummary> {
     let mut tasks: Vec<TaskSummary> = AgentStore::read_global(cx)
         .sessions()
         .iter()
-        .filter(|session| {
-            let s = session.read(cx);
-            !s.is_unpromoted_side_thread() && keep(s)
-        })
+        .filter(|session| !session.read(cx).is_unpromoted_side_thread() && keep(session))
         .map(|session| summarize(session, cx))
         .collect();
     tasks.sort_by(|a, b| a.column.cmp(&b.column).then(b.last_activity.cmp(&a.last_activity)));
@@ -311,7 +324,9 @@ pub fn counts_of(root: Option<&std::path::Path>, cx: &App) -> Counts {
     counts_where(project_filter(root), cx)
 }
 
-/// [`Counts`] over the tasks `keep` picks.
+/// [`Counts`] over the tasks `keep` picks. The top bar and the status bar
+/// ask on every frame, over every task: each is read for its column and
+/// its agents only, never summed up whole.
 fn counts_where(keep: impl Fn(&AgentSession) -> bool, cx: &App) -> Counts {
     AgentStore::read_global(cx)
         .sessions()
@@ -321,11 +336,16 @@ fn counts_where(keep: impl Fn(&AgentSession) -> bool, cx: &App) -> Counts {
             !s.is_unpromoted_side_thread() && keep(s)
         })
         .fold(Counts::default(), |counts, session| {
-            let task = summarize(session, cx);
-            let needs = counts.needs + crate::approvals::cards_or_one(session.read(cx), task.column);
+            let (s, column) = (session.read(cx), column_of(session, cx));
+            let needs = counts.needs + crate::approvals::cards_or_one(s, column);
             // A task the budget paused has none at work, like one waiting for
             // a free slot.
-            let (working, paused) = if budget::holds(session, cx) { (0, 0) } else { task.at_work(|agent| held(session, agent, cx)) };
+            let (working, paused) = if budget::holds(session, cx) {
+                (0, 0)
+            } else {
+                let queued = crate::ai::queue::waiting_prompt(session, cx).is_some();
+                at_work(s, column, queued, |agent| held(session, agent, cx))
+            };
             Counts { working: counts.working + working, paused: counts.paused + paused, needs }
         })
 }
@@ -377,8 +397,31 @@ fn needs_outside(root: &std::path::Path, sessions: &[Entity<AgentSession>], cx: 
     sessions
         .iter()
         .filter(|session| !ours(session.read(cx)))
-        .map(|session| crate::approvals::cards_or_one(session.read(cx), summarize(session, cx).column))
+        .map(|session| crate::approvals::cards_or_one(session.read(cx), column_of(session, cx)))
         .sum()
+}
+
+/// The board column `session`'s task is in: [`TaskSummary::column`] without
+/// the rest of the summary, for what only counts tasks.
+pub fn column_of(session: &Entity<AgentSession>, cx: &App) -> Column {
+    let s = session.read(cx);
+    // A run that was stopped failed nothing, whatever its lead's last turn
+    // said: it reads Stopped, with Resume, in its column.
+    let stopped = was_stopped(s);
+    // A task held by Settings › Agents › Tasks at once waits in Working;
+    // one kept from before dove closed, waiting for Start, needs you.
+    if (!stopped && failure(s.status(), s.subagents()).is_some()) || crate::ai::queue::parked(session, cx) {
+        return Column::NeedsYou;
+    }
+    if crate::ai::queue::waiting_prompt(session, cx).is_some() {
+        return Column::Working;
+    }
+    let working = s.subagents().iter().any(|agent| matches!(agent.status, Status::Working | Status::NeedsYou));
+    let set = crate::changes::sessions::existing(session, cx).map(|set| set.read(cx).files().len());
+    let pending = pending_files(set, s.work().files().len(), branch::unmerged(session, cx).as_ref());
+    let reviewed = reviewed(session, cx);
+    let column = until_stopped_seen(column(s.status(), s.needs_you(), working, pending, reviewed), stopped && !reviewed);
+    until_read(column, branch::unread(session, cx))
 }
 
 /// `session`'s task.
@@ -391,28 +434,13 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     let mut agents: Vec<AgentLine> = s.subagents().iter().map(|agent| agent_line(agent, s.subagents(), to_keep(agent))).collect();
     let keeping = s.subagents().iter().find(|agent| to_keep(agent) > 0).map(agent_role);
     agents.extend(planned(s.items(), s.subagents(), keeping));
-    let working = agents.iter().any(|agent| agent.working);
     let work = s.work();
     let files = work.files().len();
     let (added, removed) = work.totals();
     let on_branch = branch::unmerged(session, cx);
-    let pending = pending_files(set.as_ref().map(|set| set.read(cx).files().len()), files, on_branch.as_ref());
-    // A run that was stopped failed nothing, whatever its lead's last turn
-    // said: it reads Stopped, with Resume, in its column.
-    let stopped = was_stopped(s);
-    let failure = if stopped { None } else { failure(s.status(), s.subagents()) };
-    // A task held by Settings › Agents › Tasks at once waits in Working;
-    // one kept from before dove closed, waiting for Start, needs you.
+    let failure = if was_stopped(s) { None } else { failure(s.status(), s.subagents()) };
     let waiting = crate::ai::queue::waiting_prompt(session, cx);
-    let column = if failure.is_some() || crate::ai::queue::parked(session, cx) {
-        Column::NeedsYou
-    } else if waiting.is_some() {
-        Column::Working
-    } else {
-        let reviewed = reviewed(session, cx);
-        let column = until_stopped_seen(column(s.status(), s.needs_you(), working, pending, reviewed), stopped && !reviewed);
-        until_read(column, branch::unread(session, cx))
-    };
+    let column = column_of(session, cx);
     // A wait that retries by itself (sheet 151912) is nothing to answer.
     let request = s.approvals().find(|approval| !crate::flow_runs::trouble::waits_by_itself(&approval.id)).map(|approval| Request {
         id: approval.id.clone(),
@@ -576,6 +604,10 @@ fn agent_line(agent: &Subagent, all: &[Subagent], to_keep: usize) -> AgentLine {
 /// ("Tester: cover 0 ms"), as agents waiting ([`waits_for`]): "Tester
 /// waits for Worker".
 fn planned(items: &[Item], all: &[Subagent], keeping: Option<Role>) -> Vec<AgentLine> {
+    // Most plans name no role still to start: nothing to match.
+    if !latest_plan(items).iter().any(|entry| entry.status != PlanStatus::Done && role_prefix(&entry.text).is_some()) {
+        return Vec::new();
+    }
     let rows = plan_rows(items, all);
     rows.iter()
         .filter(|row| row.agent.is_none() && row.status != PlanStatus::Done)
@@ -782,20 +814,21 @@ pub struct PlanRow {
 /// the agent's task), then the lead's direct agents no step names, each as
 /// a step of its own.
 pub fn plan_rows(items: &[Item], agents: &[Subagent]) -> Vec<PlanRow> {
-    let entries = items.iter().rev().find_map(|item| match item {
-        Item::Plan { entries, .. } => Some(entries.as_slice()),
-        _ => None,
-    });
     let mut taken = vec![false; agents.len()];
+    // Each agent's task as `same_task` compares it, made once: a long plan
+    // compares every step with every agent.
+    let mut asked: Vec<Option<String>> = vec![None; agents.len()];
     let mut rows = Vec::new();
-    for entry in entries.unwrap_or_default() {
+    for entry in latest_plan(items) {
         let (text, agent, role) = match role_prefix(&entry.text) {
             Some((role, rest)) => {
                 let agent = (0..agents.len()).find(|&ix| !taken[ix] && agent_role(&agents[ix]) == role);
                 (rest.to_string(), agent, Some(role))
             }
             None => {
-                let agent = (0..agents.len()).find(|&ix| !taken[ix] && same_task(&entry.text, &agents[ix].task));
+                let step = plain_line(&entry.text);
+                let agent = (0..agents.len())
+                    .find(|&ix| !taken[ix] && same_task(&step, asked[ix].get_or_insert_with(|| plain_line(&agents[ix].task))));
                 (entry.text.trim().to_string(), agent, None)
             }
         };
@@ -818,6 +851,15 @@ pub fn plan_rows(items: &[Item], agents: &[Subagent]) -> Vec<PlanRow> {
     rows
 }
 
+/// The steps of the latest plan in the transcript; none without one.
+fn latest_plan(items: &[Item]) -> &[dove_agents::PlanEntry] {
+    let entries = items.iter().rev().find_map(|item| match item {
+        Item::Plan { entries, .. } => Some(entries.as_slice()),
+        _ => None,
+    });
+    entries.unwrap_or_default()
+}
+
 /// A step that leads with its role ("Worker: add the setting"): the role
 /// and the rest.
 fn role_prefix(text: &str) -> Option<(Role, &str)> {
@@ -831,20 +873,22 @@ fn role_prefix(text: &str) -> Option<(Role, &str)> {
     Some((role, rest.trim()))
 }
 
-/// Whether a step and an agent's task say the same thing: equal once
-/// spacing, case and a final full stop are set aside, or one starting with
-/// the other when that one is long enough to mean it.
+/// `text`'s first line with its spacing, case and final full stop set
+/// aside, as [`same_task`] compares it.
+fn plain_line(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    line.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_lowercase()
+}
+
+/// Whether a step and an agent's task (each a [`plain_line`]) say the same
+/// thing: equal, or one starting with the other when that one is long
+/// enough to mean it.
 fn same_task(step: &str, task: &str) -> bool {
-    let normal = |text: &str| {
-        let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
-        line.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_lowercase()
-    };
-    let (step, task) = (normal(step), normal(task));
     if step.is_empty() || task.is_empty() {
         return false;
     }
-    let (short, long) = if step.len() <= task.len() { (&step, &task) } else { (&task, &step) };
-    step == task || (short.len() >= 12 && long.starts_with(short.as_str()))
+    let (short, long) = if step.len() <= task.len() { (step, task) } else { (task, step) };
+    step == task || (short.len() >= 12 && long.starts_with(short))
 }
 
 /// What the user paused of a task: every agent of it ("Pause all"), or
@@ -2734,6 +2778,38 @@ mod tests {
             assert!(resumes(cx), "Resume all once paused");
             super::resume(&session, None, cx);
             assert_eq!(super::counts_of(root, cx), super::Counts { working: 1, paused: 0, needs: 0 }, "working again");
+        });
+    }
+
+    /// The bars count a task's agents without summing it up whole; they and
+    /// its card say the same column and the same number at work.
+    #[test]
+    fn the_counts_agree_with_the_tasks_summary() {
+        use gpui_kit::AppContext as _;
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let steps = [("Worker: Parse the links", PlanStatus::InProgress), ("Tester: Test the links", PlanStatus::Pending)];
+            let mut team = crate::agents::tests::session_in("/work/app");
+            let workers = vec![
+                agent("Worker1", "worker", "Parse the links", Status::Working),
+                agent("Helper", "worker", "Tidy up", Status::Idle),
+                agent("Early", "worker", "Read the parser", Status::Done),
+            ];
+            let entries = steps.iter().map(|(text, status)| PlanEntry { text: text.to_string(), status: *status }).collect();
+            crate::agents::tests::apply(
+                &mut team,
+                vec![
+                    dove_agents::Event::ItemAdded(Item::Plan { id: ItemId::from("p"), entries }),
+                    dove_agents::Event::Subagents(workers),
+                    dove_agents::Event::Status(Status::Working),
+                ],
+            );
+            let team = cx.new(|_| team);
+            crate::agents::tests::install_store_with(vec![team.clone()], cx);
+            let task = super::summarize(&team, cx);
+            assert_eq!((task.column, task.agents_on_it()), (Column::Working, 3), "its Worker, the idle one and the Tester to come");
+            assert_eq!(super::column_of(&team, cx), task.column);
+            assert_eq!(super::counts_of(Some(std::path::Path::new("/work/app")), cx).working, 3);
         });
     }
 
