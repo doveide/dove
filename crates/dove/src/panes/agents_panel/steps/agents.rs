@@ -103,7 +103,7 @@ impl Kind for Agents {
                     "task_done" => pick("Marking done", "Marked done"),
                     _ => pick("Giving back", "Gave back"),
                 };
-                let what = quoted(&call.output).map_or_else(|| Object::Nothing, |title| Object::Note(format!("“{title}”").into()));
+                let what = quoted(&call.output).map_or(Object::Nothing, |title| Object::Note(format!("“{title}”").into()));
                 line(IconName::ListChecks, verb, what)
             }
             _ => step,

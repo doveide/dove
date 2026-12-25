@@ -2634,7 +2634,6 @@ version = "0.1.5"
 dependencies = [
  "anyhow",
  "dove-config",
- "dove-types",
  "log",
  "notify",
  "serde",
