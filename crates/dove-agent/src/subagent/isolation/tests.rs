@@ -607,6 +607,34 @@ fn workers_stopped_together_each_save_their_change() {
     assert_eq!(saved, ["Worker1", "Worker2", "Worker3"]);
 }
 
+/// Another agent storing the same object at that moment is no failure; any
+/// other error is, at once.
+#[test]
+fn git_runs_again_after_losing_the_race_for_an_object() {
+    let race = "git add -A -- . failed: error: unable to write file C:/p/.git/objects/c5/f1b8: Permission denied\nerror: a.txt: failed to insert into database";
+    let mut left = 2;
+    let run = || {
+        if left == 0 {
+            return Ok(b"done".to_vec());
+        }
+        left -= 1;
+        Err(race.to_owned())
+    };
+    assert_eq!(again_after_object_race(run), Ok(b"done".to_vec()));
+
+    for (error, expected) in
+        [(race, OBJECT_TRIES), ("git apply failed: error: unable to write file 'a.txt' mode 100644: Permission denied", 1)]
+    {
+        let mut runs = 0;
+        let run = || {
+            runs += 1;
+            Err(error.to_owned())
+        };
+        assert_eq!(again_after_object_race(run), Err(error.to_owned()));
+        assert_eq!(runs, expected, "{error}");
+    }
+}
+
 /// Regression test for repos whose `.gitignore` lists `.flock-target` and `target`:
 /// staging must NOT fail with git's `The following paths are ignored by one of your .gitignore files`.
 #[test]

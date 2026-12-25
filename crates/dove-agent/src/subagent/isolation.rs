@@ -37,6 +37,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use dove_git::worktree::{self, NO_HOOKS, NO_MAINTENANCE};
@@ -55,6 +56,11 @@ pub(crate) const TARGET_DIR: &str = ".flock-target";
 static MERGE: Mutex<()> = Mutex::new(());
 /// Serializes `git worktree add` on the shared repository metadata when many parallel workers spawn at once.
 static WORKTREE_ADD: Mutex<()> = Mutex::new(());
+
+/// How often a git command runs that keeps losing the race for an object,
+/// and the wait after the first try (longer after each).
+const OBJECT_TRIES: u32 = 6;
+const OBJECT_WAIT: Duration = Duration::from_millis(20);
 
 /// Untracked build directories that should never be copied or indexed into isolated worktrees.
 fn is_untracked_build_dir(rel: &str) -> bool {
@@ -1150,6 +1156,32 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 
 /// [`git_bytes`] with `env` set for git.
 pub(crate) fn git_env(dir: &Path, env: &[(&str, &OsStr)], args: &[&str]) -> Result<Vec<u8>, String> {
+    again_after_object_race(|| run_git(dir, env, args))
+}
+
+/// The copies share one object store. Two agents that store the same content
+/// at the same moment write the same object, and Windows refuses one of
+/// them: `run` runs again then, and finds the object there.
+fn again_after_object_race(mut run: impl FnMut() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    let mut tries = 1;
+    loop {
+        match run() {
+            Err(error) if tries < OBJECT_TRIES && lost_object_race(&error) => {
+                log::debug!("flock: {error}; trying again");
+                std::thread::sleep(OBJECT_WAIT * tries);
+                tries += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// `error: unable to write file …/.git/objects/c5/…: Permission denied`.
+fn lost_object_race(error: &str) -> bool {
+    error.lines().any(|line| line.contains("unable to write file") && line.contains("/objects/") && line.contains("Permission denied"))
+}
+
+fn run_git(dir: &Path, env: &[(&str, &OsStr)], args: &[&str]) -> Result<Vec<u8>, String> {
     let output = command("git")
         .arg("-C")
         .arg(dir)
