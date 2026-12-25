@@ -920,6 +920,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   it did; nobody is woken for it. A `message` that starts with `[BLOCKER:topic]` comes first in a
   briefing and ends the reader's `wait_agents` at once, as a question does. `message` and
   `ask_agent` are in every agent's tool list.
+- **Work goes back to who did it** — `ask_agent` to an agent that finished its work brings it back
+  from its own transcript to answer; the error a `message` to it gets says so, and who can give it
+  more work. A review's blockers and majors go to the agents that changed those files: at work, as
+  a message; finished, at the start of their next assignment (`task` with `resume`), so the lead
+  doesn't write them out again. An agent can decline its assignment (`yield` with `declined`);
+  that, or its model refusing, reaches the lead as `declined` with the reason, for the user to
+  decide, instead of as a failure to try again.
 - **The team's brief** — what everyone in a task must know is said once: any of its agents records a
   rule, decision, interface or path with `message` to `#brief` (`topic: fact`, at most 400
   characters; a topic's newer entry replaces the older one). Agents at work read it at their next

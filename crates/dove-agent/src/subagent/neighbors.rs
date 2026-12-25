@@ -108,6 +108,20 @@ impl Work {
         self.changed.iter().filter(|(_, by)| **by == *name).map(|(path, _)| self.shown(path)).collect()
     }
 
+    /// Which of its agents changed `file` last: a path as a review names it,
+    /// maybe with lines (`src/lib.rs:40-52`).
+    pub fn author(&self, file: &str) -> Option<&Arc<str>> {
+        let mut file = file.trim();
+        while let Some((path, lines)) = file.rsplit_once(':') {
+            if lines.is_empty() || !lines.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                break;
+            }
+            file = path;
+        }
+        let file = canonical_key(&self.place.as_ref().map_or_else(PathBuf::new, |place| place.folder.clone()).join(file));
+        self.changed.iter().find(|(path, _)| *path == file).map(|(_, by)| by)
+    }
+
     /// `file` relative to its working folder, with `/`.
     pub fn shown(&self, file: &Path) -> String {
         let inside = self.place.as_ref().and_then(|place| file.strip_prefix(&place.folder).ok());

@@ -463,6 +463,18 @@ pub fn failure_kind(error: &str) -> FailureKind {
     FailureKind::Other
 }
 
+/// Whether the request whose `Done` error is `error` ended because the
+/// model, or its provider's content filter, declined it. Sent again it
+/// ends the same way.
+pub fn is_refusal(error: &str) -> bool {
+    let text = error.to_lowercase();
+    REFUSAL_PATTERNS.iter().any(|pattern| text.contains(pattern))
+}
+
+/// How the providers name a declined reply, as lowercase substrings.
+const REFUSAL_PATTERNS: &[&str] =
+    &["stop_reason: refusal", "stop_reason: sensitive", "content_filter", "finish reason: safety", "finish reason: prohibited_content"];
+
 /// A connection that didn't open, as lowercase substrings.
 const CONNECT_PATTERNS: &[&str] = &[
     "timeout: connect",
@@ -713,6 +725,15 @@ mod tests {
             Loop
         );
         assert_eq!(failure_kind("refusal"), Other);
+        for declined in [
+            "Anthropic stop_reason: refusal",
+            "Provider finish_reason: content_filter",
+            "Response filtered by Amazon Bedrock content filters (stop reason: content_filtered).",
+            "Generation failed with finish reason: SAFETY",
+        ] {
+            assert!(is_refusal(declined), "{declined}");
+        }
+        assert!(!is_refusal("connection refused") && !is_refusal("401: invalid api key"));
         // What the log and the card say, and the banner's title.
         assert_eq!(TimedOut(Some(Duration::from_secs(300))).to_string(), "timed out after 300 s");
         assert_eq!(TimedOut(Some(Duration::from_millis(1_500))).to_string(), "timed out after 1.5 s");

@@ -968,6 +968,7 @@ impl Spawner {
             exit_code: 1,
             stopped: false,
             nothing_to_do: false,
+            declined: false,
             output: why,
             structured_output: None,
             files: Vec::new(),
@@ -1056,6 +1057,7 @@ impl Spawner {
                     exit_code: 1,
                     stopped: false,
                     nothing_to_do: false,
+                    declined: false,
                     output: error.clone(),
                     structured_output: None,
                     files: Vec::new(),
@@ -1081,6 +1083,7 @@ impl Spawner {
                 exit_code: 1,
                 stopped: false,
                 nothing_to_do: false,
+                declined: false,
                 output: "Aborted.".to_owned(),
                 structured_output: None,
                 files: Vec::new(),
@@ -1128,6 +1131,7 @@ impl Spawner {
                         exit_code: 1,
                         stopped: false,
                         nothing_to_do: false,
+                        declined: false,
                         output: format!("{failure}: {error}"),
                         structured_output: None,
                         files: Vec::new(),
@@ -1319,7 +1323,13 @@ impl Spawner {
             }
             // Its saved preamble has the context of its first batch; this
             // batch's comes with the instruction.
-            (Some(revival), None) => revive_prompt(revival.finished, &spec.task, if revival.preamble.is_some() { context } else { "" }),
+            (Some(revival), None) => {
+                let mut prompt = revive_prompt(revival.finished, &spec.task, if revival.preamble.is_some() { context } else { "" });
+                if let Some(findings) = seat.as_ref().and_then(|seat| seat.take_findings()) {
+                    prompt.push_str(&format!("\n\n{findings}"));
+                }
+                prompt
+            }
             (None, _) => {
                 let mut base = user_prompt(&spec.task);
                 // Inject compact deterministic `<code-graph-ir>` context into Turn-0 user message
@@ -1356,6 +1366,7 @@ impl Spawner {
             exit_code: outcome.exit_code,
             stopped: outcome.stopped_by_user,
             nothing_to_do: outcome.nothing_to_do,
+            declined: outcome.declined,
             output: outcome.output.clone(),
             structured_output: outcome.structured.clone(),
             files: collect_files(),
@@ -1450,6 +1461,12 @@ impl Spawner {
             result.output = if result.output.trim().is_empty() { report } else { format!("{}\n\n{report}", result.output) };
         }
         result.duration = started.elapsed();
+        // A review's findings go to the agents whose changes they are about.
+        if let (0, None, Some(seat), Some(review)) = (result.exit_code, answers, seat, &result.structured_output)
+            && let Some(note) = seat.share_findings(review)
+        {
+            result.output = format!("{}\n\n{note}", result.output.trim_end());
+        }
         copy_ended(&result);
         if let Some(seat) = seat {
             let end = if stopped_by_user { End::Stopped } else { outcome_end(result.exit_code, aborted) };
@@ -1548,7 +1565,7 @@ fn user_prompt(assignment: &str) -> String {
 /// What a finished agent brought back to answer a question reads.
 fn answer_prompt(revive: &Revive) -> String {
     format!(
-        "You finished your part of this flow. @{asker} asks you (question #{id}):\n\n{body}\n\nYour work so far is above: \
+        "You finished your assignment. @{asker} asks you (question #{id}):\n\n{body}\n\nYour work so far is above: \
          answer from it, looking again only for what it doesn't cover, and don't redo your task. Reply with `answer` \
          (question {id}), or `yield` the answer.",
         asker = revive.asker,

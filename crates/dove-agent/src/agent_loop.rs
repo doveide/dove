@@ -201,6 +201,8 @@ pub(crate) struct ChildOutcome {
     pub stopped_by_user: bool,
     /// Its assignment called for no work (`output` says why).
     pub nothing_to_do: bool,
+    /// It, or its model, declined the assignment (`output` says why).
+    pub declined: bool,
     /// Its transcript, to go on from (a flow continuation's retry).
     pub history: Vec<Entry>,
 }
@@ -719,6 +721,9 @@ pub(crate) struct Agent {
     /// calls streamed; the calls run with it, and what none adopted is
     /// dropped once they ran ([`Self::settle_early`]).
     early: Option<Arc<Spawner>>,
+    /// What brings finished agents back to answer ([`Self::connect_reviver`]);
+    /// the bus holds it weakly.
+    reviver: Option<Arc<Spawner>>,
     /// The status a finished turn reports once no agent below this one is
     /// still running (until then it stays `Working`).
     held: Option<Status>,
@@ -884,6 +889,7 @@ impl Agent {
             flock: Some(flock),
             children_abort: AbortSignal::default(),
             early: None,
+            reviver: None,
             held: None,
             flow_run: None,
             pending_flow: None,
@@ -1083,6 +1089,7 @@ impl Agent {
             flock: setup.flock,
             children_abort: AbortSignal::default(),
             early: None,
+            reviver: None,
             held: None,
             desk: setup.desk,
             agent_name: Some(setup.name),
@@ -2865,25 +2872,35 @@ impl Agent {
             Json::Object(map)
         });
         // Stopped by the user before a terminal yield: what they said.
-        let terminal = matches!(state.yielded, Some(Yielded::Error(_) | Yielded::Nothing(_) | Yielded::Data(_) | Yielded::LastTurn));
+        let terminal = matches!(
+            state.yielded,
+            Some(Yielded::Error(_) | Yielded::Nothing(_) | Yielded::Declined(_) | Yielded::Data(_) | Yielded::LastTurn)
+        );
         let nothing_to_do = matches!(state.yielded, Some(Yielded::Nothing(_)));
         let stopped = state.stopped.filter(|_| !terminal);
+        let declined = match (&state.yielded, &end) {
+            (Some(Yielded::Declined(_)), _) => true,
+            (None, TurnEnd::Failed(error)) => stopped.is_none() && dove_llm::is_refusal(error),
+            _ => false,
+        };
         let stopped_by_user = stopped.is_some();
         let (exit_code, output, structured) = match (state.yielded, end, stopped) {
             (_, _, Some(reason)) => (1, reason, None),
             (Some(Yielded::Error(error)), _, _) => (1, error, None),
             (Some(Yielded::Nothing(why)), _, _) => (0, yield_::nothing_to_do(&why), None),
+            (Some(Yielded::Declined(why)), _, _) => (1, yield_::declined(&why), None),
             (Some(Yielded::Data(data)), _, _) => (0, render_json(&data), Some(data)),
             (Some(Yielded::LastTurn), _, _) => (0, last_text, sections),
             (Some(Yielded::Section { .. }), _, _) | (None, TurnEnd::Done, _) => (0, last_text, sections),
             (None, TurnEnd::Aborted, _) => (1, "Aborted.".to_owned(), None),
+            (None, TurnEnd::Failed(error), _) if declined => (1, yield_::declined(&format!("its model wouldn't go on ({error}).")), None),
             (None, TurnEnd::Failed(error), _) => (1, error, None),
         };
         let history = match std::mem::replace(&mut self.log, Log::Memory { entries: Vec::new() }) {
             Log::Memory { entries } => entries,
             Log::Store { .. } => Vec::new(),
         };
-        ChildOutcome { exit_code, output, structured, usage, stopped_by_user, nothing_to_do, history }
+        ChildOutcome { exit_code, output, structured, usage, stopped_by_user, nothing_to_do, declined, history }
     }
 
     /// Where its loop's messages go: [`Command`]s for it reach it there.
@@ -4682,6 +4699,20 @@ impl Agent {
         }))
     }
 
+    /// Outside a user's flow, whose run does it itself, a question to one of
+    /// the lead's agents that finished brings it back, through `spawner`, to
+    /// answer.
+    fn connect_reviver(&mut self, spawner: Option<&Arc<Spawner>>) {
+        let (None, None, Some(flock), Some(spawner)) = (&self.child, &self.flow_run, &self.flock, spawner) else { return };
+        let through = Arc::downgrade(spawner);
+        flock.set_reviver(Some(Arc::new(move |revive| {
+            if let Some(spawner) = through.upgrade() {
+                spawner.answer_finished(revive);
+            }
+        })));
+        self.reviver = Some(spawner.clone());
+    }
+
     /// Run one batch: shared calls together, an exclusive call alone, each
     /// approved first; `why` is what the message making them said.
     /// Returns a result for every call, in call order.
@@ -4705,6 +4736,7 @@ impl Agent {
             .collect();
         // The calls run with the spawner their agents started early with.
         let spawner = self.early.clone().or_else(|| self.spawner());
+        self.connect_reviver(spawner.as_ref());
         let mut batch = Batch {
             id: self.batches,
             calls,

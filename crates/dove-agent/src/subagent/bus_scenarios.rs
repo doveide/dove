@@ -50,7 +50,7 @@ impl Provider for FakeProvider {
             model: "m1".into(),
             usage: Usage { input: 100, output: 20, ..Usage::default() },
             stop_reason,
-            error_message: None,
+            error_message: (stop_reason == StopReason::Error).then(|| "Anthropic stop_reason: refusal".into()),
             response_id: None,
             timestamp: crate::agent_loop::now_ms(),
         };
@@ -411,6 +411,57 @@ fn an_agent_starts_with_the_rule_its_lead_recorded() {
     let lead = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
     let report = results(&lead).pop().unwrap().1;
     assert!(report.contains("Nothing to do: The folder is empty."), "{report}");
+}
+
+/// The lead asks an agent that finished what it did: it answers from its
+/// own transcript, and a message to it says how to reach it.
+#[test]
+fn a_finished_agent_comes_back_to_answer_a_question() {
+    let script = |ctx: &Context| match (me(ctx).as_str(), ran(ctx, "task"), ran(ctx, "message"), ran(ctx, "ask_agent")) {
+        ("Maker", ..) if !ran(ctx, "yield") => tool("yield", json!({ "result": "The key is kept in src/keys.rs." })),
+        ("Maker", ..) => {
+            let last = user_texts(ctx).pop().unwrap_or_default();
+            assert!(last.contains("asks you (question #") && last.contains("Where is the key?"), "{last}");
+            tool("yield", json!({ "result": "In src/keys.rs, as I reported." }))
+        }
+        (_, false, ..) => tool("task", json!({ "context": "c", "blocking": true, "tasks": [{ "name": "Maker", "task": "Make it." }] })),
+        (_, _, false, _) => tool("message", json!({ "to": "Maker", "body": "Where is the key?" })),
+        (_, _, _, false) => tool("ask_agent", json!({ "to": "Maker", "question": "Where is the key?", "timeout_seconds": 60 })),
+        _ => say("Done."),
+    };
+    let mut h = Harness::start(scratch(), None, script, lead_tools);
+    h.send(Command::Prompt { text: "Make the key store of this app".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let lead = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let results = results(&lead);
+    let of = |name: &str| &results.iter().find(|(tool, ..)| tool == name).unwrap().1;
+    assert!(of("message").contains("`ask_agent` brings it back to answer a question"), "{}", of("message"));
+    assert!(of("ask_agent").contains("In src/keys.rs, as I reported."), "{}", of("ask_agent"));
+    assert_eq!(h.requests_of("Maker").len(), 2);
+}
+
+/// An assignment its agent won't do, and one the agent's model refuses:
+/// both reach the lead as declined, for the user to decide.
+#[test]
+fn a_declined_assignment_is_not_a_failed_one() {
+    let script = |ctx: &Context| match (me(ctx).as_str(), ran(ctx, "task")) {
+        ("Unwilling", _) => tool("yield", json!({ "declined": "It would send private mail." })),
+        ("Refused", _) => (Vec::new(), StopReason::Error),
+        (_, false) => {
+            let tasks = json!([{ "name": "Unwilling", "task": "Send it." }, { "name": "Refused", "task": "Check it." }]);
+            tool("task", json!({ "context": "c", "blocking": true, "tasks": tasks }))
+        }
+        _ => say("Done."),
+    };
+    let mut h = Harness::start(scratch(), None, script, lead_tools);
+    h.send(Command::Prompt { text: "Send the mail and check it".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let lead = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let report = results(&lead).pop().unwrap().1;
+    assert_eq!(report.matches("status=\"declined\"").count(), 2, "{report}");
+    assert!(report.contains("Declined: It would send private mail.") && report.contains("stop_reason: refusal"), "{report}");
+    assert_eq!(report.matches("Leave this one to the user").count(), 2, "{report}");
+    assert_eq!(h.requests_of("Refused").len(), 1, "asked once");
 }
 
 /// The lead: seed the board, start three workers in the background, wait

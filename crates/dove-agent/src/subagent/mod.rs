@@ -114,6 +114,9 @@ pub struct TaskResult {
     pub stopped: bool,
     /// Its assignment called for no work (`output` says why).
     pub nothing_to_do: bool,
+    /// It, or its model, declined the assignment (`output` says why): not
+    /// to be started again unless the user asks.
+    pub declined: bool,
     /// Text output (the yielded data rendered, or the last assistant turn).
     pub output: String,
     pub structured_output: Option<Json>,
