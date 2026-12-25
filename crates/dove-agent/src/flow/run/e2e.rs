@@ -1648,3 +1648,561 @@ fn budgeted_flow_warns_when_running_on_an_unpriced_model() {
     assert!(warned[0].contains("$5 budget"), "{:?}", warned);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A delegated agent reached over a UI-created `can ask` wire (`wire.ask = Some(...)`)
+/// still runs its downstream continuation (sibling verifier) and returns the
+/// combined result to its lead, while the lead's `# Agents` prompt names its
+/// wired children directly.
+#[test]
+fn delegated_agent_with_ask_wire_runs_downstream_continuation_and_lists_children_in_prompt() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            if !results(ctx).iter().any(|(called, _)| called == "task") {
+                return tool(
+                    "task",
+                    json!({
+                        "context": "Implement parser fix.",
+                        "blocking": true,
+                        "tasks": [{ "name": "Eng1", "agent": "engineer", "task": "Fix parser" }]
+                    }),
+                );
+            }
+            return answer("Lead finished with verified fix.");
+        }
+        match me(ctx).trim_end_matches(|c: char| c.is_ascii_digit()) {
+            "Eng" => tool("yield", json!({ "result": "ENGINEER_PATCH_OK" })),
+            _ => {
+                let prompt = user_texts(ctx).join("\n");
+                assert!(prompt.contains("ENGINEER_PATCH_OK"), "verifier should receive engineer output: {prompt}");
+                tool("yield", json!({ "result": "VERIFIER_PASS" }))
+            }
+        }
+    };
+    let mut ask_wire = wire("w3", "handsWorkTo", ("lead", "hands"), ("eng", "task"));
+    ask_wire["ask"] = json!({ "purpose": "Implements changes", "max": 3, "bothWays": false });
+    let flow = small_flow(
+        "Delegated with ask continuation",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Coordinates engineering." },
+            { "id": "eng", "at": [0, 0], "kind": "agent", "role": "Engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Implements assigned changes." },
+            { "id": "ver", "at": [0, 0], "kind": "agent", "role": "Verification engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Verifies changes." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            ask_wire,
+            wire("w4", "runsNext", ("eng", "then"), ("ver", "start")),
+            wire("w5", "results", ("eng", "result"), ("ver", "inputs")),
+            wire("w6", "runsNext", ("lead", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Fix the parser.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Lead prompt lists wired children directly inside `# Agents`.
+    let lead_req = h.requests().into_iter().find(|ctx| !has_tool(ctx, "yield")).unwrap();
+    let lead_sys = system(&lead_req);
+    assert!(
+        lead_sys.contains("Your wired agents in this flow") && lead_sys.contains("- `engineer`: Implements assigned changes."),
+        "lead system prompt should list wired children: {lead_sys}"
+    );
+    // Verifier ran in Engineer's continuation and its output reached the lead.
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "ver")),
+        "verifier must run behind a UI `can ask` wire: {:#?}",
+        h.flow()
+    );
+    let lead_final = h.requests().into_iter().rfind(|ctx| !has_tool(ctx, "yield")).unwrap();
+    let task_out = results(&lead_final).into_iter().find(|(n, _)| n == "task").map(|(_, t)| t).unwrap_or_default();
+    assert!(task_out.contains("ENGINEER_PATCH_OK") && task_out.contains("VERIFIER_PASS"), "lead receives both outputs: {task_out}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Stress test: 2-hop parallel pipelines of 4 and 8 branches
+/// (`OnPrompt -> Engineer 1..N -> Verification engineer 1..N -> Lead verification engineer -> Report`)
+/// run concurrently with staggered timings and join ONCE at `Lead verification engineer`
+/// with every branch's answer intact and zero duplicate activations.
+#[test]
+fn multi_hop_parallel_engineers_and_verifiers_join_once_at_lead_verifier() {
+    for branches in [4usize, 8usize] {
+        let lv_calls = Arc::new(AtomicUsize::new(0));
+        let lv_seen = Arc::new(Mutex::new(String::new()));
+        let lv_calls_s = lv_calls.clone();
+        let lv_seen_s = lv_seen.clone();
+        let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            let name = me(ctx);
+            let branch_idx = |s: &str, prefix: &str| -> usize {
+                // `default_name("engineer_4", 0)` produces `"Engineer_41"` (copy #1 suffix).
+                let rest = s.strip_prefix(prefix).unwrap_or("");
+                let stem = rest.strip_suffix('1').unwrap_or(rest);
+                stem.parse().unwrap_or(1)
+            };
+            if name.starts_with("Engineer_") {
+                let idx = branch_idx(&name, "Engineer_");
+                std::thread::sleep(Duration::from_millis((branches.saturating_sub(idx) as u64) * 8));
+                tool("yield", json!({ "result": format!("ENG_DONE_{idx}") }))
+            } else if name.starts_with("Verifier_") {
+                let idx = branch_idx(&name, "Verifier_");
+                let prompt = user_texts(ctx).join("\n");
+                assert!(prompt.contains(&format!("ENG_DONE_{idx}")), "{name} missed engineer output: {prompt}");
+                std::thread::sleep(Duration::from_millis((idx as u64) * 6));
+                tool("yield", json!({ "result": format!("VER_OK_{idx}") }))
+            } else {
+                lv_calls_s.fetch_add(1, Ordering::SeqCst);
+                *lv_seen_s.lock().unwrap() = user_texts(ctx).join("\n");
+                tool("yield", json!({ "result": "ALL_VERIFIED" }))
+            }
+        };
+
+        let mut nodes = vec![
+            json!({ "id": "p", "at": [0, 0], "kind": "onPrompt" }),
+            json!({ "id": "lv", "at": [0, 0], "kind": "agent", "role": "Lead verification engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Joins all verifiers." }),
+            report_node("r", "always", json!([])),
+        ];
+        let mut wires =
+            vec![wire("wr1", "runsNext", ("lv", "then"), ("r", "report")), wire("wr2", "results", ("lv", "result"), ("r", "results"))];
+        for i in 1..=branches {
+            let e = format!("e{i}");
+            let v = format!("v{i}");
+            nodes.push(json!({ "id": e, "at": [0, 0], "kind": "agent", "role": format!("Engineer {i}"), "model": "anthropic/claude-opus-5-5", "purpose": "Builds." }));
+            nodes.push(json!({ "id": v, "at": [0, 0], "kind": "agent", "role": format!("Verifier {i}"), "model": "anthropic/claude-opus-5-5", "purpose": "Verifies." }));
+            wires.push(wire(&format!("wp_t_{i}"), "runsNext", ("p", "then"), (&e, "start")));
+            wires.push(wire(&format!("wp_w_{i}"), "handsWorkTo", ("p", "task"), (&e, "task")));
+            wires.push(wire(&format!("we_t_{i}"), "runsNext", (&e, "then"), (&v, "start")));
+            wires.push(wire(&format!("we_r_{i}"), "results", (&e, "result"), (&v, "inputs")));
+            wires.push(wire(&format!("wv_t_{i}"), "runsNext", (&v, "then"), ("lv", "start")));
+            wires.push(wire(&format!("wv_r_{i}"), "results", (&v, "result"), ("lv", "inputs")));
+        }
+
+        let mut flow = small_flow(&format!("Multi-hop {branches}x"), Json::Array(nodes), Json::Array(wires));
+        flow.limits.max_agents = 16;
+        assert!(
+            dove_flow::validate(&flow).iter().all(|p| p.severity != dove_flow::Severity::Error),
+            "branches={branches} should validate cleanly: {:#?}",
+            dove_flow::validate(&flow)
+        );
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.mcp = false;
+        let mut h = Harness::start(setup);
+        h.prompt("Build and verify all modules.");
+        assert_eq!(h.until_finished(1), RunOutcome::Success, "branches={branches}: {:#?}", h.flow());
+        assert_eq!(lv_calls.load(Ordering::SeqCst), 1, "branches={branches}: Lead verification engineer must run exactly once");
+        let joined = lv_seen.lock().unwrap().clone();
+        for i in 1..=branches {
+            assert!(joined.contains(&format!("VER_OK_{i}")), "branches={branches}: missing VER_OK_{i} in {joined}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Custom flows record clear skip reasons for unreached delegated agents and
+/// downstream steps so the live run view explains why they didn't run.
+#[test]
+fn custom_flow_skipped_nodes_explain_why_they_did_not_run() {
+    let flow = small_flow(
+        "Solo lead skip reasons",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Leads." },
+            { "id": "eng", "at": [0, 0], "kind": "agent", "role": "Engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Builds." },
+            { "id": "ver", "at": [0, 0], "kind": "agent", "role": "Verification engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Verifies." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "handsWorkTo", ("lead", "hands"), ("eng", "task")),
+            wire("w4", "runsNext", ("eng", "then"), ("ver", "start")),
+            wire("w5", "results", ("eng", "result"), ("ver", "inputs")),
+            wire("w6", "runsNext", ("lead", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), |_: &Context| answer("Handled it myself."));
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Do the task.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let eng_why = skipped(&h, "eng").expect("Engineer should be Skipped");
+    let ver_why = skipped(&h, "ver").expect("Verifier should be Skipped");
+    assert!(eng_why.contains("Lead engineer finished without delegating"), "eng_why={eng_why}");
+    assert!(ver_why.contains("Engineer never ran"), "ver_why={ver_why}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Parallel agent branches converging directly on a non-agent tool node
+/// (`RunCommand`) must wait for all branches and execute the tool node once.
+#[test]
+fn parallel_branches_join_once_into_non_agent_tool_node() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx);
+        if name.starts_with("Eng1") {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        tool("yield", json!({ "result": format!("done {name}") }))
+    };
+    let flow = small_flow(
+        "Parallel into tool",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "e1", "at": [0, 0], "kind": "agent", "role": "Eng1", "model": "anthropic/claude-opus-5-5", "purpose": "Part 1." },
+            { "id": "e2", "at": [0, 0], "kind": "agent", "role": "Eng2", "model": "anthropic/claude-opus-5-5", "purpose": "Part 2." },
+            { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Verify all", "command": "verify-all" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("e1", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("e1", "task")),
+            wire("w3", "runsNext", ("p", "then"), ("e2", "start")),
+            wire("w4", "handsWorkTo", ("p", "task"), ("e2", "task")),
+            wire("w5", "runsNext", ("e1", "then"), ("cmd", "run")),
+            wire("w6", "runsNext", ("e2", "then"), ("cmd", "run")),
+            wire("w7", "runsNext", ("cmd", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.bash = Arc::new(|_, _| (true, "all verified".into()));
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Build both parts and verify.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(commands, ["verify-all"], "tool join must run exactly once");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An unreached parallel fork in an untaken branch must not deadlock a shared
+/// downstream join reached by the taken branch, and skipped steps explain why.
+#[test]
+fn inactive_fork_in_untaken_branch_does_not_deadlock_join() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            return answer("ran Solo");
+        }
+        tool("yield", json!({ "result": format!("ran {}", me(ctx)) }))
+    };
+    let flow = small_flow(
+        "Branch with parallel alt",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "chk", "at": [0, 0], "kind": "branch", "condition": { "type": "contains", "text": "fast" } },
+            { "id": "solo", "at": [0, 0], "kind": "agent", "role": "Solo", "model": "anthropic/claude-opus-5-5", "purpose": "Fast path." },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "BranchA", "model": "anthropic/claude-opus-5-5", "purpose": "Slow A." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "BranchB", "model": "anthropic/claude-opus-5-5", "purpose": "Slow B." },
+            { "id": "join", "at": [0, 0], "kind": "agent", "role": "Finalizer", "model": "anthropic/claude-opus-5-5", "purpose": "Wraps up." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("chk", "check")),
+            wire("w2", "runsNext", ("chk", "yes"), ("solo", "start")),
+            wire("w3", "handsWorkTo", ("p", "task"), ("solo", "task")),
+            wire("w4", "runsNext", ("chk", "no"), ("par", "start")),
+            wire("w5", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w6", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w7", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w8", "runsNext", ("solo", "then"), ("join", "start")),
+            wire("w9", "results", ("solo", "result"), ("join", "inputs")),
+            wire("w10", "runsNext", ("a", "then"), ("join", "start")),
+            wire("w11", "runsNext", ("b", "then"), ("join", "start")),
+            wire("w12", "results", ("a", "result"), ("join", "inputs")),
+            wire("w13", "results", ("b", "result"), ("join", "inputs")),
+            wire("w14", "runsNext", ("join", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("take the fast path");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "join")),
+        "Finalizer must run without deadlocking on the untaken parallel branch: {:#?}",
+        h.flow()
+    );
+    let par_why = skipped(&h, "par").expect("Parallel should be Skipped");
+    assert!(par_why.contains("took another path"), "par_why={par_why}");
+    let a_why = skipped(&h, "a").expect("BranchA should be Skipped");
+    assert!(a_why.contains("Parallel never ran"), "a_why={a_why}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A `both_ways: true` ask-back to a flow-run agent must not steal its flow
+/// continuation or re-trigger downstream flow steps when answering the caller.
+#[test]
+fn both_ways_ask_back_does_not_retrigger_downstream_flow_steps() {
+    let final_runs = Arc::new(AtomicUsize::new(0));
+    let final_runs_s = final_runs.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx);
+        if !has_tool(ctx, "yield") {
+            // Entry Lead delegates to Helper once.
+            if !results(ctx).iter().any(|(called, _)| called == "task") {
+                return tool(
+                    "task",
+                    json!({
+                        "context": "Check with lead if needed.",
+                        "blocking": true,
+                        "tasks": [{ "name": "Helper1", "agent": "helper", "task": "Ask lead back" }]
+                    }),
+                );
+            }
+            return answer("Lead done.");
+        }
+        if name.starts_with("Helper") {
+            if !results(ctx).iter().any(|(called, _)| called == "task") {
+                return tool(
+                    "task",
+                    json!({
+                        "context": "Need clarification.",
+                        "blocking": true,
+                        "tasks": [{ "name": "AskLead", "agent": "lead", "task": "Clarify requirement" }]
+                    }),
+                );
+            }
+            return tool("yield", json!({ "result": "Helper finished with clarification" }));
+        }
+        if name.starts_with("AskLead") || name.starts_with("Lead") {
+            return tool("yield", json!({ "result": "Clarification answer" }));
+        }
+        final_runs_s.fetch_add(1, Ordering::SeqCst);
+        tool("yield", json!({ "result": "Finalizer done" }))
+    };
+    let mut ask_wire = wire("w3", "handsWorkTo", ("lead", "hands"), ("helper", "task"));
+    ask_wire["ask"] = json!({ "purpose": "Helps", "max": 2, "bothWays": true });
+    let flow = small_flow(
+        "Both ways ask-back",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Leads and answers questions." },
+            { "id": "helper", "at": [0, 0], "kind": "agent", "role": "Helper", "model": "anthropic/claude-opus-5-5", "purpose": "Helps." },
+            { "id": "fin", "at": [0, 0], "kind": "agent", "role": "Finalizer", "model": "anthropic/claude-opus-5-5", "purpose": "Finalizes." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            ask_wire,
+            wire("w4", "runsNext", ("lead", "then"), ("fin", "start")),
+            wire("w5", "results", ("lead", "result"), ("fin", "inputs")),
+            wire("w6", "runsNext", ("fin", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Coordinate with helper.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    assert_eq!(final_runs.load(Ordering::SeqCst), 1, "ask-back copy must not re-trigger Finalizer");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Concurrent copies of a delegated agent keep `Cont::local_data` isolated so
+/// staggered sibling continuations receive their own copy's output, and a
+/// `both_ways: true` ask-back to a delegated parent answers its child without
+/// re-triggering the delegated parent's downstream `then` step.
+#[test]
+fn concurrent_delegated_copies_isolate_local_data_and_ask_back_does_not_retrigger_parent_continuation() {
+    let ver_runs = Arc::new(AtomicUsize::new(0));
+    let ver_runs_s = ver_runs.clone();
+    let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_prompts_s = seen_prompts.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx);
+        if !has_tool(ctx, "yield") {
+            let task_res = results(ctx).into_iter().find(|(called, _)| called == "task").map(|(_, out)| out);
+            if let Some(out) = task_res {
+                assert!(out.contains("TEAM_LEAD_DONE"), "Boss task result unexpected: {out}");
+                return answer("Boss done.");
+            }
+            return tool(
+                "task",
+                json!({
+                    "context": "Run team lead.",
+                    "blocking": true,
+                    "tasks": [{ "name": "TeamLead1", "agent": "team_lead", "task": "Build feature" }]
+                }),
+            );
+        }
+        if name.starts_with("TeamLead") {
+            if !results(ctx).iter().any(|(called, _)| called == "task") {
+                return tool(
+                    "task",
+                    json!({
+                        "context": "Two concurrent engineers.",
+                        "blocking": true,
+                        "tasks": [
+                            { "name": "Eng1", "agent": "engineer", "task": "Task ONE" },
+                            { "name": "Eng2", "agent": "engineer", "task": "Task TWO" }
+                        ]
+                    }),
+                );
+            }
+            return tool("yield", json!({ "result": "TEAM_LEAD_DONE" }));
+        }
+        if name.starts_with("Eng1") {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if !results(ctx).iter().any(|(called, _)| called == "task") {
+                return tool(
+                    "task",
+                    json!({
+                        "context": "Need clarification.",
+                        "blocking": true,
+                        "tasks": [{ "name": "AskTeamLead", "agent": "team_lead", "task": "Clarify" }]
+                    }),
+                );
+            }
+            return tool("yield", json!({ "result": "OUTPUT_FROM_ENG1" }));
+        }
+        if name.starts_with("Eng2") {
+            return tool("yield", json!({ "result": "OUTPUT_FROM_ENG2" }));
+        }
+        if name.starts_with("AskTeamLead") {
+            return tool("yield", json!({ "result": "CLARIFICATION_OK" }));
+        }
+        if name.to_ascii_lowercase().starts_with("leadfinalizer") {
+            return tool("yield", json!({ "result": "LEAD_FINALIZED" }));
+        }
+        if name.to_ascii_lowercase().starts_with("verifier") {
+            ver_runs_s.fetch_add(1, Ordering::SeqCst);
+            seen_prompts_s.lock().unwrap().push(user_texts(ctx).join("\n"));
+            return tool("yield", json!({ "result": "VERIFIED" }));
+        }
+        panic!("unexpected agent name in test script: {name}")
+    };
+    let mut boss_to_lead = wire("w2", "handsWorkTo", ("boss", "hands"), ("lead", "task"));
+    boss_to_lead["ask"] = json!({ "purpose": "Runs team", "max": 2, "bothWays": false });
+    let mut lead_to_eng = wire("w3", "handsWorkTo", ("lead", "hands"), ("eng", "task"));
+    lead_to_eng["ask"] = json!({ "purpose": "Implements", "max": 4, "bothWays": true });
+    let mut flow = small_flow(
+        "Delegated local_data and ask-back",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "boss", "at": [0, 0], "kind": "teamLead", "role": "Boss", "model": "anthropic/claude-opus-5-5", "purpose": "Top boss." },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Team Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Delegates.", "limits": { "copies": 2 } },
+            { "id": "eng", "at": [0, 0], "kind": "agent", "role": "Engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Engineers.", "limits": { "copies": 2 } },
+            { "id": "ver", "at": [0, 0], "kind": "agent", "role": "Verifier", "model": "anthropic/claude-opus-5-5", "purpose": "Verifies." },
+            { "id": "lead_fin", "at": [0, 0], "kind": "agent", "role": "LeadFinalizer", "model": "anthropic/claude-opus-5-5", "purpose": "Lead finalizer." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("boss", "start")),
+            wire("w1b", "handsWorkTo", ("p", "task"), ("boss", "task")),
+            boss_to_lead,
+            lead_to_eng,
+            wire("w4", "runsNext", ("eng", "then"), ("ver", "start")),
+            wire("w5", "results", ("eng", "result"), ("ver", "inputs")),
+            wire("w6", "runsNext", ("lead", "then"), ("lead_fin", "start")),
+            wire("w6b", "results", ("lead", "result"), ("lead_fin", "inputs")),
+            wire("w7", "runsNext", ("boss", "then"), ("r", "report")),
+        ]),
+    );
+    flow.limits.max_depth = 4;
+    flow.limits.max_agents = 8;
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Build and verify.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Two concurrent Eng copies produced two Verifier runs, each seeing its own Eng output.
+    assert_eq!(ver_runs.load(Ordering::SeqCst), 2, "each copy triggers one Verifier");
+    let prompts = seen_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    let has_1_only = prompts.iter().any(|p| p.contains("OUTPUT_FROM_ENG1") && !p.contains("OUTPUT_FROM_ENG2"));
+    let has_2_only = prompts.iter().any(|p| p.contains("OUTPUT_FROM_ENG2") && !p.contains("OUTPUT_FROM_ENG1"));
+    assert!(has_1_only && has_2_only, "each Verifier must see only its own copy's output: {prompts:#?}");
+
+    // LeadFinalizer ran once for Boss->Lead, NOT a second time when Eng1 asked TeamLead back.
+    let lead_fin_done =
+        h.flow().iter().filter(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "lead_fin")).count();
+    assert_eq!(lead_fin_done, 1, "ask-back to delegated TeamLead must not re-trigger LeadFinalizer: {:#?}", h.flow());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn parallel_isolated_branches_merge_before_joined_run_command() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workera") {
+            if results(ctx).is_empty() {
+                return tool("bash", json!({ "command": "printf FROM_A > a.txt" }));
+            }
+            return tool("yield", json!({ "result": "WROTE_A" }));
+        }
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                return tool("bash", json!({ "command": "printf FROM_B > b.txt" }));
+            }
+            return tool("yield", json!({ "result": "WROTE_B" }));
+        }
+        panic!("unexpected agent name in test script: {name}")
+    };
+    let flow = small_flow(
+        "Parallel isolated merge before join",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Writes a.txt." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Writes b.txt." },
+            { "id": "check", "at": [0, 0], "kind": "runCommand", "title": "Verify merged files", "command": "cat a.txt && cat b.txt" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w1b", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w2", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w3", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w4", "runsNext", ("a", "then"), ("check", "run")),
+            wire("w5", "runsNext", ("b", "then"), ("check", "run")),
+            wire("w6", "runsNext", ("check", "then"), ("r", "report")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Create both files and verify.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let check_done = h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "check"));
+    assert!(check_done, "joined RunCommand must succeed after both isolated worktrees merge: {:#?}", h.flow());
+    let _ = std::fs::remove_dir_all(dir);
+}

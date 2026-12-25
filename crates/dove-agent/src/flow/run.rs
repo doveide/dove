@@ -106,6 +106,10 @@ pub(crate) struct CopyRun<'a> {
     /// Where it worked: its own worktree when isolated.
     pub cwd: &'a Path,
     pub abort: &'a AbortSignal,
+    /// Started directly by the flow (`run_node`), not delegated via `task`.
+    pub flow_copy: bool,
+    /// Asked back over a `both_ways` "can ask" wire by a delegated child.
+    pub ask_back: bool,
     /// Run the same copy again on its seat, its transcript kept, with this
     /// instruction (no continuation, merge or finish); its new result.
     pub rerun: &'a dyn Fn(&str) -> TaskResult,
@@ -200,14 +204,11 @@ struct State {
     files_changed: Option<usize>,
     /// Agent nodes the flow itself started (not delegated by a parent).
     flow_started: HashSet<NodePath>,
-    /// Flow-started copies per node not yet continued: a copy that finds
-    /// none was asked by another agent (a "can ask" wire).
-    flow_pending: HashMap<NodePath, u32>,
     /// Times each node was asked this run.
     asked: HashMap<NodePath, u32>,
-    /// A node with several `then` wires into one input waits for all of
-    /// them: the wires that arrived this round, by node and input.
-    exec_joins: HashMap<(NodePath, String), HashSet<Arc<str>>>,
+    /// A node with several parallel `RunsNext` wires into one input waits for
+    /// all arms: arrival counts per wire this round, by node and input.
+    exec_joins: HashMap<(NodePath, String), HashMap<Arc<str>, usize>>,
     /// Copies whose continuation ran.
     continued: HashSet<String>,
     /// Copies per node: started, finished, failed; and who runs now.
@@ -274,8 +275,38 @@ struct Cont<'a, 'b> {
     result: TaskResult,
     notes: Vec<String>,
     retries: HashMap<Arc<str>, u8>,
+    /// Results delivered by this copy's continuation chain so concurrent copies
+    /// of the same node don't clobber each other's sibling inputs.
+    local_data: HashMap<(NodePath, String), Vec<Payload>>,
     /// Siblings it ran (a delegated copy's continuation reaching an agent).
     siblings: Vec<TaskResult>,
+    /// Downstream flow activations kept until the worker's isolated worktree
+    /// finishes merging into `cwd`, while `active` stays entered across the merge.
+    deferred: Vec<(NodePath, String, Payload)>,
+}
+
+/// Downstream flow activations entered during [`FlowRun::continuation`] and
+/// spawned only after the copy's isolated worktree finishes merging into `cwd`.
+pub(crate) struct DeferredActivations {
+    run: Arc<FlowRun>,
+    items: Vec<(NodePath, String, Payload)>,
+}
+
+impl DeferredActivations {
+    pub(crate) fn spawn(mut self) {
+        let items = std::mem::take(&mut self.items);
+        for (node, port, payload) in items {
+            self.run.spawn_entered(node, port, payload);
+        }
+    }
+}
+
+impl Drop for DeferredActivations {
+    fn drop(&mut self) {
+        for (node, _, _) in self.items.drain(..) {
+            self.run.leave(&node);
+        }
+    }
 }
 
 /// `"n3/s2"` → `("n3/", "s2")`.
@@ -380,6 +411,7 @@ impl FlowRun {
         });
         let trigger = self.trigger.clone();
         self.enter(&trigger);
+        self.lock().reached.insert(trigger.clone());
         self.set_node(&trigger, NodeState::Done, None);
         if let Some(again) = self.payload.data.as_ref().and_then(|data| data.get("againFrom")).cloned()
             && self.start_again(&again)
@@ -452,6 +484,7 @@ impl FlowRun {
         });
         let trigger = self.trigger.clone();
         self.enter(&trigger);
+        self.lock().reached.insert(trigger.clone());
         self.set_node(&trigger, NodeState::Done, None);
         if let Some(entry) = self.compiled.entry.clone() {
             self.entry_arrive(&entry, Payload { from: Some(trigger.clone()), ..self.payload.clone() });
@@ -515,14 +548,27 @@ impl FlowRun {
         (self.cx.wake)();
     }
 
-    /// `# Inputs`: what reached `node`'s `inputs` in this run.
     /// `# Inputs`: the latest result each source sent `node`'s `inputs` in
     /// this run, in the order the sources first sent one.
     fn inputs_block(&self, state: &State, node: Option<&NodePath>) -> String {
+        self.inputs_block_with(state, node, None)
+    }
+
+    fn inputs_block_with(
+        &self,
+        state: &State,
+        node: Option<&NodePath>,
+        local_data: Option<&HashMap<(NodePath, String), Vec<Payload>>>,
+    ) -> String {
         let Some(node) = node else { return String::new() };
-        let Some(inputs) = state.data.get(&(node.clone(), "inputs".to_owned())) else { return String::new() };
+        let key = (node.clone(), "inputs".to_owned());
+        let shared = state.data.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let local = local_data.and_then(|map| map.get(&key)).map(Vec::as_slice).unwrap_or(&[]);
+        if shared.is_empty() && local.is_empty() {
+            return String::new();
+        }
         let mut latest: Vec<&Payload> = Vec::new();
-        for payload in inputs {
+        for payload in shared.iter().chain(local.iter()) {
             match latest.iter_mut().find(|known| known.from.is_some() && known.from == payload.from) {
                 Some(known) => *known = payload,
                 None => latest.push(payload),
@@ -556,12 +602,25 @@ impl FlowRun {
             .iter()
             .filter_map(|wire| {
                 let ask = wire.ask.as_ref()?;
-                let into = wire.to.node.as_str() == id && wire.kind == WireKind::HandsWorkTo;
-                let back = ask.both_ways && wire.from.node.as_str() == id;
+                let delegates = wire.kind == WireKind::HandsWorkTo && wire.from.port.as_str() == "hands";
+                let into = delegates && wire.to.node.as_str() == id;
+                let back = delegates && ask.both_ways && wire.from.node.as_str() == id;
                 (into || back).then_some(u32::from(ask.max.max(1)))
             })
             .collect();
         (!asks.is_empty()).then(|| asks.iter().sum())
+    }
+
+    /// Whether the flow itself runs `node` (a non-retry `RunsNext` into `start`,
+    /// or work handed from a trigger or `Parallel` into `task`).
+    fn is_flow_run(&self, node: &NodePath) -> bool {
+        let (prefix, id) = split(node);
+        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return false };
+        graph.wires.iter().any(|wire| {
+            wire.to.node.as_str() == id
+                && ((wire.kind == WireKind::RunsNext && wire.to.port.as_str() == "start" && wire.retry.is_none())
+                    || (wire.kind == WireKind::HandsWorkTo && wire.to.port.as_str() == "task" && wire.from.port.as_str() != "hands"))
+        })
     }
 
     // ===== continuations =====
@@ -570,38 +629,48 @@ impl FlowRun {
     /// continuation runs on this thread (tests, retries through
     /// `copy.rerun`, a sibling agent through `spawner`); the one result its
     /// parent reads.
-    pub fn continuation(&self, copy: CopyRun<'_>, result: TaskResult, spawner: &Spawner) -> TaskResult {
+    pub fn continuation(&self, copy: CopyRun<'_>, result: TaskResult, spawner: &Spawner) -> (TaskResult, DeferredActivations) {
+        let empty = || DeferredActivations { run: self.arc(), items: Vec::new() };
         let node = copy.node.clone();
         let (flow_run, flow_copy) = {
             let mut state = self.lock();
             state.continued.insert(result.id.clone());
-            let pending = state.flow_pending.entry(node.clone()).or_default();
-            let flow_copy = *pending > 0;
-            *pending = pending.saturating_sub(1);
-            (state.flow_started.contains(&node), flow_copy)
+            (state.flow_started.contains(&node), copy.flow_copy)
         };
-        // An agent another one asked answers it, and nothing runs after.
-        if !flow_copy && self.ask_limit(&node).is_some() {
-            return result;
+        // An ask-back copy (or an agent the flow itself runs when asked back
+        // by another agent) answers its caller without re-triggering its
+        // downstream flow steps.
+        if copy.ask_back || (!flow_copy && (flow_run || self.is_flow_run(&node)) && self.ask_limit(&node).is_some()) {
+            return (result, empty());
         }
         if self.lock().sent_back.remove(&node) {
-            return result;
+            return (result, empty());
         }
         if result.exit_code != 0 {
             if flow_run {
                 self.fail(format!("{}: {}", self.title(&node), first_line(&result.output, "failed")));
             }
-            return result;
+            return (result, empty());
         }
         if result.nothing_to_do && self.ends_idle(&node, &Payload::from_result(&node, &result), flow_run) {
-            return result;
+            return (result, empty());
         }
         self.enter(&node);
-        let mut cont = Cont { copy: &copy, spawner, flow_run, result, notes: Vec::new(), retries: HashMap::new(), siblings: Vec::new() };
+        let mut cont = Cont {
+            copy: &copy,
+            spawner,
+            flow_run,
+            result,
+            notes: Vec::new(),
+            retries: HashMap::new(),
+            local_data: HashMap::new(),
+            siblings: Vec::new(),
+            deferred: Vec::new(),
+        };
         let payload = Payload::from_result(&node, &cont.result);
         self.cont_after(&mut cont, &node, &payload);
         self.leave(&node);
-        let Cont { mut result, notes, siblings, .. } = cont;
+        let Cont { mut result, notes, siblings, deferred, .. } = cont;
         if !notes.is_empty() {
             result.output = format!("{}\n\n{}", result.output.trim_end(), notes.join("\n"));
         }
@@ -609,7 +678,7 @@ impl FlowRun {
             result.output.push_str(&format!("\n\n# {} ({})\n{}", sibling.agent, sibling.id, sibling.output.trim()));
             add_usage(&mut result.usage, &sibling.usage);
         }
-        result
+        (result, DeferredActivations { run: self.arc(), items: deferred })
     }
 
     /// A copy of `node` had nothing to do: the steps after it would have
@@ -646,13 +715,14 @@ impl FlowRun {
         if sent_back {
             return None;
         }
-        let joins = |id: &str| {
-            runs_next().filter(|wire| wire.retry.is_none() && wire.from.port.as_str() == "then" && wire.to.node.as_str() == id).count() >= 2
-        };
+        let joins = |id: &str| dove_flow::validate::exec_join_count(graph, &dove_flow::NodeId::new(id)) >= 2;
         let mut after: HashSet<String> = HashSet::new();
         let mut next = vec![node.to_string()];
         while let Some(from) = next.pop() {
-            let wires = graph.wires.iter().filter(|wire| matches!(wire.kind, WireKind::RunsNext | WireKind::Results));
+            let wires = graph.wires.iter().filter(|wire| {
+                matches!(wire.kind, WireKind::RunsNext | WireKind::Results)
+                    || (wire.kind == WireKind::HandsWorkTo && wire.from.port.as_str() != "hands")
+            });
             for wire in wires.filter(|wire| wire.retry.is_none() && wire.from.node.as_str() == from) {
                 let to = wire.to.node.as_str();
                 let kind = graph.nodes.iter().find(|node| node.id.as_str() == to).map(|node| &node.kind);
@@ -682,10 +752,15 @@ impl FlowRun {
     /// The copy reads as done first: what its result starts runs after it,
     /// on a thread of its own, and may finish before this continuation
     /// does (a retry through a back-edge shows it running again).
+    fn cont_deliver(&self, cont: &mut Cont, hop: &Hop, payload: &Payload) {
+        cont.local_data.entry((hop.to.clone(), hop.port.clone())).or_default().push(payload.clone());
+        self.deliver(hop, payload);
+    }
+
     fn cont_after(&self, cont: &mut Cont, node: &NodePath, payload: &Payload) {
         self.settle_step(node);
         for hop in self.hops(node, "result") {
-            self.deliver(&hop, payload);
+            self.cont_deliver(cont, &hop, payload);
         }
         self.cont_fire(cont, node, "then", payload);
     }
@@ -695,7 +770,7 @@ impl FlowRun {
     fn cont_fire(&self, cont: &mut Cont, from: &NodePath, port: &str, payload: &Payload) {
         for hop in self.ordered(self.hops(from, port)) {
             match hop.kind {
-                WireKind::Results => self.deliver(&hop, payload),
+                WireKind::Results => self.cont_deliver(cont, &hop, payload),
                 WireKind::HandsWorkTo => self.give_work(&hop, payload),
                 WireKind::CanTalk => {}
                 WireKind::RunsNext => {
@@ -707,18 +782,36 @@ impl FlowRun {
                     let Some(node) = self.node(&hop.to) else { continue };
                     match &node.kind {
                         NodeKind::Agent(_) | NodeKind::TeamLead(_) if !cont.flow_run && Some(&hop.to) != self.compiled.entry.as_ref() => {
-                            // A sibling, under the same parent.
-                            let task = self.agent_task(&hop.to, payload);
+                            if !self.all_arrived(&hop) {
+                                continue;
+                            }
+                            // A sibling, under the same parent (in the copy's cwd when isolated).
+                            let task = self.agent_task_with(&hop.to, payload, Some(&cont.local_data));
                             self.lock().reached.insert(hop.to.clone());
-                            *self.lock().flow_pending.entry(hop.to.clone()).or_default() += 1;
-                            let result = cont.spawner.run_node(&hop.to, task, "", cont.copy.abort);
+                            let mut spawner = cont.spawner.clone();
+                            if cont.copy.cwd != cont.spawner.cwd {
+                                spawner.policy = cont.spawner.policy.in_copy_of(&cont.spawner.cwd);
+                                spawner.cwd = cont.copy.cwd.to_path_buf();
+                            }
+                            let result = spawner.run_node(&hop.to, task, "", cont.copy.abort);
                             cont.siblings.push(result);
                         }
-                        NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => self.next(&hop, payload),
+                        NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => {
+                            self.next_with(&hop, payload, Some(&mut cont.deferred))
+                        }
                         _ => {
-                            let fires = self.exec(&hop.to, &hop.port, payload, cont.copy.cwd, cont.copy.abort);
-                            for (out, payload) in fires {
-                                self.cont_fire(cont, &hop.to, &out, &payload);
+                            let Some(joined) = self.check_join(&hop) else {
+                                continue;
+                            };
+                            if joined && cont.flow_run {
+                                // A parallel join combines work from multiple flow branches: defer
+                                // until this copy's worktree merges into the run's project directory.
+                                self.defer_activate(&mut cont.deferred, hop.to.clone(), hop.port.clone(), payload.clone());
+                            } else {
+                                let fires = self.exec(&hop.to, &hop.port, payload, cont.copy.cwd, cont.copy.abort);
+                                for (out, payload) in fires {
+                                    self.cont_fire(cont, &hop.to, &out, &payload);
+                                }
                             }
                         }
                     }
@@ -782,6 +875,10 @@ impl FlowRun {
 
     /// A runs-next token reaches `hop.to`.
     fn next(&self, hop: &Hop, payload: &Payload) {
+        self.next_with(hop, payload, None);
+    }
+
+    fn next_with(&self, hop: &Hop, payload: &Payload, deferred: Option<&mut Vec<(NodePath, String, Payload)>>) {
         if Some(&hop.to) == self.compiled.entry.as_ref() {
             if hop.retry.is_some() && self.lock().entry.is_some() {
                 self.entry_retry(hop, payload);
@@ -815,13 +912,19 @@ impl FlowRun {
             }
             let from = payload.from.as_ref().map_or_else(|| "a check".to_owned(), |from| self.title(from));
             let retry = Payload { text: retry_instruction(&from, payload), ..payload.clone() };
-            self.activate(hop.to.clone(), "retry".to_owned(), retry);
+            match deferred {
+                Some(deferred) => self.defer_activate(deferred, hop.to.clone(), "retry".to_owned(), retry),
+                None => self.activate(hop.to.clone(), "retry".to_owned(), retry),
+            }
             return;
         }
         if !self.all_arrived(hop) {
             return;
         }
-        self.activate(hop.to.clone(), hop.port.clone(), payload.clone());
+        match deferred {
+            Some(deferred) => self.defer_activate(deferred, hop.to.clone(), hop.port.clone(), payload.clone()),
+            None => self.activate(hop.to.clone(), hop.port.clone(), payload.clone()),
+        }
     }
 
     /// Whether a back-edge goes on (fires its check's `yes`) once its limit is reached.
@@ -832,56 +935,73 @@ impl FlowRun {
             .is_some_and(|wire| wire.after_limit == dove_flow::AfterLimit::GoOn)
     }
 
-    /// A node with several `then` wires (no loops back) into one input runs
-    /// once all of them fired: "waits for both". Each one that arrives is
-    /// kept until the round completes.
+    /// A node with several parallel `RunsNext` wires (no loops back) into one
+    /// input runs once all parallel arms fired: "waits for both" / "waits for
+    /// all N". Each arm that arrives is counted until the round completes.
     fn all_arrived(&self, hop: &Hop) -> bool {
+        self.check_join(hop).is_some()
+    }
+
+    /// Check whether `hop` is part of a parallel execution join and whether all
+    /// required arms have arrived:
+    /// - `None`: waiting for remaining arms.
+    /// - `Some(false)`: not a parallel join (fires immediately).
+    /// - `Some(true)`: join just completed.
+    fn check_join(&self, hop: &Hop) -> Option<bool> {
         let (prefix, id) = split(&hop.to);
-        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return true };
-        let wires: Vec<String> = graph
-            .wires
-            .iter()
-            // Only `then`s join: a check's yes and no, or a loop's done and
-            // gave up, are one way or the other, never both.
-            .filter(|wire| wire.kind == WireKind::RunsNext && wire.retry.is_none() && wire.from.port.as_str() == "then")
-            .filter(|wire| wire.to.node.as_str() == id && wire.to.port.as_str() == hop.port)
-            .map(|wire| format!("{prefix}{}", wire.id))
-            .collect();
-        if wires.len() < 2 || !wires.iter().any(|wire| wire.as_str() == hop.wire.as_ref()) {
-            return true;
-        }
-        // Only branches one `then` pin started together ("At the same
-        // time") join; ways that exclude each other never both arrive.
-        let sources: Vec<&str> = graph
-            .wires
-            .iter()
-            .filter(|wire| wires.iter().any(|id| id.as_str() == format!("{prefix}{}", wire.id)))
-            .map(|wire| wire.from.node.as_str())
-            .collect();
-        let forked = graph.wires.iter().filter(|wire| wire.kind == WireKind::RunsNext && wire.from.port.as_str() == "then").any(|fork| {
-            graph
-                .wires
-                .iter()
-                .filter(|other| other.kind == WireKind::RunsNext && other.from == fork.from && sources.contains(&other.to.node.as_str()))
-                .count()
-                >= 2
-        });
-        if !forked {
-            return true;
-        }
+        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return Some(false) };
+        let (_, wire_local) = split(&hop.wire);
         let mut state = self.lock();
+        let reached_local: HashSet<dove_flow::NodeId> = state
+            .reached
+            .iter()
+            .filter_map(|path| {
+                let (p, local) = split(path);
+                (p == prefix).then(|| dove_flow::NodeId::new(local))
+            })
+            .collect();
+        let reached_refs: HashSet<&dove_flow::NodeId> = reached_local.iter().collect();
+        let arms = dove_flow::validate::exec_join_arms_for_reached(
+            graph,
+            &dove_flow::NodeId::new(id),
+            &hop.port,
+            &dove_flow::WireId::new(wire_local),
+            Some(&reached_refs),
+        );
+        if arms.len() < 2 {
+            return Some(false);
+        }
+        let arm_wires: Vec<Vec<String>> =
+            arms.into_iter().map(|arm| arm.into_iter().map(|wire| format!("{prefix}{}", wire.id)).collect()).collect();
         let key = (hop.to.clone(), hop.port.clone());
         let arrived = state.exec_joins.entry(key.clone()).or_default();
-        arrived.insert(hop.wire.clone());
-        let done = wires.iter().all(|wire| arrived.contains(wire.as_str()));
+        *arrived.entry(hop.wire.clone()).or_insert(0) += 1;
+        let satisfied = arm_wires.iter().filter(|arm| arm.iter().any(|wire| arrived.get(wire.as_str()).copied().unwrap_or(0) > 0)).count();
+        let done = satisfied >= arm_wires.len();
         if done {
-            state.exec_joins.remove(&key);
+            let mut consumed: HashSet<&str> = HashSet::new();
+            for arm in &arm_wires {
+                if let Some(wire) = arm.iter().find(|wire| arrived.get(wire.as_str()).copied().unwrap_or(0) > 0) {
+                    consumed.insert(wire.as_str());
+                }
+            }
+            for wire in consumed {
+                if let Some(count) = arrived.get_mut(wire) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        arrived.remove(wire);
+                    }
+                }
+            }
+            if arrived.is_empty() {
+                state.exec_joins.remove(&key);
+            }
+            Some(true)
         } else {
-            let count = state.exec_joins.get(&key).map_or(0, HashSet::len);
             drop(state);
-            self.set_node(&hop.to, NodeState::Waiting, Some(format!("{count} of {} arrived", wires.len())));
+            self.set_node(&hop.to, NodeState::Waiting, Some(format!("{satisfied} of {} arrived", arm_wires.len())));
+            None
         }
-        done
     }
 
     /// A back-edge into the entry agent after its turn: the chat's agent
@@ -1045,6 +1165,15 @@ impl FlowRun {
     /// fire when it ends.
     fn activate(&self, node: NodePath, port: String, payload: Payload) {
         self.enter(&node);
+        self.spawn_entered(node, port, payload);
+    }
+
+    fn defer_activate(&self, deferred: &mut Vec<(NodePath, String, Payload)>, node: NodePath, port: String, payload: Payload) {
+        self.enter(&node);
+        deferred.push((node, port, payload));
+    }
+
+    fn spawn_entered(&self, node: NodePath, port: String, payload: Payload) {
         let run = self.arc();
         let at = node.clone();
         let spawned = thread::Builder::new().name("dove-flow-node".into()).spawn(move || {
@@ -1147,11 +1276,7 @@ impl FlowRun {
         if port == "retry" {
             task = format!("{task}\n\n{}", payload.text);
         }
-        {
-            let mut state = self.lock();
-            state.flow_started.insert(path.clone());
-            *state.flow_pending.entry(path.clone()).or_default() += 1;
-        }
+        self.lock().flow_started.insert(path.clone());
         let result = spawner.run_node(path, task, "", &self.abort);
         let continued = self.lock().continued.remove(&result.id);
         if continued || self.lock().sent_back.remove(path) {
@@ -1172,6 +1297,15 @@ impl FlowRun {
     /// What a copy of `path` is asked to do: the latest work handed to it
     /// (else the run's), then what reached its `inputs`.
     pub(super) fn agent_task(&self, path: &NodePath, payload: &Payload) -> String {
+        self.agent_task_with(path, payload, None)
+    }
+
+    fn agent_task_with(
+        &self,
+        path: &NodePath,
+        payload: &Payload,
+        local_data: Option<&HashMap<(NodePath, String), Vec<Payload>>>,
+    ) -> String {
         let state = self.lock();
         let work = state.work.get(path).map(|work| work.text.clone());
         let work = work.unwrap_or_else(|| {
@@ -1182,7 +1316,7 @@ impl FlowRun {
                 _ => self.payload.text.clone(),
             }
         });
-        let inputs = self.inputs_block(&state, Some(path));
+        let inputs = self.inputs_block_with(&state, Some(path), local_data);
         let sees = self.node(path).and_then(|node| node.kind.agent()).is_some_and(|agent| agent.sees_conversation);
         let work = if sees && !self.cx.conversation.trim().is_empty() {
             format!("# The conversation so far\n\n{}\n\n# Your task\n\n{work}", self.cx.conversation.trim())
@@ -1235,6 +1369,7 @@ impl FlowRun {
             return;
         };
         self.enter(&input);
+        self.lock().reached.insert(input.clone());
         self.set_node(&input, NodeState::Done, None);
         let work = Payload { from: Some(input.clone()), ..work };
         self.fire(&input, "task", &work);
@@ -1366,10 +1501,12 @@ impl FlowRun {
                 .collect()
         };
         for path in unreached {
-            let why = self.not_handed_work(&path).or_else(|| {
-                let step = self.idle_steps().into_iter().find(|step| step.after.contains(&*path))?;
-                Some(format!("{} had nothing to do", self.title(&step.node)))
-            });
+            let why = self
+                .idle_steps()
+                .into_iter()
+                .find(|step| step.after.contains(&*path))
+                .map(|step| format!("{} had nothing to do", self.title(&step.node)))
+                .or_else(|| self.not_handed_work(&path));
             self.set_node(&path, NodeState::Skipped, why);
         }
         self.flush_spend(true);
@@ -1402,19 +1539,123 @@ impl FlowRun {
         (self.cx.wake)();
     }
 
-    /// Why the built-in flow's agent node at `path` never ran: its lead
-    /// works alone by default and hands work out only when it pays; its
-    /// reviewer, what the lead's last turn found (`subagent::policy`).
-    /// `None` for any other node.
+    /// Why the node at `path` never ran: in the built-in flow, its lead works
+    /// alone by default and hands work out only when it pays (`subagent::policy`);
+    /// in custom flows, whether a parent never delegated to it, an upstream
+    /// branch took another path, or an upstream step never ran.
     fn not_handed_work(&self, path: &NodePath) -> Option<String> {
         use crate::subagent::policy;
-        if !self.compiled.is_builtin() {
-            return None;
+        if self.compiled.is_builtin() {
+            let node = self.compiled.flow.graph.nodes.iter().find(|node| node.id.as_str() == &**path)?;
+            let NodeKind::Agent(agent) = &node.kind else { return None };
+            let noted = policy::is_reviewer(&agent.role).then(|| self.lock().unreviewed.clone()).flatten();
+            return Some(noted.unwrap_or_else(|| policy::not_handed_work(&agent.role)));
         }
-        let node = self.compiled.flow.graph.nodes.iter().find(|node| node.id.as_str() == &**path)?;
-        let NodeKind::Agent(agent) = &node.kind else { return None };
-        let noted = policy::is_reviewer(&agent.role).then(|| self.lock().unreviewed.clone()).flatten();
-        Some(noted.unwrap_or_else(|| policy::not_handed_work(&agent.role)))
+        let (prefix, id) = split(path);
+        let graph = graph_at(&self.compiled.flow, prefix)?;
+        let target_node = graph.node(&dove_flow::NodeId::new(id))?;
+        let title = self.title(path);
+        let state = self.lock();
+        let reached = |node_id: &str| state.reached.contains(&*format!("{prefix}{node_id}"));
+        let failed = |node_id: &str| matches!(state.nodes.get(&*format!("{prefix}{node_id}")), Some(NodeState::Failed(_)));
+        let mut delegators: Vec<String> = Vec::new();
+        let mut ran_delegators: Vec<String> = Vec::new();
+        let mut failed_delegators: Vec<String> = Vec::new();
+        for wire in &graph.wires {
+            if wire.kind == WireKind::HandsWorkTo && wire.from.port.as_str() == "hands" && wire.to.node.as_str() == id {
+                let parent_path = format!("{prefix}{}", wire.from.node);
+                let parent_title = self.title(&parent_path);
+                if reached(wire.from.node.as_str()) {
+                    if failed(wire.from.node.as_str()) {
+                        if !failed_delegators.contains(&parent_title) {
+                            failed_delegators.push(parent_title);
+                        }
+                    } else if !ran_delegators.contains(&parent_title) {
+                        ran_delegators.push(parent_title);
+                    }
+                } else if !delegators.contains(&parent_title) {
+                    delegators.push(parent_title);
+                }
+            }
+        }
+        if !ran_delegators.is_empty() {
+            return Some(format!("{} finished without delegating to ‘{title}’.", ran_delegators.join(", ")));
+        }
+        if !failed_delegators.is_empty() {
+            return Some(format!("Skipped because {} failed.", failed_delegators.join(", ")));
+        }
+        if !delegators.is_empty() {
+            return Some(format!("Skipped because {} never ran.", delegators.join(", ")));
+        }
+        let incoming: Vec<&dove_flow::Wire> = graph
+            .wires
+            .iter()
+            .filter(|wire| {
+                wire.to.node.as_str() == id
+                    && wire.retry.is_none()
+                    && dove_flow::validate::activates(&target_node.kind, wire.to.port.as_str())
+                    && (matches!(wire.kind, WireKind::RunsNext | WireKind::Results)
+                        || (wire.kind == WireKind::HandsWorkTo && wire.from.port.as_str() != "hands"))
+            })
+            .collect();
+        if let Some(branch) = incoming.iter().find(|wire| {
+            wire.kind == WireKind::RunsNext
+                && reached(wire.from.node.as_str())
+                && graph.node(&wire.from.node).is_some_and(|node| {
+                    let is_branch = matches!(
+                        node.kind,
+                        NodeKind::Branch { .. }
+                            | NodeKind::RunTests { .. }
+                            | NodeKind::Build { .. }
+                            | NodeKind::AskMeFirst { .. }
+                            | NodeKind::LoopUntil { .. }
+                            | NodeKind::RunCommand { .. }
+                            | NodeKind::Commit { .. }
+                            | NodeKind::OpenPullRequest { .. }
+                            | NodeKind::McpTool { .. }
+                    );
+                    if !is_branch {
+                        return false;
+                    }
+                    if !failed(wire.from.node.as_str()) {
+                        return true;
+                    }
+                    // If the branching tool node failed, only call it "took another path"
+                    // when its failure branch (`no` / `failed`) is actually wired.
+                    let fail_port = if matches!(node.kind, NodeKind::RunTests { .. } | NodeKind::Build { .. }) { "no" } else { "failed" };
+                    graph.wires.iter().any(|other| {
+                        other.from.node == wire.from.node && other.kind == WireKind::RunsNext && other.from.port.as_str() == fail_port
+                    })
+                })
+        }) {
+            let from = self.title(&format!("{prefix}{}", branch.from.node));
+            return Some(format!("Skipped because ‘{from}’ took another path."));
+        }
+        let mut failed_upstreams: Vec<String> = Vec::new();
+        let mut unreached_upstreams: Vec<String> = Vec::new();
+        for wire in &incoming {
+            let name = self.title(&format!("{prefix}{}", wire.from.node));
+            if failed(wire.from.node.as_str()) {
+                if !failed_upstreams.contains(&name) {
+                    failed_upstreams.push(name);
+                }
+            } else if !reached(wire.from.node.as_str()) && !unreached_upstreams.contains(&name) {
+                unreached_upstreams.push(name);
+            }
+        }
+        if !failed_upstreams.is_empty() {
+            return Some(format!("Skipped because {} failed.", failed_upstreams.join(", ")));
+        }
+        if !unreached_upstreams.is_empty() {
+            return Some(format!("Skipped because {} never ran.", unreached_upstreams.join(", ")));
+        }
+        if self.abort.is_aborted() || self.budget.stopped() {
+            return Some("Skipped because the run was stopped.".to_owned());
+        }
+        if !incoming.is_empty() {
+            return Some("Skipped because not all upstream steps arrived.".to_owned());
+        }
+        None
     }
 
     /// Why the reviewer didn't start on the lead's change, for its node as
@@ -1965,7 +2206,7 @@ impl FlowRun {
     /// A seat for a copy of `node` (the spawner, before it starts one):
     /// `Ok(None)` when the run stopped first, `Err(why)` when a limit (a
     /// team's, a "can ask" wire's) refuses another copy.
-    pub fn admit(&self, node: &NodePath, abort: &AbortSignal) -> Result<Option<Admission>, String> {
+    pub fn admit(&self, node: &NodePath, flow_copy: bool, abort: &AbortSignal) -> Result<Option<Admission>, String> {
         // A team's limits: questions to members and spend, a run.
         if self.is_member(node)
             && let Some((team, swarm)) = self.team_of(node)
@@ -1994,19 +2235,16 @@ impl FlowRun {
             }
         }
         // Asked by another agent: at most as often as its "can ask" wires say.
-        if let Some(limit) = self.ask_limit(node) {
+        if !flow_copy && let Some(limit) = self.ask_limit(node) {
             let mut state = self.lock();
-            let flow_copy = state.flow_pending.get(node).copied().unwrap_or(0) > 0;
-            if !flow_copy {
-                let asked = state.asked.entry(node.clone()).or_default();
-                if *asked >= limit {
-                    drop(state);
-                    let why = format!("{} was asked {limit} times already, its limit for this run.", self.title(node));
-                    log::info!("flow: {why}");
-                    return Err(why);
-                }
-                *asked += 1;
+            let asked = state.asked.entry(node.clone()).or_default();
+            if *asked >= limit {
+                drop(state);
+                let why = format!("{} was asked {limit} times already, its limit for this run.", self.title(node));
+                log::info!("flow: {why}");
+                return Err(why);
             }
+            *asked += 1;
         }
         Ok(self.gates.admit(node, abort))
     }

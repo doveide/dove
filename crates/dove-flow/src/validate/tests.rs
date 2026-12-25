@@ -851,6 +851,445 @@ fn w07_a_flow_without_a_budget() {
 }
 
 #[test]
+fn multi_hop_parallel_joins_and_w08_non_forked_convergence() {
+    // 2-hop parallel pipeline: OnPrompt -> [E1..E4] -> [V1..V4] -> LeadVerifier -> Report.
+    let mut nodes = vec![n("p", NodeKind::OnPrompt), n("lv", agent("Lead verifier")), n("r", report())];
+    let mut wires: Vec<(&str, &str)> = vec![("lv.then", "r.report"), ("lv.result", "r.results")];
+    let e_ids = ["e1", "e2", "e3", "e4"];
+    let v_ids = ["v1", "v2", "v3", "v4"];
+    for i in 0..4 {
+        nodes.push(n(e_ids[i], agent(&format!("Engineer {}", i + 1))));
+        nodes.push(n(v_ids[i], agent(&format!("Verifier {}", i + 1))));
+    }
+    wires.extend([
+        ("p.then", "e1.start"),
+        ("p.task", "e1.task"),
+        ("p.then", "e2.start"),
+        ("p.task", "e2.task"),
+        ("p.then", "e3.start"),
+        ("p.task", "e3.task"),
+        ("p.then", "e4.start"),
+        ("p.task", "e4.task"),
+        ("e1.then", "v1.start"),
+        ("e1.result", "v1.inputs"),
+        ("e2.then", "v2.start"),
+        ("e2.result", "v2.inputs"),
+        ("e3.then", "v3.start"),
+        ("e3.result", "v3.inputs"),
+        ("e4.then", "v4.start"),
+        ("e4.result", "v4.inputs"),
+        ("v1.then", "lv.start"),
+        ("v1.result", "lv.inputs"),
+        ("v2.then", "lv.start"),
+        ("v2.result", "lv.inputs"),
+        ("v3.then", "lv.start"),
+        ("v3.result", "lv.inputs"),
+        ("v4.then", "lv.start"),
+        ("v4.result", "lv.inputs"),
+    ]);
+    let pipeline = make(nodes, &wires);
+    none(&pipeline, "F14");
+    none(&pipeline, "W08");
+    assert_eq!(exec_join_count(&pipeline.graph, &NodeId::new("lv")), 4);
+
+    // Parallel node 2-hop fan-out also joins cleanly.
+    let par_flow = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("par", NodeKind::Parallel { lanes: 2 }),
+            n("e1", agent("Engineer 1")),
+            n("e2", agent("Engineer 2")),
+            n("v1", agent("Verifier 1")),
+            n("v2", agent("Verifier 2")),
+            n("lv", agent("Lead verifier")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "par.start"),
+            ("p.task", "par.task"),
+            ("par.a", "e1.task"),
+            ("par.b", "e2.task"),
+            ("e1.then", "v1.start"),
+            ("e1.result", "v1.inputs"),
+            ("e2.then", "v2.start"),
+            ("e2.result", "v2.inputs"),
+            ("v1.then", "lv.start"),
+            ("v1.result", "lv.inputs"),
+            ("v2.then", "lv.start"),
+            ("v2.result", "lv.inputs"),
+            ("lv.then", "r.report"),
+            ("lv.result", "r.results"),
+        ],
+    );
+    none(&par_flow, "W08");
+    assert_eq!(exec_join_count(&par_flow.graph, &NodeId::new("lv")), 2);
+
+    // Fork arm with an internal Branch merges without deadlock (2 arms, not 3).
+    let branched_fork = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("chk", NodeKind::Branch { condition: crate::model::Condition::Passed }),
+            n("a", agent("Path A")),
+            n("b", agent("Path B")),
+            n("h", agent("Helper")),
+            n("j", agent("Join")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "chk.check"),
+            ("p.then", "h.start"),
+            ("p.task", "h.task"),
+            ("chk.yes", "a.start"),
+            ("p.task", "a.task"),
+            ("chk.no", "b.start"),
+            ("p.task", "b.task"),
+            ("a.then", "j.start"),
+            ("a.result", "j.inputs"),
+            ("b.then", "j.start"),
+            ("b.result", "j.inputs"),
+            ("h.then", "j.start"),
+            ("h.result", "j.inputs"),
+            ("j.then", "r.report"),
+        ],
+    );
+    assert_eq!(exec_join_count(&branched_fork.graph, &NodeId::new("j")), 2);
+
+    // Non-forked convergence under `can ask` (not started together in parallel) triggers W08 and has join count 0.
+    let delegated = grow(
+        vec![
+            n("e1", agent("Engineer 1")),
+            n("e2", agent("Engineer 2")),
+            n("v1", agent("Verifier 1")),
+            n("v2", agent("Verifier 2")),
+            n("lv", agent("Lead verifier")),
+        ],
+        &[
+            ("lead.hands", "e1.task"),
+            ("lead.hands", "e2.task"),
+            ("e1.then", "v1.start"),
+            ("e1.result", "v1.inputs"),
+            ("e2.then", "v2.start"),
+            ("e2.result", "v2.inputs"),
+            ("v1.then", "lv.start"),
+            ("v1.result", "lv.inputs"),
+            ("v2.then", "lv.start"),
+            ("v2.result", "lv.inputs"),
+        ],
+    );
+    assert_eq!(exec_join_count(&delegated.graph, &NodeId::new("lv")), 0);
+    assert_eq!(one(&delegated, "W08").at, vec![node_at("lv")]);
+}
+
+#[test]
+fn w09_w10_w11_catch_ask_limit_lead_edit_and_dead_end_traps() {
+    // W09: copies > can-ask limit.
+    let eng = with(agent("Engineer"), |a| {
+        a.limits.copies = 4;
+        a.limits.own_worktree = true;
+    });
+    let mut flow = grow(vec![n("e", eng)], &[("lead.hands", "e.task")]);
+    flow.graph.wires.last_mut().unwrap().ask = Some(crate::model::Ask::default()); // max: 3
+    assert_eq!(one(&flow, "W09").at, vec![node_at("e")]);
+    flow.graph.wires.last_mut().unwrap().ask.as_mut().unwrap().max = 4;
+    none(&flow, "W09");
+
+    // W10: custom TeamLead with EditFiles and delegated children warns; built-in does not.
+    let mut custom_lead = base();
+    custom_lead.graph.nodes[1].kind = with(lead("Lead"), |l| {
+        l.tools.builtin.insert(Builtin::EditFiles);
+    });
+    custom_lead.graph.nodes.push(n("e", agent("Engineer")));
+    custom_lead.graph.wires.push(Wire {
+        id: WireId::new("w99"),
+        kind: WireKind::HandsWorkTo,
+        from: end("lead.hands"),
+        to: end("e.task"),
+        retry: None,
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
+    });
+    assert_eq!(one(&custom_lead, "W10").at, vec![node_at("lead")]);
+    let mut builtin_lead = custom_lead.clone();
+    builtin_lead.id = FlowId::new(BUILTIN_ID);
+    none(&builtin_lead, "W10");
+
+    // W11: flow-run node whose outputs go nowhere when Report to you exists elsewhere.
+    let dead_end = grow(vec![n("orphan", agent("Orphan verifier"))], &[("lead.then", "orphan.start"), ("lead.result", "orphan.inputs")]);
+    assert_eq!(one(&dead_end, "W11").at, vec![node_at("orphan")]);
+}
+
+#[test]
+fn nested_fork_in_branch_loop_and_shortcut_join_clauses_are_exact() {
+    // Nested fork inside a Branch arm: Parallel splits into Branch + Y;
+    // Branch.yes forks X1a & X1b; Branch.no runs X2; all converge on J.
+    // Exact CNF clauses: {X1a, X2}, {X1b, X2}, {Y} (3 clauses, not collapsed to 2).
+    let nested = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("par", NodeKind::Parallel { lanes: 2 }),
+            n("b", NodeKind::Branch { condition: Condition::Passed }),
+            n("x1a", agent("X1a")),
+            n("x1b", agent("X1b")),
+            n("x2", agent("X2")),
+            n("y", agent("Y")),
+            n("j", agent("Join")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "par.start"),
+            ("p.task", "par.task"),
+            ("par.a", "b.check"),
+            ("par.b", "y.task"),
+            ("b.yes", "x1a.start"),
+            ("b.yes", "x1b.start"),
+            ("b.no", "x2.start"),
+            ("p.task", "x1a.task"),
+            ("p.task", "x1b.task"),
+            ("p.task", "x2.task"),
+            ("x1a.then", "j.start"),
+            ("x1b.then", "j.start"),
+            ("x2.then", "j.start"),
+            ("y.then", "j.start"),
+            ("x1a.result", "j.inputs"),
+            ("x1b.result", "j.inputs"),
+            ("x2.result", "j.inputs"),
+            ("y.result", "j.inputs"),
+            ("j.then", "r.report"),
+        ],
+    );
+    let y_wire = nested
+        .graph
+        .wires
+        .iter()
+        .find(|w| w.from.node.as_str() == "y" && w.to.node.as_str() == "j" && w.kind == WireKind::RunsNext)
+        .unwrap();
+    let clauses = exec_join_arms(&nested.graph, &NodeId::new("j"), "start", &y_wire.id);
+    let mut clause_sources: Vec<Vec<&str>> = clauses
+        .iter()
+        .map(|arm| {
+            let mut src: Vec<&str> = arm.iter().map(|w| w.from.node.as_str()).collect();
+            src.sort_unstable();
+            src
+        })
+        .collect();
+    clause_sources.sort();
+    assert_eq!(clause_sources, vec![vec!["x1a", "x2"], vec!["x1b", "x2"], vec!["y"]]);
+    none(&nested, "W08");
+
+    // LoopUntil.body fork + LoopUntil.again back-edge: join inside loop waits for 2;
+    // LoopUntil.again does not self-block or emit W08.
+    let looped = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("lp", NodeKind::LoopUntil { condition: Condition::Contains { text: "ok".into() }, max_rounds: 3 }),
+            n("a", agent("A")),
+            n("b", agent("B")),
+            n("j", agent("Join")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "lp.start"),
+            ("lp.body", "a.start"),
+            ("lp.body", "b.start"),
+            ("p.task", "a.task"),
+            ("p.task", "b.task"),
+            ("a.then", "j.start"),
+            ("b.then", "j.start"),
+            ("a.result", "j.inputs"),
+            ("b.result", "j.inputs"),
+            ("j.then", "lp.again"),
+            ("j.result", "lp.value"),
+            ("lp.done", "r.report"),
+        ],
+    );
+    assert_eq!(exec_join_count(&looped.graph, &NodeId::new("j")), 2);
+    assert_eq!(exec_join_count(&looped.graph, &NodeId::new("lp")), 0);
+    none(&looped, "W08");
+
+    // Direct-from-fork shortcut: OnPrompt -> A -> J and OnPrompt -> J directly.
+    let shortcut = make(
+        vec![n("p", NodeKind::OnPrompt), n("a", agent("A")), n("j", agent("Join")), n("r", report())],
+        &[
+            ("p.then", "a.start"),
+            ("p.task", "a.task"),
+            ("a.then", "j.start"),
+            ("p.then", "j.start"),
+            ("p.task", "j.task"),
+            ("j.then", "r.report"),
+        ],
+    );
+    assert_eq!(exec_join_count(&shortcut.graph, &NodeId::new("j")), 2);
+    none(&shortcut, "W08");
+
+    // RunTests.yes fan-out joins cleanly without W08.
+    let tests_fork = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("t", NodeKind::RunTests { title: "Tests".into(), filter: None, command: None }),
+            n("a", agent("A")),
+            n("b", agent("B")),
+            n("j", agent("Join")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "t.check"),
+            ("t.yes", "a.start"),
+            ("t.yes", "b.start"),
+            ("p.task", "a.task"),
+            ("p.task", "b.task"),
+            ("a.then", "j.start"),
+            ("b.then", "j.start"),
+            ("a.result", "j.inputs"),
+            ("b.result", "j.inputs"),
+            ("j.then", "r.report"),
+        ],
+    );
+    assert_eq!(exec_join_count(&tests_fork.graph, &NodeId::new("j")), 2);
+    none(&tests_fork, "W08");
+}
+
+#[test]
+fn w08_w09_w10_w11_avoid_false_positives() {
+    // W08 does not warn on mutually exclusive Branch reconvergence or ReportToYou.
+    let branched = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("b", NodeKind::Branch { condition: Condition::Passed }),
+            n("a", agent("Yes path")),
+            n("c", agent("No path")),
+            n("after", agent("After")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "b.check"),
+            ("b.yes", "a.start"),
+            ("b.no", "c.start"),
+            ("p.task", "a.task"),
+            ("p.task", "c.task"),
+            ("a.then", "after.start"),
+            ("c.then", "after.start"),
+            ("a.result", "after.inputs"),
+            ("c.result", "after.inputs"),
+            ("after.then", "r.report"),
+        ],
+    );
+    none(&branched, "W08");
+
+    // W08 DOES warn when RunTests `then` and `yes` both fire and reconverge (they are not mutually exclusive).
+    let tests_then_and_yes = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("t", NodeKind::RunTests { title: "Tests".into(), filter: None, command: None }),
+            n("a", agent("Always")),
+            n("b", agent("OnPass")),
+            n("after", agent("After")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "t.check"),
+            ("t.then", "a.start"),
+            ("t.yes", "b.start"),
+            ("p.task", "a.task"),
+            ("p.task", "b.task"),
+            ("a.then", "after.start"),
+            ("b.then", "after.start"),
+            ("after.then", "r.report"),
+        ],
+    );
+    assert_eq!(one(&tests_then_and_yes, "W08").at, vec![node_at("after")]);
+
+    // W08 does not warn when RunTests `yes` and `no` reconverge (those are mutually exclusive).
+    let tests_yes_and_no = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("t", NodeKind::RunTests { title: "Tests".into(), filter: None, command: None }),
+            n("a", agent("OnPass")),
+            n("b", agent("OnFail")),
+            n("after", agent("After")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "t.check"),
+            ("t.yes", "a.start"),
+            ("t.no", "b.start"),
+            ("p.task", "a.task"),
+            ("p.task", "b.task"),
+            ("a.then", "after.start"),
+            ("b.then", "after.start"),
+            ("after.then", "r.report"),
+        ],
+    );
+    none(&tests_yes_and_no, "W08");
+
+    // W08 does not warn on disjoint triggers converging on a shared step.
+    let multi_trigger = make(
+        vec![
+            n("p", NodeKind::OnPrompt),
+            n("sched", NodeKind::OnSchedule { schedule: Schedule::Daily { at: "09:00".into() } }),
+            n("a", agent("Interactive")),
+            n("b", agent("Scheduled")),
+            n("shared", agent("Shared")),
+            n("r", report()),
+        ],
+        &[
+            ("p.then", "a.start"),
+            ("p.task", "a.task"),
+            ("sched.then", "b.start"),
+            ("sched.task", "b.task"),
+            ("a.then", "shared.start"),
+            ("b.then", "shared.start"),
+            ("a.result", "shared.inputs"),
+            ("b.result", "shared.inputs"),
+            ("shared.then", "r.report"),
+        ],
+    );
+    none(&multi_trigger, "W08");
+
+    // W11 does not warn on a sibling verifier behind a `can ask` delegation wire.
+    let mut sibling = grow(
+        vec![n("eng", agent("Engineer")), n("ver", agent("Verifier"))],
+        &[("lead.hands", "eng.task"), ("eng.then", "ver.start"), ("eng.result", "ver.inputs")],
+    );
+    sibling.graph.wires.iter_mut().find(|w| w.to.node.as_str() == "eng").unwrap().ask = Some(crate::model::Ask::default());
+    none(&sibling, "W11");
+
+    // W09 ignores CanTalk wires even if `ask` is populated on them.
+    let eng = with(agent("Engineer"), |a| {
+        a.limits.copies = 4;
+        a.limits.own_worktree = true;
+    });
+    let mut talk_flow = grow(vec![n("e", eng)], &[("lead.hands", "e.task"), ("e.talk", "lead.talk")]);
+    for w in &mut talk_flow.graph.wires {
+        if w.kind == WireKind::HandsWorkTo {
+            w.ask = Some(crate::model::Ask { max: 4, ..Default::default() });
+        } else if w.kind == WireKind::CanTalk {
+            w.ask = Some(crate::model::Ask { max: 1, both_ways: true, ..Default::default() });
+        }
+    }
+    none(&talk_flow, "W09");
+
+    // W10 does not warn on copied built-in "flock" template.
+    let mut flock_copy = base();
+    flock_copy.template = Some("flock".into());
+    flock_copy.graph.nodes[1].kind = with(lead("Lead"), |l| {
+        l.tools.builtin.insert(Builtin::EditFiles);
+    });
+    flock_copy.graph.nodes.push(n("e", agent("Engineer")));
+    flock_copy.graph.wires.push(Wire {
+        id: WireId::new("w99"),
+        kind: WireKind::HandsWorkTo,
+        from: end("lead.hands"),
+        to: end("e.task"),
+        retry: None,
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
+    });
+    none(&flock_copy, "W10");
+}
+
+#[test]
 fn errors_come_first() {
     let mut flow = chain(2);
     flow.limits.budget = None;

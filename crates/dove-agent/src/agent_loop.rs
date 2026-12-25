@@ -6301,6 +6301,11 @@ pub(crate) fn system_prompt(
     } else {
         Vec::new()
     };
+    let flow_children = if !flow.is_builtin() && spawns {
+        flow.children_of(node).into_iter().map(|child| (child.def.name.clone(), child.def.description.clone())).collect()
+    } else {
+        Vec::new()
+    };
     let inputs = PromptInputs {
         tools,
         on_demand,
@@ -6310,6 +6315,7 @@ pub(crate) fn system_prompt(
         roles,
         leads: lead,
         flow: !flow.is_builtin(),
+        flow_children,
         max_agents: (!flow.is_builtin()).then_some(flow.limits.max_agents),
         ..PromptInputs::discover(cwd, main, &home, &shared.agent_dir)
     };

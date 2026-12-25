@@ -759,14 +759,18 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   session's flow (the built-in one is today's Flock). When On prompt reaches one agent first,
   that agent is the chat's own (entry mode): nodes before it run first and their outputs reach
   it as an `# Inputs` block, and its "when done" fires once its turn ended and nothing it
-  started still runs. Otherwise the session runs no model (conductor mode): the flow starts its
+  started still runs; custom flow leads see their wired `can ask` agents listed by name and
+  purpose directly in `# Agents`. Otherwise the session runs no model (conductor mode): the flow starts its
   agents, a message while it runs goes to them, the report's summary is the answer, and the
   next prompt starts a new run with the last report as context. Runs-next wires move tokens
-  (fan-out, Parallel, Wait for all joining results, Loop until, Branch, Ask me first through the
+  (fan-out, multi-hop parallel joins across arbitrary pipeline depth matching the editor's
+  `waits for …` badge, Parallel, Wait for all joining results, Loop until, Branch, Ask me first through the
   approval card); tool nodes call the session's own `bash`, `build`, `git` and MCP tools under
-  its approval policy; a check after a delegated agent runs in that agent's copy of the repo,
-  and a retry wire revives the same copy with the failure as its instruction, so its parent
-  reads one result. Swarms are scopes of the same run. Report to you runs once when the run
+  its approval policy; checks, retries, and sibling continuations after a delegated agent run even
+  over UI-created `can ask` wires, in that agent's copy of the repo, so its parent reads one result.
+  Structural validation warns on non-forked `then` convergences (`W08`), `copies` exceeding `can ask`
+  call limits (`W09`), custom `TeamLead` nodes with `Edit files` and delegated children (`W10`), and
+  dead-end flow-run nodes (`W11`), and custom flows record clear skip reasons for unreached nodes. Swarms are scopes of the same run. Report to you runs once when the run
   settles, filtered by its outcome, and posts to MCP destinations (a Test run only shows what
   it would post); its Changes line counts what the run changed since it began, the new files it
   created too, not what was uncommitted before. A step that says it had nothing to do (`yield`

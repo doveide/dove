@@ -1544,13 +1544,17 @@ impl FlowCanvas {
                     cx.emit(CanvasEvent::Notice("It can ask that one already.".into()));
                     return;
                 }
+                let copies =
+                    self.doc.read(cx).graph().node(&asked).and_then(|node| node.kind.agent()).map_or(1, |agent| agent.limits.copies);
+                let mut ask = Ask::default();
+                ask.max = ask.max.max(copies.min(u16::from(u8::MAX)) as u8);
                 let mut wire = Wire::new(
                     WireId::new(""),
                     WireKind::HandsWorkTo,
                     PortRef { node: asker, port: PortId::new("hands") },
                     PortRef { node: asked, port: PortId::new("task") },
                 );
-                wire.ask = Some(Ask::default());
+                wire.ask = Some(ask);
                 let id = self.doc.update(cx, |doc, cx| {
                     doc.connect(wire, None, cx);
                     doc.graph().wires.last().map(|wire| wire.id.clone())

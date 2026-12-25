@@ -307,3 +307,132 @@ fn can_talk_diamonds_and_can_ask_footer_work_for_agents_and_teams() {
     assert_eq!(asked_team.helper.as_ref().map(|h| h.label.as_str()), Some("can be asked"));
     assert!(asked_team.ports.iter().any(|slot| slot.side == Side::Helper && slot.port.id.as_str() == "task"));
 }
+
+#[test]
+fn waits_for_badge_only_shows_for_real_parallel_fork_joins() {
+    let agent = |role: &str| NodeKind::Agent(AgentNode { role: role.into(), purpose: format!("{role} work."), ..AgentNode::default() });
+    // Real 2-hop parallel pipeline: OnPrompt -> E1..E4 -> V1..V4 -> LV => "waits for all 4".
+    let mut f = Flow {
+        id: FlowId::new("join-test"),
+        name: "Join".into(),
+        summary: String::new(),
+        rev: 1,
+        limits: dove_flow::FlowLimits::default(),
+        talk: dove_flow::TalkMode::Wired,
+        graph: Graph {
+            comments: Vec::new(),
+            nodes: vec![
+                node("p", [0., 0.], NodeKind::OnPrompt),
+                node("e1", [200., 0.], agent("Engineer 1")),
+                node("e2", [200., 200.], agent("Engineer 2")),
+                node("e3", [200., 400.], agent("Engineer 3")),
+                node("e4", [200., 600.], agent("Engineer 4")),
+                node("v1", [400., 0.], agent("Verifier 1")),
+                node("v2", [400., 200.], agent("Verifier 2")),
+                node("v3", [400., 400.], agent("Verifier 3")),
+                node("v4", [400., 600.], agent("Verifier 4")),
+                node("lv", [600., 300.], agent("Lead verifier")),
+            ],
+            wires: vec![
+                wire("w1", WireKind::RunsNext, ("p", "then"), ("e1", "start")),
+                wire("w2", WireKind::RunsNext, ("p", "then"), ("e2", "start")),
+                wire("w3", WireKind::RunsNext, ("p", "then"), ("e3", "start")),
+                wire("w4", WireKind::RunsNext, ("p", "then"), ("e4", "start")),
+                wire("w5", WireKind::RunsNext, ("e1", "then"), ("v1", "start")),
+                wire("w6", WireKind::RunsNext, ("e2", "then"), ("v2", "start")),
+                wire("w7", WireKind::RunsNext, ("e3", "then"), ("v3", "start")),
+                wire("w8", WireKind::RunsNext, ("e4", "then"), ("v4", "start")),
+                wire("w9", WireKind::RunsNext, ("v1", "then"), ("lv", "start")),
+                wire("w10", WireKind::RunsNext, ("v2", "then"), ("lv", "start")),
+                wire("w11", WireKind::RunsNext, ("v3", "then"), ("lv", "start")),
+                wire("w12", WireKind::RunsNext, ("v4", "then"), ("lv", "start")),
+            ],
+        },
+        swarms: BTreeMap::new(),
+        template: None,
+        guards: Vec::new(),
+        origin: None,
+    };
+    assert_eq!(laid(&f, "lv", false).tag.as_deref(), Some("waits for all 4"));
+
+    // Replace the parallel fork with `can ask` delegation: LV will NOT wait for all 4,
+    // so the card must not show a misleading "waits for all 4" badge.
+    f.graph.nodes.push(node("lead", [100., 0.], NodeKind::TeamLead(AgentNode { role: "Lead".into(), ..AgentNode::default() })));
+    f.graph.wires.retain(|w| !["w1", "w2", "w3", "w4"].contains(&w.id.as_str()));
+    f.graph.wires.extend([
+        wire("w1", WireKind::RunsNext, ("p", "then"), ("lead", "start")),
+        wire("wa1", WireKind::HandsWorkTo, ("lead", "hands"), ("e1", "task")),
+        wire("wa2", WireKind::HandsWorkTo, ("lead", "hands"), ("e2", "task")),
+        wire("wa3", WireKind::HandsWorkTo, ("lead", "hands"), ("e3", "task")),
+        wire("wa4", WireKind::HandsWorkTo, ("lead", "hands"), ("e4", "task")),
+    ]);
+    assert_eq!(laid(&f, "lv", false).tag, None);
+}
+
+#[test]
+fn waits_for_badge_omits_report_and_swarm_branch_reconvergence() {
+    let agent = |role: &str| NodeKind::Agent(AgentNode { role: role.into(), purpose: format!("{role} work."), ..AgentNode::default() });
+    let swarm_id = SwarmId::new("team");
+    let swarm_graph = Graph {
+        comments: Vec::new(),
+        nodes: vec![
+            node("si", [0., 0.], NodeKind::SwarmInput),
+            node("br", [150., 0.], NodeKind::Branch { condition: dove_flow::Condition::Passed }),
+            node("a", [300., 0.], agent("A")),
+            node("b", [300., 200.], agent("B")),
+            node("j", [500., 100.], agent("Join")),
+        ],
+        wires: vec![
+            wire("s1", WireKind::RunsNext, ("si", "then"), ("br", "check")),
+            wire("s2", WireKind::RunsNext, ("br", "yes"), ("a", "start")),
+            wire("s3", WireKind::RunsNext, ("br", "no"), ("b", "start")),
+            wire("s4", WireKind::RunsNext, ("a", "then"), ("j", "start")),
+            wire("s5", WireKind::RunsNext, ("b", "then"), ("j", "start")),
+        ],
+    };
+    let mut swarms = BTreeMap::new();
+    swarms.insert(swarm_id.clone(), Swarm { name: "Team".into(), graph: swarm_graph, ..Swarm::default() });
+    let flow = Flow {
+        id: FlowId::new("report-swarm"),
+        name: "Report and swarm".into(),
+        summary: String::new(),
+        rev: 1,
+        limits: dove_flow::FlowLimits::default(),
+        talk: dove_flow::TalkMode::Wired,
+        graph: Graph {
+            comments: Vec::new(),
+            nodes: vec![
+                node("p", [0., 0.], NodeKind::OnPrompt),
+                node("e1", [200., 0.], agent("E1")),
+                node("e2", [200., 200.], agent("E2")),
+                node(
+                    "r",
+                    [400., 100.],
+                    NodeKind::ReportToYou(dove_flow::ReportNode {
+                        chat: true,
+                        destinations: Vec::new(),
+                        when: dove_flow::ReportWhen::Always,
+                    }),
+                ),
+            ],
+            wires: vec![
+                wire("w1", WireKind::RunsNext, ("p", "then"), ("e1", "start")),
+                wire("w2", WireKind::RunsNext, ("p", "then"), ("e2", "start")),
+                wire("w3", WireKind::RunsNext, ("e1", "then"), ("r", "report")),
+                wire("w4", WireKind::RunsNext, ("e2", "then"), ("r", "report")),
+            ],
+        },
+        swarms,
+        template: None,
+        guards: Vec::new(),
+        origin: None,
+    };
+    // ReportToYou never shows "waits for both".
+    assert_eq!(laid(&flow, "r", false).tag, None);
+    // Inside a Swarm (rooted at SwarmInput), mutually exclusive Branch reconvergence never shows "waits for both".
+    let sg = &flow.swarms[&swarm_id].graph;
+    let j_node = sg.node(&NodeId::new("j")).unwrap();
+    let j_card =
+        card(&CardCx { flow: &flow, graph: sg, in_team: true, reveal: false, connecting: false, talking: false, lifted: None }, j_node);
+    assert_eq!(j_card.tag, None);
+}
