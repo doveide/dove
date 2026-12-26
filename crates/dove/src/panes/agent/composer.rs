@@ -40,8 +40,8 @@ use std::{
 };
 
 use dove_agent::prompt::{
-    CommandKind, SlashCommand, builtin_commands, discover_slash_commands_with_env, find_command, format_command_prompt,
-    parse_mcp_prompt_args,
+    CommandKind, SlashCommand, builtin_commands, discover_slash_commands_with_env, extract_inline_skills, find_command,
+    format_command_prompt, format_inline_skills_prompt, parse_mcp_prompt_args,
 };
 use dove_agents::{Attachment, ContextBreakdown};
 #[cfg(feature = "voice")]
@@ -259,6 +259,11 @@ pub struct Composer {
     /// Last slash query token seen by `update_slash` (used to distinguish
     /// typing changes from async catalog refreshes).
     slash_query: Option<String>,
+    /// Start byte offset of the active `/` token (resetting dismissal when
+    /// moving to a different `/` token in the prompt).
+    slash_token_start: Option<usize>,
+    /// Last input selection/caret triple observed for cursor-driven slash updates.
+    slash_last_selection: Option<(usize, usize, usize)>,
     /// Whether the user explicitly moved selection in the current slash query
     /// (via Up/Down/Ctrl+P/Ctrl+N or pointer hover).
     slash_user_selected: bool,
@@ -360,10 +365,15 @@ impl Composer {
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    let value = input.read(cx).value();
+                    let (value, sel, cursor) = {
+                        let state = input.read(cx);
+                        (state.value(), state.selected_range(), state.cursor())
+                    };
+                    this.slash_last_selection = Some((sel.start, sel.end, cursor));
+                    let slash_cursor = sel.is_empty().then_some(cursor);
                     let empty = value.trim().is_empty();
                     let matches = this.matches_for(&value);
-                    let slash_changed = this.update_slash(&value, cx);
+                    let slash_changed = this.update_slash(&value, slash_cursor, cx);
                     let btw = this.allows_btw() && slash::btw_query(&value).is_some();
                     if empty != this.empty || matches != this.mention_matches || slash_changed || btw != this.btw_active {
                         this.empty = empty;
@@ -383,6 +393,25 @@ impl Composer {
                 InputEvent::Blur if !this.is_dictating() => cx.emit(ComposerEvent::Focused(false)),
                 _ => {}
             }),
+            cx.observe(&input, |this, input, cx| {
+                if this.steer_box.is_some() {
+                    return;
+                }
+                let (sel, cursor) = {
+                    let state = input.read(cx);
+                    (state.selected_range(), state.cursor())
+                };
+                let key = (sel.start, sel.end, cursor);
+                if this.slash_last_selection == Some(key) {
+                    return;
+                }
+                this.slash_last_selection = Some(key);
+                let value = input.read(cx).value();
+                let slash_cursor = sel.is_empty().then_some(cursor);
+                if this.update_slash(&value, slash_cursor, cx) {
+                    cx.notify();
+                }
+            }),
             #[cfg(feature = "voice")]
             cx.on_blur(&focus, window, |this, window, cx| {
                 if !this.input.focus_handle(cx).is_focused(window) {
@@ -400,6 +429,8 @@ impl Composer {
             slash_matches: Vec::new(),
             slash_selected: 0,
             slash_query: None,
+            slash_token_start: None,
+            slash_last_selection: None,
             slash_user_selected: false,
             slash_dismissed: false,
             slash_was_open: false,
@@ -630,9 +661,15 @@ impl Composer {
 
     fn put_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let caret = text.len();
+        self.put_text_with_caret(text, caret, window, cx);
+    }
+
+    fn put_text_with_caret(&mut self, text: String, caret: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let caret = caret.min(text.len());
         self.empty = text.trim().is_empty();
         self.mention_matches = self.matches_for(&text);
-        self.update_slash(&text, cx);
+        self.slash_last_selection = Some((caret, caret, caret));
+        self.update_slash(&text, Some(caret), cx);
         self.report_resume(&text, cx);
         self.input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
@@ -752,44 +789,71 @@ impl Composer {
         }
         let mut text = raw_text.clone();
         let mut is_btw = false;
-        let mut extra_skill_attachment: Option<Attachment> = None;
+        let mut extra_skill_attachments: Vec<Attachment> = Vec::new();
         let mut mcp_invocation: Option<(String, String, String, serde_json::Map<String, serde_json::Value>)> = None;
-        if self.steer_box.is_none()
-            && let Some((cmd_name, raw_args)) = slash::parse_invocation(&raw_text)
-            && let Some(cmd) = find_command(&self.slash_catalog, cmd_name).cloned()
-        {
-            match &cmd.kind {
-                CommandKind::BuiltIn if cmd.name == "btw" && self.allows_btw() => {
-                    is_btw = true;
-                    text = raw_args.to_string();
-                }
-                CommandKind::BuiltIn if cmd.name == "compact" => {
-                    self.run_compact_slash(window, cx);
-                    return;
-                }
-                CommandKind::BuiltIn => {}
-                CommandKind::Template { .. } => {
-                    if let Some(expanded) = format_command_prompt(&cmd, raw_args) {
-                        text = expanded;
+        let mut inline_scan_source: Option<String> = None;
+        if self.steer_box.is_none() {
+            let leading_matched = if let Some((cmd_name, raw_args)) = slash::parse_invocation(&raw_text)
+                && let Some(cmd) = find_command(&self.slash_catalog, cmd_name).cloned()
+            {
+                match &cmd.kind {
+                    CommandKind::BuiltIn if cmd.name == "btw" && self.allows_btw() => {
+                        is_btw = true;
+                        text = raw_args.to_string();
+                        inline_scan_source = Some(text.clone());
+                    }
+                    CommandKind::BuiltIn if cmd.name == "compact" => {
+                        self.run_compact_slash(window, cx);
+                        return;
+                    }
+                    CommandKind::BuiltIn => {}
+                    CommandKind::Template { .. } => {
+                        if let Some(expanded) = format_command_prompt(&cmd, raw_args) {
+                            text = expanded;
+                        }
+                        inline_scan_source = Some(raw_args.to_string());
+                    }
+                    CommandKind::Skill { path } => {
+                        extra_skill_attachments.push(Attachment::from_path(path));
+                        if let Some(expanded) = format_command_prompt(&cmd, raw_args) {
+                            text = expanded;
+                        }
+                        inline_scan_source = Some(raw_args.to_string());
+                    }
+                    CommandKind::McpPrompt { server, prompt_name, arguments } => {
+                        let parsed_args = parse_mcp_prompt_args(arguments, raw_args);
+                        mcp_invocation = Some((cmd.invoke_name.clone(), server.clone(), prompt_name.clone(), parsed_args));
                     }
                 }
-                CommandKind::Skill { path } => {
-                    extra_skill_attachment = Some(Attachment::from_path(path));
-                    if let Some(expanded) = format_command_prompt(&cmd, raw_args) {
-                        text = expanded;
+                true
+            } else {
+                false
+            };
+
+            let scan_text = if leading_matched { inline_scan_source.as_deref() } else { Some(raw_text.as_str()) };
+            if let Some(scan_text) = scan_text {
+                let inline_skills: Vec<&SlashCommand> = extract_inline_skills(scan_text, &self.slash_catalog)
+                    .into_iter()
+                    .filter(|skill| {
+                        let CommandKind::Skill { path } = &skill.kind else { return false };
+                        !extra_skill_attachments.iter().any(|existing| existing.path == *path)
+                    })
+                    .collect();
+                if !inline_skills.is_empty() {
+                    for skill in &inline_skills {
+                        if let CommandKind::Skill { path } = &skill.kind {
+                            extra_skill_attachments.push(Attachment::from_path(path));
+                        }
                     }
-                }
-                CommandKind::McpPrompt { server, prompt_name, arguments } => {
-                    let parsed_args = parse_mcp_prompt_args(arguments, raw_args);
-                    mcp_invocation = Some((cmd.invoke_name.clone(), server.clone(), prompt_name.clone(), parsed_args));
+                    text = format_inline_skills_prompt(&text, &inline_skills);
                 }
             }
         }
         let mut attachments = std::mem::take(&mut self.attachments);
-        if let Some(skill_attachment) = extra_skill_attachment
-            && !attachments.iter().any(|attachment| attachment.path == skill_attachment.path)
-        {
-            attachments.push(skill_attachment);
+        for skill_attachment in extra_skill_attachments {
+            if !attachments.iter().any(|attachment| attachment.path == skill_attachment.path) {
+                attachments.push(skill_attachment);
+            }
         }
         let mut mentions = Vec::new();
         for chip in self.pinned.iter().filter(|chip| !self.dismissed.contains(chip)) {
@@ -921,9 +985,16 @@ impl Composer {
         self.slash_matches.clear();
         self.slash_selected = 0;
         self.slash_query = None;
+        self.slash_token_start = None;
+        self.slash_last_selection = None;
         self.slash_user_selected = false;
         self.slash_dismissed = false;
         self.slash_was_open = false;
+    }
+
+    fn input_slash_cursor(&self, cx: &App) -> Option<usize> {
+        let state = self.input.read(cx);
+        state.selected_range().is_empty().then(|| state.cursor())
     }
 
     fn run_compact_slash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -958,7 +1029,8 @@ impl Composer {
                     this.slash_catalog = found;
                     this._slash_scan = None;
                     let value = this.input.read(cx).value();
-                    if this.update_slash(&value, cx) {
+                    let cursor = this.input_slash_cursor(cx);
+                    if this.update_slash(&value, cursor, cx) {
                         cx.notify();
                     }
                 });
@@ -966,17 +1038,19 @@ impl Composer {
         }));
     }
 
-    /// Recompute `slash_matches` for `text`; returns `true` when the visible
-    /// list or selection changed. Rescans disk/MCP each time `/` opens.
-    fn update_slash(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    /// Recompute `slash_matches` for `text` at `cursor`; returns `true` when
+    /// the visible list or selection changed. Rescans disk/MCP each time `/`
+    /// opens.
+    fn update_slash(&mut self, text: &str, cursor: Option<usize>, cx: &mut Context<Self>) -> bool {
         if self.steer_box.is_some() {
             return false;
         }
-        let Some(token) = slash::typing_token(text) else {
+        let Some((cursor, active)) = cursor.and_then(|c| slash::active_token(text, c).map(|tok| (c, tok))) else {
             let changed = !self.slash_matches.is_empty() || self.slash_dismissed || self.slash_was_open;
             self.slash_dismissed = false;
             self.slash_was_open = false;
             self.slash_query = None;
+            self.slash_token_start = None;
             self.slash_user_selected = false;
             self.slash_matches.clear();
             self.slash_selected = 0;
@@ -986,11 +1060,16 @@ impl Composer {
             self.slash_was_open = true;
             self.slash_dismissed = false;
             self.slash_user_selected = false;
+            self.slash_token_start = Some(active.range.start);
             self.rescan_slash(cx);
+        } else if self.slash_token_start != Some(active.range.start) {
+            self.slash_token_start = Some(active.range.start);
+            self.slash_dismissed = false;
+            self.slash_user_selected = false;
         }
-        let query_changed = self.slash_query.as_deref() != Some(token);
+        let query_changed = self.slash_query.as_deref() != Some(active.query);
         if query_changed {
-            self.slash_query = Some(token.to_owned());
+            self.slash_query = Some(active.query.to_owned());
             self.slash_user_selected = false;
         }
         if self.slash_dismissed {
@@ -1001,7 +1080,7 @@ impl Composer {
         let prev_name =
             self.slash_user_selected.then(|| self.slash_matches.get(self.slash_selected).map(|cmd| cmd.invoke_name.clone())).flatten();
         let allow_btw = self.allows_btw();
-        let next: Vec<SlashCommand> = slash::matches(text, &self.slash_catalog)
+        let next: Vec<SlashCommand> = slash::matches_at(text, cursor, &self.slash_catalog)
             .into_iter()
             .filter(|cmd| allow_btw || !(cmd.kind == CommandKind::BuiltIn && cmd.name == "btw"))
             .collect();
@@ -1234,16 +1313,19 @@ impl Composer {
 
     /// Pick a slash command from the popup (via Enter, Tab, or click).
     pub(super) fn pick_slash(&mut self, cmd: SlashCommand, from_enter: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if cmd.kind == CommandKind::BuiltIn && cmd.name == "compact" {
+        let current = self.input.read(cx).value();
+        let active = self.input_slash_cursor(cx).and_then(|cursor| slash::active_token(&current, cursor));
+        let at_start = active.as_ref().is_none_or(|token| token.at_start);
+        if at_start && cmd.kind == CommandKind::BuiltIn && cmd.name == "compact" {
             self.run_compact_slash(window, cx);
             return;
         }
-        if cmd.kind == CommandKind::BuiltIn && cmd.name == "resume" {
+        if at_start && cmd.kind == CommandKind::BuiltIn && cmd.name == "resume" {
             self.complete_slash("resume", window, cx);
             return;
         }
-        let current = self.input.read(cx).value();
-        let exact_match = slash::typing_token(&current).is_some_and(|typed| typed.eq_ignore_ascii_case(&cmd.invoke_name));
+        let exact_match =
+            active.as_ref().is_some_and(|token| token.query.eq_ignore_ascii_case(&cmd.invoke_name) && token.range.end == current.len());
         if from_enter && exact_match && cmd.argument_hint.is_none() {
             self.submit(false, window, cx);
             return;
@@ -1251,9 +1333,17 @@ impl Composer {
         self.complete_slash(&cmd.invoke_name, window, cx);
     }
 
-    /// Complete the `/` being typed to `/name `.
+    /// Complete the active `/` token in place to `/name `.
     fn complete_slash(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_text(slash::complete(name), window, cx);
+        let current = self.input.read(cx).value();
+        if let Some(active) = self.input_slash_cursor(cx).and_then(|cursor| slash::active_token(&current, cursor)) {
+            let (next, caret) = slash::complete_at(&current, active.range, name);
+            self.put_text_with_caret(next, caret, window, cx);
+            self.focus(window, cx);
+            cx.notify();
+        } else {
+            self.set_text(slash::complete(name), window, cx);
+        }
     }
 
     // Mentions.
@@ -1806,7 +1896,7 @@ mod tests {
 
                         // Tab completes `/rev` to `/review `, and submitting expands $ARGUMENTS safely.
                         c.slash_dismissed = false;
-                        c.update_slash("/rev", cx);
+                        c.update_slash("/rev", Some(4), cx);
                         c.capture_key_down(&key("tab"), window, cx);
                         assert_eq!(c.text(cx), "/review ");
 
@@ -1815,6 +1905,16 @@ mod tests {
 
                         // Submitting a skill attaches SKILL.md and references it in the prompt.
                         c.set_text("/release v0.2.0".into(), window, cx);
+                        c.submit(false, window, cx);
+
+                        // Mid-prompt `/` opens only skills, Tab completes in place, and submit attaches SKILL.md.
+                        c.set_text("ship this using /".into(), window, cx);
+                        assert!(c.slash_popup_open());
+                        assert_eq!(c.slash_matches.len(), 1);
+                        assert_eq!(c.slash_matches[0].invoke_name, "release");
+                        c.capture_key_down(&key("tab"), window, cx);
+                        assert_eq!(c.text(cx), "ship this using /release ");
+                        assert!(!c.slash_popup_open());
                         c.submit(false, window, cx);
                     });
                 })
@@ -1830,13 +1930,16 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(submits.len(), 2, "expected template and skill submits: {submits:?}");
+        assert_eq!(submits.len(), 3, "expected template, leading skill, and inline skill submits: {submits:?}");
         assert!(submits[0].0.contains("Review auth flow carefully."), "{}", submits[0].0);
         assert!(submits[0].0.contains("did not execute them automatically"), "{}", submits[0].0);
         assert!(submits[0].0.contains("!`echo never-executed`"), "{}", submits[0].0);
         assert!(submits[1].0.contains("`release` skill"), "{}", submits[1].0);
         assert!(submits[1].0.contains("v0.2.0"), "{}", submits[1].0);
         assert!(submits[1].1.iter().any(|a| a.path == skill_path), "skill SKILL.md should be attached");
+        assert!(submits[2].0.starts_with("ship this using /release"), "{}", submits[2].0);
+        assert!(submits[2].0.contains("`release` skill"), "{}", submits[2].0);
+        assert!(submits[2].1.iter().any(|a| a.path == skill_path), "inline skill SKILL.md should be attached");
     }
 
     #[test]
@@ -1986,19 +2089,136 @@ mod tests {
 
                         // Async rescan delivers higher-scoring `/summarize_pr`; selection stays at index 0.
                         c.slash_catalog = vec![standup.clone(), summarize_pr.clone()];
-                        c.update_slash("/summ", cx);
+                        c.update_slash("/summ", Some(5), cx);
                         assert_eq!(c.slash_selected, 0);
                         assert_eq!(c.slash_matches[0].invoke_name, "summarize_pr");
 
                         // Once the user moves selection manually, an async rescan preserves their choice.
                         c.slash_move(1, cx);
                         assert_eq!(c.slash_matches[c.slash_selected].invoke_name, "standup");
-                        c.update_slash("/summ", cx);
+                        c.update_slash("/summ", Some(5), cx);
                         assert_eq!(c.slash_matches[c.slash_selected].invoke_name, "standup");
                     });
                 })
                 .expect("the window is open");
         });
+    }
+
+    #[test]
+    fn mid_prompt_slash_completes_in_place_tracks_caret_and_attaches_inline_skills_in_btw() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cx = gpui_test::TestAppContext::single();
+        let events: Rc<RefCell<Vec<ComposerEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_sub = events.clone();
+
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            crate::agents::tests::install_store(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };
+                let composer = cx.new(|cx| Composer::for_task(deps, "Ask AI, or describe a task", window, cx));
+                cx.subscribe(&composer, move |_, event: &ComposerEvent, _| {
+                    events_sub.borrow_mut().push(event.clone());
+                })
+                .detach();
+                composer.update(cx, |c, cx| {
+                    c.set_task_look(TaskLook { allow_btw: true, ..TaskLook::default() }, cx);
+                    c.focus(window, cx);
+                });
+                cx.new(|_| Focused { composer })
+            })
+            .expect("the test platform opens windows")
+        });
+
+        let skill_path = PathBuf::from("/tmp/skills/release/SKILL.md");
+        let mut catalog = builtin_commands();
+        catalog.push(SlashCommand {
+            name: "release".into(),
+            qualified_name: "skill:release".into(),
+            invoke_name: "release".into(),
+            description: "Cut a release".into(),
+            argument_hint: None,
+            group: "Skills".into(),
+            source: "global".into(),
+            source_prefix: "skill".into(),
+            scope: dove_agent::prompt::CommandScope::Global,
+            kind: CommandKind::Skill { path: skill_path.clone() },
+            has_shell_injection: false,
+        });
+
+        cx.update(|cx| {
+            let composer = window.read(cx).expect("the window is open").composer.clone();
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    let key = |spec: &'static str| KeyDownEvent {
+                        keystroke: Keystroke::parse(spec).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+
+                    composer.update(cx, |c, cx| {
+                        c._slash_scan = None;
+                        c.slash_catalog = catalog.clone();
+
+                        // Put caret right after `/rel` in the middle of a sentence.
+                        c.put_text_with_caret("ship using /rel soon".into(), "ship using /rel".len(), window, cx);
+                        assert!(c.slash_popup_open());
+                        assert_eq!(c.slash_matches.len(), 1);
+                        assert_eq!(c.slash_matches[0].invoke_name, "release");
+
+                        // Enter completes in place rather than submitting while text follows the token.
+                        c.capture_key_down(&key("enter"), window, cx);
+                        assert_eq!(c.text(cx), "ship using /release soon");
+                        assert!(!c.slash_popup_open());
+                        assert_eq!(c.input.read(cx).cursor(), "ship using /release ".len());
+
+                        // Moving caret into `/rel` opens the popup; moving out closes it via observer.
+                        c.set_text("using /rel later".into(), window, cx);
+                        assert!(!c.slash_popup_open());
+                    });
+                })
+                .expect("the window is open");
+        });
+        cx.update(|cx| {
+            let composer = window.read(cx).expect("the window is open").composer.clone();
+            let input = composer.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_selected_range(10..10, cx));
+        });
+        cx.update(|cx| {
+            let composer = window.read(cx).expect("the window is open").composer.clone();
+            assert!(composer.read(cx).slash_popup_open());
+            let input = composer.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_selected_range(0..0, cx));
+        });
+        cx.update(|cx| {
+            let composer = window.read(cx).expect("the window is open").composer.clone();
+            assert!(!composer.read(cx).slash_popup_open());
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    // `/btw` with an inline skill attaches its SKILL.md on the Btw event.
+                    composer.update(cx, |c, cx| {
+                        c.set_text("/btw check this using /release".into(), window, cx);
+                        c.submit(false, window, cx);
+                    });
+                })
+                .expect("the window is open");
+        });
+
+        let captured = events.borrow();
+        let btws: Vec<(&str, &[Attachment])> = captured
+            .iter()
+            .filter_map(|e| match e {
+                ComposerEvent::Btw { text, attachments } => Some((text.as_str(), attachments.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(btws.len(), 1, "expected Btw event with inline skill: {captured:?}");
+        assert!(btws[0].0.starts_with("check this using /release"), "{}", btws[0].0);
+        assert!(btws[0].0.contains("`release` skill"), "{}", btws[0].0);
+        assert!(btws[0].1.iter().any(|a| a.path == skill_path), "inline skill SKILL.md should be attached to /btw");
     }
 
     fn dispatch_file_drop(paths: Vec<PathBuf>, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
