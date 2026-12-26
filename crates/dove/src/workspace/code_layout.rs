@@ -1762,6 +1762,47 @@ mod tests {
         });
     }
 
+    /// Drag the edge of a side dock with the mouse, `by` toward the editor.
+    fn pull_edge(window: WindowHandle<Workspace>, placement: DockPlacement, by: Pixels, cx: &gpui_test::TestAppContext) {
+        let size = px(width(window, placement, cx).expect("the dock is there") as f32);
+        let at = |size: Pixels| {
+            let x = if placement == DockPlacement::Left { size } else { WINDOW.width - size };
+            point(x, WINDOW.height / 2.)
+        };
+        let mut cx = gpui_test::VisualTestContext::from_window(window.into(), cx);
+        // The grab band is the dock's outermost pixels.
+        cx.simulate_mouse_down(at(size - px(2.)), MouseButton::Left, Modifiers::default());
+        // The first move starts the drag, the next ones size the dock.
+        for share in [0.5, 1., 1.] {
+            cx.simulate_mouse_move(at(size + by * share), Some(MouseButton::Left), Modifiers::default());
+        }
+        cx.simulate_mouse_up(at(size + by), MouseButton::Left, Modifiers::default());
+    }
+
+    /// A dock that moved to the other side or was hidden leaves its room to
+    /// the one still there.
+    #[test]
+    fn a_dock_that_is_gone_takes_no_room_from_a_drag() {
+        with_a_project("a_dock_that_is_gone_takes_no_room_from_a_drag", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            drag(window, DockPlacement::Right, px(600.), &cx);
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Left, window, cx));
+            assert_eq!(width(window, DockPlacement::Left, &cx), Some(865), "the sidebar's 265 and the panel's 600");
+            pull_edge(window, DockPlacement::Left, px(100.), &cx);
+            assert_eq!(width(window, DockPlacement::Left, &cx), Some(965), "the agents panel left the right side");
+
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Right, window, cx));
+            drag(window, DockPlacement::Left, px(265.), &cx);
+            pull_edge(window, DockPlacement::Right, px(1000.), &cx);
+            let widest = 1440 - 265 - 240;
+            assert_eq!(width(window, DockPlacement::Right, &cx), Some(widest), "the sidebar and the editor keep their room");
+            on(window, &cx, |workspace, window, cx| workspace.toggle_sidebar(window, cx));
+            pull_edge(window, DockPlacement::Right, px(100.), &cx);
+            assert_eq!(width(window, DockPlacement::Right, &cx), Some(widest + 100), "the sidebar is hidden");
+        });
+    }
+
     #[test]
     fn a_hidden_panel_comes_back_as_wide_as_it_was() {
         with_a_project("a_hidden_panel_comes_back_as_wide_as_it_was", |root| {
