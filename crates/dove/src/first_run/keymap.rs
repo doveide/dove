@@ -26,9 +26,10 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{
-    self, BuildProject, CloseFile, CommandList, CommitStaged, DispatchParameterizedCommand, FILE_CONTEXT, FileFinder, NewTerminal,
-    NextProblem, OpenSettings, PreviousProblem, QuickFix, RenameSymbol, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild,
-    TestProject, ToggleBottomPanel, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
+    self, BuildProject, CloseFile, CommandList, CommitStaged, DispatchParameterizedCommand, FILE_CONTEXT, FileFinder, FocusPaneDown,
+    FocusPaneLeft, FocusPaneRight, FocusPaneUp, NewTerminal, NextProblem, OpenSettings, PreviousProblem, QuickFix, RenameSymbol,
+    RunProject, ShowProblems, SplitDown, SplitRight, StopBuild, TERMINAL_CONTEXT, TestProject, ToggleBottomPanel, ToggleExplorer,
+    ToggleGitPanel, ToggleTerminalDock, secondary,
 };
 
 /// Which shortcuts dove starts from.
@@ -68,6 +69,13 @@ fn bound<A: Action>(keys: &'static str, action: A, context: Option<&'static str>
     Bound { keys, context, binding: KeyBinding::new(keys, action, context) }
 }
 
+/// Vim's keys to the pane on one side, from any pane but a terminal, where
+/// Ctrl+W is the shell's: a chord left bound there would hold it back until
+/// the next key.
+fn pane_keys<A: Action + Clone>(action: A, keys: [&'static str; 3]) -> impl Iterator<Item = Bound> {
+    keys.into_iter().flat_map(move |keys| [bound(keys, action.clone(), None), bound(keys, NoAction, Some(TERMINAL_CONTEXT))])
+}
+
 /// The presets' own shortcuts take Cmd on macOS, as their editors do there
 /// ([`secondary!`]); Vim's window keys stay on Ctrl.
 fn preset(keymap: Keymap) -> Vec<Bound> {
@@ -101,14 +109,22 @@ fn preset(keymap: Keymap) -> Vec<Bound> {
             bound(secondary!("f4"), CloseFile, file),
             bound("alt-enter", QuickFix, Some(FILE_INPUT)),
         ],
-        Keymap::Vim => vec![
-            bound("ctrl-w v", SplitRight, file),
-            bound("ctrl-w s", SplitDown, file),
-            bound("ctrl-w q", CloseFile, file),
-            bound("ctrl-w c", CloseFile, file),
-            bound("ctrl-w o", ToggleZoom, file),
-            bound("ctrl-w n", NewTerminal, file),
-        ],
+        Keymap::Vim => {
+            let mut keys = vec![
+                bound("ctrl-w v", SplitRight, file),
+                bound("ctrl-w s", SplitDown, file),
+                bound("ctrl-w q", CloseFile, file),
+                bound("ctrl-w c", CloseFile, file),
+                bound("ctrl-w o", ToggleZoom, file),
+                bound("ctrl-w n", NewTerminal, file),
+            ];
+            // The letter last: menus and the palette show the latest binding.
+            keys.extend(pane_keys(FocusPaneLeft, ["ctrl-w left", "ctrl-w ctrl-h", "ctrl-w h"]));
+            keys.extend(pane_keys(FocusPaneDown, ["ctrl-w down", "ctrl-w ctrl-j", "ctrl-w j"]));
+            keys.extend(pane_keys(FocusPaneUp, ["ctrl-w up", "ctrl-w ctrl-k", "ctrl-w k"]));
+            keys.extend(pane_keys(FocusPaneRight, ["ctrl-w right", "ctrl-w ctrl-l", "ctrl-w l"]));
+            keys
+        }
     }
 }
 
@@ -601,6 +617,43 @@ mod tests {
         assert_eq!(winner(&vscode, "ctrl-w v", Some(FILE_CONTEXT)), Some("zed::NoAction"));
         // Dove's own close was never taken.
         assert_eq!(winner(&vscode, secondary!("w"), None), Some("dock::ClosePanel"));
+    }
+
+    /// What `keys` runs with the focus under `contexts` (outermost first),
+    /// and whether they wait for another key.
+    fn pressed(keymap: &gpui_kit::Keymap, keys: &'static str, contexts: &[&str]) -> (Option<&'static str>, bool) {
+        let keys: Vec<Keystroke> = keys.split(' ').map(|key| Keystroke::parse(key).unwrap()).collect();
+        let stack: Vec<KeyContext> = contexts.iter().map(|context| KeyContext::parse(context).unwrap()).collect();
+        let (bindings, waits) = keymap.bindings_for_input(&keys, &stack);
+        (bindings.first().map(|binding| binding.action().name()), waits)
+    }
+
+    #[test]
+    fn vims_window_keys_move_between_panes_and_leave_the_shell_its_ctrl_w() {
+        let vim = gpui_kit::Keymap::new(keymap_after(Keymap::Vim, &[]));
+        let editor = ["Root", "DoveWorkspace", FILE_CONTEXT, "Input"];
+        let files = ["Root", "DoveWorkspace", "DoveExplorer"];
+        let chat = ["Root", "DoveWorkspace", actions::AGENTS_PANEL_CONTEXT, "DoveComposer", "Input"];
+        for contexts in [&editor[..], &files[..], &chat[..]] {
+            assert!(pressed(&vim, "ctrl-w", contexts).1, "Ctrl+W waits for the next key in {contexts:?}");
+            for (keys, action) in [
+                (["ctrl-w h", "ctrl-w ctrl-h", "ctrl-w left"], "dove::FocusPaneLeft"),
+                (["ctrl-w j", "ctrl-w ctrl-j", "ctrl-w down"], "dove::FocusPaneDown"),
+                (["ctrl-w k", "ctrl-w ctrl-k", "ctrl-w up"], "dove::FocusPaneUp"),
+                (["ctrl-w l", "ctrl-w ctrl-l", "ctrl-w right"], "dove::FocusPaneRight"),
+            ] {
+                for keys in keys {
+                    assert_eq!(pressed(&vim, keys, contexts), (Some(action), false), "{keys} in {contexts:?}");
+                }
+            }
+        }
+        // In a terminal Ctrl+W reaches the shell at once.
+        let terminal = ["Root", "DoveWorkspace", TERMINAL_CONTEXT];
+        assert_eq!(pressed(&vim, "ctrl-w", &terminal), (None, false));
+        // Another preset gives Ctrl+W back whole.
+        let back = gpui_kit::Keymap::new(keymap_after(Keymap::Vim, &[Keymap::Dove]));
+        assert!(!pressed(&back, "ctrl-w", &files).1);
+        assert_eq!(pressed(&back, "ctrl-w h", &files), (None, false));
     }
 
     #[test]
