@@ -16,6 +16,7 @@ mod menu;
 pub mod preview;
 mod ring;
 mod role;
+mod scrollbar;
 mod segmented;
 mod select;
 mod selectable;
@@ -40,6 +41,7 @@ pub use link::{Link, link};
 pub use menu::{Menu, MenuEvent, MenuItem, menu_overlay};
 pub use ring::ring;
 pub use role::{Role, role_icon};
+pub use scrollbar::scrollbar;
 pub use segmented::{Segmented, segmented_choices};
 pub use select::{OnPick, Popup, Select, SelectOption, choice_hue, drop_down, select};
 pub use selectable::{
