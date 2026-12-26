@@ -196,6 +196,8 @@ struct DockFit {
     dragged: HashMap<DockPlacement, f32>,
     /// The size each dock was last given: one found at another was dragged.
     applied: HashMap<DockPlacement, Pixels>,
+    /// The widths the hidden sidebar and agents panel come back at.
+    hidden: code_layout::HiddenWidths,
 }
 
 /// The tab a block shows in place of `panel`: the displayed tab of the
@@ -265,13 +267,20 @@ fn load_layout(dock: &mut DockArea, json: &str, window: &mut Window, cx: &mut Co
 }
 
 /// What the layout file keeps beside the dock area's own state: the share
-/// of the window each dock the user dragged was given. A dock not listed
-/// takes its default size for the window.
+/// of the window each dock the user dragged was given (a dock not listed
+/// takes its default size for the window), and the widths of the hidden
+/// sidebar and agents panel, which are in no dock.
 #[derive(serde::Serialize)]
 struct LayoutFile<'a> {
     #[serde(flatten)]
     state: &'a DockAreaState,
     dragged: &'a HashMap<DockPlacement, f32>,
+    hidden_widths: code_layout::HiddenWidths,
+}
+
+/// Whether a saved dock share (`size / extent`) is usable.
+fn valid_share(share: &f32) -> bool {
+    share.is_finite() && *share > 0. && *share < 1.
 }
 
 /// The dragged docks a layout file keeps ([`LayoutFile`]); `None` for a
@@ -279,9 +288,20 @@ struct LayoutFile<'a> {
 fn saved_drags(json: &str) -> Option<HashMap<DockPlacement, f32>> {
     #[derive(serde::Deserialize)]
     struct Drags {
-        dragged: HashMap<DockPlacement, f32>,
+        dragged: HashMap<DockPlacement, Option<f32>>,
     }
-    serde_json::from_str::<Drags>(json).ok().map(|drags| drags.dragged)
+    let drags = serde_json::from_str::<Drags>(json).ok()?;
+    Some(drags.dragged.into_iter().filter_map(|(placement, share)| share.filter(valid_share).map(|s| (placement, s))).collect())
+}
+
+/// The hidden panels' widths a layout file keeps ([`LayoutFile`]); none for
+/// a file saved before it kept them.
+fn saved_hidden_widths(json: &str) -> code_layout::HiddenWidths {
+    #[derive(serde::Deserialize)]
+    struct Widths {
+        hidden_widths: code_layout::HiddenWidths,
+    }
+    serde_json::from_str::<Widths>(json).map(|widths| widths.hidden_widths.sanitized()).unwrap_or_default()
 }
 
 /// A layout an older dove saved (`json`, of another version): its version
@@ -805,9 +825,11 @@ impl Workspace {
         self.dock_fit.dragged.clear();
         self.dock_fit.applied.clear();
         if let Some(saved) = saved {
-            self.dock_fit.dragged = saved.into_iter().filter(|(placement, _)| area.has_dock(*placement)).collect();
+            self.dock_fit.dragged =
+                saved.into_iter().filter(|(placement, share)| area.has_dock(*placement) && valid_share(share)).collect();
             return;
         }
+        let extent_ok = |placement| extent(placement, area.arrangement(), viewport);
         for placement in DOCKS {
             let Some(size) = area.dock_size(placement).filter(|_| area.has_dock(placement)) else {
                 continue;
@@ -815,8 +837,9 @@ impl Workspace {
             let holds = skin::holds(area, placement, cx);
             let smallest = skin::default_dock_size(placement, area.arrangement(), holds, Size::default(), &t);
             let largest = skin::default_dock_size(placement, area.arrangement(), holds, skin::DESIGN_FRAME, &t);
-            if size < smallest - px(0.5) || size > largest + px(0.5) {
-                self.dock_fit.dragged.insert(placement, size / extent(placement, area.arrangement(), viewport));
+            let ext = extent_ok(placement);
+            if ext > px(0.) && (size < smallest - px(0.5) || size > largest + px(0.5)) {
+                self.dock_fit.dragged.insert(placement, size / ext);
             }
         }
     }
@@ -874,9 +897,31 @@ impl Workspace {
             if (size - default).abs() <= px(0.5) {
                 self.dock_fit.dragged.remove(&placement);
             } else {
-                self.dock_fit.dragged.insert(placement, size / extent(placement, area.arrangement(), before));
+                let ext = extent(placement, area.arrangement(), before);
+                if ext > px(0.) {
+                    self.dock_fit.dragged.insert(placement, size / ext);
+                }
             }
         }
+    }
+
+    /// Take `placement`'s size as it is now for what the user wants there (a
+    /// panel left the dock or came back to it): at its default size for the
+    /// window it follows the window, at another it keeps that share of it.
+    fn keep_dock_size(&mut self, placement: DockPlacement, window: &Window, cx: &App) {
+        let viewport = window.viewport_size();
+        let area = self.views.code().dock.read(cx);
+        self.dock_fit.dragged.remove(&placement);
+        self.dock_fit.applied.remove(&placement);
+        let Some(size) = area.dock_size(placement) else {
+            return;
+        };
+        let default = skin::default_dock_size(placement, area.arrangement(), skin::holds(area, placement, cx), viewport, &tokens(cx));
+        let ext = extent(placement, area.arrangement(), viewport);
+        if ext > px(0.) && (size - default).abs() > px(0.5) {
+            self.dock_fit.dragged.insert(placement, size / ext);
+        }
+        self.dock_fit.applied.insert(placement, size);
     }
 
     /// The shown view, for the automation harness's `state`.
@@ -1125,6 +1170,10 @@ impl Workspace {
             Some(state) => {
                 self.last_saved = Some(state);
                 self.adopt_dock_sizes(json.as_deref().and_then(saved_drags), window, cx);
+                self.dock_fit.hidden = json.as_deref().map(saved_hidden_widths).unwrap_or_default();
+                // In this window's sizes before Settings › Layout hides or
+                // moves a panel, which measures it.
+                self.fit_docks(window, cx);
                 self.drop_tool_panes(window, cx);
                 self.dock_area.update(cx, |dock, cx| {
                     for placement in [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom] {
@@ -1162,6 +1211,7 @@ impl Workspace {
         self.reset_code_layout(window, cx);
         // Dragged sizes go with the layout.
         self.dock_fit.dragged.clear();
+        self.dock_fit.hidden = Default::default();
         self.fit_docks(window, cx);
         self.save_layout_now(cx);
         self.layout_changed(window, cx);
@@ -1231,7 +1281,8 @@ impl Workspace {
         // A dock dragged since the last fit is saved as dragged.
         self.note_dragged_docks(cx);
         let path = settings::layout_path(self.project.read(cx).root());
-        match settings::write_json(&path, &LayoutFile { state: &state, dragged: &self.dock_fit.dragged }) {
+        let file = LayoutFile { state: &state, dragged: &self.dock_fit.dragged, hidden_widths: self.dock_fit.hidden };
+        match settings::write_json(&path, &file) {
             Ok(()) => self.last_saved = Some(state),
             Err(err) => log::error!("could not save layout: {err:#}"),
         }
@@ -4680,7 +4731,8 @@ mod tests {
                     let (_, view) = pane(false, cx);
                     dock.add_panel_view(view, DockPlacement::Left, Some(px(220.)), window, cx);
                     let state = dock.dump(cx);
-                    let json = serde_json::to_string(&LayoutFile { state: &state, dragged: &dragged }).expect("a layout serializes");
+                    let file = LayoutFile { state: &state, dragged: &dragged, hidden_widths: Default::default() };
+                    let json = serde_json::to_string(&file).expect("a layout serializes");
                     (json, serde_json::to_string(&state).expect("a layout serializes"))
                 })
                 .unwrap()
@@ -4715,6 +4767,13 @@ mod tests {
         assert_eq!(older_layout(&current), None, "this version's layout loads as it is");
         assert_eq!(older_layout("{\"version\": 1"), None);
         assert_eq!(older_layout("{\"theme\": \"Dark\"}"), None, "not a layout");
+    }
+
+    #[test]
+    fn corrupt_dock_shares_are_ignored() {
+        let json = r#"{"dragged":{"left":null,"right":1.5,"bottom":0.25},"hidden_widths":{"sidebar":0.0,"agents":null}}"#;
+        assert_eq!(saved_drags(json), Some(HashMap::from([(DockPlacement::Bottom, 0.25)])));
+        assert_eq!(saved_hidden_widths(json), code_layout::HiddenWidths::default());
     }
 
     #[test]

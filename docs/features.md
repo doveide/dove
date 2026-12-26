@@ -50,7 +50,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   The docks follow the window: in a window smaller than the design's 1440 × 900 the sidebar,
   the agents panel and the bottom panel take their share of it (down to 200, 280 and 160 px)
   instead of their design sizes; a dock you drag keeps its share of the window as it resizes
-  and after a restart.
+  and after a restart, and a sidebar or agents panel you hide comes back as wide as it was.
   Narrower still, the sidebar and the agents panel become rails (see Narrow windows).
 - **Views** — each project has a code view (the layout above, saved per folder) and
   full-window views: the top bar's **Agents**, **Changes** (one page, below) and **Run**

@@ -31,7 +31,7 @@ const LIT: Pixels = px(3.);
 const SIDE_MIN: Pixels = px(200.);
 const BOTTOM_MIN: Pixels = px(120.);
 /// What the editor keeps while a dock grows.
-const EDITOR_MIN: Pixels = px(240.);
+pub(crate) const EDITOR_MIN: Pixels = px(240.);
 /// base's floor for a dock's size, which a dock being dragged toward hiding
 /// stops at.
 const DOCK_FLOOR: Pixels = px(100.);
