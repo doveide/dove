@@ -18,13 +18,15 @@ use gpui_kit::*;
 use super::{ProjectShell, clone::CloneView, model, shell_of, status::ProjectStatus};
 use crate::{
     fuzzy,
-    kit::{self, Tone},
+    kit::{self, IconBtn, Tone},
     panes::home_relative,
     theme::{Tokens, tokens, with_alpha},
 };
 
 /// Key context while the picker is open (Alt+1..9 show an open project).
 pub const KEY_CONTEXT: &str = "DoveProjectPicker";
+/// The longest status, in characters, that is never cut ("closed just now").
+const SHORT_STATUS: usize = 15;
 /// The picker's width.
 pub const WIDTH: Pixels = px(380.);
 
@@ -41,6 +43,8 @@ pub enum Pick {
     Window(PathBuf),
     /// A project in a window of its own.
     NewWindow(PathBuf),
+    /// Close an open project (a row's X), in whichever window has it.
+    Close(PathBuf),
     /// Clone the URL typed into the field.
     Clone(String),
     OpenFolder,
@@ -292,6 +296,7 @@ pub fn run(pick: Pick, window: &mut Window, cx: &mut App) {
         Pick::Project { root, open: None } => shell.open(root, window, cx),
         Pick::Window(root) => shell.show_elsewhere(root, window, cx),
         Pick::NewWindow(root) => shell.open_in_new_window(root, window, cx),
+        Pick::Close(root) => shell.close_listed(root, window, cx),
         Pick::Clone(url) => shell.show_clone(Some(url), window, cx),
         Pick::OpenFolder => shell.pick_folder(window, cx),
         Pick::CloneRepository => shell.show_clone(None, window, cx),
@@ -468,8 +473,8 @@ fn project_row(
 ) -> Stateful<Div> {
     let pick = entry.pick();
     let (on_click, on_move) = (on_pick.clone(), on_hover.clone());
-    let new_window = on_pick.clone();
-    let root = entry.root.clone();
+    let (new_window, close) = (on_pick.clone(), on_pick.clone());
+    let (root, closing) = (entry.root.clone(), entry.root.clone());
     let color = t.avatars[entry.hue % t.avatars.len().max(1)];
     div()
         .id(("project-picker-row", ix))
@@ -539,12 +544,22 @@ fn project_row(
                     .child("New window"),
             )
         })
+        .when(selected && (entry.open.is_some() || entry.elsewhere), |this| {
+            this.child(
+                IconBtn::new(("project-picker-close", ix), IconName::X)
+                    .size(22., 14.)
+                    .tab_stop(false)
+                    .tooltip("Close project")
+                    .on_click(move |_, window, cx| close(Pick::Close(closing.clone()), window, cx)),
+            )
+        })
         .child(
             // Cut to fit: a long request (a whole command) leaves the
-            // project's name and path their room.
+            // project's name and path their room. "idle" and the like stay
+            // whole beside the hovered row's buttons: the path gives way.
             div()
                 .flex()
-                .min_w_0()
+                .map(|this| if entry.status.text.chars().count() <= SHORT_STATUS { this.flex_none() } else { this.min_w_0() })
                 .max_w(relative(0.5))
                 .items_center()
                 .gap(px(5.))
@@ -805,6 +820,70 @@ mod tests {
         });
         assert!(card.get().size.height < ROOM);
         assert_eq!(scroll.max_offset().y, px(0.));
+    }
+
+    #[test]
+    fn an_open_projects_x_closes_it_and_a_recent_one_has_none() {
+        use gpui_test::VisualTestContext;
+        use std::cell::RefCell;
+
+        struct Picker {
+            listing: Listing,
+            selected: usize,
+            scroll: ScrollHandle,
+            picked: Rc<RefCell<Vec<Pick>>>,
+        }
+        impl Render for Picker {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let picked = self.picked.clone();
+                let on_pick = Rc::new(move |pick, _: &mut Window, _: &mut App| picked.borrow_mut().push(pick));
+                render(&self.listing, Empty.into_any_element(), self.selected, &self.scroll, on_pick, Rc::new(|_, _, _| {}), cx)
+            }
+        }
+
+        // Nothing said on the right: the X is the last thing in its row.
+        let quiet = |entry: Entry| Entry { status: Status { text: String::new(), dot: None, needs: false }, ..entry };
+        let there = Entry { elsewhere: true, ..entry("there", None) };
+        let shown = Entry { shown: true, ..entry("shown", Some(0)) };
+        let entries = [shown, entry("behind", Some(1)), there, entry("recent", None)].map(quiet).to_vec();
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let cx = gpui_test::TestAppContext::single();
+        let mut picker = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            cx.open_window(WindowOptions::default(), |_, cx| {
+                let listing = filter(entries, "", Vec::new());
+                let view = cx.new(|_| Picker { listing, selected: 0, scroll: ScrollHandle::new(), picked: picked.clone() });
+                picker = Some(view.clone());
+                view
+            })
+            .expect("the test platform opens windows")
+        });
+        let picker = picker.expect("the window was built");
+        let mut cx = VisualTestContext::from_window(window.into(), &cx);
+        for (selected, child) in [(0, 1), (1, 2), (2, 3), (3, 5)] {
+            cx.update(|window, cx| {
+                picker.update(cx, |picker, cx| {
+                    picker.selected = selected;
+                    cx.notify();
+                });
+                window.draw(cx).clear(cx);
+            });
+            let row = cx.update(|_, cx| picker.read(cx).scroll.bounds_for_item(child)).expect("the row was laid out");
+            if selected == 3 {
+                picked.borrow_mut().clear();
+                for step in 1..40 {
+                    cx.simulate_click(point(row.right() - px(9. * step as f32), row.center().y), Modifiers::default());
+                }
+                assert!(!picked.borrow().iter().any(|pick| matches!(pick, Pick::Close(_))), "a recent project has nothing to close");
+                continue;
+            }
+            // The row's padding, the gap before the empty status, half the X.
+            cx.simulate_click(point(row.right() - px(9. + 9. + 11.), row.center().y), Modifiers::default());
+            let root = picker.read_with(&cx, |picker, _| picker.listing.open[selected].root.clone());
+            assert_eq!(picked.borrow_mut().split_off(0), [Pick::Close(root)], "the row under the X isn't picked too");
+        }
     }
 
     #[test]

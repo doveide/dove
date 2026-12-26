@@ -1013,6 +1013,9 @@ impl ShellPopups {
                 let done = format!("{} {}", op.done(), current.name);
                 self.git(done, window, cx, move |root| branches::remote(&root, &current.name, current.upstream.is_some(), op, mode));
             }
+            // The picker stays open, to close several; it goes with the
+            // project shown, or when closing one asks something.
+            Target::Pick(pick @ picker::Pick::Close(_)) => window.defer(cx, move |window, cx| picker::run(pick, window, cx)),
             other => {
                 self.close(window, cx);
                 window.defer(cx, move |window, cx| run_closed(other, workspace, window, cx));

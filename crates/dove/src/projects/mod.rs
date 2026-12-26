@@ -1173,6 +1173,33 @@ impl ProjectShell {
         self.close_checked(ix, false, window, cx);
     }
 
+    /// The project picker's X: close `root` in the window it is open in,
+    /// this one or another. Another window comes to the front when closing
+    /// there asks something first.
+    pub fn close_listed(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.set.position(&root) {
+            self.close(ix, window, cx);
+            return;
+        }
+        let Some(handle) = self.open_elsewhere(&root, window, cx) else {
+            return;
+        };
+        let this = self.weak.clone();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let Some(shell) = shell_of(window, cx) else { return };
+                shell.update(cx, |shell, cx| {
+                    let Some(ix) = shell.set.position(&root) else { return };
+                    shell.close(ix, window, cx);
+                    if shell.set.position(&root).is_some() {
+                        window.activate_window();
+                    }
+                });
+            });
+            let _ = this.update(cx, |this, cx| this.refresh(cx));
+        });
+    }
+
     /// [`Self::close`]; `unsaved_asked`: its unsaved files were answered for.
     fn close_checked(&mut self, ix: usize, unsaved_asked: bool, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.projects.len() {
@@ -1185,7 +1212,12 @@ impl ProjectShell {
             self.projects[ix].as_ref().map(|open| open.workspace.read(cx).unsaved_files(cx)).unwrap_or_default()
         };
         let at_work = if self.projects.len() == 1 { at_work(std::slice::from_ref(&root), cx) } else { Vec::new() };
-        match close_ask(unsaved.len(), at_work.len()) {
+        let ask = close_ask(unsaved.len(), at_work.len());
+        if !matches!(ask, CloseAsk::Nothing) {
+            // The project picker its X was clicked in gives way to the question.
+            self.shown_workspace().clone().update(cx, |workspace, cx| workspace.close_overlays(window, cx));
+        }
+        match ask {
             CloseAsk::Unsaved => self.ask_unsaved(unsaved, Then::Project(root), window, cx),
             CloseAsk::Agents if !self.ask_close(Closing::Project, Some(root), at_work, Vec::new(), window, cx) => {}
             CloseAsk::Agents | CloseAsk::Nothing => self.close_now(ix, window, cx),
@@ -2770,6 +2802,71 @@ mod close_tests {
             cx.update(|cx| shell_d.read(cx).projects.len() == 1 && shell_d.read(cx).projects[0].is_some()),
             "closing the active project hydrates the newly active dormant project"
         );
+    }
+
+    /// #820: the project picker's X closes a project of this window, or of
+    /// another one, and the picker stays open for the next.
+    #[test]
+    fn the_pickers_x_closes_a_project_in_the_window_that_has_it() {
+        use gpui_kit::{px, size};
+        const CHILD: &str = "DOVE_PICKER_CLOSE_TEST_CHILD";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-picker-close-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "projects::close_tests::the_pickers_x_closes_a_project_in_the_window_that_has_it", "--nocapture"])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+        let [shown, behind, there, theirs] = ["shown", "behind", "there", "theirs"].map(|name| {
+            let root = std::path::PathBuf::from(&home).join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            root
+        });
+        let cx = gpui_test::TestAppContext::single();
+        let (here, other) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            crate::chrome::confirm::init(cx);
+            crate::agents::AgentStore::init(cx);
+            crate::panes::register(cx);
+            let mut open = |first: &std::path::PathBuf, second: &std::path::PathBuf| {
+                let mut set = super::OpenSet::new(first.clone());
+                set.open(second.clone());
+                set.activate(0);
+                super::open_window(set, false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                    .expect("the test platform opens windows")
+            };
+            (open(&shown, &behind), open(&theirs, &there))
+        });
+        cx.run_until_parked();
+        let shell = |handle| {
+            cx.update(|cx| cx.global::<super::Shells>().0.iter().find(|(known, _)| *known == handle).and_then(|(_, shell)| shell.upgrade()))
+                .expect("the window is a project window")
+        };
+        let (shell_here, shell_other) = (shell(here), shell(other));
+        let on_here = |run: &dyn Fn(&mut super::ProjectShell, &mut gpui_kit::Window, &mut gpui_kit::Context<super::ProjectShell>)| {
+            cx.update(|cx| {
+                here.update(cx, |_, window, cx| shell_here.update(cx, |this, cx| run(this, window, cx))).expect("the window is open")
+            });
+            cx.run_until_parked();
+        };
+        on_here(&|this, window, cx| this.toggle_picker(window, cx));
+        assert!(cx.update(|cx| shell_here.read(cx).picker_shown(cx)), "the picker opened");
+
+        on_here(&|this, window, cx| this.close_listed(behind.clone(), window, cx));
+        assert_eq!(cx.update(|cx| shell_here.read(cx).set.roots().to_vec()), std::slice::from_ref(&shown));
+        on_here(&|this, window, cx| this.close_listed(there.clone(), window, cx));
+        assert_eq!(cx.update(|cx| shell_other.read(cx).set.roots().to_vec()), std::slice::from_ref(&theirs));
+        assert_eq!(cx.update(|cx| shell_here.read(cx).set.roots().to_vec()), [shown], "this window keeps its own");
+        assert!(cx.update(|cx| shell_here.read(cx).picker_shown(cx)), "the picker stays open");
     }
 }
 
