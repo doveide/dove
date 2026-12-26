@@ -95,11 +95,22 @@ pub struct CodeLayout {
     /// The agents panel sits left of the editor instead of right of it.
     #[serde(deserialize_with = "lenient")]
     pub agents_left: bool,
+    /// The agents panel is a tab of the editor area, whatever its side.
+    #[serde(deserialize_with = "lenient")]
+    pub agents_center: bool,
 }
 
 impl Default for CodeLayout {
     fn default() -> Self {
-        Self { sidebar: true, bottom_panel: true, agents_panel: true, status_bar: true, bottom_right: false, agents_left: false }
+        Self {
+            sidebar: true,
+            bottom_panel: true,
+            agents_panel: true,
+            status_bar: true,
+            bottom_right: false,
+            agents_left: false,
+            agents_center: false,
+        }
     }
 }
 

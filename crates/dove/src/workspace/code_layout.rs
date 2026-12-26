@@ -7,6 +7,10 @@
 //! tab bars ask of the workspace (closing several tabs, splitting a tab off,
 //! joining splits, an agent's changes, a chat or a terminal in a split).
 //!
+//! The agents panel can also sit in the editor area, as a tab among the files
+//! that splits and moves as theirs do ([`Workspace::set_agents_place`]); a
+//! narrow window leaves it there instead of sending it to a rail.
+//!
 //! A hidden sidebar or agents panel is taken out of its dock and kept here,
 //! so a dock it shares keeps its other panel; the hidden sidebar shows as
 //! its strip of tabs at the window's left edge (see `panes::skin`).
@@ -40,6 +44,16 @@ fn default_size(placement: DockPlacement, arrangement: DockArrangement, holds: H
     default_dock_size(placement, arrangement, holds, window.viewport_size(), &tokens(cx))
 }
 
+/// Where the agents panel was in the editor area when it was taken out of it,
+/// by the nodes that stay there without it.
+enum Spot {
+    /// The `ix`th tab of `group`.
+    Tab { group: NodeId, ix: usize },
+    /// A group of its own at `beside`'s `placement`, in a split whose slots
+    /// had `sizes`.
+    Split { beside: NodeId, placement: Placement, sizes: Vec<Pixels> },
+}
+
 /// What the Code view keeps of its arrangement between edits.
 #[derive(Default)]
 pub(super) struct State {
@@ -63,6 +77,8 @@ pub(super) struct State {
     /// The agents panel left its dock while it took the whole Code view
     /// ([`Workspace::toggle_agents_maximized`]): it does again once back.
     agents_maximized: bool,
+    /// Where the agents panel goes back to in the editor area.
+    agents_spot: Option<Spot>,
     /// The first fit after a layout was made or restored: a part shown in
     /// Settings › Layout but missing from the dock (a layout saved while
     /// it was a rail) is made anew.
@@ -130,6 +146,44 @@ fn split_above(node: &PaneNode, panel: PanelId) -> Option<(NodeId, Vec<Option<Pi
         return Some((node.id(), sizes.to_vec()));
     }
     children.iter().find_map(|child| split_above(child, panel))
+}
+
+/// The split holding the group `node`, with the nodes in its slots.
+fn split_around(root: &PaneNode, node: NodeId) -> Option<(Axis, Vec<NodeId>)> {
+    let PaneRef::Split { axis, children, .. } = root.kind() else {
+        return None;
+    };
+    if children.iter().any(|child| child.id() == node) {
+        return Some((axis, children.iter().map(PaneNode::id).collect()));
+    }
+    children.iter().find_map(|child| split_around(child, node))
+}
+
+/// The slot sizes, as drawn, of the split right above the group of the pane
+/// `name` in `state`.
+fn sizes_around(state: &PanelState, name: &str) -> Option<Vec<Pixels>> {
+    if let PanelInfo::Stack { sizes, .. } = &state.info
+        && state
+            .children
+            .iter()
+            .any(|group| !matches!(group.info, PanelInfo::Stack { .. }) && group.children.iter().any(|pane| pane.panel_name == name))
+    {
+        return Some(sizes.clone());
+    }
+    state.children.iter().find_map(|child| sizes_around(child, name))
+}
+
+impl CodeLayout {
+    /// Where the agents panel sits.
+    pub(crate) fn agents_place(&self) -> DockPlacement {
+        if self.agents_center {
+            DockPlacement::Center
+        } else if self.agents_left {
+            DockPlacement::Left
+        } else {
+            DockPlacement::Right
+        }
+    }
 }
 
 fn part_of(panel: &Arc<dyn BasePanelView>, cx: &App) -> Option<Part> {
@@ -235,7 +289,7 @@ impl Workspace {
         // Maximized, it is in sight as it is, or comes back so.
         if self.code.agents_maximized {
             self.rail(Part::Agents, false, false, window, cx);
-        } else if Fit::of(window).agents_rail && !self.code.pinned_agents && !self.agents_maximized(cx) {
+        } else if self.agents_rails(window) && !self.agents_maximized(cx) {
             self.rail(Part::Agents, true, false, window, cx);
         }
         if let Some(panel) = self.code.rail_agents.clone() {
@@ -319,8 +373,9 @@ impl Workspace {
     pub(super) fn reset_code_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
         self.code.agents_maximized = false;
+        self.code.agents_spot = None;
         self.restore_agents_size(window, cx);
-        self.set_agents_left(false, window, cx);
+        self.set_agents_place(DockPlacement::Right, window, cx);
         self.set_bottom_right(false, window, cx);
         let layout = CodeLayout::default();
         self.code_layout = layout;
@@ -565,6 +620,9 @@ impl Workspace {
         let id = panel.panel_id(cx);
         if part == Part::Agents {
             self.code.agents_maximized = self.restore_agents_size(window, cx);
+            if let Some(spot) = self.agents_spot(id, cx) {
+                self.code.agents_spot = Some(spot);
+            }
         }
         let dock = self.views.code().dock.clone();
         let viewport = self.dock_fit.window.unwrap_or_else(|| window.viewport_size());
@@ -641,11 +699,14 @@ impl Workspace {
     /// beside the sidebar. It gets the width it left with
     /// ([`Self::take_out`]), else its default one.
     fn place(&mut self, part: Part, panel: Arc<dyn BasePanelView>, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = self.code_layout;
         let placement = match part {
-            Part::Agents if !layout.agents_left => DockPlacement::Right,
-            _ => DockPlacement::Left,
+            Part::Sidebar => DockPlacement::Left,
+            Part::Agents => self.code_layout.agents_place(),
         };
+        if placement == DockPlacement::Center {
+            self.place_in_centre(panel, None, window, cx);
+            return;
+        }
         let id = panel.panel_id(cx);
         // A panel already on that side: the new one goes beside it, the
         // sidebar outermost.
@@ -711,11 +772,125 @@ impl Workspace {
         self.layout_changed(window, cx);
     }
 
+    /// Add the agents panel to the editor area: at `target`, else where it was
+    /// there last, else as a tab beside the file in front.
+    fn place_in_centre(
+        &mut self,
+        panel: Arc<dyn BasePanelView>,
+        target: Option<InsertTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = panel.panel_id(cx);
+        let spot = self.code.agents_spot.take().filter(|spot| {
+            let (Spot::Tab { group: node, .. } | Spot::Split { beside: node, .. }) = spot;
+            target.is_none() && self.dock_area.read(cx).layout(DockPlacement::Center).is_some_and(|tree| tree.find_node(*node).is_some())
+        });
+        let (target, sizes) = match spot {
+            Some(Spot::Tab { group, ix }) => (Some(InsertTarget::Tabs { node: group, ix: Some(ix), activate: true }), None),
+            Some(Spot::Split { beside, placement, sizes }) => {
+                (Some(InsertTarget::Split { node: beside, placement, size: None }), Some(sizes))
+            }
+            None => {
+                let file = self.active_file().and_then(|file| self.locate(PanelId::from(file.entity_id()), cx));
+                let beside = file.filter(|(placement, _)| *placement == DockPlacement::Center).map(|(_, node)| InsertTarget::Tabs {
+                    node,
+                    ix: None,
+                    activate: true,
+                });
+                (target.or(beside), None)
+            }
+        };
+        self.add_panel(panel, DockPlacement::Center, target, window, cx);
+        if let Some(sizes) = sizes {
+            self.dock_area.update(cx, |dock, cx| {
+                let split = dock.layout(DockPlacement::Center).and_then(|tree| split_above(tree.root(), id));
+                if let Some((split, slots)) = split
+                    && slots.len() == sizes.len()
+                {
+                    dock.set_split_sizes(split, sizes, window, cx);
+                }
+            });
+        }
+        if std::mem::take(&mut self.code.agents_maximized) {
+            self.maximize_agents(window, cx);
+        }
+        self.layout_changed(window, cx);
+    }
+
+    /// Where the agents panel `id` is in the editor area, to go back to.
+    fn agents_spot(&self, id: PanelId, cx: &App) -> Option<Spot> {
+        let area = self.views.code().dock.read(cx);
+        let tree = area.layout(DockPlacement::Center)?;
+        let group = tree.find_panel_node(id)?;
+        if let PaneRef::Tabs { panels, .. } = tree.find_node(group)?.kind()
+            && panels.len() > 1
+        {
+            return Some(Spot::Tab { group, ix: panels.iter().position(|panel| *panel == id)? });
+        }
+        let (axis, nodes) = split_around(tree.root(), group)?;
+        let ix = nodes.iter().position(|node| *node == group)?;
+        let (beside, placement) = match (ix.checked_sub(1), axis) {
+            (Some(before), Axis::Horizontal) => (nodes[before], Placement::Right),
+            (Some(before), Axis::Vertical) => (nodes[before], Placement::Bottom),
+            (None, Axis::Horizontal) => (*nodes.get(1)?, Placement::Left),
+            (None, Axis::Vertical) => (*nodes.get(1)?, Placement::Top),
+        };
+        Some(Spot::Split { beside, placement, sizes: sizes_around(&area.dump(cx).center, AGENTS_PANEL)? })
+    }
+
+    /// Whether another tab of the editor area is in front of the agents panel.
+    fn agents_covered(&self, cx: &App) -> bool {
+        let Some(panel) = self.code_layout.agents_center.then(|| self.part_panel(Part::Agents, cx)).flatten() else {
+            return false;
+        };
+        let mut shown = Vec::new();
+        if let Some(tree) = self.views.code().dock.read(cx).layout(DockPlacement::Center) {
+            shown_panels(tree.root(), &mut shown);
+        }
+        !shown.contains(&panel.panel_id(cx))
+    }
+
+    /// Bring a covered agents panel in front of the tabs it shares the editor
+    /// area with. Whether it was covered.
+    pub(super) fn uncover_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let covered = self.agents_covered(cx);
+        if covered && let Some(panel) = self.part_panel(Part::Agents, cx) {
+            self.focus_panel(panel.panel_id(cx), window, cx);
+        }
+        covered
+    }
+
+    /// A maximized agents panel gives the Code view back once another tab of
+    /// its group comes in front of it.
+    pub(super) fn agents_give_way(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents_covered(cx) {
+            self.restore_agents_size(window, cx);
+        }
+    }
+
+    /// Whether a window this narrow sends the agents panel to its rail.
+    fn agents_rails(&self, window: &Window) -> bool {
+        Fit::of(window).agents_rail && !self.code.pinned_agents && !self.code_layout.agents_center
+    }
+
+    /// In a narrow window, the agents panel over the editor from its rail.
+    fn slide_agents_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents_rails(window) {
+            self.rail(Part::Agents, true, false, window, cx);
+            self.code.over = Some((Over::Agents, ViewKind::Code));
+        }
+    }
+
     /// The docked agents panel's group.
     fn agents_node(&self, cx: &App) -> Option<NodeId> {
+        self.agents_location(cx).map(|(_, node)| node)
+    }
+
+    /// Where the docked agents panel sits in the Code view.
+    pub(super) fn agents_location(&self, cx: &App) -> Option<(DockPlacement, NodeId)> {
         let id = self.part_panel(Part::Agents, cx)?.panel_id(cx);
-        let area = self.views.code().dock.read(cx);
-        BAR_ORDER.into_iter().find_map(|placement| area.layout(placement)?.find_panel_node(id))
+        self.locate(id, cx)
     }
 
     /// Whether the agents panel takes the whole Code view now.
@@ -764,10 +939,7 @@ impl Workspace {
     pub(crate) fn toggle_agents_maximized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
         if self.restore_agents_size(window, cx) {
-            if Fit::of(window).agents_rail && !self.code.pinned_agents {
-                self.rail(Part::Agents, true, false, window, cx);
-                self.code.over = Some((Over::Agents, ViewKind::Code));
-            }
+            self.slide_agents_over(window, cx);
         } else if self.part_panel(Part::Agents, cx).is_some() {
             self.maximize_agents(window, cx);
         } else {
@@ -811,12 +983,16 @@ impl Workspace {
         self.save_code_layout(layout, cx);
     }
 
-    /// Ctrl L.
+    /// Ctrl L. Under another tab of the editor area, the panel comes to the
+    /// front first.
     pub(super) fn toggle_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
+        if self.uncover_agents(window, cx) {
+            return;
+        }
         // A narrow window: Ctrl L slides the panel over the editor and back,
         // or sends a pinned one back to its rail.
-        if self.code_layout.agents_panel && Fit::of(window).agents_rail {
+        if self.code_layout.agents_panel && !self.code_layout.agents_center && Fit::of(window).agents_rail {
             if self.agents_maximized(cx) {
                 self.code.pinned_agents = false;
                 self.rail(Part::Agents, true, false, window, cx);
@@ -829,14 +1005,18 @@ impl Workspace {
             }
             return;
         }
-        let mut layout = self.code_layout;
-        layout.agents_panel = !layout.agents_panel;
-        if layout.agents_panel {
-            self.unstash(Part::Agents, window, cx);
+        if self.code_layout.agents_panel {
+            self.hide_agents_panel(window, cx);
         } else {
-            self.stash(Part::Agents, window, cx);
+            self.unstash(Part::Agents, window, cx);
+            self.save_code_layout(CodeLayout { agents_panel: true, ..self.code_layout }, cx);
         }
-        self.save_code_layout(layout, cx);
+    }
+
+    /// Put the docked agents panel away, to come back as it was.
+    pub(super) fn hide_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stash(Part::Agents, window, cx);
+        self.save_code_layout(CodeLayout { agents_panel: false, ..self.code_layout }, cx);
     }
 
     // Narrow windows (`crate::narrow`).
@@ -852,7 +1032,7 @@ impl Workspace {
         let fit = Fit::of(window);
         let layout = self.code_layout;
         let sidebar = fit.sidebar_rail && layout.sidebar && !self.code.pinned_sidebar;
-        let agents = fit.agents_rail && layout.agents_panel && !self.code.pinned_agents && !self.agents_maximized(cx);
+        let agents = self.agents_rails(window) && layout.agents_panel && !self.agents_maximized(cx);
         let in_code = self.dock_area == self.views.code().dock;
         let sidebar_moves = sidebar != self.code.rail_sidebar.is_some() && (sidebar || in_code);
         let agents_moves = agents != self.code.rail_agents.is_some() && (agents || in_code);
@@ -1066,9 +1246,14 @@ impl Workspace {
         railed.clone().or_else(|| self.part_panel(part, cx)).map(|panel| panel.focus_handle(cx))
     }
 
-    /// Whether the agents panel is in sight: docked, or sliding over.
-    pub(crate) fn agents_panel_in_sight(&self) -> bool {
-        self.code_layout.agents_panel && (self.code.rail_agents.is_none() || self.code.over.is_some_and(|(over, _)| over == Over::Agents))
+    /// Whether the agents panel is in sight: docked (and in front, among the
+    /// tabs of the editor area), or sliding over.
+    pub(crate) fn agents_panel_in_sight(&self, cx: &App) -> bool {
+        self.code_layout.agents_panel
+            && match self.code.rail_agents {
+                Some(_) => self.code.over.is_some_and(|(over, _)| over == Over::Agents),
+                None => !self.agents_covered(cx),
+            }
     }
 
     /// How much of the window's right edge the agents panel takes in the
@@ -1080,7 +1265,7 @@ impl Workspace {
             return px(0.);
         }
         if !self.code_layout.agents_panel {
-            return if self.blank || self.code_layout.agents_left { px(0.) } else { narrow::RAIL_WIDTH + px(1.) };
+            return if self.blank || self.code_layout.agents_place() == DockPlacement::Left { px(0.) } else { narrow::RAIL_WIDTH + px(1.) };
         }
         if self.code.rail_agents.is_some() {
             let sliding = self.code.over.is_some_and(|(over, opened_in)| over == Over::Agents && opened_in == ViewKind::Code);
@@ -1091,7 +1276,7 @@ impl Workspace {
         }
         let dock = self.dock_area.read(cx);
         match dock.dock_size(DockPlacement::Right) {
-            Some(size) if !self.code_layout.agents_left && dock.is_dock_open(DockPlacement::Right) => size,
+            Some(size) if self.code_layout.agents_place() == DockPlacement::Right && dock.is_dock_open(DockPlacement::Right) => size,
             _ => px(0.),
         }
     }
@@ -1119,19 +1304,22 @@ impl Workspace {
             self.code.over = None;
         }
         let maximized = self.agents_maximized(cx);
+        let place = self.code_layout.agents_place();
+        let at_side = place != DockPlacement::Center && !maximized;
         cx.set_global(narrow::AgentsPin {
             sliding: over == Some(Over::Agents),
-            pinned: self.code.pinned_agents && fit.agents_rail && !maximized,
+            pinned: self.code.pinned_agents && fit.agents_rail && at_side,
             maximized,
+            place: Some(place),
+            docked: at_side.then(|| self.agents_node(cx)).flatten(),
         });
         let left = (view == ViewKind::Code && self.code.rail_sidebar.is_some())
             .then(|| narrow::left_rail(self.code.tab, over == Some(Over::Sidebar), &t).into_any_element());
         let root = self.root(cx);
         let right = (!self.blank
             && matches!(view, ViewKind::Code | ViewKind::Agents)
-            && fit.agents_rail
+            && self.agents_rails(window)
             && self.code_layout.agents_panel
-            && !self.code.pinned_agents
             && !(maximized && view == ViewKind::Code))
             .then(|| narrow::agents_rail(&root, over == Some(Over::Agents), cx).into_any_element());
         // The agents panel hidden (its edge dragged shut, Settings › Layout,
@@ -1140,7 +1328,7 @@ impl Workspace {
         // rail: that one shows only while the panel is shown.
         let hidden = (!self.blank && view == ViewKind::Code && !self.code_layout.agents_panel)
             .then(|| narrow::agents_rail(&root, false, cx).into_any_element());
-        let (left, right) = if self.code_layout.agents_left { (left.or(hidden), right) } else { (left, right.or(hidden)) };
+        let (left, right) = if place == DockPlacement::Left { (left.or(hidden), right) } else { (left, right.or(hidden)) };
         let pane = match over {
             Some(Over::Sidebar) => self.code.rail_sidebar.as_ref().map(|panel| narrow::sidebar_over(panel.view(), &t)),
             Some(Over::Agents) => self.code.rail_agents.as_ref().map(|panel| narrow::agents_over(panel.view(), &t)),
@@ -1230,30 +1418,52 @@ impl Workspace {
         self.save_code_layout(layout, cx);
     }
 
-    /// The agents panel right of the editor, or left of it beside the
-    /// sidebar.
-    pub(super) fn set_agents_left(&mut self, left: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// The agents panel right of the editor, left of it beside the sidebar,
+    /// or in the editor area.
+    pub(crate) fn set_agents_place(&mut self, place: DockPlacement, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let mut layout = self.code_layout;
-        if layout.agents_left == left {
+        if self.code_layout.agents_place() == place {
             return;
         }
-        layout.agents_left = left;
-        self.code_layout = layout;
+        self.note_agents_place(place);
+        // Only a panel at a side has a rail.
+        if place == DockPlacement::Center {
+            self.rail(Part::Agents, false, false, window, cx);
+        }
         self.move_agents_panel(window, cx);
-        self.save_code_layout(layout, cx);
+        if self.code_layout.agents_panel && !self.agents_maximized(cx) {
+            self.slide_agents_over(window, cx);
+        }
+        self.save_code_layout(self.code_layout, cx);
     }
 
-    /// The docked agents panel to the side Settings › Layout gives it:
-    /// left beside the sidebar, or right of the editor.
+    fn note_agents_place(&mut self, place: DockPlacement) {
+        self.code_layout.agents_left = place == DockPlacement::Left;
+        self.code_layout.agents_center = place == DockPlacement::Center;
+    }
+
+    /// The agents panel dropped at `target` in the editor area, dragged there
+    /// from its side dock. False when `panel` isn't it.
+    pub(crate) fn drop_agents_panel(&mut self, panel: PanelId, target: InsertTarget, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.code_layout.agents_center || self.part_panel(Part::Agents, cx).is_none_or(|agents| agents.panel_id(cx) != panel) {
+            return false;
+        }
+        if let Some(panel) = self.take_out(Part::Agents, window, cx) {
+            self.note_agents_place(DockPlacement::Center);
+            self.place_in_centre(panel, Some(target), window, cx);
+            self.save_code_layout(self.code_layout, cx);
+        }
+        true
+    }
+
+    /// The docked agents panel to where Settings › Layout has it.
     fn move_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let left = self.code_layout.agents_left;
+        let place = self.code_layout.agents_place();
         let Some(panel) = self.part_panel(Part::Agents, cx) else {
             return;
         };
         let id = panel.panel_id(cx);
-        let from = if left { DockPlacement::Right } else { DockPlacement::Left };
-        if self.locate(id, cx).is_none_or(|(placement, _)| placement != from) {
+        if self.locate(id, cx).is_none_or(|(placement, _)| placement == place) {
             return;
         }
         self.take_out(Part::Agents, window, cx);
@@ -1614,9 +1824,9 @@ mod tests {
             assert!(!maximized(window, &cx), "the editor shows while it is hidden");
             on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
             assert!(maximized(window, &cx));
-            on(window, &cx, |workspace, window, cx| workspace.set_agents_left(true, window, cx));
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Left, window, cx));
             assert!(maximized(window, &cx), "on the other side too");
-            on(window, &cx, |workspace, window, cx| workspace.set_agents_left(false, window, cx));
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Right, window, cx));
             on(window, &cx, |workspace, _, cx| workspace.save_layout_now(cx));
             let window = open(&root, &cx);
             assert!(maximized(window, &cx), "after a restart");
@@ -1709,7 +1919,7 @@ mod tests {
             let cx = app();
             let window = open(&root, &cx);
             drag(window, DockPlacement::Right, px(500.), &cx);
-            on(window, &cx, |workspace, window, cx| workspace.set_agents_left(true, window, cx));
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Left, window, cx));
             assert_eq!(width(window, DockPlacement::Right, &cx), None);
             assert_eq!(width(window, DockPlacement::Left, &cx), Some(765), "the sidebar's 265 and the panel's 500");
             for _ in 0..2 {
@@ -1722,6 +1932,197 @@ mod tests {
                 on(window, &cx, |workspace, window, cx| workspace.toggle_sidebar(window, cx));
                 assert_eq!(width(window, DockPlacement::Left, &cx), Some(765));
             }
+        });
+    }
+
+    /// The editor area's groups, their panes by file name ("chat" for the
+    /// agents panel) and "*" on the one in front, with each group's width.
+    fn centre(window: WindowHandle<Workspace>, cx: &gpui_test::TestAppContext) -> Vec<(String, i32)> {
+        fn groups(state: &PanelState, width: f32, into: &mut Vec<(Vec<String>, i32)>) {
+            match &state.info {
+                PanelInfo::Stack { sizes, axis } => {
+                    let total: f32 = sizes.iter().map(|size| f32::from(*size)).sum();
+                    for (child, size) in state.children.iter().zip(sizes) {
+                        groups(child, if *axis == 0 { width * f32::from(*size) / total } else { width }, into);
+                    }
+                }
+                PanelInfo::Tabs { active_index } => {
+                    let names = state.children.iter().enumerate().map(|(ix, pane)| {
+                        let name = match &pane.info {
+                            _ if pane.panel_name == AGENTS_PANEL => "chat".to_owned(),
+                            PanelInfo::Panel(value) => {
+                                let path = value.get("path").and_then(|path| path.as_str()).unwrap_or_default();
+                                Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into_owned()
+                            }
+                            _ => String::new(),
+                        };
+                        if ix == *active_index { format!("{name}*") } else { name }
+                    });
+                    into.push((names.collect(), width.round() as i32));
+                }
+                _ => {}
+            }
+        }
+        on(window, cx, |workspace, _, cx| {
+            let mut found = Vec::new();
+            groups(&workspace.views.code().dock.read(cx).dump(cx).center, 1000., &mut found);
+            found.into_iter().map(|(names, width)| (names.join(" "), width)).collect()
+        })
+    }
+
+    /// A window with one.txt and two.txt open, the second in front, and the
+    /// chat moved into the editor area.
+    fn chat_in_the_editor_area(root: &Path, cx: &gpui_test::TestAppContext) -> WindowHandle<Workspace> {
+        let window = open(root, cx);
+        for name in ["one.txt", "two.txt"] {
+            let path = root.join(name);
+            std::fs::write(&path, name).unwrap();
+            on(window, cx, |workspace, window, cx| workspace.open_file(path, window, cx));
+        }
+        // The start page goes: only the two files stay.
+        on(window, cx, |workspace, window, cx| {
+            let welcome: Vec<PanelId> =
+                workspace.panels_of::<WelcomePanel>(cx).iter().map(|panel| PanelId::from(panel.entity_id())).collect();
+            workspace.close_panels(welcome, window, cx);
+        });
+        on(window, cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Center, window, cx));
+        window
+    }
+
+    #[test]
+    fn the_chat_moves_into_the_editor_area_and_back() {
+        with_a_project("the_chat_moves_into_the_editor_area_and_back", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            drag(window, DockPlacement::Right, px(500.), &cx);
+            on(window, &cx, |workspace, _, cx| workspace.save_layout_now(cx));
+            let window = chat_in_the_editor_area(&root, &cx);
+            assert_eq!(centre(window, &cx), [("one two chat*".into(), 1000)]);
+            assert_eq!(width(window, DockPlacement::Right, &cx), None);
+
+            // Hidden (by its key, or its tab's ✕) and shown, it takes its tab
+            // again; under another tab, its key brings it to the front.
+            let toggle =
+                |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| workspace.toggle_agents_panel(window, cx);
+            on(window, &cx, toggle);
+            assert_eq!(centre(window, &cx), [("one two*".into(), 1000)]);
+            on(window, &cx, |workspace, window, cx| workspace.open_file(root.join("three.txt"), window, cx));
+            on(window, &cx, toggle);
+            assert_eq!(centre(window, &cx), [("one two chat* three".into(), 1000)]);
+            on(window, &cx, |workspace, window, cx| workspace.open_file(root.join("one.txt"), window, cx));
+            on(window, &cx, |workspace, _, cx| assert!(!workspace.agents_panel_in_sight(cx)));
+            on(window, &cx, toggle);
+            assert_eq!(centre(window, &cx), [("one two chat* three".into(), 1000)]);
+            on(window, &cx, |workspace, window, cx| {
+                let chat = workspace.part_panel(Part::Agents, cx).unwrap().panel_id(cx);
+                workspace.close_panel(chat, window, cx);
+                assert!(!workspace.code_layout.agents_panel);
+            });
+            on(window, &cx, toggle);
+            assert_eq!(centre(window, &cx), [("one two chat* three".into(), 1000)]);
+
+            on(window, &cx, |workspace, _, cx| workspace.save_layout_now(cx));
+            let window = open(&root, &cx);
+            assert_eq!(centre(window, &cx), [("one two chat* three".into(), 1000)], "after a restart");
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Right, window, cx));
+            assert_eq!(width(window, DockPlacement::Right, &cx), Some(500), "the width it had there");
+        });
+    }
+
+    #[test]
+    fn the_chat_in_a_split_comes_back_to_it() {
+        with_a_project("the_chat_in_a_split_comes_back_to_it", |root| {
+            let cx = app();
+            let window = chat_in_the_editor_area(&root, &cx);
+            on(window, &cx, |workspace, window, cx| {
+                let chat = workspace.part_panel(Part::Agents, cx).unwrap().panel_id(cx);
+                workspace.split_tab(chat, Placement::Left, window, cx);
+            });
+            on(window, &cx, |workspace, window, cx| {
+                let chat = workspace.part_panel(Part::Agents, cx).unwrap().panel_id(cx);
+                workspace.dock_area.update(cx, |dock, cx| {
+                    let (split, sizes) = split_above(dock.layout(DockPlacement::Center).unwrap().root(), chat).unwrap();
+                    assert_eq!(sizes.len(), 2);
+                    dock.set_split_sizes(split, vec![px(210.), px(630.)], window, cx);
+                });
+            });
+            let split = centre(window, &cx);
+            assert_eq!(split.iter().map(|(names, _)| names.as_str()).collect::<Vec<_>>(), ["chat*", "one two*"]);
+            assert!((245..=255).contains(&split[0].1), "{split:?}");
+            for _ in 0..2 {
+                on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+                assert_eq!(centre(window, &cx), [("one two*".into(), 1000)]);
+                on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+                assert_eq!(centre(window, &cx), split);
+            }
+        });
+    }
+
+    /// Dragged by its header from the side to where it is dropped.
+    #[test]
+    fn the_chat_dropped_on_the_editor_area_stays_there() {
+        with_a_project("the_chat_dropped_on_the_editor_area_stays_there", |root| {
+            let cx = app();
+            let window = chat_in_the_editor_area(&root, &cx);
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Right, window, cx));
+            let dropped = |of_chat: bool| {
+                on(window, &cx, move |workspace, window, cx| {
+                    let file = PanelId::from(workspace.active_file().unwrap().entity_id());
+                    let chat = workspace.part_panel(Part::Agents, cx).unwrap().panel_id(cx);
+                    let (_, node) = workspace.locate(file, cx).unwrap();
+                    let target = InsertTarget::Split { node, placement: Placement::Bottom, size: None };
+                    workspace.drop_agents_panel(if of_chat { chat } else { file }, target, window, cx)
+                })
+            };
+            assert!(!dropped(false), "a file is the dock's to move");
+            assert!(dropped(true));
+            assert_eq!(centre(window, &cx), [("one two*".into(), 1000), ("chat*".into(), 1000)]);
+            assert_eq!(width(window, DockPlacement::Right, &cx), None);
+            assert!(!dropped(true), "in the editor area the dock moves it, as any tab");
+            on(window, &cx, |workspace, _, _| assert!(workspace.code_layout.agents_center));
+        });
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_the_chat_in_the_editor_area() {
+        with_a_project("a_narrow_window_keeps_the_chat_in_the_editor_area", |root| {
+            let cx = app();
+            let window = chat_in_the_editor_area(&root, &cx);
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Right, window, cx));
+            cx.simulate_window_resize(window.into(), size(px(1000.), WINDOW.height));
+            cx.run_until_parked();
+            on(window, &cx, |workspace, _, _| assert!(workspace.agents_railed()));
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Center, window, cx));
+            assert_eq!(centre(window, &cx), [("one two chat*".into(), 1000)], "off its rail");
+            on(window, &cx, |workspace, _, _| assert!(!workspace.agents_railed()));
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Right, window, cx));
+            on(window, &cx, |workspace, _, _| assert!(workspace.agents_railed() && workspace.code.over.is_some(), "over the editor"));
+        });
+    }
+
+    #[test]
+    fn a_maximized_chat_gives_way_to_a_tab_beside_it() {
+        with_a_project("a_maximized_chat_gives_way_to_a_tab_beside_it", |root| {
+            let cx = app();
+            let window = chat_in_the_editor_area(&root, &cx);
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_maximized(window, cx));
+            assert!(maximized(window, &cx));
+            on(window, &cx, |workspace, window, cx| workspace.open_file(root.join("one.txt"), window, cx));
+            on(window, &cx, |workspace, _, cx| assert!(workspace.dock_area.read(cx).zoomed_group().is_none()));
+        });
+    }
+
+    #[test]
+    fn f6_brings_a_covered_file_forward_and_bounds_the_chat_in_the_editor_area() {
+        with_a_project("f6_brings_a_covered_file_forward_and_bounds_the_chat_in_the_editor_area", |root| {
+            let cx = app();
+            let window = chat_in_the_editor_area(&root, &cx);
+            assert_eq!(centre(window, &cx), [("one two chat*".into(), 1000)]);
+            on(window, &cx, |workspace, window, cx| {
+                assert!(workspace.area_bounds(keyboard::Area::Agents, window, cx).is_some());
+                workspace.focus_area(keyboard::Area::Editor, window, cx);
+            });
+            assert_eq!(centre(window, &cx), [("one two* chat".into(), 1000)]);
         });
     }
 
@@ -1748,7 +2149,7 @@ mod tests {
             let window = open(&root, &cx);
             drag(window, DockPlacement::Left, px(700.), &cx);
             drag(window, DockPlacement::Right, px(700.), &cx);
-            on(window, &cx, |workspace, window, cx| workspace.set_agents_left(true, window, cx));
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(DockPlacement::Left, window, cx));
             let left = width(window, DockPlacement::Left, &cx).unwrap();
             assert!(left <= (f32::from(WINDOW.width - skin::EDITOR_MIN)).round() as i32, "left={left}");
         });

@@ -4,20 +4,26 @@
 //! way and the middle moves the tab into it, with a preview of the space
 //! the new pane takes and what dropping does; over a tab bar, the right
 //! half of the group offers a split; Esc cancels.
+//!
+//! The agents panel at a side has no tab: its header drags as one
+//! ([`agents_handle`]). It lands in the editor area only ([`agents_land`]):
+//! in another dock it would cover the panes there.
 
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Placement,
-    dock::{DockArea, DragPanel, InsertTarget, NodeId, TabGroupContext},
+    dock::{DockArea, DragPanel, InsertTarget, NodeId, PanelId, TabGroupContext},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::Region;
 use crate::{
     panes::{ease_id, file::FilePanel, file_icon},
     theme::{Tokens, tokens, with_alpha},
+    workspace::Workspace,
 };
 
 /// The size reported to the dock for the ghost that follows a dragged tab.
@@ -57,13 +63,57 @@ pub(super) fn over_bar(node: NodeId, over: bool, cx: &mut App) {
 /// The group a tab is being dragged out of. Other drags (a pane's edge, a
 /// file from the tree) show no drop zones.
 #[derive(Default)]
-struct TabDrag(Option<NodeId>);
+struct TabDrag {
+    from: Option<NodeId>,
+    /// The tab is the agents panel's.
+    agents: bool,
+}
 
 impl Global for TabDrag {}
 
-/// A tab of group `node` started being dragged.
-pub(super) fn tab_drag_started(node: NodeId, cx: &mut App) {
-    cx.set_global(TabDrag(Some(node)));
+/// A tab of group `node`, the agents panel's (`agents`) or another, started
+/// being dragged.
+pub(super) fn tab_drag_started(node: NodeId, agents: bool, cx: &mut App) {
+    cx.set_global(TabDrag { from: Some(node), agents });
+}
+
+/// `header`, of the agents panel `panel` alone in the group `node` of a side
+/// dock, dragged like a tab.
+pub(crate) fn agents_handle(header: Stateful<Div>, panel: PanelId, node: NodeId) -> Stateful<Div> {
+    header.on_drag(DragPanel::new(panel, node), move |drag, offset, _, cx| {
+        cx.stop_propagation();
+        tab_drag_started(node, true, cx);
+        drag.set_drag_offset(offset);
+        drag.set_preview_size(GHOST_SIZE);
+        cx.new(|_| GhostTab::of(None, "Agents".into()).grabbed_at(offset))
+    })
+}
+
+/// Drop the agents panel dragged from its side dock at `target`: the
+/// workspace moves it, as it keeps where the panel sits. False for any other
+/// tab.
+pub(super) fn agents_land(
+    drag: &DragPanel,
+    target: InsertTarget,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    workspace.update(cx, |workspace, cx| workspace.drop_agents_panel(drag.panel(), target, window, cx)).unwrap_or(false)
+}
+
+/// Move the dragged tab to `target`.
+pub(super) fn land(
+    drag: &DragPanel,
+    target: InsertTarget,
+    area: &WeakEntity<DockArea>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !agents_land(drag, target, workspace, window, cx) {
+        let _ = area.update(cx, |area, cx| area.move_panel(drag.panel(), target, window, cx));
+    }
 }
 
 /// Where a tab dragged over a group would land: split off to one side of
@@ -130,17 +180,22 @@ impl Zone {
     }
 }
 
-/// The group's content with the drop zones over it while a tab is dragged.
+/// The group's content with the drop zones over it while a tab is dragged. A
+/// panel that draws its own header has none.
 pub(super) fn over_content(
     content: AnyElement,
     group: &TabGroupContext,
+    region: Region,
     area: &WeakEntity<DockArea>,
+    workspace: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let node = group.node();
     let zone = window.use_keyed_state(ease_id("dove-drop-zone", node.as_u64()), cx, |_, _| None::<Zone>);
-    let dragging = cx.has_active_drag() && cx.try_global::<TabDrag>().is_some_and(|drag| drag.0.is_some());
+    let dragging = cx.has_active_drag() && cx.try_global::<TabDrag>().is_some_and(|drag| drag.from.is_some());
+    // The agents panel dropped outside the editor area stays where it is.
+    let refused = dragging && region != Region::Editor && cx.global::<TabDrag>().agents;
     // A drag that ended elsewhere (or was cancelled) leaves nothing behind.
     if !cx.has_active_drag() {
         if zone.read(cx).is_some() {
@@ -149,8 +204,8 @@ pub(super) fn over_content(
         if cx.try_global::<OverBar>().is_some_and(|over| over.0.is_some()) {
             cx.set_global(OverBar(None));
         }
-        if cx.try_global::<TabDrag>().is_some_and(|drag| drag.0.is_some()) {
-            cx.set_global(TabDrag(None));
+        if cx.try_global::<TabDrag>().is_some_and(|drag| drag.from.is_some()) {
+            cx.set_global(TabDrag::default());
         }
     }
     div()
@@ -160,7 +215,8 @@ pub(super) fn over_content(
         .flex()
         .flex_col()
         .child(content)
-        .when(dragging, |this| this.child(zones(group, zone, area, window, cx)))
+        .when(dragging && !refused && region != Region::Bare, |this| this.child(zones(group, zone, area, workspace, cx)))
+        .when(refused, |this| this.child(div().absolute().inset_0().on_drop::<DragPanel>(|_, _, _| {}).child(EscCancels)))
         .into_any_element()
 }
 
@@ -168,7 +224,7 @@ fn zones(
     group: &TabGroupContext,
     zone: Entity<Option<Zone>>,
     area: &WeakEntity<DockArea>,
-    _: &mut Window,
+    workspace: &WeakEntity<Workspace>,
     cx: &mut App,
 ) -> impl IntoElement {
     let t = tokens(cx);
@@ -177,7 +233,7 @@ fn zones(
     let current = *zone.read(cx);
     let over_bar = cx.try_global::<OverBar>().and_then(|over| over.0) == Some(node);
     // "Esc cancels" once, in the group the tab came from.
-    let source = cx.try_global::<TabDrag>().and_then(|drag| drag.0) == Some(node);
+    let source = cx.try_global::<TabDrag>().and_then(|drag| drag.from) == Some(node);
     let below = if group.active_panel().is_some_and(|panel| panel.view().downcast::<FilePanel>().is_ok()) { BREADCRUMB } else { px(0.) };
 
     let preview = current.map(|zone| {
@@ -248,7 +304,7 @@ fn zones(
             }
         })
         .on_drop::<DragPanel>({
-            let area = area.clone();
+            let (area, workspace) = (area.clone(), workspace.clone());
             move |drag, window, cx| {
                 let Some(landing) = zone.update(cx, |zone, _| zone.take()) else {
                     return;
@@ -256,8 +312,7 @@ fn zones(
                 if landing.is_noop(drag, node, panels) {
                     return;
                 }
-                let panel = drag.panel();
-                let _ = area.update(cx, |area, cx| area.move_panel(panel, landing.target(node), window, cx));
+                land(drag, landing.target(node), &area, &workspace, window, cx);
             }
         })
         .children(preview)
@@ -377,6 +432,9 @@ impl Render for GhostTab {
         let icon = match &self.file {
             Some(path) if !over_bar => file_icon(path, t.text_secondary, &t).size(px(14.)),
             Some(_) => Icon::new(IconName::FileText).size(px(13.)).text_color(t.blue),
+            None if cx.try_global::<TabDrag>().is_some_and(|drag| drag.agents) => {
+                Icon::new(IconName::Bot).size(px(14.)).text_color(t.text_secondary)
+            }
             None => Icon::new(IconName::FileText).size(px(13.)).text_color(t.text_secondary),
         };
         let ghost = div()

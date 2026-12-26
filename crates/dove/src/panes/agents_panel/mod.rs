@@ -5,8 +5,9 @@
 //! sheets "Agents panel · interactions" and "Chat · message
 //! interactions"): the project's tasks, or one task open.
 //!
-//! The panel draws its own header, so the dock skin draws it bare
-//! ([`PANEL_NAME`] is one of `panes::skin::is_bare`'s):
+//! The panel draws its own header, so at a side of the editor the dock skin
+//! draws it bare ([`PANEL_NAME`] is one of `panes::skin::is_bare`'s) and the
+//! header drags it into the editor area, where it is a tab:
 //!
 //! - with a task open, "‹ All tasks | gutter debounce · + New task" over
 //!   the [`TaskView`] (its chat, plan card, approvals and chat box);
@@ -803,13 +804,22 @@ impl AgentsPanel {
         self.open(session, window, cx);
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let header = h_flex().flex_none().w_full().h(px(44.)).gap(px(8.)).border_b_1().border_color(t.border_subtle);
+        let header =
+            h_flex().id("agents-panel-header").flex_none().w_full().h(px(44.)).gap(px(8.)).border_b_1().border_color(t.border_subtle);
+        let header = match crate::narrow::agents_docked(cx) {
+            Some(node) => super::skin::agents_handle(header, cx.entity_id().into(), node),
+            None => header,
+        };
         // Sliding over a narrow window's editor, the pin keeps the panel
         // docked (`crate::narrow`).
         let pin = crate::narrow::agents_pin(&t, cx);
-        let maximize = crate::narrow::agents_maximize(&t, cx);
+        let place = h_flex()
+            .flex_none()
+            .gap(px(2.))
+            .child(crate::narrow::agents_move(&t, window, cx))
+            .child(crate::narrow::agents_maximize(&t, cx));
         // Beside a task's title, or the pin, New task is its + alone while
         // the panel is at a side.
         let compact = !crate::narrow::agents_maximized(cx);
@@ -847,7 +857,7 @@ impl AgentsPanel {
                     .child(div().flex_1())
                     .child(new_task)
                     .children(pin)
-                    .child(maximize)
+                    .child(place)
                     .into_any_element();
             }
             let (running, project) = {
@@ -881,7 +891,7 @@ impl AgentsPanel {
                 .child(div().flex_1())
                 .child(new_task)
                 .children(pin)
-                .child(maximize)
+                .child(place)
                 .into_any_element();
         };
         // Showing an unpromoted `/btw` side thread: live parent tether + sibling
@@ -992,7 +1002,7 @@ impl AgentsPanel {
                 .child(title_switcher)
                 .child(split_btn)
                 .children(pin)
-                .child(maximize)
+                .child(place)
                 .into_any_element();
         }
         let (back, title, role) = {
@@ -1095,7 +1105,7 @@ impl AgentsPanel {
             .children(btw_chip)
             .child(new_task)
             .children(pin)
-            .child(maximize)
+            .child(place)
             .into_any_element()
     }
 
@@ -1346,7 +1356,7 @@ impl Panel for AgentsPanel {
 }
 
 impl Render for AgentsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let panel = v_flex()
             .id("agents-panel")
@@ -1379,7 +1389,7 @@ impl Render for AgentsPanel {
         {
             return panel.child(no_model::render(local, &t));
         }
-        let header = self.render_header(cx);
+        let header = self.render_header(window, cx);
         let body = match &self.task {
             Some(view) => div().flex_1().min_h_0().w_full().child(view.clone()).into_any_element(),
             None => {

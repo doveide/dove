@@ -47,6 +47,7 @@ pub(super) fn render(
     let blue = with_alpha(t.blue, 0x29);
     let focus = window.use_keyed_state("dove-empty-centre-focus", cx, |_, cx| cx.focus_handle()).read(cx).clone();
     let workspace_new = workspace.clone();
+    let workspace_drop = workspace.clone();
     div()
         .id("dove-empty-centre")
         // Its own keys (Ctrl N here makes a file, not a task).
@@ -64,8 +65,7 @@ pub(super) fn render(
         .bg(t.panel_bg)
         .on_drop::<DragPanel>(move |drag, window, cx| {
             let target = InsertTarget::Split { node: root, placement: Placement::Right, size: None };
-            let panel = drag.panel();
-            let _ = area.update(cx, |area, cx| area.move_panel(panel, target, window, cx));
+            super::drop::land(drag, target, &area, &workspace_drop, window, cx);
         })
         .drag_over::<DragPanel>(move |style, _, _, _| style.bg(blue))
         .child(div().flex_none().h(t.editor_bar()).w_full().bg(t.chrome_bg).border_b_1().border_color(t.border_subtle))

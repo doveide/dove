@@ -12,9 +12,44 @@
 
 use std::collections::HashMap;
 
+use gpui_kit::component::dock::{PaneNode, PaneRef};
+
 use crate::keys::{KeysOverlay, NeedsJump, Place};
 
 use super::*;
+
+/// The bounds of `target` inside `node` when `node` occupies `bounds`.
+fn node_bounds(node: &PaneNode, target: NodeId, bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    if node.id() == target {
+        return Some(bounds);
+    }
+    let PaneRef::Split { axis, children, sizes, .. } = node.kind() else {
+        return None;
+    };
+    let total_axis = if axis == Axis::Horizontal { bounds.size.width } else { bounds.size.height };
+    let known: Pixels = sizes.iter().flatten().copied().fold(px(0.), |a, b| a + b);
+    let missing = sizes.iter().filter(|size| size.is_none()).count();
+    let fallback = if missing > 0 { ((total_axis - known) / missing as f32).max(px(0.)) } else { px(0.) };
+    let sum: Pixels = sizes.iter().map(|size| size.unwrap_or(fallback)).fold(px(0.), |a, b| a + b);
+    if sum <= px(0.) || children.is_empty() {
+        return None;
+    }
+    let mut offset = px(0.);
+    for (child, slot) in children.iter().zip(sizes.iter()) {
+        let frac = f32::from(slot.unwrap_or(fallback)) / f32::from(sum);
+        let extent = total_axis * frac;
+        let child_bounds = if axis == Axis::Horizontal {
+            Bounds::new(point(bounds.origin.x + offset, bounds.origin.y), size(extent, bounds.size.height))
+        } else {
+            Bounds::new(point(bounds.origin.x, bounds.origin.y + offset), size(bounds.size.width, extent))
+        };
+        if let Some(found) = node_bounds(child, target, child_bounds) {
+            return Some(found);
+        }
+        offset += extent;
+    }
+    None
+}
 
 /// How long the ring stays on an area F6 moved to.
 const AREA_FLASH: Duration = Duration::from_millis(1400);
@@ -208,11 +243,20 @@ impl Workspace {
         if railed {
             match area {
                 Area::Files => self.open_sidebar_over(window, cx),
-                _ if !self.agents_panel_in_sight() => self.toggle_agents_over(window, cx),
+                _ if !self.agents_panel_in_sight(cx) => self.toggle_agents_over(window, cx),
                 _ => {}
             }
         }
-        if let Some(focus) = self.area_focus(area, cx) {
+        if area == Area::Agents {
+            self.uncover_agents(window, cx);
+        }
+        if area == Area::Editor
+            && self.views.current() == ViewKind::Code
+            && let Some(file) = self.active_file()
+            && self.locate(PanelId::from(file.entity_id()), cx).is_some()
+        {
+            self.focus_panel(PanelId::from(file.entity_id()), window, cx);
+        } else if let Some(focus) = self.area_focus(area, cx) {
             focus.focus(window, cx);
             if area == Area::TopBar {
                 window.focus_next(cx);
@@ -228,7 +272,7 @@ impl Workspace {
     }
 
     /// Where `area` is on screen, in the window.
-    fn area_bounds(&self, area: Area, window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
+    pub(super) fn area_bounds(&self, area: Area, window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
         let viewport = window.viewport_size();
         if area == Area::TopBar {
             return Some(Bounds::new(point(px(0.), px(0.)), size(viewport.width, crate::shell::top_bar::HEIGHT)));
@@ -243,6 +287,14 @@ impl Workspace {
         let (left, right, bottom) = (width(DockPlacement::Left), width(DockPlacement::Right), width(DockPlacement::Bottom));
         let beside = dock.arrangement().bottom_beside;
         let body_top = crate::shell::top_bar::HEIGHT + px(1.);
+        let editor_bounds = {
+            let (width, height) = if beside {
+                (all.size.width - left - right - bottom, all.size.height)
+            } else {
+                (all.size.width - left - right, all.size.height - bottom)
+            };
+            Bounds::new(point(all.origin.x + left, all.origin.y), size(width, height))
+        };
         match area {
             Area::Files if self.sidebar_railed() => Some(Bounds::new(
                 point(crate::narrow::RAIL_WIDTH + px(1.), body_top),
@@ -252,20 +304,28 @@ impl Workspace {
                 point(viewport.width - crate::narrow::RAIL_WIDTH - px(1.) - crate::narrow::AGENTS_OVER_WIDTH, body_top),
                 size(crate::narrow::AGENTS_OVER_WIDTH, all.size.height),
             )),
+            Area::Agents if self.agents_maximized(cx) => Some(all),
             Area::Files => (left > px(0.)).then(|| Bounds::new(all.origin, size(left, all.size.height))),
-            Area::Agents => (right > px(0.)).then(|| Bounds::new(point(all.right() - right, all.origin.y), size(right, all.size.height))),
+            Area::Agents => {
+                let (placement, node) = self.agents_location(cx)?;
+                match placement {
+                    DockPlacement::Center => {
+                        dock.layout(DockPlacement::Center).and_then(|tree| node_bounds(tree.root(), node, editor_bounds))
+                    }
+                    DockPlacement::Left if left > px(0.) => dock
+                        .layout(DockPlacement::Left)
+                        .and_then(|tree| node_bounds(tree.root(), node, Bounds::new(all.origin, size(left, all.size.height)))),
+                    DockPlacement::Right if right > px(0.) => {
+                        Some(Bounds::new(point(all.right() - right, all.origin.y), size(right, all.size.height)))
+                    }
+                    _ => None,
+                }
+            }
             Area::Terminal if beside => Some(Bounds::new(point(all.right() - right - bottom, all.origin.y), size(bottom, all.size.height))),
             Area::Terminal => {
                 Some(Bounds::new(point(all.origin.x + left, all.bottom() - bottom), size(all.size.width - left - right, bottom)))
             }
-            Area::Editor => {
-                let (width, height) = if beside {
-                    (all.size.width - left - right - bottom, all.size.height)
-                } else {
-                    (all.size.width - left - right, all.size.height - bottom)
-                };
-                Some(Bounds::new(point(all.origin.x + left, all.origin.y), size(width, height)))
-            }
+            Area::Editor => Some(editor_bounds),
             Area::TopBar => None,
         }
     }

@@ -47,6 +47,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   working agent). A dock left without panes goes; with nothing left the window is empty (one
   muted line: "Empty. Add a block from the dock or Ctrl+K."), nothing is put back, and an
   empty layout is restored empty. A block opened or a tab dropped there takes the centre.
+  The agents panel sits on the right, on the left or in the editor area, where it is a tab
+  like a file's and can be split and dragged: the Move button in its header and Layout › pick
+  the place, and its header drags into the editor area. It stays there when it is hidden and
+  shown, in a narrow window, and after a restart.
   The docks follow the window: in a window smaller than the design's 1440 × 900 the sidebar,
   the agents panel and the bottom panel take their share of it (down to 200, 280 and 160 px)
   instead of their design sizes; a dock you drag keeps its share of the window as it resizes

@@ -16,6 +16,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon,
+    dock::{DockPlacement, NodeId},
     kbd::Kbd,
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
@@ -24,8 +25,8 @@ use gpui_kit::*;
 
 use crate::{
     actions::MaximizeAgentsPanel,
-    kit::{self, Control as _, Role},
-    panes::sidebar::SidebarTab,
+    kit::{self, Control as _, MenuItem, Role},
+    panes::{sidebar::SidebarTab, skin::menus},
     tasks,
     theme::{Tokens, with_alpha},
     workspace::Workspace,
@@ -95,12 +96,15 @@ pub enum Over {
 /// What the agents panel's header needs to know of where the panel is: it
 /// slides over a narrow window's editor now (its pin docks it), it is
 /// pinned in a narrow window (its pin sends it back to the rail), or it
-/// takes the whole Code view.
+/// takes the whole Code view; where Settings › Layout has it sit, and its
+/// group in a side dock, which its header drags it out of.
 #[derive(Clone, Copy, Default)]
 pub struct AgentsPin {
     pub sliding: bool,
     pub pinned: bool,
     pub maximized: bool,
+    pub place: Option<DockPlacement>,
+    pub docked: Option<NodeId>,
 }
 
 impl Global for AgentsPin {}
@@ -136,6 +140,62 @@ pub fn agents_pin(t: &Tokens, cx: &App) -> Option<AnyElement> {
             .child(Icon::new(IconName::PanelLeft).size(px(15.)).text_color(t.text_secondary))
             .into_any_element(),
     )
+}
+
+/// The menu of the agents panel's Move button.
+const PLACE_MENU: u64 = 1;
+const PLACE_MENU_WIDTH: f32 = 220.;
+
+/// The agents panel's Move: a menu of where it can sit.
+pub fn agents_move(t: &Tokens, window: &mut Window, cx: &mut App) -> AnyElement {
+    let slot = menus::slot("agents-panel-place".into(), window, cx);
+    let open = menus::is_open(&slot, PLACE_MENU, cx);
+    let hover = t.surface_hover;
+    let button = div()
+        .id("agents-panel-move")
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .when(open, |this| this.bg(t.surface_active))
+        .hover(move |this| this.bg(hover))
+        .control(gpui_kit::accesskit::Role::Button, "Move the panel", t)
+        .aria_expanded(open)
+        .managed_tooltip(|window, cx| Tooltip::new("Move the panel").build(window, cx))
+        .child(menus::probe(&slot, PLACE_MENU, cx))
+        .child(Icon::new(IconName::Move).size(px(15.)).text_color(t.text_secondary));
+    let overlay = menus::overlay(&slot, cx);
+    div()
+        .flex_none()
+        .child(button.on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let place = cx.try_global::<AgentsPin>().and_then(|pin| pin.place);
+            let mut items = vec![MenuItem::section("Agents panel sits")];
+            for (label, icon, to) in [
+                ("On the right", IconName::PanelRight, DockPlacement::Right),
+                ("On the left", IconName::PanelLeft, DockPlacement::Left),
+                ("In the editor area", IconName::LayoutGrid, DockPlacement::Center),
+            ] {
+                items.push(MenuItem::new(label).icon(icon).check_icon(place == Some(to)).on_select(move |window, cx| {
+                    with_workspace(window, cx, move |workspace, window, cx| workspace.set_agents_place(to, window, cx));
+                }));
+            }
+            let at = menus::trigger(&slot, PLACE_MENU, cx);
+            let corner = point(at.right(), at.bottom() + px(4.));
+            menus::open(&slot, PLACE_MENU, items, corner, Anchor::TopRight, PLACE_MENU_WIDTH, window, cx);
+        }))
+        .children(overlay)
+        .into_any_element()
+}
+
+/// The agents panel's group while it sits at a side of the editor, which its
+/// header drags it out of.
+pub fn agents_docked(cx: &App) -> Option<NodeId> {
+    cx.try_global::<AgentsPin>().and_then(|pin| pin.docked)
 }
 
 /// Whether the agents panel takes the whole Code view.
