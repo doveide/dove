@@ -2139,6 +2139,7 @@ mod tests {
             price: None,
             context: 0,
             images: false,
+            efforts: Vec::new(),
         };
         assert_eq!(maker_of(&choice("openrouter/google/gemini-3-flash")).as_deref(), Some("google"));
         assert_eq!(maker_of(&choice("groq/llama-3.3-70b")), None);

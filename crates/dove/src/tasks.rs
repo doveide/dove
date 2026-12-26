@@ -1717,6 +1717,9 @@ pub struct ModelChoice {
     pub context: u32,
     /// It reads images.
     pub images: bool,
+    /// The efforts it accepts, lowest first; empty when it has no control
+    /// of its thinking, or none dove knows.
+    pub efforts: Vec<dove_llm::Effort>,
 }
 
 /// The models with a credential (or local), and the lead's configured one.
@@ -1846,6 +1849,7 @@ pub fn load_models(cx: &mut App) {
             price: (!is_local(&model.provider, &model.base_url)).then_some(model.pricing.input),
             context: model.context_window,
             images: model.images,
+            efforts: model.thinking.as_ref().map(|thinking| thinking.efforts.clone()).unwrap_or_default(),
         };
         let mut choices = available.iter().map(choice).collect::<Vec<_>>();
         let unconnected = unconnected.iter().map(choice).collect::<Vec<_>>();
@@ -1860,6 +1864,7 @@ pub fn load_models(cx: &mut App) {
                 price: None,
                 context: 0,
                 images: true,
+                efforts: Vec::new(),
             });
         }
         // Found local servers and external ACP CLIs are never auto-promoted:

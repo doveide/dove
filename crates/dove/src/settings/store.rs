@@ -1295,6 +1295,13 @@ mod tests {
     #[test]
     fn effort_schema_accepts_all_agent_effort_levels() {
         let effort = SCHEMA_MAP.get("ai.effort").expect("ai.effort schema");
+        for id in ["ai.effort", "ai.lead_effort"] {
+            let setting = registry::find(id).unwrap();
+            let (Control::Select(choices) | Control::Segmented(choices)) = setting.control else { panic!("{id} is a choice") };
+            for level in ["low", "medium", "high", "xhigh", "max"] {
+                assert!(choices.iter().any(|choice| choice.value.matches(&json!(level))), "{id} can be set to {level} in Settings");
+            }
+        }
         for valid in ["off", "auto", "low", "medium", "high", "xhigh", "max"] {
             assert!(diagnostics::validate_value(effort, &json!(valid)).is_ok(), "ai.effort should accept {valid}");
         }
