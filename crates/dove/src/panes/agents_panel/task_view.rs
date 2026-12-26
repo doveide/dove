@@ -31,7 +31,6 @@ use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
     Icon, h_flex,
     input::{InputEvent, TextareaState},
-    scroll::{Scrollbar, ScrollbarMode, ScrollbarThumbStyle},
     text::{TextViewMotion, TextViewState},
     v_flex,
 };
@@ -2874,7 +2873,7 @@ impl Render for TaskView {
                     .child(chat)
                     .child(watch)
                     .child(canvas(move |bounds, _, _| chat_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                    .child(chat_scrollbar(&self.list, &t))
+                    .child(crate::kit::scrollbar("chat-scrollbar", &self.list, &t))
                     .children(latest)
                     .children(selection_bar),
             )
@@ -3072,22 +3071,6 @@ pub(super) fn drop_target(t: &Tokens) -> Div {
             })
             .child("Drop to attach"),
     )
-}
-
-/// The chat's scrollbar: a thin thumb on the right edge, as the editor's,
-/// over the list (no track, so the chat keeps its full width).
-fn chat_scrollbar(list: &ListState, t: &Tokens) -> impl IntoElement {
-    let (thumb, hover, active) = (t.border_subtle, t.border_strong, t.surface_step(0.2));
-    let thumb_style = |bg: Hsla| move |style: ScrollbarThumbStyle| style.bg(bg).width(px(6.)).inset(px(0.)).radius(px(3.));
-    div().absolute().top_0().left_0().size_full().child(Scrollbar::vertical(list).mode(ScrollbarMode::Always).styles(|styles| {
-        styles
-            .track(|style| style.width(px(8.)))
-            .track_hover(|style| style.width(px(8.)))
-            .track_active(|style| style.width(px(8.)))
-            .thumb(thumb_style(thumb))
-            .thumb_hover(thumb_style(hover))
-            .thumb_active(thumb_style(active))
-    }))
 }
 
 /// What changed inside a rebuilt [`CachedLog`] so [`TaskView::sync_view_rows_with`]

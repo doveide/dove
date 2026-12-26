@@ -117,6 +117,8 @@ pub struct SettingsView {
     /// The view "‹" goes back to.
     back: ViewKind,
     scroll: ScrollHandle,
+    /// The list of pages, in a window too short for it.
+    nav_scroll: ScrollHandle,
     /// The setting whose section the page scrolls to, and until when it
     /// keeps it there (what is above it may still be loading: the guard
     /// packs above Flows), and where the content's top was drawn this frame
@@ -160,6 +162,7 @@ impl SettingsView {
             project_only: false,
             back: ViewKind::Code,
             scroll: ScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
             goto: Rc::default(),
             content_top: Rc::default(),
             later: Vec::new(),
@@ -238,6 +241,9 @@ impl SettingsView {
     /// Settings › Agents refreshes saved flows and default-team mappings.
     fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        if let Some(ix) = PAGES.iter().filter(|page| page.id.shown()).position(|shown| shown.id == page) {
+            self.nav_scroll.scroll_to_item(ix);
+        }
         if page == Page::Permissions {
             crate::system_permissions::Permissions::refresh_global(cx);
         } else if page == Page::Agents {
@@ -555,8 +561,14 @@ impl SettingsView {
             .bg(t.chrome_bg)
             .child(back)
             .child(div().flex().flex_col().gap(px(10.)).pt(px(12.)).px(px(12.)).pb(px(8.)).child(search).child(scope))
-            .child(pages)
-            .child(div().flex_1())
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(pages.id("settings-nav").size_full().overflow_y_scroll().track_scroll(&self.nav_scroll))
+                    .child(kit::scrollbar("settings-nav-scrollbar", &self.nav_scroll, &t)),
+            )
             .child(foot)
             .into_any_element()
     }
@@ -1125,42 +1137,55 @@ impl Render for SettingsView {
                     .children(unreadable)
                     .child(
                         div()
-                            .id("settings-scroll")
+                            .relative()
                             .w_full()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .on_scroll({
-                                let goto = self.goto.clone();
-                                move |_, _, _| goto.set(None)
-                            })
-                            .when_some(rules_page, |this, page| this.child(crate::motion::enter_fade("settings-rules-in", page, cx)))
-                            .when(!showing_rules, |this| {
-                                this.child({
-                                    let content_top = self.content_top.clone();
-                                    let page_key = if self.query.is_empty() { self.page as u64 + 1 } else { 0 };
-                                    let content = div()
-                                        .relative()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(22.))
-                                        .w_full()
-                                        .max_w(px(layout.max_width))
-                                        .pt(px(CONTENT_PAD.0))
-                                        .pb(px(CONTENT_PAD.1))
-                                        .px(px(layout.pad_x))
-                                        .child(
-                                            canvas(move |bounds, _, _| content_top.set(bounds.origin.y), |_, _, _, _| {})
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .size_0(),
-                                        )
-                                        .children(body);
-                                    crate::motion::pop_in(ElementId::NamedInteger("settings-page-in".into(), page_key), content, 4., cx)
-                                })
-                            }),
+                            .child(
+                                div()
+                                    .id("settings-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .on_scroll({
+                                        let goto = self.goto.clone();
+                                        move |_, _, _| goto.set(None)
+                                    })
+                                    .when_some(rules_page, |this, page| {
+                                        this.child(crate::motion::enter_fade("settings-rules-in", page, cx))
+                                    })
+                                    .when(!showing_rules, |this| {
+                                        this.child({
+                                            let content_top = self.content_top.clone();
+                                            let page_key = if self.query.is_empty() { self.page as u64 + 1 } else { 0 };
+                                            let content = div()
+                                                .relative()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(22.))
+                                                .w_full()
+                                                .max_w(px(layout.max_width))
+                                                .pt(px(CONTENT_PAD.0))
+                                                .pb(px(CONTENT_PAD.1))
+                                                .px(px(layout.pad_x))
+                                                .child(
+                                                    canvas(move |bounds, _, _| content_top.set(bounds.origin.y), |_, _, _, _| {})
+                                                        .absolute()
+                                                        .top_0()
+                                                        .left_0()
+                                                        .size_0(),
+                                                )
+                                                .children(body);
+                                            crate::motion::pop_in(
+                                                ElementId::NamedInteger("settings-page-in".into(), page_key),
+                                                content,
+                                                4.,
+                                                cx,
+                                            )
+                                        })
+                                    }),
+                            )
+                            .child(kit::scrollbar("settings-scrollbar", &self.scroll, &t)),
                     )
                     .children(banner),
             )
