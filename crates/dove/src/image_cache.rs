@@ -275,6 +275,34 @@ pub fn thumbnail(path: &Path, max_px: u32, cx: &mut App) -> Option<Arc<RenderIma
     }
 }
 
+/// Pixel sizes of picture files as they are drawn; `None` for one that has
+/// no size to read.
+#[derive(Default)]
+struct Dimensions(HashMap<PathBuf, Option<(u32, u32)>>);
+impl Global for Dimensions {}
+
+/// The width and height the picture at `path` is drawn at, turned as its EXIF
+/// orientation says, so a box can have its shape before the picture loads.
+/// No pixels are decoded, and each file is read once (a JPEG in full).
+pub fn dimensions(path: &Path, cx: &mut App) -> Option<(u32, u32)> {
+    if let Some(known) = cx.try_global::<Dimensions>().and_then(|known| known.0.get(path)) {
+        return *known;
+    }
+    let size = read_dimensions(path);
+    cx.default_global::<Dimensions>().0.insert(path.to_path_buf(), size);
+    size
+}
+
+fn read_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use image::{ImageDecoder as _, metadata::Orientation};
+    let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    Some(match decoder.orientation() {
+        Ok(Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH) => (height, width),
+        _ => (width, height),
+    })
+}
+
 /// Whether `path` looks like an SVG vector image (rendered directly via GPUI's
 /// vector pipeline rather than raster thumbnailing).
 pub fn is_svg_path(path: &Path) -> bool {
@@ -374,6 +402,27 @@ mod tests {
             assert!(!c.entries.contains_key(&hash(&img2)), "LRU img2 must be evicted");
         });
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_photo_taken_sideways_has_the_size_it_is_drawn_at() {
+        use image::ImageEncoder as _;
+        let dir = std::env::temp_dir().join(format!("dove-image-size-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = |name: &str, orientation: u8| {
+            // A TIFF header and one entry: Orientation (0x0112), a short.
+            let exif = [&b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0"[..], &[orientation, 0, 0, 0], &[0; 4]].concat();
+            let path = dir.join(name);
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&path).unwrap());
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder.write_image(&[128; 40 * 30 * 3], 40, 30, image::ExtendedColorType::Rgb8).unwrap();
+            path
+        };
+        assert_eq!(read_dimensions(&photo("upright.jpg", 1)), Some((40, 30)));
+        assert_eq!(read_dimensions(&photo("upside-down.jpg", 3)), Some((40, 30)));
+        assert_eq!(read_dimensions(&photo("sideways.jpg", 6)), Some((30, 40)));
+        assert_eq!(read_dimensions(&dir.join("missing.jpg")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

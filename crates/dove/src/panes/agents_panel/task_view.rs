@@ -149,6 +149,9 @@ pub struct TaskView {
     agent_session: Option<Entity<AgentSession>>,
     pub(super) composer: Entity<Composer>,
     pub(super) list: ListState,
+    /// How wide the chat was last laid out. Rows read it here: they render
+    /// while [`Self::list`] lays out, when asking it panics.
+    pub(super) chat_width: Pixels,
     pub(super) rows: Vec<Row>,
     /// Virtualized rows fed to [`Self::list`]: each folded or non-log row is
     /// one [`ViewRow::Chat`], while an open [`Row::Log`] expands into its
@@ -302,6 +305,7 @@ impl TaskView {
             agent_session: None,
             composer,
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
+            chat_width: px(0.),
             rows: Vec::new(),
             view_rows: Vec::new(),
             log_cache: HashMap::new(),
@@ -2632,6 +2636,8 @@ impl Render for TaskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let this = cx.entity();
+        let chat_width = self.list.viewport_bounds().size.width;
+        self.chat_width = chat_width;
         let chat = list(self.list.clone(), move |ix, window, cx| this.update(cx, |this, cx| this.render_row(ix, window, cx)))
             .size_full()
             .into_any_element();
@@ -2649,7 +2655,8 @@ impl Render for TaskView {
             canvas(
                 move |_, window, _| {
                     let now = has_plan && plan_scrolled_away(slot.get(), list.viewport_bounds());
-                    let mut redraw = now != away.replace(now);
+                    // Rows that go by the chat's width need its new one.
+                    let mut redraw = now != away.replace(now) || list.viewport_bounds().size.width != chat_width;
                     if let Some(row) = reveal.take()
                         && let Some(bounds) = list.bounds_for_item(row)
                     {
