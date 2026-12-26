@@ -431,7 +431,7 @@ pub const IMAGE_CONTEXT: &str = "DoveImage";
 /// F, arrows) work there because nothing on it is typed into.
 pub const FLOW_CANVAS_CONTEXT: &str = "DoveFlowCanvas";
 /// Key context of a terminal (`dove_terminal::TerminalView`).
-const TERMINAL_CONTEXT: &str = "Terminal";
+pub const TERMINAL_CONTEXT: &str = "Terminal";
 /// Key context of a request's card (`approvals::card`): Alt A, D and W
 /// answer it.
 pub const REQUEST_CONTEXT: &str = "DoveRequest";

@@ -68,7 +68,8 @@ const PRESETS: &[Choice] = &[
         secondary_name!(),
         "+K commit, Shift+F10 run."
     )),
-    Choice::new(Def::Str("Vim"), "Vim").desc("Ctrl+W then v / s / q / o to split, close and zoom in files."),
+    Choice::new(Def::Str("Vim"), "Vim")
+        .desc("Ctrl+W then h / j / k / l to move between panes, and v / s / q / o to split, close and zoom in files."),
 ];
 
 /// Quick-pick context predicates offered while recording a shortcut.
