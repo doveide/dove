@@ -752,6 +752,8 @@ impl ProjectShell {
             }
         }
         this.save(cx);
+        // Load project flows (.dove/flows) once the shell and its projects are live.
+        window.defer(cx, |_, cx| crate::flow_triggers::FlowLibrary::refresh_global(cx));
         // The window's ×, Alt+F4, the taskbar: agents at work ask first.
         let shell = this.weak.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -1159,6 +1161,8 @@ impl ProjectShell {
         // The empty window gives way to its first project.
         self.blank = None;
         self.shown(window, cx);
+        // Load the newly opened project's .dove/flows into FlowLibrary immediately.
+        window.defer(cx, |_, cx| crate::flow_triggers::FlowLibrary::refresh_global(cx));
     }
 
     /// Close open project `ix`: its blocks go (its layout is saved); its

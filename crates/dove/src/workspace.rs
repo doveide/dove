@@ -4362,6 +4362,21 @@ impl Workspace {
                 Some(serde_json::json!({ "label": label.as_ref(), "focused": self.focused_block == Some(block.node) }))
             })
             .collect();
+        let default_team = {
+            let root = (!self.blank).then(|| self.project.read(cx).root().to_path_buf());
+            let (index, own, flows) = crate::pages::flows::default_team::library_snapshot(root.as_deref(), cx);
+            let key = root.as_deref().map(dove_flow::store::project_key);
+            let effective = index.effective_for(key.as_deref());
+            let global = index.effective_default();
+            let project_override = key.as_deref().and_then(|k| index.project_override(k));
+            serde_json::json!({
+                "globalDefault": global.as_str(),
+                "projectOverride": project_override.map(|id| id.as_str()),
+                "effective": effective.as_str(),
+                "effectiveName": crate::pages::flows::default_team::resolve_name(&effective, &own, &flows, root.as_deref()),
+                "globalName": crate::pages::flows::default_team::resolve_name(&global, &own, &flows, root.as_deref()),
+            })
+        };
         serde_json::json!({
             // `null` while no project is open (the empty window).
             "root": (!self.blank).then(|| self.project.read(cx).root()),
@@ -4406,6 +4421,8 @@ impl Workspace {
             // its ports' window positions (for scripted drags).
             "flowEditor": self.flow_editor.read(cx).automation_state(cx),
             "flowEditorPorts": self.flow_editor.read(cx).port_positions(cx),
+            // Current default team for new tasks (global, project override, effective).
+            "defaultTeam": default_team,
             // Settings › Agents' guards: the editor and its click targets.
             "guards": crate::ai::embedded::guards_state(cx),
             // The chat's guard chips and pause buttons, by name.

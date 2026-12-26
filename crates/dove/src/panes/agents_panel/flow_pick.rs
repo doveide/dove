@@ -20,6 +20,7 @@ use gpui_kit::*;
 use crate::{
     flow_triggers::{FlowLibrary, LibraryFlow},
     kit::MenuItem,
+    pages::flows::default_team,
 };
 
 /// The built-in flow's name in the menu and on the Agents tab's flow chip.
@@ -134,13 +135,104 @@ fn row_detail(choices: &[Choice], current: Option<&str>, pending: Option<&str>, 
 /// after the current turn; `project`, the name of the flow the project runs,
 /// adds "The project's flow" as the first choice (the new-task box, where
 /// nothing runs yet).
-pub(super) fn flow_row(current: Option<&str>, pending: Option<&str>, project: Option<SharedString>, on_pick: OnPick, cx: &App) -> MenuItem {
-    let shown = row_detail(&listed(cx).0, current, pending, project.as_ref());
-    let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu(flow_items(current, pending, project, on_pick, cx));
+pub(super) fn flow_row(
+    current: Option<&str>,
+    pending: Option<&str>,
+    project: Option<SharedString>,
+    on_pick: OnPick,
+    on_default_changed: Option<default_team::OnChanged>,
+    cx: &App,
+) -> MenuItem {
+    let (choices, root) = listed(cx);
+    let shown = row_detail(&choices, current, pending, project.as_ref());
+    let mut submenu = flow_items(current, pending, project, on_pick, cx);
+    submenu.extend(default_team_items(current, root, on_default_changed, cx));
+    let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu_width(290.).submenu(submenu);
     match shown {
         Some(name) => row.detail(name),
         None => row,
     }
+}
+
+/// Resolve `picked` (either `BUILTIN_ID`, a `project:<slug>` / user id, or
+/// a `.dove/flows` internal UUID as passed by `TaskView`) into the canonical
+/// id + display name if it is runnable and not already the active default.
+fn promotable_default(
+    picked: Option<&str>,
+    active_id: &dove_flow::FlowId,
+    own: &[LibraryFlow],
+    flows: &[LibraryFlow],
+    root: Option<&Path>,
+) -> Option<(dove_flow::FlowId, String)> {
+    let picked_id = picked?;
+    let canonical = if picked_id == BUILTIN_ID {
+        dove_flow::FlowId::new(BUILTIN_ID)
+    } else {
+        let saved = own
+            .iter()
+            .chain(flows)
+            .find(|saved| saved.id.as_str() == picked_id)
+            .or_else(|| own.iter().chain(flows).find(|saved| saved.flow.as_ref().is_some_and(|flow| flow.id.as_str() == picked_id)))?;
+        if default_team::library_refusal(saved).is_some() {
+            return None;
+        }
+        saved.id.clone()
+    };
+    if canonical == *active_id {
+        return None;
+    }
+    let name = default_team::resolve_name(&canonical, own, flows, root);
+    Some((canonical, name))
+}
+
+/// Menu rows appended under the per-task flow choices to switch the default
+/// team (for this project or all projects) or jump to **Agents › Flows**.
+pub(super) fn default_team_items(
+    picked: Option<&str>,
+    root: Option<PathBuf>,
+    on_changed: Option<default_team::OnChanged>,
+    cx: &App,
+) -> Vec<MenuItem> {
+    let mut items = vec![MenuItem::separator()];
+    let (index, own, flows) = default_team::library_snapshot(root.as_deref(), cx);
+    let key = root.as_deref().map(dove_flow::store::project_key);
+    let active_id = index.effective_for(key.as_deref());
+    let active_name = default_team::resolve_name(&active_id, &own, &flows, root.as_deref());
+    let global_name = default_team::resolve_name(&index.effective_default(), &own, &flows, root.as_deref());
+
+    // When a specific runnable flow is picked in the composer or running in a
+    // task and differs from the current project default, offer one-click promotion.
+    if let Some((promote_id, name)) = promotable_default(picked, &active_id, &own, &flows, root.as_deref()) {
+        let detail = if root.is_some() { "this project" } else { "all projects" };
+        let root_for_promote = root.clone();
+        let on_changed = on_changed.clone();
+        items.push(MenuItem::new(format!("Make ‘{name}’ default")).icon(IconName::Check).detail(detail).on_select(move |window, cx| {
+            if default_team::set_project_default(root_for_promote.as_deref(), &promote_id, window, cx)
+                && let Some(cb) = &on_changed
+            {
+                cb(window, cx);
+            }
+        }));
+    }
+
+    if root.is_some() {
+        items.push(
+            MenuItem::new("Default for this project").detail(active_name).submenu_width(300.).submenu(default_team::project_menu_items(
+                root.clone(),
+                on_changed.clone(),
+                cx,
+            )),
+        );
+    }
+    items.push(
+        MenuItem::new("Default for all projects")
+            .detail(global_name)
+            .submenu_width(300.)
+            .submenu(default_team::global_menu_items(root, on_changed, cx)),
+    );
+    items.push(MenuItem::separator());
+    items.push(MenuItem::new("Edit flows").on_select(crate::pages::flows::open));
+    items
 }
 
 /// One row of the flow menu, before it is a [`MenuItem`].
@@ -395,6 +487,35 @@ mod tests {
         assert_eq!(
             summary,
             [("Default team", true, None), ("Triage new issues", false, None), ("Review first", false, Some("after this turn")),]
+        );
+    }
+
+    #[test]
+    fn promotable_default_matches_project_flows_by_reference_and_internal_uuid() {
+        let own = [saved("project:triage", "Triage new issues", true, 0, true), saved("project:nightly", "Nightly", false, 0, true)];
+        let project_uuid = own[0].flow.as_ref().unwrap().id.as_str().to_string();
+        let flows = [saved("review", "Review first", true, 0, true)];
+        let builtin = dove_flow::FlowId::new(BUILTIN_ID);
+        let project_ref = dove_flow::FlowId::new("project:triage");
+
+        // NewTask passes `project:triage`; TaskView passes the file's internal UUID.
+        assert_eq!(
+            promotable_default(Some("project:triage"), &builtin, &own, &flows, None),
+            Some((project_ref.clone(), "Triage new issues".into()))
+        );
+        assert_eq!(
+            promotable_default(Some(&project_uuid), &builtin, &own, &flows, None),
+            Some((project_ref.clone(), "Triage new issues".into()))
+        );
+        // Once active as project:triage, neither the ref nor the raw UUID offers promotion.
+        assert_eq!(promotable_default(Some("project:triage"), &project_ref, &own, &flows, None), None);
+        assert_eq!(promotable_default(Some(&project_uuid), &project_ref, &own, &flows, None), None);
+        // Non-chat flows are refused, while built-in and user flows work.
+        assert_eq!(promotable_default(Some("project:nightly"), &builtin, &own, &flows, None), None);
+        assert_eq!(promotable_default(Some(BUILTIN_ID), &project_ref, &own, &flows, None), Some((builtin.clone(), DEFAULT.into())));
+        assert_eq!(
+            promotable_default(Some("review"), &builtin, &own, &flows, None),
+            Some((dove_flow::FlowId::new("review"), "Review first".into()))
         );
     }
 }

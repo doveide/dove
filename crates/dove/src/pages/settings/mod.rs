@@ -147,6 +147,10 @@ impl SettingsView {
         if let Some(permissions) = crate::system_permissions::Permissions::global(cx) {
             subscriptions.push(cx.observe(&permissions, |_, _, cx| cx.notify()));
         }
+        // Settings › Agents › Default team follows flows and default mappings.
+        if let Some(library) = crate::flow_triggers::FlowLibrary::global(cx) {
+            subscriptions.push(cx.observe(&library, |_, _, cx| cx.notify()));
+        }
         Self {
             deps,
             focus_handle: cx.focus_handle(),
@@ -175,6 +179,7 @@ impl SettingsView {
         self.goto.set(at.map(|at| (at, Instant::now() + GOTO_HOLD)));
         // Files edited elsewhere (a pull, another editor) apply now.
         store::reload(cx);
+        crate::flow_triggers::FlowLibrary::refresh_global(cx);
         if at.is_none() {
             self.search.update(cx, |input, cx| input.focus(window, cx));
         } else {
@@ -229,11 +234,14 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Settings › Permissions checks macOS again each time it is opened.
+    /// Settings › Permissions checks macOS again each time it is opened, and
+    /// Settings › Agents refreshes saved flows and default-team mappings.
     fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         if page == Page::Permissions {
             crate::system_permissions::Permissions::refresh_global(cx);
+        } else if page == Page::Agents {
+            crate::flow_triggers::FlowLibrary::refresh_global(cx);
         }
     }
 

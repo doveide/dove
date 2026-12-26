@@ -76,7 +76,10 @@ impl NewTask {
         tasks::init(cx);
         let cwd = project.read(cx).root().to_path_buf();
         let composer = cx.new(|cx| Composer::for_task(ComposerDeps { cwd, agent_name: "AI".into() }, PLACEHOLDER, window, cx));
-        let subscriptions = vec![cx.subscribe_in(&composer, window, Self::on_composer_event)];
+        let mut subscriptions = vec![cx.subscribe_in(&composer, window, Self::on_composer_event)];
+        if let Some(library) = crate::flow_triggers::FlowLibrary::global(cx) {
+            subscriptions.push(cx.observe(&library, |this, _, cx| this.sync(cx)));
+        }
         let mut this = Self {
             project,
             composer,
@@ -135,14 +138,11 @@ impl NewTask {
     /// its picker (the Agents tab's box, 39321); it follows the library.
     pub fn show_flow_chip(&mut self, cx: &mut Context<Self>) {
         self.flow_chip = true;
-        if let Some(library) = crate::flow_triggers::FlowLibrary::global(cx) {
-            self._subscriptions.push(cx.observe(&library, |this, _, cx| this.sync(cx)));
-        }
         self.sync(cx);
     }
 
-    /// The flow chip's menu: the flows to run the next task on, and Edit
-    /// flows.
+    /// The flow chip's menu: pick a flow for this task, switch the default
+    /// team (for this project or all projects), or open Edit flows.
     fn open_flow_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         let pick: super::flow_pick::OnPick = std::rc::Rc::new(move |flow, _, cx| {
@@ -151,13 +151,20 @@ impl NewTask {
                 this.sync(cx);
             });
         });
+        let this_reset = cx.weak_entity();
+        let on_default_changed: crate::pages::flows::default_team::OnChanged = std::rc::Rc::new(move |_, cx| {
+            let _ = this_reset.update(cx, |this, cx| {
+                this.flow = None;
+                this.sync(cx);
+            });
+        });
+        let root = (!self.project.read(cx).is_none()).then(|| self.project_dir(cx));
+        let picked_id = self.flow.as_ref().and_then(super::flow_pick::id_of);
         let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
-        let mut items =
-            super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), None, Some(project), pick, cx);
-        items.push(MenuItem::separator());
-        items.push(MenuItem::new("Edit flows").on_select(crate::pages::flows::open));
+        let mut items = super::flow_pick::flow_items(picked_id.as_deref(), None, Some(project), pick, cx);
+        items.extend(super::flow_pick::default_team_items(picked_id.as_deref(), root, Some(on_default_changed), cx));
         let anchor = self.composer.read(cx).flow_anchor();
-        let menu = cx.new(|cx| Menu::new(items, point(anchor.left(), anchor.top() - px(4.)), Anchor::BottomLeft, window, cx));
+        let menu = cx.new(|cx| Menu::new(items, point(anchor.left(), anchor.top() - px(4.)), Anchor::BottomLeft, window, cx).width(290.));
         let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
             if let MenuEvent::Dismissed = event {
                 this.menu = None;
@@ -327,12 +334,20 @@ impl NewTask {
                             });
                         }),
                 );
+                let this_reset = cx.weak_entity();
+                let on_default_changed: crate::pages::flows::default_team::OnChanged = std::rc::Rc::new(move |_, cx| {
+                    let _ = this_reset.update(cx, |this, cx| {
+                        this.flow = None;
+                        this.sync(cx);
+                    });
+                });
                 let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
                 items.push(super::flow_pick::flow_row(
                     self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(),
                     None,
                     Some(project),
                     pick,
+                    Some(on_default_changed),
                     cx,
                 ));
                 let anchor = self.composer.read(cx).add_anchor();

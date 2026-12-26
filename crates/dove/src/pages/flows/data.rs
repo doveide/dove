@@ -79,15 +79,6 @@ pub struct Loaded {
     pub project_key: Option<String>,
 }
 
-impl Loaded {
-    /// The flow new tasks in this project run on (its mapping, else the
-    /// default, else the built-in).
-    pub fn used_for_new_tasks(&self) -> FlowId {
-        let mapped = self.project_key.as_ref().and_then(|key| self.index.projects.get(key));
-        mapped.or(self.index.default.as_ref()).cloned().unwrap_or_else(|| FlowId::new(BUILTIN_ID))
-    }
-}
-
 /// Reads the flows (blocking: call it off the UI thread). `builtin` is the
 /// Default team as the runtime builds it.
 pub fn load(agent_dir: Option<&Path>, root: Option<&Path>, builtin: Flow) -> Loaded {
