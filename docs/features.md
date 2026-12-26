@@ -847,9 +847,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     interrupting it), `/resume [query]` (chat history) and `/compact` (compact conversation context).
   - **Skills** — `SKILL.md` folders from `.dove/skills`, `.agents/skills`, `.agent/skills`,
     `.claude/skills`, `.codex/skills`, `.cursor/skills`, `.github/skills`, `.opencode/skills`
-    (project and global) and dove's own agent directory. Picking one attaches its `SKILL.md` to
-    the message. Skills with `disable-model-invocation: true` appear in `/` while staying out of
-    the model's system prompt.
+    (project and global) and dove's own agent directory. Skills can be invoked either at the start
+    of a prompt (`/skill …`) or inline mid-sentence (e.g. `using /skill …`), completing the token
+    in place and attaching each referenced `SKILL.md` to the message. Skills with
+    `disable-model-invocation: true` appear in `/` while staying out of the model's system prompt.
   - **Other agents' command files** — Markdown and TOML prompt templates from Dove
     (`.dove/commands/*.md`, `.agents/commands/*.md`), Claude Code (`.claude/commands/**/*.md`),
     Codex (`.codex/prompts/**/*.md` / `$CODEX_HOME/prompts`), Cursor (`.cursor/commands/**/*.md`),

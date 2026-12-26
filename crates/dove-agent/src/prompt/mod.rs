@@ -9,7 +9,8 @@ pub mod system;
 
 pub use commands::{
     CommandKind, CommandScope, McpPromptArg, SlashCommand, builtin_commands, contains_shell_injection, discover_slash_commands,
-    discover_slash_commands_with_env, expand_template, find_command, format_command_prompt, parse_mcp_prompt_args,
+    discover_slash_commands_with_env, expand_template, extract_inline_skills, find_command, find_skill, format_command_prompt,
+    format_inline_skills_prompt, parse_mcp_prompt_args,
 };
 pub use context_files::{ContextFile, ContextScope, discover_context_files, expand_imports};
 pub use skills::{FoundSkills, Skill, SkillScope, discover_skills};

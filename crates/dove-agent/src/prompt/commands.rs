@@ -329,6 +329,76 @@ pub fn find_command<'a>(commands: &'a [SlashCommand], typed_name: &str) -> Optio
         .or_else(|| commands.iter().find(|cmd| cmd.name.eq_ignore_ascii_case(&needle)))
 }
 
+/// Look up a discovered Agent Skill matching `typed_name` (without leading `/`),
+/// matching `invoke_name` first, then `qualified_name`, then bare `name`.
+pub fn find_skill<'a>(commands: &'a [SlashCommand], typed_name: &str) -> Option<&'a SlashCommand> {
+    let needle = typed_name.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let is_skill = |cmd: &&SlashCommand| matches!(cmd.kind, CommandKind::Skill { .. });
+    commands
+        .iter()
+        .filter(is_skill)
+        .find(|cmd| cmd.invoke_name.eq_ignore_ascii_case(&needle))
+        .or_else(|| commands.iter().filter(is_skill).find(|cmd| cmd.qualified_name.eq_ignore_ascii_case(&needle)))
+        .or_else(|| commands.iter().filter(is_skill).find(|cmd| cmd.name.eq_ignore_ascii_case(&needle)))
+}
+
+/// Extract distinct Agent Skills referenced inline via `/<skill>` tokens in
+/// `text`, preserving order of first mention. Paths (e.g. `foo/bar`, `/usr/bin`)
+/// and non-skill slash commands are ignored.
+pub fn extract_inline_skills<'a>(text: &str, commands: &'a [SlashCommand]) -> Vec<&'a SlashCommand> {
+    const LEADING_PUNCT: &[char] = &['(', '[', '{', '"', '\''];
+    const TRAILING_PUNCT: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\''];
+
+    let mut out = Vec::new();
+    let mut seen_paths: HashSet<&Path> = HashSet::new();
+    for word in text.split_whitespace() {
+        let trimmed_start = word.trim_start_matches(LEADING_PUNCT);
+        let Some(raw) = trimmed_start.strip_prefix('/') else { continue };
+        if raw.is_empty() || raw.contains('/') {
+            continue;
+        }
+        let skill = find_skill(commands, raw).or_else(|| {
+            let trimmed = raw.trim_end_matches(TRAILING_PUNCT);
+            (!trimmed.is_empty()).then(|| find_skill(commands, trimmed)).flatten()
+        });
+        if let Some(cmd) = skill
+            && let CommandKind::Skill { path } = &cmd.kind
+            && seen_paths.insert(path.as_path())
+        {
+            out.push(cmd);
+        }
+    }
+    out
+}
+
+/// Append attached-skill instructions to `text` for skills referenced inline,
+/// preserving the user's message.
+pub fn format_inline_skills_prompt(text: &str, skills: &[&SlashCommand]) -> String {
+    let entries: Vec<(&str, String)> = skills
+        .iter()
+        .filter_map(|cmd| match &cmd.kind {
+            CommandKind::Skill { path } => Some((cmd.name.as_str(), path.to_string_lossy().replace('\\', "/"))),
+            _ => None,
+        })
+        .collect();
+    match entries.as_slice() {
+        [] => text.to_owned(),
+        [(name, path_display)] => {
+            format!("{text}\n\nUse the `{name}` skill (attached from `{path_display}`). Read its instructions and follow them.")
+        }
+        many => {
+            let mut out = format!("{text}\n\nUse these attached skills (read their instructions and follow them):");
+            for (name, path_display) in many {
+                out.push_str(&format!("\n- `{name}` (`{path_display}`)"));
+            }
+            out
+        }
+    }
+}
+
 fn expand_tilde(path: &Path, home: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if text == "~" {
@@ -972,5 +1042,69 @@ mod tests {
         let pos = parse_mcp_prompt_args(&declared, "src/lib.rs check error handling");
         assert_eq!(pos.get("file").and_then(Value::as_str), Some("src/lib.rs"));
         assert_eq!(pos.get("focus").and_then(Value::as_str), Some("check error handling"));
+    }
+
+    #[test]
+    fn extracts_and_formats_inline_skills_without_matching_paths_or_non_skills() {
+        let mut cmds = builtin_commands();
+        cmds.push(SlashCommand {
+            name: "review".into(),
+            qualified_name: "claude:review".into(),
+            invoke_name: "review".into(),
+            description: "Review staged changes".into(),
+            argument_hint: None,
+            group: "Claude Code".into(),
+            source: "project".into(),
+            source_prefix: "claude".into(),
+            scope: CommandScope::Project,
+            kind: CommandKind::Template { path: PathBuf::from(".claude/commands/review.md"), body: "Review".into() },
+            has_shell_injection: false,
+        });
+        cmds.push(SlashCommand {
+            name: "pr-shepherd".into(),
+            qualified_name: "skill:pr-shepherd".into(),
+            invoke_name: "pr-shepherd".into(),
+            description: "Shepherd a PR".into(),
+            argument_hint: None,
+            group: "Skills".into(),
+            source: "global".into(),
+            source_prefix: "skill".into(),
+            scope: CommandScope::Global,
+            kind: CommandKind::Skill { path: PathBuf::from("/skills/pr-shepherd/SKILL.md") },
+            has_shell_injection: false,
+        });
+        cmds.push(SlashCommand {
+            name: "release".into(),
+            qualified_name: "skill:release".into(),
+            invoke_name: "release".into(),
+            description: "Cut a release".into(),
+            argument_hint: None,
+            group: "Skills".into(),
+            source: "project".into(),
+            source_prefix: "skill".into(),
+            scope: CommandScope::Project,
+            kind: CommandKind::Skill { path: PathBuf::from("/skills/release/SKILL.md") },
+            has_shell_injection: false,
+        });
+
+        // Ignores non-skills (`/compact`, `/review`), paths, URLs, and unknown tokens;
+        // handles punctuation, qualified `skill:` names, and deduplicates repeats.
+        let prompt = "Check crates/dove/src and /usr/bin, ignore /compact and /review, then ship using /pr-shepherd, (/release) and /skill:pr-shepherd.";
+        let found = extract_inline_skills(prompt, &cmds);
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["pr-shepherd", "release"]);
+
+        let formatted_many = format_inline_skills_prompt(prompt, &found);
+        assert!(formatted_many.starts_with(prompt));
+        assert!(formatted_many.contains("- `pr-shepherd` (`/skills/pr-shepherd/SKILL.md`)"));
+        assert!(formatted_many.contains("- `release` (`/skills/release/SKILL.md`)"));
+
+        let single = extract_inline_skills("Please help using /release.", &cmds);
+        assert_eq!(single.len(), 1);
+        let formatted_one = format_inline_skills_prompt("Please help using /release.", &single);
+        assert_eq!(
+            formatted_one,
+            "Please help using /release.\n\nUse the `release` skill (attached from `/skills/release/SKILL.md`). Read its instructions and follow them."
+        );
     }
 }

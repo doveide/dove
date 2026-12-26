@@ -4,12 +4,16 @@
 //! Gemini CLI, Copilot, OpenCode, `DOVE_COMMAND_DIRS`), and connected MCP
 //! servers' prompts.
 //!
-//! While `/` and a command prefix are typed (no space yet, and not an active
-//! `/resume` history filter) the grouped popup opens above the prompt with
-//! fuzzy matching, keyboard navigation (`Up`/`Down`, `Enter`/`Tab`, `Esc`),
-//! source badges, argument hints, and a side description pane.
+//! While `/` and a command prefix are typed (at the start of the prompt for
+//! all commands, or at the start of any word mid-prompt for skills — with no
+//! space yet and not an active `/resume` history filter) the grouped popup
+//! opens above the prompt with fuzzy matching, keyboard navigation
+//! (`Up`/`Down`, `Enter`/`Tab`, `Esc`), source badges, argument hints, and a
+//! side description pane.
 
-use dove_agent::prompt::SlashCommand;
+use std::ops::Range;
+
+use dove_agent::prompt::{CommandKind, SlashCommand};
 
 /// Group display order in the slash popup.
 const GROUP_ORDER: &[&str] =
@@ -35,17 +39,39 @@ pub(super) fn btw_query(text: &str) -> Option<&str> {
     rest.starts_with(char::is_whitespace).then(|| rest.trim())
 }
 
-/// The command token being typed when the prompt starts with `/` and has no
-/// whitespace yet (and isn't already in `/resume` chat-history mode).
-pub(super) fn typing_token(text: &str) -> Option<&str> {
+/// The `/…` token currently being edited at the caret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ActiveSlash<'a> {
+    /// Text after `/` up to the caret (used as the fuzzy filter query).
+    pub query: &'a str,
+    /// Byte range covering `/<token>` (up to the next whitespace), replaced
+    /// when a command or skill is completed.
+    pub range: Range<usize>,
+    /// `true` when `/` starts the prompt (only whitespace before it): all
+    /// commands, skills, templates, and MCP prompts are offered. `false`
+    /// mid-prompt (e.g. `using /`): only skills are offered.
+    pub at_start: bool,
+}
+
+/// The `/…` token being edited at UTF-8 byte offset `cursor` (when not in
+/// `/resume` chat-history mode). Rejects paths containing a second `/`
+/// (e.g. `/usr/local/bin`) and mid-word slashes (e.g. `crates/dove`).
+pub(super) fn active_token(text: &str, cursor: usize) -> Option<ActiveSlash<'_>> {
     if resume_query(text).is_some() {
         return None;
     }
-    let typed = text.strip_prefix('/')?;
-    if typed.contains(char::is_whitespace) {
+    let cursor = cursor.min(text.len());
+    if !text.is_char_boundary(cursor) {
         return None;
     }
-    Some(typed)
+    let token_start = text[..cursor].rfind(char::is_whitespace).map_or(0, |idx| idx + text[idx..].chars().next().map_or(1, char::len_utf8));
+    let query = text[token_start..cursor].strip_prefix('/')?;
+    let token_end = text[cursor..].find(char::is_whitespace).map_or(text.len(), |rel| cursor + rel);
+    if text[token_start + 1..token_end].contains('/') {
+        return None;
+    }
+    let at_start = text[..token_start].trim().is_empty();
+    Some(ActiveSlash { query, range: token_start..token_end, at_start })
 }
 
 /// Split a submitted `/command [args…]` prompt into `(name, raw_args)`.
@@ -143,18 +169,25 @@ fn group_rank(group: &str) -> usize {
     GROUP_ORDER.iter().position(|g| *g == group).unwrap_or(GROUP_ORDER.len())
 }
 
-/// The commands offered by `/` for `text`, fuzzy-matched and ordered by group.
-pub(super) fn matches(text: &str, catalog: &[SlashCommand]) -> Vec<SlashCommand> {
-    let Some(typed) = typing_token(text) else {
+/// The commands offered by `/` at `cursor` in `text`, fuzzy-matched and ordered
+/// by group. At the start of the prompt all catalog items are eligible;
+/// mid-prompt only Agent Skills are offered.
+pub(super) fn matches_at(text: &str, cursor: usize, catalog: &[SlashCommand]) -> Vec<SlashCommand> {
+    let Some(active) = active_token(text, cursor) else {
         return Vec::new();
     };
-    if typed.is_empty() {
-        let mut out: Vec<SlashCommand> = catalog.to_vec();
+    let eligible = |cmd: &&SlashCommand| active.at_start || matches!(cmd.kind, CommandKind::Skill { .. });
+    if active.query.is_empty() {
+        let mut out: Vec<SlashCommand> = catalog.iter().filter(eligible).cloned().collect();
         out.sort_by(|a, b| group_rank(&a.group).cmp(&group_rank(&b.group)).then_with(|| a.group.cmp(&b.group)));
         return out;
     }
-    let mut scored: Vec<(u32, usize, &SlashCommand)> =
-        catalog.iter().enumerate().filter_map(|(idx, cmd)| score_command(typed, cmd).map(|score| (score, idx, cmd))).collect();
+    let mut scored: Vec<(u32, usize, &SlashCommand)> = catalog
+        .iter()
+        .enumerate()
+        .filter(|(_, cmd)| eligible(cmd))
+        .filter_map(|(idx, cmd)| score_command(active.query, cmd).map(|score| (score, idx, cmd)))
+        .collect();
 
     // Rank groups by their highest-scoring item so the most relevant group
     // surfaces first while keeping items neatly grouped together.
@@ -191,9 +224,27 @@ pub(super) fn grouped(items: &[SlashCommand]) -> Vec<(&str, Vec<(usize, &SlashCo
     groups
 }
 
-/// The prompt once `name` is picked: `/name `, ready for its argument.
+/// The prompt once `name` is picked from the start of an empty prompt: `/name `.
 pub(super) fn complete(name: &str) -> String {
     format!("/{name} ")
+}
+
+/// Replace `range` (an active `/<token>` span in `text`) with `/<name> `,
+/// returning `(new_text, new_caret)`. Avoids inserting a duplicate space when
+/// horizontal whitespace already follows `range`.
+pub(super) fn complete_at(text: &str, range: Range<usize>, name: &str) -> (String, usize) {
+    let before = &text[..range.start];
+    let after = &text[range.end..];
+    if after.starts_with(' ') || after.starts_with('\t') {
+        let ws_len = after.chars().next().map_or(1, char::len_utf8);
+        let out = format!("{before}/{name}{after}");
+        let caret = range.start + 1 + name.len() + ws_len;
+        (out, caret)
+    } else {
+        let out = format!("{before}/{name} {after}");
+        let caret = range.start + 1 + name.len() + 1;
+        (out, caret)
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +282,19 @@ mod tests {
             kind: CommandKind::Template { path: PathBuf::from(".gemini/commands/git/commit.toml"), body: "Commit {{args}}".into() },
             has_shell_injection: false,
         });
+        cmds.push(SlashCommand {
+            name: "release".into(),
+            qualified_name: "skill:release".into(),
+            invoke_name: "release".into(),
+            description: "Cut a release".into(),
+            argument_hint: None,
+            group: "Skills".into(),
+            source: "global".into(),
+            source_prefix: "skill".into(),
+            scope: CommandScope::Global,
+            kind: CommandKind::Skill { path: PathBuf::from("/skills/release/SKILL.md") },
+            has_shell_injection: false,
+        });
         cmds
     }
 
@@ -259,22 +323,52 @@ mod tests {
     #[test]
     fn fuzzy_matching_ranks_prefixes_segments_and_subsequences() {
         let catalog = sample_catalog();
-        assert_eq!(matches("/", &catalog).len(), 5);
-        assert!(matches("/resume", &catalog).is_empty(), "resume opens history list");
-        assert_eq!(matches("/bt", &catalog)[0].invoke_name, "btw");
-        assert!(matches("/review foo", &catalog).is_empty(), "space ends completion");
-        assert!(matches("review", &catalog).is_empty());
+        let at_end = |text: &str| matches_at(text, text.len(), &catalog);
+        assert_eq!(at_end("/").len(), 6);
+        assert!(at_end("/resume").is_empty(), "resume opens history list");
+        assert_eq!(at_end("/bt")[0].invoke_name, "btw");
+        assert!(at_end("/review foo").is_empty(), "space ends completion");
+        assert!(at_end("review").is_empty());
 
-        let gc = matches("/gc", &catalog);
+        let gc = at_end("/gc");
         assert_eq!(gc[0].invoke_name, "git:commit");
 
-        let rev = matches("/rev", &catalog);
+        let rev = at_end("/rev");
         assert_eq!(rev[0].invoke_name, "review");
 
-        let cmp = matches("/comp", &catalog);
+        let cmp = at_end("/comp");
         assert_eq!(cmp[0].invoke_name, "compact");
 
         assert_eq!(complete("review"), "/review ");
+    }
+
+    #[test]
+    fn mid_prompt_slash_offers_only_skills_and_completes_in_place() {
+        let catalog = sample_catalog();
+
+        // `using /` offers only Skills (not built-ins or templates).
+        let mid = matches_at("using /", "using /".len(), &catalog);
+        assert_eq!(mid.iter().map(|c| c.invoke_name.as_str()).collect::<Vec<_>>(), ["release"]);
+
+        // Non-skill commands don't match mid-prompt.
+        assert!(matches_at("using /comp", "using /comp".len(), &catalog).is_empty());
+        assert!(matches_at("using /rev", "using /rev".len(), &catalog).is_empty());
+
+        // Mid-word slashes and Unix paths do not trigger.
+        assert!(active_token("crates/dove/src", "crates/dove/src".len()).is_none());
+        assert!(active_token("open /usr/local", "open /usr/local".len()).is_none());
+        assert!(active_token("open /usr/local", "open /usr".len()).is_none());
+
+        // Caret inside a mid-sentence `/rel` token finds the full token range and completes without double spaces.
+        let prompt = "ship using /rel soon";
+        let active = active_token(prompt, "ship using /rel".len()).unwrap();
+        assert_eq!(active.query, "rel");
+        assert_eq!(active.range, 11..15);
+        assert!(!active.at_start);
+        assert_eq!(complete_at(prompt, active.range, "release"), ("ship using /release soon".into(), 20));
+
+        // At end of prompt, appends a trailing space.
+        assert_eq!(complete_at("using /rel", 6..10, "release"), ("using /release ".into(), 15));
     }
 
     #[test]
