@@ -1092,7 +1092,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     keys found in the environment (one a role already runs on shows without Connect), Add a
     provider (search, categories, sign in or paste a key checked as you type, any
     OpenAI-compatible server), starred models (first in every model picker), which model does
-    what, effort, what gets sent (files never sent, the project's file list), and spending (this
+    what, effort (Low, Medium, High, Extra high or Max; the chat's model picker offers those its
+    model has), what gets sent (files never sent, the project's file list), and spending (this
     month and a monthly budget that pauses paid tasks or just tells you).
   - **Agents:** what new tasks start in (Ask or Always allow), what agents may do without asking
     (edit files, run commands, delete files, use the internet, push or publish: Allow, Ask or Never;

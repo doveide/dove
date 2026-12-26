@@ -21,8 +21,13 @@ pub const PAGE: PageDef = PageDef {
     settings: SETTINGS,
 };
 
-const EFFORT: &[Choice] =
-    &[Choice::new(Def::Str("low"), "Low"), Choice::new(Def::Str("medium"), "Medium"), Choice::new(Def::Str("high"), "High")];
+const EFFORT: &[Choice] = &[
+    Choice::new(Def::Str("low"), "Low"),
+    Choice::new(Def::Str("medium"), "Medium"),
+    Choice::new(Def::Str("high"), "High"),
+    Choice::new(Def::Str("xhigh"), "Extra high"),
+    Choice::new(Def::Str("max"), "Max"),
+];
 
 const ROUTING: &[Choice] = &[
     Choice::new(Def::Str("inherit"), "Same model").desc("Agents an agent starts run on its model unless their role has one."),
@@ -34,6 +39,8 @@ const LEAD_EFFORT: &[Choice] = &[
     Choice::new(Def::Str("low"), "Low"),
     Choice::new(Def::Str("medium"), "Medium"),
     Choice::new(Def::Str("high"), "High"),
+    Choice::new(Def::Str("xhigh"), "Extra high"),
+    Choice::new(Def::Str("max"), "Max"),
 ];
 
 /// Rows the page doesn't draw: values other code reads and writes.

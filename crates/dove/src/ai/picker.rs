@@ -28,6 +28,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use dove_llm::Effort;
+
 use super::{
     dialog::{self, Dialog},
     models, ui,
@@ -43,11 +45,35 @@ const RECENT: usize = 3;
 /// How many models of providers not connected a search lists.
 const UNCONNECTED: usize = 5;
 
+/// The efforts the row offers, lowest first: the word the settings and the
+/// session use, and its label.
+const EFFORTS: [(Effort, &str, &str); 5] = [
+    (Effort::Low, "low", "Low"),
+    (Effort::Medium, "medium", "Medium"),
+    (Effort::High, "high", "High"),
+    (Effort::XHigh, "xhigh", "Extra high"),
+    (Effort::Max, "max", "Max"),
+];
+
+/// The effort row for a model that accepts `accepted` (empty: not known, so
+/// the three levels every provider has), as word, label and whether it is
+/// the one in use. A `level` the model doesn't have runs as the next lower
+/// one, as the agent runs it.
+fn effort_row(accepted: &[Effort], level: &str) -> Vec<(&'static str, &'static str, bool)> {
+    let mut offered: Vec<_> = EFFORTS.into_iter().filter(|(effort, ..)| accepted.contains(effort)).collect();
+    if offered.is_empty() {
+        offered.extend(EFFORTS.into_iter().take(3));
+    }
+    let wanted = EFFORTS.iter().find(|(_, word, _)| *word == level).map(|(effort, ..)| *effort);
+    let used = wanted.map(|wanted| offered.iter().rposition(|(effort, ..)| *effort <= wanted).unwrap_or(0));
+    offered.into_iter().enumerate().map(|(ix, (_, word, label))| (word, label, used == Some(ix))).collect()
+}
+
 #[derive(Clone, Debug)]
 pub enum ModelPickerEvent {
     /// A model was picked (`provider/id`).
     Picked(Arc<str>),
-    /// The effort row was set (`low`, `medium`, `high`).
+    /// The effort row was set (a word of [`EFFORTS`]).
     Effort(Arc<str>),
     /// Add a provider (the footer's link).
     AddProvider,
@@ -755,6 +781,12 @@ impl Render for ModelPicker {
             })
         });
         let effort = self.effort.clone().map(|level| {
+            let accepted = self.current.as_deref().and_then(|current| {
+                models::picker_models(cx).into_iter().find(|(choice, _)| *choice.id == *current).map(|(choice, _)| choice.efforts)
+            });
+            let row = effort_row(&accepted.unwrap_or_default(), &level);
+            // All five fit the compact picker only closer together.
+            let pad = px(if row.len() > 3 { 6. } else { 10. });
             div()
                 .flex()
                 .items_center()
@@ -766,15 +798,15 @@ impl Render for ModelPicker {
                 .border_t_1()
                 .border_color(t.border_subtle)
                 .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Effort"))
-                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(
-                    ["low", "medium", "high"].into_iter().map(|option| {
-                        let on = &*level == option;
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.surface_subtle).children(row.into_iter().map(
+                    |(option, label, on)| {
                         div()
                             .id(SharedString::from(format!("model-picker-effort-{option}")))
                             .role(accesskit::Role::RadioButton)
-                            .aria_label(ui::capitalized(option))
+                            .aria_label(label)
                             .aria_selected(on)
-                            .px(px(10.))
+                            .px(pad)
+                            .whitespace_nowrap()
                             .py(px(2.))
                             .rounded(px(5.))
                             .when(on, |this| this.bg(t.surface_active))
@@ -786,9 +818,9 @@ impl Render for ModelPicker {
                                 cx.emit(ModelPickerEvent::Effort(option.into()));
                                 cx.notify();
                             }))
-                            .child(ui::capitalized(option))
-                    }),
-                ))
+                            .child(label)
+                    },
+                )))
         });
         let scope = self.scopes.clone().map(|(label, options)| {
             let chosen = self.scope;
@@ -1194,7 +1226,21 @@ mod tests {
             price,
             context: 128_000,
             images: false,
+            efforts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_effort_row_offers_what_the_model_accepts() {
+        let words = |accepted: &[Effort], level| -> Vec<String> {
+            effort_row(accepted, level).into_iter().map(|(word, _, on)| if on { format!("[{word}]") } else { word.into() }).collect()
+        };
+        let every = [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max];
+        assert_eq!(words(&every, "xhigh"), ["low", "medium", "high", "[xhigh]", "max"]);
+        assert_eq!(words(&every[..5], "max"), ["low", "medium", "high", "[xhigh]"], "a level it lacks runs as the next lower one");
+        assert_eq!(words(&every[3..], "low"), ["[high]", "xhigh", "max"], "or as its lowest");
+        assert_eq!(words(&[], "medium"), ["low", "[medium]", "high"], "a model dove knows no levels of");
+        assert_eq!(words(&every, "off"), ["low", "medium", "high", "xhigh", "max"]);
     }
 
     fn names(lines: &[Line]) -> Vec<String> {

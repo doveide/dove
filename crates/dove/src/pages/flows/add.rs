@@ -1049,6 +1049,7 @@ mod tests {
             price: Some(1.),
             context: 1,
             images: false,
+            efforts: Vec::new(),
         }
     }
 
