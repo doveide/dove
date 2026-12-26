@@ -13,7 +13,7 @@
 
 use super::*;
 
-use gpui_kit::component::dock::DockArrangement;
+use gpui_kit::component::dock::{DockArrangement, PaneNode, PaneRef, PanelInfo, PanelState};
 
 use crate::{
     narrow::{self, Fit, Over},
@@ -76,6 +76,57 @@ pub(super) struct State {
 enum Part {
     Sidebar,
     Agents,
+}
+
+/// The share of the window's width the sidebar and the agents panel take
+/// when they come back to their dock, noted when they leave it (hidden, or
+/// sent to a narrow window's rail); none for one at its default width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct HiddenWidths {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sidebar: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents: Option<f32>,
+}
+
+impl HiddenWidths {
+    fn of(&mut self, part: Part) -> &mut Option<f32> {
+        match part {
+            Part::Sidebar => &mut self.sidebar,
+            Part::Agents => &mut self.agents,
+        }
+    }
+
+    pub(super) fn sanitized(self) -> Self {
+        let valid = |share: &f32| share.is_finite() && *share > 0. && *share < 1.;
+        Self { sidebar: self.sidebar.filter(valid), agents: self.agents.filter(valid) }
+    }
+}
+
+/// How wide the pane `name` is in `state`, `width` wide as a whole.
+fn pane_width(state: &PanelState, name: &str, width: Pixels) -> Option<Pixels> {
+    if state.panel_name == name {
+        return Some(width);
+    }
+    match &state.info {
+        PanelInfo::Stack { sizes, axis: 0 } => {
+            let total: f32 = sizes.iter().map(|size| f32::from(*size)).sum();
+            state.children.iter().zip(sizes).find_map(|(child, size)| pane_width(child, name, width * (f32::from(*size) / total.max(1.))))
+        }
+        _ => state.children.iter().find_map(|child| pane_width(child, name, width)),
+    }
+}
+
+/// The split right above `panel`'s group, with its slots' sizes.
+fn split_above(node: &PaneNode, panel: PanelId) -> Option<(NodeId, Vec<Option<Pixels>>)> {
+    let PaneRef::Split { children, sizes, .. } = node.kind() else {
+        return None;
+    };
+    if children.iter().any(|child| matches!(child.kind(), PaneRef::Tabs { panels, .. } if panels.contains(&panel))) {
+        return Some((node.id(), sizes.to_vec()));
+    }
+    children.iter().find_map(|child| split_above(child, panel))
 }
 
 fn part_of(panel: &Arc<dyn BasePanelView>, cx: &App) -> Option<Part> {
@@ -265,6 +316,7 @@ impl Workspace {
         self.set_bottom_right(false, window, cx);
         let layout = CodeLayout::default();
         self.code_layout = layout;
+        self.dock_fit.hidden = HiddenWidths::default();
         self.unstash(Part::Sidebar, window, cx);
         self.unstash(Part::Agents, window, cx);
         let bottom = (!self.dock_area.read(cx).has_dock(DockPlacement::Bottom)).then(|| self.new_bottom_panel(window, cx));
@@ -498,13 +550,47 @@ impl Workspace {
         self.layout_changed(window, cx);
     }
 
+    /// Take `part` out of its dock, noting the width it comes back at
+    /// ([`Self::place`]). A pane it shared the dock with keeps its own.
+    fn take_out(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<dyn BasePanelView>> {
+        let panel = self.part_panel(part, cx)?;
+        let id = panel.panel_id(cx);
+        let dock = self.views.code().dock.clone();
+        let viewport = self.dock_fit.window.unwrap_or_else(|| window.viewport_size());
+        let measured = {
+            let area = dock.read(cx);
+            let state = area.dump(cx);
+            let holds = if part == Part::Sidebar { SIDEBAR_ALONE } else { AGENTS_ALONE };
+            [(DockPlacement::Left, &state.left_dock), (DockPlacement::Right, &state.right_dock)].into_iter().find_map(
+                |(placement, side)| {
+                    let total = area.dock_size(placement)?;
+                    let width = pane_width(side.as_ref()?.panel(), panel.panel_name(cx), total)?;
+                    let default = default_dock_size(placement, area.arrangement(), holds, viewport, &tokens(cx));
+                    Some((placement, total, width, default))
+                },
+            )
+        };
+        dock.update(cx, |dock, cx| {
+            dock.remove_panel_id(id, window, cx);
+            if let Some((placement, total, width, _)) = measured
+                && total - width > px(1.)
+            {
+                dock.set_dock_size(placement, total - width, window, cx);
+            }
+            remove_empty_docks(dock, window, cx);
+        });
+        if let Some((placement, _, width, default)) = measured {
+            *self.dock_fit.hidden.of(part) = (viewport.width > px(0.) && (width - default).abs() > px(1.)).then(|| width / viewport.width);
+            self.keep_dock_size(placement, window, cx);
+        }
+        Some(panel)
+    }
+
     /// Take `part` out of its dock and keep it.
     fn stash(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = self.part_panel(part, cx) else {
+        let Some(panel) = self.take_out(part, window, cx) else {
             return;
         };
-        let id = panel.panel_id(cx);
-        self.dock_area.update(cx, |dock, cx| dock.remove_panel_id(id, window, cx));
         match part {
             Part::Sidebar => {
                 if let Ok(sidebar) = panel.view().downcast::<SidebarPanel>() {
@@ -541,7 +627,8 @@ impl Workspace {
 
     /// Add `panel` (the sidebar or the agents panel) to its dock: the
     /// sidebar on the left, outermost; the agents panel right, or left
-    /// beside the sidebar.
+    /// beside the sidebar. It gets the width it left with
+    /// ([`Self::take_out`]), else its default one.
     fn place(&mut self, part: Part, panel: Arc<dyn BasePanelView>, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.code_layout;
         let placement = match part {
@@ -562,22 +649,51 @@ impl Workspace {
             .map(|(_, node)| node);
         let side = if part == Part::Sidebar { Placement::Left } else { Placement::Right };
         let holds = if part == Part::Sidebar { SIDEBAR_ALONE } else { AGENTS_ALONE };
-        let width = default_size(placement, self.dock_area.read(cx).arrangement(), holds, window, cx);
+        let width = match self.dock_fit.hidden.of(part).take() {
+            Some(share) if share.is_finite() && share > 0. && share < 1. => window.viewport_size().width * share,
+            _ => default_size(placement, self.dock_area.read(cx).arrangement(), holds, window, cx),
+        };
+        let viewport = window.viewport_size();
+        let other_docks = {
+            let dock = self.views.code().dock.read(cx);
+            let opposite = if placement == DockPlacement::Left { DockPlacement::Right } else { DockPlacement::Left };
+            let opposite_w =
+                dock.dock_size(opposite).filter(|_| dock.has_dock(opposite) && dock.is_dock_open(opposite)).unwrap_or_default();
+            let beside_w = dock
+                .dock_size(DockPlacement::Bottom)
+                .filter(|_| {
+                    dock.arrangement().bottom_beside && dock.has_dock(DockPlacement::Bottom) && dock.is_dock_open(DockPlacement::Bottom)
+                })
+                .unwrap_or_default();
+            opposite_w + beside_w
+        };
+        let max_dock = (viewport.width > px(0.)).then(|| (viewport.width - other_docks - skin::EDITOR_MIN).max(px(100.)));
         self.dock_area.update(cx, |dock, cx| {
             let before = dock.dock_size(placement).filter(|_| dock.has_dock(placement));
-            dock.add_panel_view(panel, placement, Some(width), window, cx);
+            let clamped = max_dock.map_or(width, |max| match before {
+                Some(before) => width.min((max - before).max(px(100.))),
+                None => width.min(max),
+            });
+            dock.add_panel_view(panel, placement, Some(clamped), window, cx);
             match (neighbour, before) {
                 (Some(node), Some(before)) => {
-                    dock.move_panel(id, InsertTarget::Split { node, placement: side, size: Some(width) }, window, cx);
-                    dock.set_dock_size(placement, before + width, window, cx);
+                    dock.move_panel(id, InsertTarget::Split { node, placement: side, size: Some(clamped) }, window, cx);
+                    // The neighbour's slot is what the dock was.
+                    if let Some((split, sizes)) = dock.layout(placement).and_then(|tree| split_above(tree.root(), id)) {
+                        let sizes = sizes.into_iter().map(|size| size.unwrap_or(before)).collect();
+                        dock.set_split_sizes(split, sizes, window, cx);
+                    }
+                    let total = max_dock.map_or(before + clamped, |max| (before + clamped).min(max));
+                    dock.set_dock_size(placement, total, window, cx);
                 }
-                _ => dock.set_dock_size(placement, width, window, cx),
+                _ => dock.set_dock_size(placement, clamped, window, cx),
             }
             dock.set_dock_collapsible(placement, true, window, cx);
             if !dock.is_dock_open(placement) {
                 dock.toggle_dock(placement, window, cx);
             }
         });
+        self.keep_dock_size(placement, window, cx);
         self.layout_changed(window, cx);
     }
 
@@ -685,12 +801,8 @@ impl Workspace {
             Part::Agents => self.code_layout.agents_panel,
         };
         if on && !railed {
-            let panel = match self.part_panel(part, cx) {
-                Some(panel) => {
-                    let id = panel.panel_id(cx);
-                    self.views.code().dock.clone().update(cx, |dock, cx| dock.remove_panel_id(id, window, cx));
-                    panel
-                }
+            let panel = match self.take_out(part, window, cx) {
+                Some(panel) => panel,
                 None if first && shown => match part {
                     Part::Sidebar => self.new_sidebar(window, cx),
                     Part::Agents => match self.new_agents_panel(window, cx) {
@@ -1031,15 +1143,7 @@ impl Workspace {
         if self.locate(id, cx).is_none_or(|(placement, _)| placement != from) {
             return;
         }
-        let shared = self.part_panel(Part::Sidebar, cx).is_some();
-        self.dock_area.update(cx, |dock, cx| {
-            dock.remove_panel_id(id, window, cx);
-            // The sidebar keeps its own width on the left.
-            if from == DockPlacement::Left && shared {
-                let left = default_size(DockPlacement::Left, dock.arrangement(), SIDEBAR_ALONE, window, cx);
-                dock.set_dock_size(DockPlacement::Left, left, window, cx);
-            }
-        });
+        self.take_out(Part::Agents, window, cx);
         self.place(Part::Agents, panel, window, cx);
     }
 
@@ -1249,5 +1353,184 @@ impl Workspace {
         let cwd = self.root(cx);
         let terminal = self.new_terminal_in(cwd, window, cx);
         terminal.update(cx, |terminal, cx| terminal.type_line(&command, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Not gpui's `test` (the glob brings it): the standard one.
+    use std::prelude::rust_2024::test;
+
+    /// Run `check` in a child process with a `DOVE_HOME` of its own (a
+    /// workspace reads and writes dove's data), given a project folder.
+    /// `name` is the calling test's.
+    fn with_a_project(name: &str, check: impl FnOnce(PathBuf)) {
+        const CHILD: &str = "DOVE_CODE_LAYOUT_TEST_CHILD";
+        if let Some(home) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(home).join("project");
+            std::fs::create_dir_all(&root).unwrap();
+            check(root);
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("dove-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("workspace::code_layout::tests::{name}"), "--nocapture"])
+            .env(CHILD, &home)
+            .env(dove_home::OVERRIDE, &home)
+            // Sign-ins keep their key in a file under `home`, never the OS
+            // keyring.
+            .env("DOVE_AUTOMATION", "1")
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(status.success(), "the child test failed");
+    }
+
+    const WINDOW: Size<Pixels> = Size { width: px(1440.), height: px(900.) };
+
+    fn app() -> gpui_test::TestAppContext {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            crate::agents::AgentStore::init(cx);
+            crate::panes::register(cx);
+        });
+        cx
+    }
+
+    fn open(root: &Path, cx: &gpui_test::TestAppContext) -> WindowHandle<Workspace> {
+        let bounds = Bounds { origin: Point::default(), size: WINDOW };
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..WindowOptions::default() };
+        let window = cx.update(|cx| {
+            cx.open_window(options, |window, cx| cx.new(|cx| Workspace::new(root.to_path_buf(), window, cx)))
+                .expect("the test platform opens windows")
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    fn on<R>(
+        window: WindowHandle<Workspace>,
+        cx: &gpui_test::TestAppContext,
+        run: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
+    ) -> R {
+        let result = cx.update(|cx| window.update(cx, run).unwrap());
+        cx.run_until_parked();
+        result
+    }
+
+    /// A dock's width, rounded; none when there is no such dock.
+    fn width(window: WindowHandle<Workspace>, placement: DockPlacement, cx: &gpui_test::TestAppContext) -> Option<i32> {
+        on(window, cx, |workspace, _, cx| {
+            let dock = workspace.views.code().dock.read(cx);
+            dock.dock_size(placement).filter(|_| dock.has_dock(placement)).map(|size| f32::from(size).round() as i32)
+        })
+    }
+
+    /// As dragging the dock's edge leaves it.
+    fn drag(window: WindowHandle<Workspace>, placement: DockPlacement, size: Pixels, cx: &gpui_test::TestAppContext) {
+        on(window, cx, |workspace, window, cx| {
+            workspace.views.code().dock.clone().update(cx, |dock, cx| dock.set_dock_size(placement, size, window, cx));
+        });
+    }
+
+    #[test]
+    fn a_hidden_panel_comes_back_as_wide_as_it_was() {
+        with_a_project("a_hidden_panel_comes_back_as_wide_as_it_was", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            // At their default widths they come back at them.
+            for (placement, default) in [(DockPlacement::Right, 345), (DockPlacement::Left, 265)] {
+                assert_eq!(width(window, placement, &cx), Some(default));
+                let toggle = move |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| match placement {
+                    DockPlacement::Right => workspace.toggle_agents_panel(window, cx),
+                    _ => workspace.toggle_sidebar(window, cx),
+                };
+                on(window, &cx, toggle);
+                assert_eq!(width(window, placement, &cx), None);
+                on(window, &cx, toggle);
+                assert_eq!(width(window, placement, &cx), Some(default));
+
+                drag(window, placement, px(500.), &cx);
+                for _ in 0..2 {
+                    on(window, &cx, toggle);
+                    on(window, &cx, toggle);
+                    assert_eq!(width(window, placement, &cx), Some(500), "{placement:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_hidden_panels_width_outlives_a_restart() {
+        with_a_project("a_hidden_panels_width_outlives_a_restart", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            drag(window, DockPlacement::Right, px(500.), &cx);
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+            on(window, &cx, |workspace, _, cx| workspace.save_layout_now(cx));
+
+            let window = open(&root, &cx);
+            assert_eq!(width(window, DockPlacement::Right, &cx), None, "still hidden");
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+            assert_eq!(width(window, DockPlacement::Right, &cx), Some(500));
+        });
+    }
+
+    /// On the left the agents panel shares the sidebar's dock: hiding one
+    /// leaves the other its width.
+    #[test]
+    fn panels_side_by_side_keep_a_width_each() {
+        with_a_project("panels_side_by_side_keep_a_width_each", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            drag(window, DockPlacement::Right, px(500.), &cx);
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_left(true, window, cx));
+            assert_eq!(width(window, DockPlacement::Right, &cx), None);
+            assert_eq!(width(window, DockPlacement::Left, &cx), Some(765), "the sidebar's 265 and the panel's 500");
+            for _ in 0..2 {
+                on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+                assert_eq!(width(window, DockPlacement::Left, &cx), Some(265));
+                on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+                assert_eq!(width(window, DockPlacement::Left, &cx), Some(765));
+                on(window, &cx, |workspace, window, cx| workspace.toggle_sidebar(window, cx));
+                assert_eq!(width(window, DockPlacement::Left, &cx), Some(500));
+                on(window, &cx, |workspace, window, cx| workspace.toggle_sidebar(window, cx));
+                assert_eq!(width(window, DockPlacement::Left, &cx), Some(765));
+            }
+        });
+    }
+
+    #[test]
+    fn a_narrow_window_gives_the_panels_their_widths_back() {
+        with_a_project("a_narrow_window_gives_the_panels_their_widths_back", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            drag(window, DockPlacement::Right, px(500.), &cx);
+            cx.simulate_window_resize(window.into(), size(px(1000.), WINDOW.height));
+            cx.run_until_parked();
+            assert_eq!(width(window, DockPlacement::Right, &cx), None, "on its rail");
+            cx.simulate_window_resize(window.into(), WINDOW);
+            cx.run_until_parked();
+            assert_eq!(width(window, DockPlacement::Right, &cx), Some(500));
+            assert_eq!(width(window, DockPlacement::Left, &cx), Some(265));
+        });
+    }
+
+    #[test]
+    fn restoring_wide_panels_leaves_room_for_the_editor() {
+        with_a_project("restoring_wide_panels_leaves_room_for_the_editor", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            drag(window, DockPlacement::Left, px(700.), &cx);
+            drag(window, DockPlacement::Right, px(700.), &cx);
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_left(true, window, cx));
+            let left = width(window, DockPlacement::Left, &cx).unwrap();
+            assert!(left <= (f32::from(WINDOW.width - skin::EDITOR_MIN)).round() as i32, "left={left}");
+        });
     }
 }

@@ -37,7 +37,7 @@ use gpui_kit::*;
 
 use crate::{theme::tokens, workspace::Workspace};
 
-pub(crate) use edges::{DESIGN_FRAME, Holds, default_dock_size, holds};
+pub(crate) use edges::{DESIGN_FRAME, EDITOR_MIN, Holds, default_dock_size, holds};
 
 /// The Code view's left panel (Files, Search, Outline), which draws its own
 /// header.
