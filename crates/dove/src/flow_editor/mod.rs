@@ -242,7 +242,7 @@ pub(crate) fn start_kind(ix: usize) -> NodeKind {
 }
 
 /// Where the flow `doc` is saved, as the Flows page names it.
-fn flow_ref(doc: &FlowDoc) -> Option<FlowRef> {
+pub(super) fn flow_ref(doc: &FlowDoc) -> Option<FlowRef> {
     match doc.place()? {
         Place::User(_) => Some(FlowRef::User(doc.flow().id.clone())),
         Place::Project(path) => Some(FlowRef::Project(path.clone())),
@@ -344,8 +344,8 @@ impl FlowEditor {
         let canvas = cx.new(|cx| FlowCanvas::new(doc.clone(), cx));
         let inspector = cx.new(|cx| Inspector::new(doc.clone(), cx));
         let ai = cx.new(|cx| AiPanel::new(doc.clone(), cwd.clone(), window, cx));
-        let flow_tab = cx.new(|cx| FlowTab::new(doc.clone(), window, cx));
-        let subscriptions = vec![
+        let flow_tab = cx.new(|cx| FlowTab::new(doc.clone(), cwd.clone(), window, cx));
+        let mut subscriptions = vec![
             cx.subscribe_in(&canvas, window, |this, _, event: &CanvasEvent, window, cx| this.canvas_event(event, window, cx)),
             cx.subscribe_in(&inspector, window, |this, _, event: &InspectorEvent, window, cx| match event {
                 InspectorEvent::PickModel { node, anchor } => this.pick_model(node.clone(), format!("{MODEL_KEY}-{}", node.as_str()), Some(*anchor), window, cx),
@@ -387,6 +387,9 @@ impl FlowEditor {
                 cx.notify();
             }),
         ];
+        if let Some(library) = FlowLibrary::global(cx) {
+            subscriptions.push(cx.observe(&library, |_, _, cx| cx.notify()));
+        }
         let focus = canvas.read(cx).focus_handle(cx);
         // The flow's file, every few seconds: a Restore, a pull or a run's
         // "Save to the flow" shows here before an edit would write over it.
@@ -2154,6 +2157,52 @@ impl FlowEditor {
                     }))
             });
 
+        let default_btn: Option<AnyElement> = (!replaying && !inside && !template)
+            .then(|| {
+                let at = flow_ref(doc)?;
+                let root = self.cwd.clone();
+                let key = root.as_deref().map(dove_flow::store::project_key);
+                let (index, _, _) = crate::pages::flows::default_team::library_snapshot(root.as_deref(), cx);
+                let state = crate::pages::flows::default_team::status_of(&at.index_id(), &index, key.as_deref());
+                let (label, active) = crate::pages::flows::default_team::editor_button_label(state);
+                let flow_snap = flow.clone();
+                let icon = if active { IconName::Check } else { IconName::Workflow };
+                let icon_color = if active { t.blue } else { t.text_secondary };
+                let text_color = if active { t.blue } else { t.text };
+                let chevron_color = if active { t.blue } else { t.text_muted };
+                Some(
+                    h_flex()
+                        .id("flow-default-team")
+                        .flex_none()
+                        .h(px(23.))
+                        .pl(px(9.))
+                        .pr(px(7.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .when(active, |btn| btn.bg(with_alpha(t.blue, 0x1f)).border_color(with_alpha(t.blue, 0x55)))
+                        .when(!active, |btn| btn.border_color(t.border_strong))
+                        .cursor_pointer()
+                        .hover(|btn| btn.bg(if active { with_alpha(t.blue, 0x2c) } else { t.surface_hover }))
+                        .child(Icon::new(icon).size(px(13.)).text_color(icon_color))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                                .text_color(text_color)
+                                .child(label),
+                        )
+                        .child(Icon::new(IconName::ChevronDown).size(px(13.)).text_color(chevron_color))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            let items =
+                                crate::pages::flows::default_team::flow_editor_menu_items(&at, Some(&flow_snap), root.clone(), None, cx);
+                            this.show_menu(items, event.position(), 260., window, cx);
+                        }))
+                        .into_any_element(),
+                )
+            })
+            .flatten();
+
         let right: Option<AnyElement> =
             session.runs.as_ref().filter(|_| self.mode == Mode::Runs).and_then(|runs| runs.read(cx).header_right(cx));
         let _ = window;
@@ -2187,6 +2236,7 @@ impl FlowEditor {
                         }),
                 )
             })
+            .children(default_btn)
             .when(!replaying, |row| row.child(share))
             .when(!replaying && !template, |row| row.child(cost).children(starts))
             .when(!replaying && !template, |row| row.child(try_button))

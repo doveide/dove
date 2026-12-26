@@ -400,6 +400,10 @@ impl Menu {
         self
     }
 
+    fn contains(&self, point: Point<Pixels>, cx: &App) -> bool {
+        self.bounds.get().contains(&point) || self.submenu.as_ref().is_some_and(|(_, menu, _)| menu.read(cx).contains(point, cx))
+    }
+
     /// Highlight row `ix` as the menu opens: the row Enter takes (12128's
     /// Keep).
     pub fn highlight(mut self, ix: usize) -> Self {
@@ -682,7 +686,6 @@ impl Render for Menu {
             let top = submenu_top(window_top, card_height(&menu.read(cx).items), viewport_height) - f32::from(bounds.top());
             div().absolute().left(px(left)).top(px(top)).child(menu.clone())
         });
-        let open_submenu_bounds = self.submenu.as_ref().map(|(_, menu, _)| menu.read(cx).bounds.clone());
         let nested = self.nested;
         let icon_column = self.items.iter().any(|item| matches!(&item.kind, Kind::Row(row) if row.icon.is_some() || row.logo.is_some()));
         let card = crate::kit::ElevationIndex::ElevatedSurface
@@ -768,8 +771,8 @@ impl Render for Menu {
             .text_color(t.text)
             .when(!nested, |this| {
                 this.on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    // A click in the open submenu is inside the menu.
-                    if open_submenu_bounds.as_ref().is_some_and(|bounds| bounds.get().contains(&event.position)) {
+                    // A click in any open submenu (at any depth) is inside the menu.
+                    if this.contains(event.position, cx) {
                         return;
                     }
                     this.dismiss(window, cx);
@@ -922,5 +925,88 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert!(cx.update(|_, cx| pane.read(cx).menu.is_none()), "Escape closed the menu");
         assert!(cx.update(|window, _| focus.is_focused(window)), "the pane has the keys again");
+    }
+
+    #[test]
+    fn clicking_inside_a_level_2_submenu_fires_on_select_without_dismissing() {
+        use super::*;
+        use gpui_test::VisualTestContext;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Pane {
+            focus: FocusHandle,
+            menu: Option<(Entity<Menu>, Subscription)>,
+        }
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().track_focus(&self.focus).children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
+            }
+        }
+
+        let cx = gpui_test::TestAppContext::single();
+        let mut pane = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                let view = cx.new(|_| Pane { focus, menu: None });
+                pane = Some(view.clone());
+                view
+            })
+            .expect("the test platform opens windows")
+        });
+        let pane = pane.expect("the window was built");
+        let picked = Rc::new(Cell::new(false));
+        let picked_cb = picked.clone();
+        let mut cx = VisualTestContext::from_window(window.into(), &cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                let items = vec![MenuItem::new("Flow").submenu(vec![
+                        MenuItem::new("Default for all projects")
+                            .submenu(vec![MenuItem::new("Team Alpha").on_select(move |_, _| picked_cb.set(true))]),
+                    ])];
+                let menu = cx.new(|cx| Menu::new(items, point(px(10.), px(10.)), Anchor::TopLeft, window, cx));
+                let subscription = cx.subscribe(&menu, |pane, _, _: &MenuEvent, cx| {
+                    pane.menu = None;
+                    cx.notify();
+                });
+                pane.menu = Some((menu, subscription));
+                cx.notify();
+            })
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Open depth-1 and depth-2 submenus, then draw so their bounds are populated.
+        cx.update(|window, cx| {
+            let root = pane.read(cx).menu.as_ref().unwrap().0.clone();
+            root.update(cx, |menu, cx| menu.open_submenu(0, false, window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let click_at = cx.update(|window, cx| {
+            let root = pane.read(cx).menu.as_ref().unwrap().0.clone();
+            let level1 = root.read(cx).submenu.as_ref().unwrap().1.clone();
+            level1.update(cx, |menu, cx| menu.open_submenu(0, false, window, cx));
+            point(px(0.), px(0.))
+        });
+        let _ = click_at;
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let center = cx.update(|_, cx| {
+            let root = pane.read(cx).menu.as_ref().unwrap().0.clone();
+            let level1 = root.read(cx).submenu.as_ref().unwrap().1.clone();
+            let level2 = level1.read(cx).submenu.as_ref().unwrap().1.clone();
+            let bounds = level2.read(cx).bounds.get();
+            assert!(!bounds.size.width.is_zero() && !bounds.size.height.is_zero(), "level-2 submenu laid out");
+            bounds.center()
+        });
+
+        cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+        assert!(cx.update(|_, cx| pane.read(cx).menu.is_some()), "mouse_down inside level-2 submenu must not dismiss root menu");
+        cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(picked.get(), "clicking inside level-2 submenu must invoke on_select");
     }
 }

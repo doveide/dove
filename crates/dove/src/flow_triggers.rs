@@ -91,6 +91,9 @@ pub struct FlowLibrary {
     flows: Vec<LibraryFlow>,
     own: HashMap<PathBuf, Vec<LibraryFlow>>,
     index: Index,
+    /// Bumped whenever [`Self::set_index_global`] writes a new index so an
+    /// in-flight background `refresh` cannot revert `index` to stale disk data.
+    index_gen: u64,
     loaded: bool,
     task: Option<Task<()>>,
     /// A refresh was asked for while one ran.
@@ -130,8 +133,25 @@ impl FlowLibrary {
         }
     }
 
+    /// Replace the cached index immediately after writing `flows/index.json`
+    /// so every view observing [`FlowLibrary`] reflects the change on the
+    /// next frame, then trigger a background refresh.
+    pub fn set_index_global(index: Index, cx: &mut App) {
+        if let Some(library) = Self::global(cx) {
+            library.update(cx, |library, cx| {
+                library.index_gen = library.index_gen.wrapping_add(1);
+                if library.index != index {
+                    library.index = index;
+                    library.loaded = true;
+                    cx.notify();
+                }
+                library.refresh(cx);
+            });
+        }
+    }
+
     fn new() -> Self {
-        Self { flows: Vec::new(), own: HashMap::new(), index: Index::default(), loaded: false, task: None, again: false }
+        Self { flows: Vec::new(), own: HashMap::new(), index: Index::default(), index_gen: 0, loaded: false, task: None, again: false }
     }
 
     pub fn flows(&self) -> &[LibraryFlow] {
@@ -145,6 +165,10 @@ impl FlowLibrary {
 
     pub fn flow(&self, id: &str) -> Option<&LibraryFlow> {
         self.flows.iter().find(|flow| flow.id.as_str() == id)
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
     }
 
     /// The saved flow a task in `cwd` runs when none is picked: its
@@ -161,6 +185,7 @@ impl FlowLibrary {
         }
         let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
         let roots = crate::projects::open_roots(cx);
+        let start_gen = self.index_gen;
         let work = cx.background_executor().spawn(async move {
             let store = FlowStore::open(&agent_dir);
             let flows: Vec<LibraryFlow> = store
@@ -199,14 +224,17 @@ impl FlowLibrary {
             let (flows, own, index) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.task = None;
+                let fresh_index = this.index_gen == start_gen;
                 let changed = !this.loaded
-                    || this.index != index
+                    || (fresh_index && this.index != index)
                     || differ(&this.flows, &flows)
                     || this.own.len() != own.len()
                     || own.iter().any(|(root, new)| this.own.get(root).is_none_or(|old| differ(old, new)));
                 this.flows = flows;
                 this.own = own;
-                this.index = index;
+                if fresh_index {
+                    this.index = index;
+                }
                 this.loaded = true;
                 if changed {
                     cx.notify();

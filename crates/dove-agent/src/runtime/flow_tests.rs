@@ -2043,3 +2043,80 @@ fn switching_flows_during_a_conductor_run_applies_automatically_after_the_run() 
         |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID),
     );
 }
+
+/// Switching the default team globally and per project controls which flow new
+/// sessions start on, and returning to Default team restores the built-in flow.
+#[test]
+fn switching_default_team_globally_and_per_project_updates_new_sessions() {
+    let dir = scratch();
+    let agent_dir = dir.join("agent");
+    let project_dir = dir.join("project");
+    let key = dove_flow::store::project_key(&project_dir);
+    let store = dove_flow::FlowStore::open(&agent_dir);
+
+    let mut flow_a = dove_flow::parse(&std::fs::read_to_string(team_flow(&dir, 2)).unwrap()).unwrap();
+    flow_a.name = "Team Alpha".into();
+    let saved_a = store.create(flow_a).unwrap();
+
+    let mut flow_b = dove_flow::parse(&std::fs::read_to_string(team_flow(&dir, 2)).unwrap()).unwrap();
+    flow_b.name = "Team Beta".into();
+    let saved_b = store.create(flow_b).unwrap();
+
+    let builtin = dove_flow::FlowId::new(dove_flow::BUILTIN_ID);
+    let kept = std::env::temp_dir().join("dove-flow-e2e-default-team-kept");
+    let start_and_loaded = |dir: &Path| {
+        let mut h = Harness::start(dir.to_path_buf(), None, None, |_| say("ok"));
+        let loaded = h.until("flow loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { .. })));
+        h.dir = kept.clone();
+        loaded
+    };
+
+    // 1. Initially, new tasks start on the built-in Default team.
+    let loaded = start_and_loaded(&dir);
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, chosen_by: dove_agent_model::ChosenBy::Builtin, .. }) if &**flow == dove_flow::BUILTIN_ID),
+        "{loaded:?}"
+    );
+
+    // 2. Switch global default to Team Alpha.
+    store.set_global_default(&saved_a.id, None).unwrap();
+    let loaded = start_and_loaded(&dir);
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, name, chosen_by: dove_agent_model::ChosenBy::Default, .. }) if &**flow == saved_a.id.as_str() && name == "Team Alpha"),
+        "{loaded:?}"
+    );
+
+    // 3. Override this project to Team Beta.
+    store.set_project_default(&key, &saved_b.id).unwrap();
+    let loaded = start_and_loaded(&dir);
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, name, chosen_by: dove_agent_model::ChosenBy::Project, .. }) if &**flow == saved_b.id.as_str() && name == "Team Beta"),
+        "{loaded:?}"
+    );
+
+    // 4. Pin this project explicitly back to built-in Default team while global remains Team Alpha.
+    store.set_project_default(&key, &builtin).unwrap();
+    let loaded = start_and_loaded(&dir);
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, chosen_by: dove_agent_model::ChosenBy::Project, .. }) if &**flow == dove_flow::BUILTIN_ID),
+        "{loaded:?}"
+    );
+
+    // 5. Switch global default to Team Beta and clear this project's pin so it follows immediately.
+    store.set_global_default(&saved_b.id, Some(&key)).unwrap();
+    let loaded = start_and_loaded(&dir);
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, name, chosen_by: dove_agent_model::ChosenBy::Default, .. }) if &**flow == saved_b.id.as_str() && name == "Team Beta"),
+        "{loaded:?}"
+    );
+
+    // 6. Switch back to built-in Default team globally.
+    store.set_global_default(&builtin, None).unwrap();
+    let loaded = start_and_loaded(&dir);
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, chosen_by: dove_agent_model::ChosenBy::Builtin, .. }) if &**flow == dove_flow::BUILTIN_ID),
+        "{loaded:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

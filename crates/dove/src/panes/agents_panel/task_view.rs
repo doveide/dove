@@ -1980,7 +1980,7 @@ impl TaskView {
             (session.flow().map(|flow| flow.id.clone()), session.pending_flow().and_then(super::flow_pick::id_of))
         };
         items.push(MenuItem::separator());
-        items.push(super::flow_pick::flow_row(current.as_deref(), pending.as_deref(), None, pick, cx));
+        items.push(super::flow_pick::flow_row(current.as_deref(), pending.as_deref(), None, pick, None, cx));
         let anchor = self.composer.read(cx).add_anchor();
         let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
         self.open_menu(menu, window, cx);

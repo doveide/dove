@@ -352,6 +352,63 @@ fn resolve_takes_the_project_then_the_default_then_the_builtin() {
 }
 
 #[test]
+fn set_project_default_and_set_global_default_avoid_stale_pins_and_reject_project_refs_globally() {
+    let temp = Temp::new();
+    let store = FlowStore::open(&temp.0.join("agent"));
+    let project_a = "c:/code/alpha";
+    let project_b = "c:/code/beta";
+    let builtin = FlowId::new(BUILTIN_ID);
+    let flow_a = FlowId::new("flow-a");
+    let flow_b = FlowId::new("flow-b");
+    let proj_flow = FlowId::new("project:team");
+
+    // Setting a project default to the built-in when global is already built-in leaves no stale pin.
+    store.set_project_default(project_a, &builtin).unwrap();
+    assert_eq!(store.index().project_override(project_a), None);
+    assert_eq!(store.index().effective_for(Some(project_a)), builtin);
+
+    // Setting a custom flow for project A writes a project override; switching back to built-in clears it.
+    store.set_project_default(project_a, &flow_a).unwrap();
+    assert_eq!(store.index().project_override(project_a), Some(&flow_a));
+    assert_eq!(store.index().effective_for(Some(project_a)), flow_a);
+    assert_eq!(store.index().effective_for(Some(project_b)), builtin);
+    store.set_project_default(project_a, &builtin).unwrap();
+    assert_eq!(store.index().project_override(project_a), None);
+
+    // Setting a global default applies everywhere; pinning project A back to built-in keeps an explicit override.
+    store.set_global_default(&flow_a, None).unwrap();
+    assert_eq!(store.index().effective_default(), flow_a);
+    assert_eq!(store.index().effective_for(Some(project_a)), flow_a);
+    store.set_project_default(project_a, &builtin).unwrap();
+    assert_eq!(store.index().project_override(project_a), Some(&builtin));
+    assert_eq!(store.index().effective_for(Some(project_a)), builtin);
+
+    // Project B pinned to its own project flow stays intact when project A switches global default with clear_project.
+    store.set_project_default(project_b, &proj_flow).unwrap();
+    store.set_global_default(&flow_b, Some(project_a)).unwrap();
+    assert_eq!(store.index().effective_default(), flow_b);
+    assert_eq!(store.index().project_override(project_a), None);
+    assert_eq!(store.index().effective_for(Some(project_a)), flow_b);
+    assert_eq!(store.index().project_override(project_b), Some(&proj_flow));
+
+    // Resetting global default to built-in clears index.default.
+    store.set_global_default(&builtin, None).unwrap();
+    assert_eq!(store.index().default, None);
+    assert_eq!(store.index().effective_default(), builtin);
+
+    // Project-scoped flows cannot be set as the global default.
+    let err = store.set_global_default(&proj_flow, None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Empty and malformed project references are rejected.
+    for bad in ["", "   ", "project:", "project:../bad"] {
+        let bad = FlowId::new(bad);
+        assert_eq!(store.set_global_default(&bad, None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(store.set_project_default(project_a, &bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
 fn describe_outlines_the_agents_in_the_order_work_reaches_them() {
     assert_eq!(describe(&reverse()), "Orchestrator → C++ Agent ×3, IDA Agent ×2 → Summarizer ×12");
     assert_eq!(describe(&parse(RESEARCH).unwrap()), "Research swarm, Build swarm → Synthesizer");

@@ -416,16 +416,493 @@ pub fn permissions_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement
     .into_any_element()
 }
 
-/// "The team", and the flow whose roles these are: the built-in "Default
-/// team" flow runs its tasks with the lead, worker, reviewer and tester.
+/// "The team", and a shortcut to Agents › Flows so users can inspect or build
+/// custom team flows directly from Settings.
 pub fn team_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     section_header(
         "The team",
-        div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("used by the Default team flow"),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("roles for Default team"))
+            .child(
+                div()
+                    .id("agents-manage-flows")
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.blue))
+                    .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.blue).child("Manage flows"))
+                    .on_click(|_, window, cx| crate::pages::flows::open(window, cx)),
+            ),
         &t,
     )
     .into_any_element()
+}
+
+/// Next enabled row for keyboard navigation in Settings › Agents › Default team.
+fn next_enabled_choice(key: &str, highlight: Option<usize>, disabled: &[bool]) -> Option<usize> {
+    let first = || disabled.iter().position(|&off| !off);
+    let last = || disabled.iter().rposition(|&off| !off);
+    match key {
+        "down" => match highlight {
+            Some(ix) => ((ix + 1)..disabled.len()).find(|&i| !disabled[i]).or(Some(ix).filter(|&i| !disabled[i])),
+            None => first(),
+        },
+        "up" => match highlight {
+            Some(ix) => (0..ix).rev().find(|&i| !disabled[i]).or(Some(ix).filter(|&i| !disabled[i])),
+            None => last(),
+        },
+        "home" | "pageup" => first(),
+        "end" | "pagedown" => last(),
+        _ => None,
+    }
+}
+
+/// Settings › Agents › The team › Default team: choose which flow new tasks
+/// start on (globally in `All projects` scope, or overridden for the open
+/// project in `<project> only` scope).
+pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> AnyElement {
+    use crate::kit::{self, Color, Control as _, DynamicSpacing, Popup, RadiusScale, TextScale};
+    use crate::pages::{flows::default_team, settings::rows};
+    use dove_flow::{BUILTIN_ID, FlowId, store::project_key};
+
+    let t = tokens(cx);
+    let project_scope = matches!(row.scope, Scope::Project(_));
+    let root = row.root.clone();
+    let project_name = root.as_deref().map(rows::project_name);
+    let (index, own, flows) = default_team::library_snapshot(root.as_deref(), cx);
+
+    let global_id = index.effective_default();
+    let global_name = default_team::resolve_name(&global_id, &own, &flows, root.as_deref());
+    let project_override = root.as_deref().and_then(|r| index.project_override(&project_key(r))).cloned();
+    let project_override_name = project_override.as_ref().map(|id| default_team::resolve_name(id, &own, &flows, root.as_deref()));
+
+    let changed = if project_scope { project_override.is_some() } else { index.default.is_some() };
+    let (face_icon, face_label, face_detail): (IconName, String, Option<String>) = if project_scope {
+        match (&project_override, &project_override_name) {
+            (Some(id), Some(name)) => {
+                let icon = if id.as_str() == BUILTIN_ID { IconName::Bot } else { IconName::Workflow };
+                (icon, name.clone(), None)
+            }
+            _ => (IconName::Workflow, "Same as all projects".into(), Some(global_name.clone())),
+        }
+    } else {
+        let icon = if global_id.as_str() == BUILTIN_ID { IconName::Bot } else { IconName::Workflow };
+        (icon, global_name.clone(), None)
+    };
+
+    enum ChoiceAction {
+        FollowGlobal(PathBuf),
+        SetProject(PathBuf, FlowId),
+        SetGlobal(FlowId),
+        ManageFlows,
+    }
+    struct ChoiceItem {
+        section_before: Option<SharedString>,
+        divider_before: bool,
+        icon: IconName,
+        label: SharedString,
+        description: Option<SharedString>,
+        detail: Option<SharedString>,
+        selected: bool,
+        disabled: bool,
+        action: ChoiceAction,
+    }
+
+    let mut choices: Vec<ChoiceItem> = Vec::new();
+    if let Scope::Project(proj_root) = &row.scope {
+        choices.push(ChoiceItem {
+            section_before: None,
+            divider_before: false,
+            icon: IconName::Workflow,
+            label: "Same as all projects".into(),
+            description: Some(format!("Follows All projects ({global_name})").into()),
+            detail: None,
+            selected: project_override.is_none(),
+            disabled: false,
+            action: ChoiceAction::FollowGlobal(proj_root.clone()),
+        });
+        for (ix, opt) in default_team::options(&own, &flows, true).into_iter().enumerate() {
+            let is_builtin = opt.id.as_str() == BUILTIN_ID;
+            let selected = project_override.as_ref() == Some(&opt.id);
+            let description = is_builtin.then(|| SharedString::from("Built-in: Lead, Worker, Reviewer, and Tester"));
+            let detail = opt.refused.clone().or_else(|| opt.project_only.then(|| "this project".to_owned())).map(SharedString::from);
+            let icon = if is_builtin {
+                IconName::Bot
+            } else if opt.project_only {
+                IconName::GitFork
+            } else {
+                IconName::Workflow
+            };
+            choices.push(ChoiceItem {
+                section_before: None,
+                divider_before: ix == 0,
+                icon,
+                label: opt.name.into(),
+                description,
+                detail,
+                selected,
+                disabled: opt.refused.is_some(),
+                action: ChoiceAction::SetProject(proj_root.clone(), opt.id),
+            });
+        }
+    } else {
+        for opt in default_team::options(&own, &flows, false) {
+            let is_builtin = opt.id.as_str() == BUILTIN_ID;
+            let selected = global_id == opt.id;
+            let description = is_builtin.then(|| SharedString::from("Built-in: Lead, Worker, Reviewer, and Tester"));
+            let detail = opt.refused.clone().map(SharedString::from);
+            choices.push(ChoiceItem {
+                section_before: None,
+                divider_before: false,
+                icon: if is_builtin { IconName::Bot } else { IconName::Workflow },
+                label: opt.name.into(),
+                description,
+                detail,
+                selected,
+                disabled: opt.refused.is_some(),
+                action: ChoiceAction::SetGlobal(opt.id),
+            });
+        }
+        if let (Some(proj_root), Some(proj_label)) = (root.clone(), project_name.clone())
+            && !own.is_empty()
+        {
+            for (ix, saved) in own.iter().enumerate() {
+                let refusal = default_team::library_refusal(saved);
+                let is_proj_override = project_override.as_ref() == Some(&saved.id);
+                let detail = refusal
+                    .clone()
+                    .unwrap_or_else(|| if is_proj_override { format!("active for {proj_label}") } else { format!("{proj_label} only") });
+                choices.push(ChoiceItem {
+                    section_before: (ix == 0).then(|| SharedString::from(format!("{proj_label} only (.dove/flows)"))),
+                    divider_before: ix == 0,
+                    icon: IconName::GitFork,
+                    label: saved.name.clone().into(),
+                    description: None,
+                    detail: Some(detail.into()),
+                    // In All projects scope, only the global default row carries the checkmark.
+                    selected: false,
+                    disabled: refusal.is_some(),
+                    action: ChoiceAction::SetProject(proj_root.clone(), saved.id.clone()),
+                });
+            }
+        }
+    }
+    choices.push(ChoiceItem {
+        section_before: None,
+        divider_before: true,
+        icon: IconName::ExternalLink,
+        label: "Manage flows…".into(),
+        description: None,
+        detail: None,
+        selected: false,
+        disabled: false,
+        action: ChoiceAction::ManageFlows,
+    });
+
+    let apply_choice = |action: &ChoiceAction, window: &mut Window, cx: &mut App| {
+        Popup::close(cx);
+        match action {
+            ChoiceAction::FollowGlobal(root) => {
+                default_team::clear_project_override(root, window, cx);
+            }
+            ChoiceAction::SetProject(root, id) => {
+                default_team::set_project_default(Some(root), id, window, cx);
+            }
+            ChoiceAction::SetGlobal(id) => {
+                default_team::set_global_default(id, None, window, cx);
+            }
+            ChoiceAction::ManageFlows => crate::pages::flows::open(window, cx),
+        }
+    };
+
+    let key: SharedString = if project_scope { "agents.team.default_flow@project".into() } else { "agents.team.default_flow@user".into() };
+    let is_open = Popup::open_key(cx).as_ref() == Some(&key);
+    let highlight = is_open.then(|| Popup::highlight(cx)).flatten();
+    let selected_ix = choices.iter().position(|choice| choice.selected && !choice.disabled);
+    let disabled_mask: Vec<bool> = choices.iter().map(|choice| choice.disabled).collect();
+    let choices = std::rc::Rc::new(choices);
+
+    let face_key = key.clone();
+    let key_down_key = key.clone();
+    let key_choices = choices.clone();
+    let face = div()
+        .id("select-agents.team.default_flow")
+        .control(accesskit::Role::ComboBox, format!("Default team: {face_label}"), &t)
+        .aria_expanded(is_open)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(DynamicSpacing::Base06.of(&t))
+        .pl(px(10.))
+        .pr(px(8.))
+        .py(px(4.))
+        .rounded(RadiusScale::Md.of(&t))
+        .bg(Color::Subtle.resolve(&t))
+        .border_1()
+        .border_color(if is_open { Color::Info.resolve(&t) } else { Color::BorderDefault.resolve(&t) })
+        .cursor_pointer()
+        .hover(|this| this.bg(Color::Hover.resolve(&t)))
+        .child(Icon::new(face_icon).size(px(14.)).text_color(if face_icon == IconName::Bot { t.blue } else { t.git_conflict }))
+        .child(div().text_size(TextScale::Base.of(&t)).line_height(px(15.)).text_color(Color::Default.resolve(&t)).child(face_label))
+        .when_some(face_detail, |this, detail| {
+            this.child(div().text_size(TextScale::Sm.of(&t)).line_height(px(14.)).text_color(Color::Muted.resolve(&t)).child(detail))
+        })
+        .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(Color::Muted.resolve(&t)))
+        .on_key_down(move |event, _, cx| {
+            let open = Popup::open_key(cx).as_ref() == Some(&key_down_key);
+            let k = event.keystroke.key.as_str();
+            match k {
+                "escape" if open => {
+                    cx.stop_propagation();
+                    Popup::close(cx);
+                }
+                "tab" if open => Popup::close(cx),
+                _ if open && !event.keystroke.modifiers.modified() => {
+                    if let Some(ix) = next_enabled_choice(k, Popup::highlight(cx), &disabled_mask) {
+                        cx.stop_propagation();
+                        Popup::set_highlight(ix, cx);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .on_click(move |event, window, cx| {
+            let open = Popup::open_key(cx).as_ref() == Some(&face_key);
+            if matches!(event, ClickEvent::Keyboard(_))
+                && open
+                && let Some(ix) = Popup::highlight(cx)
+                && let Some(choice) = key_choices.get(ix)
+                && !choice.disabled
+            {
+                apply_choice(&choice.action, window, cx);
+                return;
+            }
+            if open {
+                Popup::close(cx);
+            } else {
+                Popup::open_list(face_key.clone(), selected_ix, cx);
+            }
+        });
+
+    let popup = is_open.then(|| {
+        let mut list_children: Vec<AnyElement> = Vec::new();
+        let mut footer_children: Vec<AnyElement> = Vec::new();
+        let last_ix = choices.len().saturating_sub(1);
+        for (ix, choice) in choices.iter().enumerate() {
+            let target = if ix == last_ix { &mut footer_children } else { &mut list_children };
+            if choice.divider_before {
+                target.push(div().w_full().my(px(3.)).h(px(1.)).bg(t.border_subtle).into_any_element());
+            }
+            if let Some(section) = &choice.section_before {
+                target.push(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child(section.clone())
+                        .into_any_element(),
+                );
+            }
+            let disabled = choice.disabled;
+            let picked = choice.selected;
+            let click_choices = choices.clone();
+            let icon_color = if disabled {
+                t.text_faint
+            } else if choice.icon == IconName::Bot {
+                t.blue
+            } else if choice.icon == IconName::GitFork {
+                t.git_conflict
+            } else {
+                t.text_secondary
+            };
+            target.push(
+                div()
+                    .id(("default-team-choice", ix))
+                    .role(accesskit::Role::ListBoxOption)
+                    .aria_label(choice.label.clone())
+                    .aria_selected(picked)
+                    .flex()
+                    .items_start()
+                    .gap(px(9.))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(RadiusScale::Md.of(&t))
+                    .when(disabled, |this| this.opacity(0.5))
+                    .when(!disabled, |this| {
+                        this.cursor_pointer()
+                            .when(highlight == Some(ix), |this| this.bg(Color::Active.resolve(&t)))
+                            .on_hover(move |hovered, _, cx| {
+                                if *hovered {
+                                    Popup::set_highlight(ix, cx);
+                                }
+                            })
+                            .on_click(move |_, window, cx| {
+                                if let Some(choice) = click_choices.get(ix) {
+                                    apply_choice(&choice.action, window, cx);
+                                }
+                            })
+                    })
+                    .child(div().pt(px(1.)).child(Icon::new(choice.icon).size(px(14.)).text_color(icon_color)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(TextScale::Base.of(&t))
+                                            .line_height(px(15.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if disabled { t.text_muted } else { t.text })
+                                            .child(choice.label.clone()),
+                                    )
+                                    .when_some(choice.detail.clone(), |this, detail| {
+                                        this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(detail))
+                                    }),
+                            )
+                            .when_some(choice.description.clone(), |this, desc| {
+                                this.child(div().text_size(TextScale::Sm.of(&t)).line_height(px(15.)).text_color(t.text_muted).child(desc))
+                            }),
+                    )
+                    .when(picked, |this| this.child(Icon::new(IconName::Check).size(px(14.)).text_color(Color::Info.resolve(&t))))
+                    .into_any_element(),
+            );
+        }
+        kit::popup_card(&t)
+            .id("default-team-choices")
+            .w(px(320.))
+            .p(px(5.))
+            .gap(px(2.))
+            .on_mouse_down_out(|_, _, cx| Popup::close(cx))
+            .child(
+                div()
+                    .id("default-team-choices-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .w_full()
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .children(list_children),
+            )
+            .children(footer_children)
+    });
+
+    let select = div().relative().flex_none().child(face).when_some(popup, |this, popup| {
+        this.child(kit::drop_down(crate::motion::pop_in(SharedString::from(format!("settings-popup-{key}")), popup, -5., cx)))
+    });
+
+    let marker = (!project_scope)
+        .then(|| {
+            let proj = project_name.as_ref()?;
+            let over = project_override_name.as_ref()?;
+            Some(rows::project_tag(format!("{proj}: {over}"), &t))
+        })
+        .flatten();
+
+    let group: SharedString = "row-agents.team.default_flow".into();
+    let reset = changed.then(|| {
+        let scope_root = match &row.scope {
+            Scope::Project(r) => Some(r.clone()),
+            Scope::User => None,
+        };
+        let back_to = if project_scope {
+            format!("Everywhere: {global_name}")
+        } else {
+            format!("Default: {}", crate::pages::flows::data::DEFAULT_TEAM)
+        };
+        kit::link("reset-agents.team.default_flow", "Reset", 11.5, &t, move |window, cx| match &scope_root {
+            Some(r) => {
+                default_team::clear_project_override(r, window, cx);
+            }
+            None => {
+                default_team::set_global_default(&FlowId::new(BUILTIN_ID), None, window, cx);
+            }
+        })
+        .invisible()
+        .group_hover(group.clone(), |this| this.visible())
+        .tooltip(move |window, cx| Tooltip::new(format!("Back to the default ({back_to})")).build(window, cx))
+    });
+
+    let label_line = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(DynamicSpacing::Base06.of(&t))
+        .when(changed, |this| this.child(rows::changed_dot(&t)))
+        .child(Icon::new(IconName::Workflow).size(px(13.)).text_color(t.text_secondary))
+        .child(kit::label("Default team", &t))
+        .children(marker)
+        .children(reset);
+
+    let under: AnyElement = if let Scope::Project(proj_root) = &row.scope {
+        if changed {
+            let proj_root = proj_root.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base08.of(&t))
+                .child(
+                    div()
+                        .text_size(TextScale::Base.of(&t))
+                        .line_height(px(15.))
+                        .text_color(t.text_muted)
+                        .child(format!("Everywhere else: {global_name}. Saved on this computer.")),
+                )
+                .child(kit::link("use-that-agents.team.default_flow", "Use that", 12., &t, move |window, cx| {
+                    default_team::clear_project_override(&proj_root, window, cx);
+                }))
+                .into_any_element()
+        } else {
+            let proj = project_name.as_deref().unwrap_or("this project");
+            kit::description(
+                format!("Same as everywhere: {global_name}. Pick a flow to override for {proj} only (saved on this computer)."),
+                &t,
+            )
+            .into_any_element()
+        }
+    } else if global_id.as_str() == BUILTIN_ID {
+        kit::description("The flow new tasks start on. Uses the roles below.", &t).into_any_element()
+    } else {
+        kit::description(
+            "The flow new tasks start on in every project without its own. Roles below are used by Default team and @role models.",
+            &t,
+        )
+        .into_any_element()
+    };
+
+    div()
+        .id("row-agents.team.default_flow")
+        .group(group)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(16.))
+        .w_full()
+        .px(px(14.))
+        .py(px(11.))
+        .child(div().flex_1().min_w(px(140.)).flex().flex_col().gap(px(3.)).child(label_line).child(under))
+        .child(select)
+        .into_any_element()
 }
 
 // ----- Providers' names -----
@@ -872,5 +1349,18 @@ mod tests {
         let text = "---\nname: sec\nmodel: old/one\nrole: reviewer\n---\nBody\n";
         assert_eq!(with_model(text, "anthropic/opus"), "---\nname: sec\nrole: reviewer\nmodel: anthropic/opus\n---\nBody\n");
         assert_eq!(slug("Security reviewer!"), "security-reviewer");
+    }
+
+    #[test]
+    fn default_team_keyboard_navigation_skips_disabled_choices() {
+        let disabled = [false, true, true, false, true];
+        assert_eq!(next_enabled_choice("down", None, &disabled), Some(0));
+        assert_eq!(next_enabled_choice("down", Some(0), &disabled), Some(3));
+        assert_eq!(next_enabled_choice("down", Some(3), &disabled), Some(3));
+        assert_eq!(next_enabled_choice("up", Some(3), &disabled), Some(0));
+        assert_eq!(next_enabled_choice("up", None, &disabled), Some(3));
+        assert_eq!(next_enabled_choice("end", Some(0), &disabled), Some(3));
+        assert_eq!(next_enabled_choice("home", Some(3), &[true, false, true]), Some(1));
+        assert_eq!(next_enabled_choice("down", None, &[true, true]), None);
     }
 }

@@ -167,6 +167,10 @@ pub const SETTINGS: &[Setting] = &[
     .adds()
     .on_change(refresh_agent_state),
     Setting::new("agents.team.header", Page::Agents, TEAM, "The team", Def::Null, Control::Header(ui::team_header)),
+    Setting::new("agents.team.default_flow", Page::Agents, TEAM, "Default team", Def::Null, Control::Block(ui::team_default_flow))
+        .desc("The flow new tasks start on.")
+        .words("default team flow workflow switch new tasks agents")
+        .project(),
     Setting::new("agents.team.lead", Page::Agents, TEAM, "Lead", Def::Null, Control::Block(ui::team_role))
         .words("team roles model plans lead"),
     Setting::new("agents.team.worker", Page::Agents, TEAM, "Worker", Def::Null, Control::Block(ui::team_role))

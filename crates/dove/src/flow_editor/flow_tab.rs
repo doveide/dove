@@ -2,7 +2,7 @@
 //! flow's name, its limit per run (with what runs typically cost), what
 //! happens when a run reaches it, what starts it, and where it's saved.
 
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 use dove_flow::model::{GuardRef, OnBudget, TalkMode};
 use gpui_kit::assets::IconName;
@@ -23,6 +23,7 @@ use crate::theme::tokens;
 
 pub struct FlowTab {
     doc: Entity<FlowDoc>,
+    cwd: Option<PathBuf>,
     name: Entity<InputState>,
     summary: Entity<InputState>,
     /// What runs of this flow cost: typical (the median) and the highest.
@@ -41,7 +42,7 @@ pub fn typical(mut costs: Vec<f64>) -> Option<(f64, f64)> {
 }
 
 impl FlowTab {
-    pub fn new(doc: Entity<FlowDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(doc: Entity<FlowDoc>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (name_value, summary_value) = {
             let flow = doc.read(cx).flow();
             (flow.name.clone(), flow.summary.clone())
@@ -49,9 +50,8 @@ impl FlowTab {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(name_value));
         let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Short description of this flow").default_value(summary_value));
         let guard_library = crate::guards::GuardLibrary::global(cx);
-        let guard_root = crate::ai::project_root(cx);
-        guard_library.update(cx, |lib, cx| lib.ensure_loaded(guard_root, cx));
-        let subscriptions = vec![
+        guard_library.update(cx, |lib, cx| lib.ensure_loaded(cwd.clone(), cx));
+        let mut subscriptions = vec![
             cx.observe(&guard_library, |_, _, cx| cx.notify()),
             cx.subscribe(&name, |this: &mut Self, name, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -83,6 +83,9 @@ impl FlowTab {
                 cx.notify();
             }),
         ];
+        if let Some(library) = crate::flow_triggers::FlowLibrary::global(cx) {
+            subscriptions.push(cx.observe(&library, |_, _, cx| cx.notify()));
+        }
         let flow = doc.read(cx).flow().id.clone();
         let load = cx.spawn(async move |this, cx| {
             let costs = cx
@@ -98,14 +101,14 @@ impl FlowTab {
                 cx.notify();
             });
         });
-        Self { doc, name, summary, costs: None, _load: load, _subscriptions: subscriptions }
+        Self { doc, cwd, name, summary, costs: None, _load: load, _subscriptions: subscriptions }
     }
 }
 
 impl Render for FlowTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let (budget, on_budget, max_agents, max_depth, talk, guards, start, saved_in, run_cost) = {
+        let (budget, on_budget, max_agents, max_depth, talk, guards, start, saved_in, run_cost, flow_ref, flow_snap) = {
             let doc = self.doc.read(cx);
             let flow = doc.flow();
             let saved_in = match doc.place() {
@@ -126,6 +129,8 @@ impl Render for FlowTab {
                 flow.graph.nodes.iter().find_map(|node| start_index(&node.kind)).unwrap_or(0),
                 saved_in,
                 super::models::run_cost(flow),
+                super::flow_ref(doc),
+                flow.clone(),
             )
         };
         let label = |text: &'static str| div().text_size(px(11.5)).text_color(t.text_secondary).child(text);
@@ -267,6 +272,45 @@ impl Render for FlowTab {
                     .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(talk_note)),
             )
             .child(v_flex().gap(px(6.)).child(label("Guards for every agent")).child(guards_el))
+            .child({
+                use crate::pages::flows::default_team;
+                let root = self.cwd.clone();
+                let body: AnyElement = match flow_ref {
+                    Some(at) => {
+                        let key = root.as_deref().map(dove_flow::store::project_key);
+                        let (index, _, _) = default_team::library_snapshot(root.as_deref(), cx);
+                        let state = default_team::status_of(&at.index_id(), &index, key.as_deref());
+                        let (btn_label, _) = default_team::editor_button_label(state);
+                        let note = if state.used_here && state.project_override {
+                            "Used for new tasks in this project.".to_owned()
+                        } else if state.used_here {
+                            "Used for new tasks in every project without its own.".to_owned()
+                        } else if state.global_default {
+                            "Default in other projects; another flow overrides this project.".to_owned()
+                        } else {
+                            let active = default_team::active_default_name(root.as_deref(), cx);
+                            format!("New tasks currently start on {active}.")
+                        };
+                        v_flex()
+                            .gap(px(6.))
+                            .child(h_flex().child(ui::select("flow-tab-default-team", btn_label, None, &t).on_click(
+                                move |event, window, cx| {
+                                    let items = default_team::flow_editor_menu_items(&at, Some(&flow_snap), root.clone(), None, cx);
+                                    super::open_menu(items, event.position(), 260., window, cx);
+                                },
+                            )))
+                            .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(note))
+                            .into_any_element()
+                    }
+                    None => div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(t.text_muted)
+                        .child("Save this flow to use it as the default team for new tasks.")
+                        .into_any_element(),
+                };
+                v_flex().gap(px(6.)).child(label("Default for new tasks")).child(body)
+            })
             .child(
                 v_flex().gap(px(6.)).child(label("Saved in")).child(
                     h_flex()

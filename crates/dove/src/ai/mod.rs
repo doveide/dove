@@ -39,7 +39,8 @@ pub use budget::{BudgetAction, budget_action, budget_reached, refresh_spend};
 
 /// The open project's folder.
 pub fn project_root(cx: &App) -> Option<PathBuf> {
-    cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf())
+    let project = cx.try_global::<crate::panes::PaneDeps>()?.project.read(cx);
+    (!project.is_none()).then(|| project.root().to_path_buf())
 }
 
 /// Registry ids (unified with `dove_config::agent::keys`).

@@ -43,11 +43,15 @@ impl Popup {
         cx.refresh_windows();
     }
 
+    pub(crate) fn open_key(cx: &App) -> Option<SharedString> {
+        cx.try_global::<Popup>().and_then(|popup| popup.open.clone())
+    }
+
     fn get(cx: &App) -> (Option<SharedString>, Option<(SharedString, usize)>, bool) {
         cx.try_global::<Popup>().map(|popup| (popup.open.clone(), popup.confirm.clone(), popup.only_project)).unwrap_or_default()
     }
 
-    fn highlight(cx: &App) -> Option<usize> {
+    pub(crate) fn highlight(cx: &App) -> Option<usize> {
         cx.try_global::<Popup>().and_then(|popup| popup.highlight)
     }
 
@@ -57,12 +61,12 @@ impl Popup {
     }
 
     /// Open `key`'s list with row `highlight` under the keys.
-    fn open_list(key: SharedString, highlight: Option<usize>, cx: &mut App) {
+    pub(crate) fn open_list(key: SharedString, highlight: Option<usize>, cx: &mut App) {
         cx.set_global(Popup { open: Some(key), highlight, confirm: None, only_project: false });
         cx.refresh_windows();
     }
 
-    fn set_highlight(highlight: usize, cx: &mut App) {
+    pub(crate) fn set_highlight(highlight: usize, cx: &mut App) {
         if Popup::highlight(cx) != Some(highlight) {
             cx.update_default_global::<Popup, _>(|popup, _| popup.highlight = Some(highlight));
             cx.refresh_windows();

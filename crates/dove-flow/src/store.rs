@@ -62,6 +62,25 @@ impl Default for Index {
     }
 }
 
+impl Index {
+    /// The flow used by projects without their own override (`BUILTIN_ID` when
+    /// `self.default` is `None`).
+    pub fn effective_default(&self) -> FlowId {
+        self.default.clone().unwrap_or_else(|| FlowId::new(BUILTIN_ID))
+    }
+
+    /// The flow new tasks in `project_key` start on: its own override, else
+    /// the global default, else `BUILTIN_ID`.
+    pub fn effective_for(&self, project_key: Option<&str>) -> FlowId {
+        project_key.and_then(|key| self.projects.get(key)).or(self.default.as_ref()).cloned().unwrap_or_else(|| FlowId::new(BUILTIN_ID))
+    }
+
+    /// The explicit override for `project_key`, if one is set.
+    pub fn project_override(&self, project_key: &str) -> Option<&FlowId> {
+        self.projects.get(project_key)
+    }
+}
+
 /// One saved flow as the Advanced card lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlowSummary {
@@ -329,6 +348,54 @@ impl FlowStore {
         self.update_index(|index| {
             let changed = index.default.as_ref() != flow;
             index.default = flow.cloned();
+            changed
+        })
+    }
+
+    /// Sets the flow new tasks in `project_key` start on. When `flow` matches
+    /// the global default, clears the project override so it follows future
+    /// global changes cleanly instead of leaving a stale pin behind.
+    pub fn set_project_default(&self, project_key: &str, flow: &FlowId) -> io::Result<()> {
+        if flow.as_str().trim().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "flow id cannot be empty"));
+        }
+        if flow.as_str().starts_with(crate::project::PREFIX) && crate::project::referenced(flow).is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid project flow reference"));
+        }
+        self.update_index(|index| {
+            let matches_global = index.effective_default() == *flow;
+            let before = index.projects.get(project_key).cloned();
+            if matches_global {
+                index.projects.remove(project_key);
+            } else {
+                index.projects.insert(project_key.to_owned(), flow.clone());
+            }
+            index.projects.get(project_key) != before.as_ref()
+        })
+    }
+
+    /// Sets the global default flow for every project without its own override
+    /// (`BUILTIN_ID` clears `index.default`). Refuses empty ids and
+    /// project-scoped (`project:<slug>`) references. When `clear_project` is
+    /// given, also removes that project's override so it immediately follows
+    /// the new global default while preserving other projects' overrides.
+    pub fn set_global_default(&self, flow: &FlowId, clear_project: Option<&str>) -> io::Result<()> {
+        if flow.as_str().trim().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "flow id cannot be empty"));
+        }
+        if flow.as_str().starts_with(crate::project::PREFIX) || crate::project::referenced(flow).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a project's own flow (.dove/flows) can only be the default for that project",
+            ));
+        }
+        let next = (flow.as_str() != BUILTIN_ID).then(|| flow.clone());
+        self.update_index(|index| {
+            let mut changed = index.default != next;
+            index.default = next;
+            if let Some(key) = clear_project {
+                changed |= index.projects.remove(key).is_some();
+            }
             changed
         })
     }

@@ -10,6 +10,7 @@
 pub mod add;
 pub mod conflict;
 pub mod data;
+pub mod default_team;
 mod dialog;
 pub mod first_run;
 mod gallery_view;
@@ -27,7 +28,7 @@ use std::{
     time::Duration,
 };
 
-use dove_flow::{BUILTIN_ID, Flow, FlowId, project, store::FlowStore};
+use dove_flow::{Flow, project, store::FlowStore};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, WindowExt as _,
@@ -259,9 +260,12 @@ impl FlowsPage {
         }));
     }
 
-    /// The flow new tasks in this project use.
-    fn used_for_new_tasks(&self) -> Option<FlowId> {
-        self.loaded.as_ref().map(Loaded::used_for_new_tasks)
+    /// How `at` relates to the project and global default team.
+    fn default_state(&self, at: &FlowRef) -> default_team::DefaultState {
+        match self.loaded.as_ref() {
+            Some(loaded) => default_team::status_of(&at.index_id(), &loaded.index, loaded.project_key.as_deref()),
+            None => default_team::DefaultState { used_here: false, project_override: false, global_default: false },
+        }
     }
 
     // Actions.
@@ -332,26 +336,25 @@ impl FlowsPage {
         focus.focus(window, cx);
     }
 
-    /// This project's new tasks use the flow at `at` (the built-in: the
-    /// mapping goes, so the default applies).
+    /// This project's (or every project's) new tasks use the flow at `at`.
     fn use_for_new_tasks(&mut self, at: &FlowRef, every_project: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dir) = dove_agents::native::agent_dir() else { return };
-        let store = FlowStore::open(&dir);
         let id = at.index_id();
-        let written = if every_project {
-            store.set_default((id.as_str() != BUILTIN_ID).then_some(&id))
+        let root = self.root(cx);
+        let ok = if every_project {
+            default_team::set_global_default(&id, root.as_deref(), window, cx)
         } else {
-            match self.loaded.as_ref().and_then(|loaded| loaded.project_key.clone()) {
-                Some(key) => store.set_project(&key, Some(&id)),
-                None => store.set_default((id.as_str() != BUILTIN_ID).then_some(&id)),
-            }
+            default_team::set_project_default(root.as_deref(), &id, window, cx)
         };
-        match written {
-            Ok(()) => {
-                crate::flow_triggers::FlowLibrary::refresh_global(cx);
-                self.reload(cx);
-            }
-            Err(error) => notify(window, cx, NoticeLevel::Error, format!("That couldn't be saved: {error}")),
+        if ok {
+            self.reload(cx);
+        }
+    }
+
+    /// Clear this project's override so new tasks follow the all-projects default.
+    fn follow_global_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root(cx) else { return };
+        if default_team::clear_project_override(&root, window, cx) {
+            self.reload(cx);
         }
     }
 
@@ -430,10 +433,12 @@ impl FlowsPage {
             FlowRef::Builtin => return,
             FlowRef::User(id) => {
                 let Some(dir) = dove_agents::native::agent_dir() else { return };
-                if let Err(error) = FlowStore::open(&dir).delete(id) {
+                let store = FlowStore::open(&dir);
+                if let Err(error) = store.delete(id) {
                     notify(window, cx, NoticeLevel::Error, format!("{name} couldn't be deleted: {error}"));
                     return;
                 }
+                crate::flow_triggers::FlowLibrary::set_index_global(store.index(), cx);
                 let id = id.clone();
                 Box::new(move |_| {
                     let _ = FlowStore::open(&dir).restore(&id);
@@ -444,6 +449,17 @@ impl FlowsPage {
                 if let Err(error) = project::delete(path) {
                     notify(window, cx, NoticeLevel::Error, format!("{name} couldn't be deleted: {error}"));
                     return;
+                }
+                if let Some(root) = self.root(cx)
+                    && let Some(dir) = dove_agents::native::agent_dir()
+                {
+                    let store = FlowStore::open(&dir);
+                    let key = dove_flow::store::project_key(&root);
+                    if store.index().project_override(&key) == Some(&entry.at.index_id())
+                        && let Ok(index) = default_team::clear_project_override_in(&dir, &root)
+                    {
+                        crate::flow_triggers::FlowLibrary::set_index_global(index, cx);
+                    }
                 }
                 let path = path.clone();
                 Box::new(move |_| {
@@ -496,7 +512,7 @@ impl FlowsPage {
     }
 
     fn open_menu(&mut self, items: Vec<MenuItem>, position: Point<Pixels>, anchor: Anchor, window: &mut Window, cx: &mut Context<Self>) {
-        let menu = cx.new(|cx| Menu::new(items, position, anchor, window, cx).width(240.));
+        let menu = cx.new(|cx| Menu::new(items, position, anchor, window, cx).width(270.));
         let subscription = cx.subscribe(&menu, |this, _, event: &MenuEvent, cx| {
             if matches!(event, MenuEvent::Dismissed) {
                 this.menu = None;
@@ -512,7 +528,14 @@ impl FlowsPage {
     /// A card's ⋯ menu.
     fn entry_menu(&mut self, entry: Entry, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let page = cx.entity().downgrade();
-        let used = self.used_for_new_tasks().is_some_and(|id| id == entry.at.index_id());
+        let state = self.default_state(&entry.at);
+        let refusal = if entry.at == FlowRef::Builtin {
+            None
+        } else if entry.conflicted {
+            Some("merge conflict".into())
+        } else {
+            default_team::flow_refusal(entry.flow.as_deref())
+        };
         let call = |page: &WeakEntity<Self>, entry: &Entry, act: fn(&mut Self, &Entry, &mut Window, &mut Context<Self>)| {
             let (page, entry) = (page.clone(), entry.clone());
             move |window: &mut Window, cx: &mut App| {
@@ -534,17 +557,33 @@ impl FlowsPage {
             );
         }
         if entry.flow.is_some() {
-            items.push(
-                MenuItem::new("Use for new tasks")
-                    .check_icon(used)
-                    .detail(if self.root(cx).is_some() { "in this project" } else { "" })
-                    .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, false, window, cx))),
-            );
+            let mut use_here = MenuItem::new("Use for new tasks").check_icon(state.used_here);
+            if let Some(reason) = refusal.clone() {
+                use_here = use_here.detail(reason).disabled(true);
+            } else {
+                use_here = use_here.detail(if self.root(cx).is_some() { "in this project" } else { "" }).on_select(call(
+                    &page,
+                    &entry,
+                    |page, entry, window, cx| page.use_for_new_tasks(&entry.at, false, window, cx),
+                ));
+            }
+            items.push(use_here);
+            if state.project_override {
+                let global_name = default_team::global_default_name(self.root(cx).as_deref(), cx);
+                let page_reset = page.clone();
+                items.push(MenuItem::new("Follow all-projects default").detail(global_name).on_select(move |window, cx| {
+                    let _ = page_reset.update(cx, |page, cx| page.follow_global_default(window, cx));
+                }));
+            }
             if entry.at.for_every_project() {
-                items.push(
-                    MenuItem::new("Use in every project")
-                        .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, true, window, cx))),
-                );
+                let mut use_everywhere = MenuItem::new("Use in every project").check_icon(state.global_default);
+                if let Some(reason) = refusal {
+                    use_everywhere = use_everywhere.detail(reason).disabled(true);
+                } else {
+                    use_everywhere = use_everywhere
+                        .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, true, window, cx)));
+                }
+                items.push(use_everywhere);
             }
             items.push(MenuItem::separator());
             items.push(MenuItem::new("Duplicate").icon(IconName::Copy).on_select(call(&page, &entry, Self::duplicate)));
@@ -725,16 +764,19 @@ impl FlowsPage {
             .into_any_element()
     }
 
-    fn render_card(&self, ix: usize, entry: &Entry, used: bool, thumb_w: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_card(&self, ix: usize, entry: &Entry, state: default_team::DefaultState, thumb_w: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let (icon, hue) = data::look(&entry.at, entry.flow.as_deref());
         let blocker = entry.flow.as_deref().and_then(|flow| data::blocker(flow, &self.models));
         let problem = entry.error.clone().map(|error| format!("Couldn't open · {error}")).or(blocker);
+        let badge = default_team::card_badge(state);
+        let runnable = entry.at == FlowRef::Builtin || default_team::flow_refusal(entry.flow.as_deref()).is_none();
+        let can_set_default = !state.used_here && runnable && !entry.conflicted && self.renaming.as_ref().is_none_or(|r| r.at != entry.at);
         let border = if problem.is_some() {
             with_alpha(t.red, 0x80)
         } else if entry.conflicted {
             with_alpha(t.orange, 0x80)
-        } else if used {
+        } else if state.used_here {
             with_alpha(t.blue, 0x73)
         } else {
             t.border_subtle
@@ -750,9 +792,12 @@ impl FlowsPage {
             format!("{} · about {} a run", data::shape(flow, &self.models), data::money(cost))
         });
         let at = entry.at.clone();
+        let set_default_at = entry.at.clone();
         let menu_entry = entry.clone();
+        let card_group: SharedString = format!("flow-card-{ix}").into();
         div()
             .id(("flow-card", ix))
+            .group(card_group.clone())
             .flex()
             .flex_col()
             .flex_1()
@@ -812,19 +857,24 @@ impl FlowsPage {
                                             .child(entry.name.clone())
                                             .into_any_element(),
                                     })
-                                    .when(used && self.renaming.as_ref().is_none_or(|r| r.at != entry.at), |this| {
+                                    .when_some(badge.filter(|_| self.renaming.as_ref().is_none_or(|r| r.at != entry.at)), |this, badge| {
+                                        let (bg, fg) = if badge.active() {
+                                            (with_alpha(t.blue, 0x2e), t.blue)
+                                        } else {
+                                            (t.surface_subtle, t.text_secondary)
+                                        };
                                         this.child(
                                             div()
                                                 .flex()
                                                 .flex_none()
                                                 .items_center()
-                                                .h(px(13.))
+                                                .h(px(15.))
                                                 .px(px(6.))
                                                 .rounded(px(4.))
-                                                .bg(with_alpha(t.blue, 0x2e))
+                                                .bg(bg)
                                                 .text_size(px(10.5))
-                                                .text_color(t.blue)
-                                                .child("used for new tasks"),
+                                                .text_color(fg)
+                                                .child(badge.label()),
                                         )
                                     }),
                             )
@@ -839,6 +889,32 @@ impl FlowsPage {
                                     .child(summary),
                             ),
                     )
+                    .when(can_set_default, |this| {
+                        this.child(
+                            div()
+                                .id(("flow-card-use-default", ix))
+                                .invisible()
+                                .group_hover(card_group.clone(), |style| style.visible())
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .h(px(22.))
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .bg(t.raised_bg)
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .hover(|style| style.bg(t.surface_hover).text_color(t.text))
+                                .child("Use as default")
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.use_for_new_tasks(&set_default_at, false, window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id(("flow-card-menu", ix))
@@ -922,7 +998,6 @@ impl FlowsPage {
     fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let list = list_layout(f32::from(window.viewport_size().width));
-        let used = self.used_for_new_tasks();
         let entries: Vec<Entry> = self
             .loaded
             .as_ref()
@@ -931,7 +1006,7 @@ impl FlowsPage {
         let mut cells: Vec<AnyElement> = entries
             .iter()
             .enumerate()
-            .map(|(ix, entry)| self.render_card(ix, entry, used.as_ref() == Some(&entry.at.index_id()), list.thumb_w, cx))
+            .map(|(ix, entry)| self.render_card(ix, entry, self.default_state(&entry.at), list.thumb_w, cx))
             .collect();
         if self.query.trim().is_empty() {
             cells.push(self.render_blank(cx));
