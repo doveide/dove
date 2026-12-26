@@ -74,6 +74,9 @@ actions!(
         /// Which side the agents panel sits on.
         AgentsPanelRight,
         AgentsPanelLeft,
+        /// The agents panel takes the whole Code view, or goes back to its
+        /// size.
+        MaximizeAgentsPanel,
         /// The bottom panel takes the editor's height, or gives it back.
         MaximizeBottomPanel,
         ToggleTerminalDock,

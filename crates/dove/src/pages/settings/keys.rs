@@ -189,6 +189,7 @@ fn catalogue(cx: &App) -> Vec<Entry> {
         Entry::new("Everywhere", "Show or hide the sidebar", None, actions::ToggleSidebar),
         Entry::new("Everywhere", "Show or hide the bottom panel", None, actions::ToggleBottomPanel),
         Entry::new("Everywhere", "Show or hide the Agents panel", None, actions::ToggleAgentsPanel),
+        Entry::new("Everywhere", "Maximize the Agents panel", None, actions::MaximizeAgentsPanel),
         Entry::new("Editor", "Find a file", None, actions::FileFinder),
         Entry::new("Editor", "Change these lines with AI", Some("With lines selected"), file::ChangeLines),
         Entry::new("Editor", "Go to definition", None, gpui_kit::component::input::GoToDefinition),

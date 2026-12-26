@@ -195,7 +195,10 @@ impl Workspace {
         self.focus_area(area, window, cx);
     }
 
-    fn focus_area(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_area(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.current() == ViewKind::Code && matches!(area, Area::Files | Area::Editor | Area::Terminal) {
+            self.restore_agents_size(window, cx);
+        }
         let railed = match area {
             Area::Files => self.sidebar_railed(),
             Area::Agents => self.agents_railed(),

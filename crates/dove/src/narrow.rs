@@ -16,12 +16,14 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon,
+    kbd::Kbd,
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
+    actions::MaximizeAgentsPanel,
     kit::{self, Control as _, Role},
     panes::sidebar::SidebarTab,
     tasks,
@@ -90,13 +92,15 @@ pub enum Over {
     Agents,
 }
 
-/// What the agents panel's header needs to know of the narrow layout: it
-/// slides over the editor now (its pin docks it), or it is pinned in a
-/// narrow window (its pin sends it back to the rail).
+/// What the agents panel's header needs to know of where the panel is: it
+/// slides over a narrow window's editor now (its pin docks it), it is
+/// pinned in a narrow window (its pin sends it back to the rail), or it
+/// takes the whole Code view.
 #[derive(Clone, Copy, Default)]
 pub struct AgentsPin {
     pub sliding: bool,
     pub pinned: bool,
+    pub maximized: bool,
 }
 
 impl Global for AgentsPin {}
@@ -132,6 +136,40 @@ pub fn agents_pin(t: &Tokens, cx: &App) -> Option<AnyElement> {
             .child(Icon::new(IconName::PanelLeft).size(px(15.)).text_color(t.text_secondary))
             .into_any_element(),
     )
+}
+
+/// Whether the agents panel takes the whole Code view.
+pub fn agents_maximized(cx: &App) -> bool {
+    cx.try_global::<AgentsPin>().is_some_and(|pin| pin.maximized)
+}
+
+/// The agents panel's Maximize: it takes the whole Code view; the same
+/// again gives the editor its room back.
+pub fn agents_maximize(t: &Tokens, cx: &App) -> AnyElement {
+    let maximized = agents_maximized(cx);
+    let (label, icon) = if maximized { ("Restore size", IconName::Minimize2) } else { ("Maximize", IconName::Maximize2) };
+    let hover = t.surface_hover;
+    div()
+        .id("agents-panel-maximize")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .when(maximized, |this| this.bg(t.surface_active))
+        .hover(move |this| this.bg(hover))
+        .control(gpui_kit::accesskit::Role::Button, label, t)
+        .managed_tooltip(move |window, cx| {
+            Tooltip::new(label).key_binding(Kbd::global_binding_for_action(&MaximizeAgentsPanel, window)).build(window, cx)
+        })
+        .on_click(|_, window, cx| {
+            cx.stop_propagation();
+            with_workspace(window, cx, |workspace, window, cx| workspace.toggle_agents_maximized(window, cx));
+        })
+        .child(Icon::new(icon).size(px(16.)).text_color(if maximized { t.text } else { t.text_secondary }))
+        .into_any_element()
 }
 
 /// Run `then` on the window's workspace once the current update is done.

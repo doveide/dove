@@ -52,6 +52,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   instead of their design sizes; a dock you drag keeps its share of the window as it resizes
   and after a restart, and a sidebar or agents panel you hide comes back as wide as it was.
   Narrower still, the sidebar and the agents panel become rails (see Narrow windows).
+  Maximize in the agents panel's header (or a key of your own for "Maximize the Agents panel")
+  gives the chat the whole code view, until you press it again or open a file, the sidebar or
+  the bottom panel; hidden and shown, or after a restart, it is still maximized.
 - **Views** — each project has a code view (the layout above, saved per folder) and
   full-window views: the top bar's **Agents**, **Changes** (one page, below) and **Run**
   (Ctrl+2…4; Ctrl+1 is Code), and, from Ctrl K, **Flow** (the board and its card pane),

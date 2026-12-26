@@ -269,13 +269,16 @@ fn load_layout(dock: &mut DockArea, json: &str, window: &mut Window, cx: &mut Co
 /// What the layout file keeps beside the dock area's own state: the share
 /// of the window each dock the user dragged was given (a dock not listed
 /// takes its default size for the window), and the widths of the hidden
-/// sidebar and agents panel, which are in no dock.
+/// sidebar and agents panel, which are in no dock, and a maximized agents
+/// panel, which the dock area's state leaves out.
 #[derive(serde::Serialize)]
 struct LayoutFile<'a> {
     #[serde(flatten)]
     state: &'a DockAreaState,
     dragged: &'a HashMap<DockPlacement, f32>,
     hidden_widths: code_layout::HiddenWidths,
+    /// Whether the agents panel takes the whole Code view.
+    agents_maximized: bool,
 }
 
 /// Whether a saved dock share (`size / extent`) is usable.
@@ -302,6 +305,16 @@ fn saved_hidden_widths(json: &str) -> code_layout::HiddenWidths {
         hidden_widths: code_layout::HiddenWidths,
     }
     serde_json::from_str::<Widths>(json).map(|widths| widths.hidden_widths.sanitized()).unwrap_or_default()
+}
+
+/// Whether a layout file was saved with the agents panel maximized
+/// ([`LayoutFile`]).
+fn saved_maximized(json: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Maximized {
+        agents_maximized: bool,
+    }
+    serde_json::from_str::<Maximized>(json).is_ok_and(|saved| saved.agents_maximized)
 }
 
 /// A layout an older dove saved (`json`, of another version): its version
@@ -512,7 +525,9 @@ pub struct Workspace {
     task_terminals: HashMap<String, WeakEntity<TerminalPanel>>,
     /// Label of the last spawned declarative task (for `task::Rerun`).
     last_task: Option<String>,
-    last_saved: Option<DockAreaState>,
+    /// The Code layout as last saved, and whether the agents panel was
+    /// maximized in it.
+    last_saved: Option<(DockAreaState, bool)>,
     save_task: Option<Task<()>>,
     /// No project open (crate::projects): the window's empty state. No
     /// dock, no layout saved, only what works without a folder.
@@ -1168,7 +1183,8 @@ impl Workspace {
         });
         match loaded {
             Some(state) => {
-                self.last_saved = Some(state);
+                let maximized = json.as_deref().is_some_and(saved_maximized);
+                self.last_saved = Some((state, maximized));
                 self.adopt_dock_sizes(json.as_deref().and_then(saved_drags), window, cx);
                 self.dock_fit.hidden = json.as_deref().map(saved_hidden_widths).unwrap_or_default();
                 // In this window's sizes before Settings › Layout hides or
@@ -1180,6 +1196,7 @@ impl Workspace {
                         dock.set_dock_collapsible(placement, true, window, cx);
                     }
                 });
+                self.restore_agents_maximized(maximized, window, cx);
                 self.apply_code_layout(window, cx);
             }
             None => {
@@ -1275,15 +1292,16 @@ impl Workspace {
             return;
         }
         let state = self.views.code().dock.read(cx).dump(cx);
-        if self.last_saved.as_ref() == Some(&state) {
+        let agents_maximized = self.agents_kept_maximized(cx);
+        if self.last_saved.as_ref().is_some_and(|(saved, maximized)| *saved == state && *maximized == agents_maximized) {
             return;
         }
         // A dock dragged since the last fit is saved as dragged.
         self.note_dragged_docks(cx);
         let path = settings::layout_path(self.project.read(cx).root());
-        let file = LayoutFile { state: &state, dragged: &self.dock_fit.dragged, hidden_widths: self.dock_fit.hidden };
+        let file = LayoutFile { state: &state, dragged: &self.dock_fit.dragged, hidden_widths: self.dock_fit.hidden, agents_maximized };
         match settings::write_json(&path, &file) {
-            Ok(()) => self.last_saved = Some(state),
+            Ok(()) => self.last_saved = Some((state, agents_maximized)),
             Err(err) => log::error!("could not save layout: {err:#}"),
         }
     }
@@ -2398,6 +2416,10 @@ impl Workspace {
                 }
             }
             dock.select_panel(id, window, cx);
+            // Out from under a maximized block.
+            if dock.zoomed_group().is_some_and(|zoomed| dock.layout(placement).and_then(|tree| tree.find_panel_node(id)) != Some(zoomed)) {
+                dock.set_zoomed_out(window, cx);
+            }
         });
         focus.focus(window, cx);
     }
@@ -4158,6 +4180,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &BottomPanelRight, window, cx| this.set_bottom_right(true, window, cx)))
                     .on_action(cx.listener(|this, _: &AgentsPanelRight, window, cx| this.set_agents_left(false, window, cx)))
                     .on_action(cx.listener(|this, _: &AgentsPanelLeft, window, cx| this.set_agents_left(true, window, cx)))
+                    .on_action(cx.listener(|this, _: &MaximizeAgentsPanel, window, cx| this.toggle_agents_maximized(window, cx)))
                     .on_action(cx.listener(|this, _: &MaximizeBottomPanel, window, cx| this.toggle_bottom_maximized(window, cx)))
                     .on_action(cx.listener(|this, _: &CommitStaged, window, cx| this.commit_staged(window, cx)))
                     .on_action(cx.listener(|this, _: &NewAgent, window, cx| this.new_agent(window, cx)))
@@ -4731,7 +4754,7 @@ mod tests {
                     let (_, view) = pane(false, cx);
                     dock.add_panel_view(view, DockPlacement::Left, Some(px(220.)), window, cx);
                     let state = dock.dump(cx);
-                    let file = LayoutFile { state: &state, dragged: &dragged, hidden_widths: Default::default() };
+                    let file = LayoutFile { state: &state, dragged: &dragged, hidden_widths: Default::default(), agents_maximized: false };
                     let json = serde_json::to_string(&file).expect("a layout serializes");
                     (json, serde_json::to_string(&state).expect("a layout serializes"))
                 })
