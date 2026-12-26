@@ -78,8 +78,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   and switching is instant. The top bar's **project chip** opens the **project picker**
   (Ctrl+Shift+Space) under it: a search field, the open projects (this window's marked) and
   the recent ones, each with what its agents need, then Open folder…, Clone a repository…
-  and New window (Alt+1…9 inside it show the Nth open project). When they don't all fit in the
-  window, the projects scroll and the rest stays in view. A toast with Switch says when
+  and New window (Alt+1…9 inside it show the Nth open project). An open project's row has an X
+  that closes it, in whichever window it is open; its agents keep running. When they don't all
+  fit in the window, the projects scroll and the rest stays in view. A toast with Switch says when
   an agent in another project finishes or needs you. **All projects** shows every project
   live: approvals, agents' rings and progress, a finished agent's changes to review, recent
   agent activity, builds, tests and spend, as Live / Grid / List. The open projects and the
