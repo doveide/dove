@@ -631,6 +631,65 @@ const USER_COLLAPSE_AFTER_LINES: usize = 6;
 /// How many visual lines a collapsed user message shows before the toggle.
 const USER_COLLAPSED_LINES: usize = 5;
 
+/// A sent bubble's padding, left and right together.
+const SENT_PADDING: f32 = 22.;
+/// How much of the chat's width a bubble with pictures takes, up to what its
+/// pictures need.
+const SENT_SHARE: f32 = 0.85;
+/// The most room pictures you sent take, however wide the chat is.
+const SENT_PICTURE_WIDTH: f32 = 640.;
+const SENT_PICTURE_HEIGHT: f32 = 420.;
+
+/// How one picture you sent is drawn: the widest it gets, and its width over
+/// its height. It shows whole, except one so long or so wide that nothing in
+/// it could be made out: that one shows its middle.
+fn sent_picture_shape(size: Option<(u32, u32)>) -> (f32, f32) {
+    let (width, height) = match size {
+        Some((width, height)) if width > 0 && height > 0 => (width as f32, height as f32),
+        _ => (SENT_PICTURE_WIDTH, 400.),
+    };
+    let ratio = (width / height).clamp(0.5, 5.);
+    (width.min(SENT_PICTURE_WIDTH).min(SENT_PICTURE_HEIGHT * ratio).max(56.), ratio)
+}
+
+/// The box of one picture you sent: as wide as its bubble allows up to
+/// `widest`, its height following.
+fn sent_picture_box(widest: f32, ratio: f32) -> Div {
+    div().relative().w_full().max_w(px(widest)).aspect_ratio(ratio)
+}
+
+/// What holds the `count` pictures of a message you sent: one across the
+/// bubble, more as a grid.
+fn sent_picture_grid(count: usize) -> Div {
+    let columns = match count {
+        1 => 1,
+        2 | 4 => 2,
+        _ => 3,
+    };
+    div().grid().grid_cols(columns).w_full().gap(px(4.)).pt(px(2.))
+}
+
+/// How wide a bubble whose pictures get `pictures` px wide may grow.
+fn sent_bubble_widest(base: f32, pictures: f32) -> f32 {
+    (pictures + SENT_PADDING).max(base)
+}
+
+/// Your message's bubble, `base` px wide; with pictures (`pictures`: the
+/// widest they get) it grows with the chat.
+fn sent_bubble_box(base: f32, pictures: Option<f32>) -> Div {
+    v_flex().map(|this| match pictures {
+        Some(pictures) => this.w(relative(SENT_SHARE)).min_w(px(base)).max_w(px(sent_bubble_widest(base, pictures))),
+        None => this.w(px(base)),
+    })
+}
+
+/// About how many characters fit a line of [`sent_bubble_box`] in a chat
+/// `row` px wide.
+fn sent_chars_per_line(base: f32, pictures: Option<f32>, row: f32) -> usize {
+    let width = pictures.map_or(base, |pictures| (row * SENT_SHARE).min(sent_bubble_widest(base, pictures)).max(base));
+    ((width - SENT_PADDING) / (base - SENT_PADDING) * USER_CHARS_PER_LINE as f32) as usize
+}
+
 /// User preference (`Settings › Appearance › Chat`): whether long messages you
 /// send start collapsed.
 pub(super) fn collapse_long_messages_setting() -> bool {
@@ -642,6 +701,11 @@ pub(super) fn collapse_long_messages_setting() -> bool {
 /// rendering (link destinations, reference definitions, inline formatting
 /// markers, and code fence delimiters).
 pub(super) fn estimated_visual_lines(text: &str) -> usize {
+    estimated_lines_of(text, USER_CHARS_PER_LINE)
+}
+
+/// [`estimated_visual_lines`] in a bubble that fits `per_line` characters.
+fn estimated_lines_of(text: &str, per_line: usize) -> usize {
     let trimmed = text.trim_end();
     if trimmed.trim().is_empty() {
         return 0;
@@ -655,7 +719,7 @@ pub(super) fn estimated_visual_lines(text: &str) -> usize {
                 continue;
             }
             let chars = line.chars().count();
-            total += if chars == 0 { 1 } else { chars.div_ceil(USER_CHARS_PER_LINE) };
+            total += if chars == 0 { 1 } else { chars.div_ceil(per_line) };
             continue;
         }
         if let Some(fence) = opening_fence(line) {
@@ -667,7 +731,7 @@ pub(super) fn estimated_visual_lines(text: &str) -> usize {
         }
         let body = strip_block_prefix(line);
         let chars = visible_markdown_inline_chars(body, 0);
-        total += if chars == 0 { 1 } else { chars.div_ceil(USER_CHARS_PER_LINE) };
+        total += if chars == 0 { 1 } else { chars.div_ceil(per_line) };
     }
     total
 }
@@ -1642,23 +1706,24 @@ impl TaskView {
         // The quotes it carried show as chips, not as their code.
         let (said, quotes) = code_context::sent(said);
         let said = SharedString::from(without_selection(&said).to_string());
-        let collapsible = user_message_collapsible(&said);
+        let (pictures, images) = self.user_images(item, t, cx).unzip();
+        let width = if self.agent.is_some() { 240. } else { 250. };
+        // Inside the chat's 14px sides.
+        let row = f32::from(self.chat_width) - 28.;
+        let collapsible = estimated_lines_of(&said, sent_chars_per_line(width, pictures, row)) > USER_COLLAPSE_AFTER_LINES;
         let collapsed = collapsible && self.user_message_collapsed(item);
         let collapse_hint = user_collapse_hint(&said, collapsed);
         let hovered = self.hovered == Some(ix);
         let confirming = self.rewind.as_ref().is_some_and(|rewind| rewind.item == item);
         let failed = self.unsent == Some(item);
         let files = self.user_files(item, t, cx);
-        let images = self.user_images(item, t, cx);
-        let width = if self.agent.is_some() { 240. } else { 250. };
         let bubble_rest = with_alpha(t.blue, 0x29);
         let bubble_hover = with_alpha(t.blue, 0x38);
         let bubble =
-            v_flex()
-                .w(px(width))
+            sent_bubble_box(width, pictures)
                 .gap(px(4.))
                 .py(px(8.))
-                .px(px(11.))
+                .px(px(SENT_PADDING / 2.))
                 .rounded(px(if failed { 11. } else { 10. }))
                 .when(confirming, |this| this.border_1().border_color(with_alpha(t.yellow, 0x99)))
                 .when(failed, |this| this.border(px(1.5)).border_color(with_alpha(t.red, 0x99)))
@@ -1810,9 +1875,10 @@ impl TaskView {
     }
 
     /// The images you pasted or attached to message `item`, in its bubble:
-    /// one across it, more as a row of squares. A click (or Enter) opens
-    /// one big in the image viewer, which steps through the message's.
-    fn user_images(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// one whole across it, more as a grid of tiles; and the widest they
+    /// get. A click (or Enter) opens one big in the image viewer, which
+    /// steps through the message's.
+    fn user_images(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> Option<(f32, AnyElement)> {
         let Some(Item::User { attachments, .. }) = self.shown_items(cx).get(item) else {
             return None;
         };
@@ -1824,7 +1890,10 @@ impl TaskView {
         if images.is_empty() {
             return None;
         }
-        let one = images.len() == 1;
+        let one = (images.len() == 1).then(|| crate::image_cache::dimensions(&images[0].path, cx));
+        let shape = one.map(sent_picture_shape);
+        // A picture whose size can't be read (an SVG) is fitted into its box.
+        let whole = one == Some(None);
         let hover = vec![BoxShadow {
             color: t.surface_step(0.251),
             offset: point(px(0.), px(0.)),
@@ -1835,24 +1904,28 @@ impl TaskView {
         let thumbs = images.iter().enumerate().map(|(index, image)| {
             let name = image.path.file_name().map_or_else(|| image.path.to_string_lossy(), |name| name.to_string_lossy()).into_owned();
             let (all, hover) = (images.clone(), hover.clone());
-            div()
+            let (widest, ratio) = shape.unwrap_or((SENT_PICTURE_WIDTH, 4. / 3.));
+            sent_picture_box(widest, ratio)
                 .id(SharedString::from(format!("chat-user-image-{item}-{index}")))
                 .control(accesskit::Role::Button, SharedString::from(format!("Open image: {name}")), t)
-                .flex_none()
-                .map(|this| if one { this.w_full().h(px(120.)) } else { this.size(px(56.)) })
                 .rounded(px(6.))
                 .overflow_hidden()
                 .bg(t.shade(0x40))
                 .cursor_pointer()
                 .hover(move |this| this.shadow(hover))
                 // The picture is drawn with its own corners (a box's don't clip it).
-                .child(img(image.path.clone()).size_full().rounded(px(6.)).object_fit(ObjectFit::Cover))
+                .child(img(image.path.clone()).absolute().inset_0().size_full().rounded(px(6.)).object_fit(if whole {
+                    ObjectFit::Contain
+                } else {
+                    ObjectFit::Cover
+                }))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     crate::chrome::image_viewer::open(all.clone(), index, window, cx);
                 })
         });
-        Some(h_flex().w_full().flex_wrap().gap(px(4.)).pt(px(2.)).children(thumbs).into_any_element())
+        let widest = shape.map_or(SENT_PICTURE_WIDTH, |(widest, _)| widest);
+        Some((widest, sent_picture_grid(images.len()).children(thumbs).into_any_element()))
     }
 
     /// The bar under your hovered message: "10:44  Copy  Edit  Rewind".
@@ -3526,6 +3599,87 @@ mod tests {
         let took = steps::span_until(&items, &times, 1..2, false, at(99), Some(at(62)));
         assert_eq!(took, Duration::from_secs(62));
         assert_eq!(steps::clock(took), "1m 2s");
+    }
+
+    /// A sent bubble with one picture `pixels` big, or `tiles` of them, in a
+    /// chat row `row` px wide: the bubble's and the first picture's size.
+    fn laid_out(row: f32, pixels: Option<(u32, u32)>, tiles: usize) -> [(f32, f32); 2] {
+        use gpui_kit::*;
+        use std::{cell::Cell, rc::Rc};
+        type Slot = Rc<Cell<Bounds<Pixels>>>;
+        struct Probe {
+            row: f32,
+            shape: (f32, f32),
+            tiles: usize,
+            slots: [Slot; 2],
+        }
+        fn seen(slot: &Slot) -> impl IntoElement {
+            let slot = slot.clone();
+            canvas(move |bounds, _, _| slot.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (widest, ratio) = self.shape;
+                let pictures = (0..self.tiles).map(|ix| {
+                    let picture = super::sent_picture_box(widest, ratio);
+                    if ix == 0 { picture.child(seen(&self.slots[1])) } else { picture }
+                });
+                let grid = super::sent_picture_grid(self.tiles).children(pictures);
+                let bubble = super::sent_bubble_box(250., Some(widest)).relative().px(px(super::SENT_PADDING / 2.));
+                div().w(px(self.row)).flex().flex_col().items_end().child(bubble.child(seen(&self.slots[0])).child(grid))
+            }
+        }
+        let slots: [Slot; 2] = Default::default();
+        let shape = if tiles == 1 { super::sent_picture_shape(pixels) } else { (super::SENT_PICTURE_WIDTH, 4. / 3.) };
+        let cx = gpui_test::TestAppContext::single();
+        let probe = Probe { row, shape, tiles, slots: slots.clone() };
+        let window =
+            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| probe)).expect("the test platform opens windows"));
+        cx.update(|cx| {
+            AnyWindowHandle::from(window).update(cx, |_, window, cx| window.draw(cx).clear(cx)).expect("the window draws");
+        });
+        slots.map(|slot| (f32::from(slot.get().size.width), f32::from(slot.get().size.height)))
+    }
+
+    #[test]
+    fn a_sent_picture_grows_with_the_chat_and_keeps_its_shape() {
+        let screenshot = Some((1230, 935));
+        let mut last = 0.;
+        for row in [292., 400., 560., 858.] {
+            let [bubble, picture] = laid_out(row, screenshot, 1);
+            assert!(bubble.0 <= row, "row={row}: {bubble:?}");
+            assert!((picture.0 - (bubble.0 - 22.)).abs() <= 1., "row={row}: the picture fills its bubble, {picture:?} in {bubble:?}");
+            assert!((picture.0 / picture.1 - 1230. / 935.).abs() < 0.02, "row={row}: {picture:?}");
+            assert!(picture.0 > last, "row={row}: {picture:?} isn't wider than {last}");
+            last = picture.0;
+        }
+        // However wide the chat is, the picture leaves room for the rest.
+        let [_, picture] = laid_out(1600., screenshot, 1);
+        assert!((picture.1 - super::SENT_PICTURE_HEIGHT).abs() <= 1., "{picture:?}");
+        // A small one isn't blown up, and its bubble stays as a text's.
+        let [bubble, picture] = laid_out(858., Some((90, 60)), 1);
+        assert_eq!((bubble.0, picture), (250., (90., 60.)));
+    }
+
+    #[test]
+    fn several_sent_pictures_share_the_bubble() {
+        for row in [292., 858.] {
+            for (tiles, columns) in [(2, 2.), (3, 3.), (4, 2.), (5, 3.)] {
+                let [bubble, tile] = laid_out(row, None, tiles);
+                let across = (bubble.0 - 22. - 4. * (columns - 1.)) / columns;
+                assert!((tile.0 - across).abs() <= 1., "row={row} tiles={tiles}: {tile:?} in {bubble:?}");
+                assert!((tile.0 / tile.1 - 4. / 3.).abs() < 0.05, "row={row} tiles={tiles}: {tile:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wider_bubble_fits_more_text_before_it_folds() {
+        assert_eq!(super::sent_chars_per_line(250., None, 858.), super::USER_CHARS_PER_LINE);
+        assert_eq!(super::sent_chars_per_line(250., Some(640.), 0.), super::USER_CHARS_PER_LINE);
+        let text = "word ".repeat(50);
+        assert!(super::user_message_collapsible(&text));
+        assert!(super::estimated_lines_of(&text, super::sent_chars_per_line(250., Some(640.), 858.)) <= super::USER_COLLAPSE_AFTER_LINES);
     }
 
     #[test]

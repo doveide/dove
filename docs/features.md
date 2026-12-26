@@ -227,8 +227,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     window to `%APPDATA%\dove\agent\screenshots\<target>-<HHMMSS>.png`, shows it in the chat and lets the
     model see it (on Windows, macOS and Linux under X11; under Wayland, which lets no app
     capture a window, the lead has no `screenshot` tool). Shown images and attachments come
-    back when a session is resumed. An image goes to the model at most 1568 px on its long
-    side and about 1.15 megapixels (what providers scale it to anyway; the file and the chat
+    back when a session is resumed. A picture you send shows whole in your message and grows
+    and shrinks with the chat's width (at most 640 × 420 px); several show as a grid.
+    An image goes to the model at most 1568 px on its long side and about 1.15 megapixels
+    (what providers scale it to anyway; the file and the chat
     keep it whole, and the result says the size the model sees). When a provider still refuses
     an image as too large (a request with many images allows smaller ones), Flock makes the
     conversation's images smaller, says so in one notice and sends the request again; refused
