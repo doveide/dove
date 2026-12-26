@@ -142,8 +142,12 @@ fn slot(placement: DockPlacement) -> usize {
 }
 
 impl Edges {
+    /// Where the area is in the frame being laid out, before its docks say
+    /// where they are ([`Self::set_dock`]): one that is gone (hidden, or
+    /// moved to the other side) is forgotten, so it takes no room from a drag.
     pub(super) fn set_area(&self, bounds: Bounds<Pixels>) {
         self.area.set(bounds);
+        self.docks.set(Default::default());
     }
 
     fn set_dock(&self, placement: DockPlacement, bounds: Bounds<Pixels>) {
