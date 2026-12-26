@@ -37,6 +37,7 @@ use gpui_kit::*;
 
 use crate::{theme::tokens, workspace::Workspace};
 
+pub(crate) use drop::agents_handle;
 pub(crate) use edges::{DESIGN_FRAME, EDITOR_MIN, Holds, default_dock_size, holds};
 
 /// The Code view's left panel (Files, Search, Outline), which draws its own
@@ -56,7 +57,8 @@ const RAIL_WIDTH: Pixels = px(36.);
 const ITEM_DRAG_SESSION_ID: u64 = 0;
 
 /// Whether the panel named `panel_name` is drawn with no tab bar or frame:
-/// the sidebar, the agents panel and every page draw their own header.
+/// the sidebar, the agents panel (at a side: in the editor area it is a tab
+/// among the files) and every page draw their own header.
 pub(crate) fn is_bare(panel_name: &str) -> bool {
     panel_name == SIDEBAR || panel_name == AGENTS_PANEL || crate::pages::is_page(panel_name)
 }
@@ -111,14 +113,14 @@ enum Region {
 }
 
 fn region(area: &WeakEntity<DockArea>, group: &TabGroupContext, cx: &App) -> Region {
-    let shown = group.active_panel().or_else(|| group.panels().first());
-    if shown.is_some_and(|panel| is_bare(panel.panel_name(cx))) {
-        return Region::Bare;
-    }
+    let shown = group.active_panel().or_else(|| group.panels().first()).map(|panel| panel.panel_name(cx));
     let in_centre = area
         .upgrade()
         .and_then(|area| area.read(cx).layout(DockPlacement::Center).map(|tree| tree.find_node(group.node()).is_some()))
         .unwrap_or(true);
+    if shown.is_some_and(|name| is_bare(name) && !(in_centre && name == AGENTS_PANEL)) {
+        return Region::Bare;
+    }
     if in_centre { Region::Editor } else { Region::Panel }
 }
 
@@ -279,14 +281,16 @@ impl TabGroupRenderer for DoveTabs {
     /// cover when its Terminal tab is picked with none open.
     fn render_active_panel(&self, panel: AnyView, group: &TabGroupContext, window: &mut Window, cx: &mut App) -> AnyElement {
         let region = region(&self.area, group, cx);
-        if region == Region::Panel && panel_tabs::covered(group, window, cx) {
-            return panel_tabs::render_cover(group, &self.workspace, window, cx);
-        }
-        let content = self.inner.render_active_panel(panel, group, window, cx);
-        if region == Region::Bare || group.is_collapsed() || !group.is_droppable() {
+        let covered = region == Region::Panel && panel_tabs::covered(group, window, cx);
+        let content = if covered {
+            panel_tabs::render_cover(group, &self.workspace, window, cx)
+        } else {
+            self.inner.render_active_panel(panel, group, window, cx)
+        };
+        if group.is_collapsed() || !group.is_droppable() {
             return content;
         }
-        drop::over_content(content, group, &self.area, window, cx)
+        drop::over_content(content, group, if covered { Region::Bare } else { region }, &self.area, &self.workspace, window, cx)
     }
 
     /// Only host-owned drags (`AnyDrag`) use base's indicator; a dragged tab

@@ -1338,6 +1338,7 @@ impl Workspace {
             return;
         }
         self.remove_empty_docks(window, cx);
+        self.agents_give_way(window, cx);
         self.rebuild_blocks(cx);
         // The bookkeeping of what lives in the code view.
         if self.dock_area == self.views.code().dock {
@@ -1774,6 +1775,12 @@ impl Workspace {
         let Some(view) = view else {
             return;
         };
+        // The agents panel (its tab's ✕ in the editor area) is put away as
+        // Ctrl L does: the same key brings its chats back.
+        if view.panel_name(cx) == skin::AGENTS_PANEL {
+            self.hide_agents_panel(window, cx);
+            return;
+        }
         if may_close(&view, window, cx) {
             self.note_closed(&view, cx);
             self.remove_panel_id(panel, window, cx);
@@ -4178,8 +4185,13 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &ToggleStatusBar, _, cx| this.toggle_status_bar(cx)))
                     .on_action(cx.listener(|this, _: &BottomPanelBelow, window, cx| this.set_bottom_right(false, window, cx)))
                     .on_action(cx.listener(|this, _: &BottomPanelRight, window, cx| this.set_bottom_right(true, window, cx)))
-                    .on_action(cx.listener(|this, _: &AgentsPanelRight, window, cx| this.set_agents_left(false, window, cx)))
-                    .on_action(cx.listener(|this, _: &AgentsPanelLeft, window, cx| this.set_agents_left(true, window, cx)))
+                    .on_action(
+                        cx.listener(|this, _: &AgentsPanelRight, window, cx| this.set_agents_place(DockPlacement::Right, window, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &AgentsPanelLeft, window, cx| this.set_agents_place(DockPlacement::Left, window, cx)))
+                    .on_action(
+                        cx.listener(|this, _: &AgentsPanelInEditor, window, cx| this.set_agents_place(DockPlacement::Center, window, cx)),
+                    )
                     .on_action(cx.listener(|this, _: &MaximizeAgentsPanel, window, cx| this.toggle_agents_maximized(window, cx)))
                     .on_action(cx.listener(|this, _: &MaximizeBottomPanel, window, cx| this.toggle_bottom_maximized(window, cx)))
                     .on_action(cx.listener(|this, _: &CommitStaged, window, cx| this.commit_staged(window, cx)))
@@ -4370,9 +4382,9 @@ impl Render for Workspace {
                 &self.root(cx),
                 self.views.current() != ViewKind::Agents
                     && !(self.views.current() == ViewKind::Code
-                        && self.agents_panel_in_sight()
+                        && self.agents_panel_in_sight(cx)
                         && crate::panes::agents_panel::lists_tasks(cx)),
-                (self.views.current() == ViewKind::Code && self.agents_panel_in_sight())
+                (self.views.current() == ViewKind::Code && self.agents_panel_in_sight(cx))
                     .then(|| crate::panes::agents_panel::shown_task(cx))
                     .flatten()
                     .map(|task| task.session.entity_id()),

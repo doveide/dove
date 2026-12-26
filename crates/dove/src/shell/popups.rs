@@ -23,6 +23,7 @@ use std::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon,
+    dock::DockPlacement,
     input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp, RopeExt as _},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,8 +36,8 @@ use super::{
 };
 use crate::{
     actions::{
-        self, AgentsPanelLeft, AgentsPanelRight, BottomPanelBelow, BottomPanelRight, OpenDocs, OpenMcpSettings, ResetLayout,
-        ShowAgentsView, ShowProblems, ToggleAgentsPanel, ToggleBottomPanel, ToggleSidebar, ToggleStatusBar,
+        self, AgentsPanelInEditor, AgentsPanelLeft, AgentsPanelRight, BottomPanelBelow, BottomPanelRight, OpenDocs, OpenMcpSettings,
+        ResetLayout, ShowAgentsView, ShowProblems, ToggleAgentsPanel, ToggleBottomPanel, ToggleSidebar, ToggleStatusBar,
     },
     agents::AgentSession,
     app_menu,
@@ -634,10 +635,16 @@ impl ShellPopups {
                     Line::Separator,
                     Line::Section("Agents panel sits".into()),
                     Line::Row(
-                        Row::new(Glyph::None, "On the right", Target::action(AgentsPanelRight)).checked(!layout.agents_left, Check::Accent),
+                        Row::new(Glyph::None, "On the right", Target::action(AgentsPanelRight))
+                            .checked(layout.agents_place() == DockPlacement::Right, Check::Accent),
                     ),
                     Line::Row(
-                        Row::new(Glyph::None, "On the left", Target::action(AgentsPanelLeft)).checked(layout.agents_left, Check::Accent),
+                        Row::new(Glyph::None, "On the left", Target::action(AgentsPanelLeft))
+                            .checked(layout.agents_place() == DockPlacement::Left, Check::Accent),
+                    ),
+                    Line::Row(
+                        Row::new(Glyph::None, "In the editor area", Target::action(AgentsPanelInEditor))
+                            .checked(layout.agents_place() == DockPlacement::Center, Check::Accent),
                     ),
                     Line::Separator,
                     Line::Row(Row::new(Glyph::None, "Reset layout", Target::action(ResetLayout)).keys(keys(&ResetLayout))),

@@ -18,7 +18,7 @@ use std::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Placement,
-    dock::{BasePanelView, ClosePanel, DockArea, DockPlacement, DragPanel, NodeId, PanelHandle, PanelId, TabGroupContext},
+    dock::{BasePanelView, ClosePanel, DockArea, DockPlacement, DragPanel, InsertTarget, NodeId, PanelHandle, PanelId, TabGroupContext},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -283,7 +283,7 @@ pub(super) fn render(
         })
         .child(div().id(("dove-editor-tabs", node.as_u64() as usize)).flex().h_full().min_w_0().overflow_x_scroll().children(strip))
         .when(!hidden.is_empty(), |bar| bar.child(overflow_button(group, &hidden, &state, workspace, &menu, cx)))
-        .child(drop_end(group, count, &state, cx))
+        .child(drop_end(group, count, &state, workspace))
         .child({
             let tools = state.read(cx).tools.clone();
             div()
@@ -396,6 +396,9 @@ fn render_tab(
                     .unwrap_or_else(|| file_icon(path, t.text_muted, &t).size(px(14.)).into_any_element()),
             )
             .into_any_element(),
+        None if tab.panel.panel_name(cx) == super::AGENTS_PANEL => {
+            Icon::new(IconName::Bot).size(px(15.)).text_color(t.text_muted).into_any_element()
+        }
         None => Empty.into_any_element(),
     };
     let title: AnyElement = match (&tab.file, PanelHandle::of(&tab.panel)) {
@@ -535,9 +538,10 @@ fn render_tab(
         .when_some(drag, |this, drag| {
             let ghost = drop::GhostTab::of(tab.file.clone(), name.clone());
             let node = group.node();
+            let agents = tab.panel.panel_name(cx) == super::AGENTS_PANEL;
             this.on_drag(drag, move |drag, offset, _, cx| {
                 cx.stop_propagation();
-                drop::tab_drag_started(node, cx);
+                drop::tab_drag_started(node, agents, cx);
                 drag.set_drag_offset(offset);
                 drag.set_preview_size(drop::GHOST_SIZE);
                 let ghost = ghost.clone().grabbed_at(offset);
@@ -562,10 +566,15 @@ fn render_tab(
             })
             .on_drop({
                 let state = state.clone();
+                let workspace = workspace.clone();
                 move |drag: &DragPanel, window, cx| {
                     let at = state.update(cx, |state, _| state.insert.take()).unwrap_or(position);
                     // Base counts the slot among every panel, hidden ones too.
-                    group.drop_panel(drag.clone(), Some(at.min(group.panels().len())), true, window, cx);
+                    let ix = Some(at.min(group.panels().len()));
+                    let target = InsertTarget::Tabs { node: group.node(), ix, activate: true };
+                    if !drop::agents_land(drag, target, &workspace, window, cx) {
+                        group.drop_panel(drag.clone(), ix, true, window, cx);
+                    }
                 }
             })
         })
@@ -584,9 +593,9 @@ fn insert_line() -> Div {
 }
 
 /// The room past the last tab: a tab dropped there goes to the end.
-fn drop_end(group: &TabGroupContext, count: usize, state: &Entity<BarState>, cx: &App) -> impl IntoElement {
+fn drop_end(group: &TabGroupContext, count: usize, state: &Entity<BarState>, workspace: &WeakEntity<Workspace>) -> impl IntoElement {
     let node = group.node();
-    let _ = cx;
+    let workspace = workspace.clone();
     div().id(("dove-editor-tab-end", node.as_u64() as usize)).flex_1().min_w(px(16.)).h_full().when(group.is_droppable(), |this| {
         let moving = state.clone();
         let group = group.clone();
@@ -605,7 +614,9 @@ fn drop_end(group: &TabGroupContext, count: usize, state: &Entity<BarState>, cx:
             // Past its own last tab, a tab moves to the end; one from
             // elsewhere is appended.
             let ix = (drag.source() == node).then(|| panels.saturating_sub(1));
-            group.drop_panel(drag.clone(), ix, false, window, cx);
+            if !drop::agents_land(drag, InsertTarget::Tabs { node, ix: None, activate: true }, &workspace, window, cx) {
+                group.drop_panel(drag.clone(), ix, false, window, cx);
+            }
         })
     })
 }

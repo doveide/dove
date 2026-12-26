@@ -71,9 +71,11 @@ actions!(
         /// Where the bottom panel sits: below the editor, or right of it.
         BottomPanelBelow,
         BottomPanelRight,
-        /// Which side the agents panel sits on.
+        /// Where the agents panel sits: right or left of the editor, or in
+        /// the editor area as a tab.
         AgentsPanelRight,
         AgentsPanelLeft,
+        AgentsPanelInEditor,
         /// The agents panel takes the whole Code view, or goes back to its
         /// size.
         MaximizeAgentsPanel,
