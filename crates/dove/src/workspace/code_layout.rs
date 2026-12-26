@@ -60,6 +60,9 @@ pub(super) struct State {
     over_file: Option<PathBuf>,
     pinned_sidebar: bool,
     pinned_agents: bool,
+    /// The agents panel left its dock while it took the whole Code view
+    /// ([`Workspace::toggle_agents_maximized`]): it does again once back.
+    agents_maximized: bool,
     /// The first fit after a layout was made or restored: a part shown in
     /// Settings › Layout but missing from the dock (a layout saved while
     /// it was a rail) is made anew.
@@ -229,7 +232,10 @@ impl Workspace {
             self.unstash(Part::Agents, window, cx);
         }
         // A narrow window: the panel slides over the editor from its rail.
-        if Fit::of(window).agents_rail && !self.code.pinned_agents {
+        // Maximized, it is in sight as it is, or comes back so.
+        if self.code.agents_maximized {
+            self.rail(Part::Agents, false, false, window, cx);
+        } else if Fit::of(window).agents_rail && !self.code.pinned_agents && !self.agents_maximized(cx) {
             self.rail(Part::Agents, true, false, window, cx);
         }
         if let Some(panel) = self.code.rail_agents.clone() {
@@ -312,6 +318,8 @@ impl Workspace {
     /// keep running, as tabs of the bottom panel.
     pub(super) fn reset_code_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
+        self.code.agents_maximized = false;
+        self.restore_agents_size(window, cx);
         self.set_agents_left(false, window, cx);
         self.set_bottom_right(false, window, cx);
         let layout = CodeLayout::default();
@@ -555,6 +563,9 @@ impl Workspace {
     fn take_out(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<dyn BasePanelView>> {
         let panel = self.part_panel(part, cx)?;
         let id = panel.panel_id(cx);
+        if part == Part::Agents {
+            self.code.agents_maximized = self.restore_agents_size(window, cx);
+        }
         let dock = self.views.code().dock.clone();
         let viewport = self.dock_fit.window.unwrap_or_else(|| window.viewport_size());
         let measured = {
@@ -694,12 +705,90 @@ impl Workspace {
             }
         });
         self.keep_dock_size(placement, window, cx);
+        if part == Part::Agents && std::mem::take(&mut self.code.agents_maximized) {
+            self.maximize_agents(window, cx);
+        }
         self.layout_changed(window, cx);
+    }
+
+    /// The docked agents panel's group.
+    fn agents_node(&self, cx: &App) -> Option<NodeId> {
+        let id = self.part_panel(Part::Agents, cx)?.panel_id(cx);
+        let area = self.views.code().dock.read(cx);
+        BAR_ORDER.into_iter().find_map(|placement| area.layout(placement)?.find_panel_node(id))
+    }
+
+    /// Whether the agents panel takes the whole Code view now.
+    pub(super) fn agents_maximized(&self, cx: &App) -> bool {
+        let zoomed = self.views.code().dock.read(cx).zoomed_group();
+        zoomed.is_some() && zoomed == self.agents_node(cx)
+    }
+
+    /// [`Self::agents_maximized`], or that it does once it is back in its
+    /// dock: what the layout file keeps.
+    pub(super) fn agents_kept_maximized(&self, cx: &App) -> bool {
+        self.code.agents_maximized || self.agents_maximized(cx)
+    }
+
+    /// A restored layout's agents panel, as [`Self::agents_kept_maximized`]
+    /// was when it was saved.
+    pub(super) fn restore_agents_maximized(&mut self, maximized: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.code.agents_maximized = maximized && !self.maximize_agents(window, cx);
+    }
+
+    /// Give the docked agents panel the whole Code view. Whether it has it.
+    fn maximize_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((panel, node)) = self.part_panel(Part::Agents, cx).zip(self.agents_node(cx)) else {
+            return false;
+        };
+        self.views.code().dock.clone().update(cx, |dock, cx| {
+            dock.select_panel(panel.panel_id(cx), window, cx);
+            dock.set_zoomed_in(node, window, cx);
+            dock.zoomed_group() == Some(node)
+        })
+    }
+
+    /// Give a maximized agents panel its size back. Whether it was.
+    pub(super) fn restore_agents_size(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let maximized = self.agents_maximized(cx);
+        if maximized {
+            self.views.code().dock.clone().update(cx, |dock, cx| dock.set_zoomed_out(window, cx));
+            self.schedule_save(window, cx);
+            cx.notify();
+        }
+        maximized
+    }
+
+    /// The agents panel takes the whole Code view, from wherever it is, or
+    /// goes back to its size (in a narrow window: over the editor).
+    pub(crate) fn toggle_agents_maximized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_code(window, cx);
+        if self.restore_agents_size(window, cx) {
+            if Fit::of(window).agents_rail && !self.code.pinned_agents {
+                self.rail(Part::Agents, true, false, window, cx);
+                self.code.over = Some((Over::Agents, ViewKind::Code));
+            }
+        } else if self.part_panel(Part::Agents, cx).is_some() {
+            self.maximize_agents(window, cx);
+        } else {
+            self.code.agents_maximized = true;
+            self.reveal_agents_panel(window, cx);
+        }
+        if let Some(focus) = self.code_part_focus(false, cx) {
+            focus.focus(window, cx);
+        }
+        self.schedule_save(window, cx);
+        cx.notify();
     }
 
     /// Ctrl B. Hidden, the sidebar leaves a strip of its tabs.
     pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
+        // Under a maximized agents panel the docked sidebar is out of sight:
+        // it comes back into it.
+        if self.code.rail_sidebar.is_none() && self.restore_agents_size(window, cx) && self.code_layout.sidebar {
+            return;
+        }
         // A narrow window: Ctrl B opens and closes the sidebar over the
         // editor, or sends a pinned one back to its rail.
         if self.code_layout.sidebar && Fit::of(window).sidebar_rail {
@@ -728,7 +817,11 @@ impl Workspace {
         // A narrow window: Ctrl L slides the panel over the editor and back,
         // or sends a pinned one back to its rail.
         if self.code_layout.agents_panel && Fit::of(window).agents_rail {
-            if self.code.pinned_agents {
+            if self.agents_maximized(cx) {
+                self.code.pinned_agents = false;
+                self.rail(Part::Agents, true, false, window, cx);
+                cx.notify();
+            } else if self.code.pinned_agents {
                 self.code.pinned_agents = false;
                 cx.notify();
             } else if self.code.rail_agents.is_some() {
@@ -759,7 +852,7 @@ impl Workspace {
         let fit = Fit::of(window);
         let layout = self.code_layout;
         let sidebar = fit.sidebar_rail && layout.sidebar && !self.code.pinned_sidebar;
-        let agents = fit.agents_rail && layout.agents_panel && !self.code.pinned_agents;
+        let agents = fit.agents_rail && layout.agents_panel && !self.code.pinned_agents && !self.agents_maximized(cx);
         let in_code = self.dock_area == self.views.code().dock;
         let sidebar_moves = sidebar != self.code.rail_sidebar.is_some() && (sidebar || in_code);
         let agents_moves = agents != self.code.rail_agents.is_some() && (agents || in_code);
@@ -870,6 +963,12 @@ impl Workspace {
             self.close_over(window, cx);
             return;
         }
+        // It went to its rail maximized: so it comes back.
+        if self.code.agents_maximized {
+            self.reveal_agents_panel(window, cx);
+            panel.focus_handle(cx).focus(window, cx);
+            return;
+        }
         self.code.over = Some((Over::Agents, self.views.current()));
         panel.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -940,6 +1039,7 @@ impl Workspace {
     /// closed one made anew. Never a second sidebar beside the first.
     pub(super) fn reveal_sidebar(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<SidebarPanel>> {
         self.enter_code(window, cx);
+        self.restore_agents_size(window, cx);
         if self.code.rail_sidebar.is_none() {
             if !self.code_layout.sidebar {
                 self.toggle_sidebar(window, cx);
@@ -986,6 +1086,9 @@ impl Workspace {
             let sliding = self.code.over.is_some_and(|(over, opened_in)| over == Over::Agents && opened_in == ViewKind::Code);
             return narrow::RAIL_WIDTH + px(1.) + if sliding { narrow::AGENTS_OVER_WIDTH } else { px(0.) };
         }
+        if self.agents_maximized(cx) {
+            return px(0.);
+        }
         let dock = self.dock_area.read(cx);
         match dock.dock_size(DockPlacement::Right) {
             Some(size) if !self.code_layout.agents_left && dock.is_dock_open(DockPlacement::Right) => size,
@@ -1015,7 +1118,12 @@ impl Workspace {
         if over.is_none() {
             self.code.over = None;
         }
-        cx.set_global(narrow::AgentsPin { sliding: over == Some(Over::Agents), pinned: self.code.pinned_agents && fit.agents_rail });
+        let maximized = self.agents_maximized(cx);
+        cx.set_global(narrow::AgentsPin {
+            sliding: over == Some(Over::Agents),
+            pinned: self.code.pinned_agents && fit.agents_rail && !maximized,
+            maximized,
+        });
         let left = (view == ViewKind::Code && self.code.rail_sidebar.is_some())
             .then(|| narrow::left_rail(self.code.tab, over == Some(Over::Sidebar), &t).into_any_element());
         let root = self.root(cx);
@@ -1023,7 +1131,8 @@ impl Workspace {
             && matches!(view, ViewKind::Code | ViewKind::Agents)
             && fit.agents_rail
             && self.code_layout.agents_panel
-            && !self.code.pinned_agents)
+            && !self.code.pinned_agents
+            && !(maximized && view == ViewKind::Code))
             .then(|| narrow::agents_rail(&root, over == Some(Over::Agents), cx).into_any_element());
         // The agents panel hidden (its edge dragged shut, Settings › Layout,
         // the shortcut) keeps its rail on its side, as the hidden sidebar
@@ -1064,6 +1173,10 @@ impl Workspace {
     /// Problems and Output.
     pub(super) fn toggle_bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
+        // As Ctrl B does under a maximized agents panel.
+        if self.restore_agents_size(window, cx) && self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom) {
+            return;
+        }
         let mut layout = self.code_layout;
         layout.bottom_panel = !self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
         if layout.bottom_panel && !self.dock_area.read(cx).has_dock(DockPlacement::Bottom) {
@@ -1148,7 +1261,8 @@ impl Workspace {
     }
 
     /// The bottom panel takes the editor's height, or gives it back.
-    pub(crate) fn toggle_bottom_maximized(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_bottom_maximized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_agents_size(window, cx);
         self.dock_area.update(cx, |dock, cx| {
             let mut arrangement = dock.arrangement();
             arrangement.bottom_maximized = !arrangement.bottom_maximized && dock.is_dock_open(DockPlacement::Bottom);
@@ -1478,6 +1592,112 @@ mod tests {
             assert_eq!(width(window, DockPlacement::Right, &cx), None, "still hidden");
             on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
             assert_eq!(width(window, DockPlacement::Right, &cx), Some(500));
+        });
+    }
+
+    /// Whether the agents panel takes the whole Code view.
+    fn maximized(window: WindowHandle<Workspace>, cx: &gpui_test::TestAppContext) -> bool {
+        on(window, cx, |workspace, _, cx| workspace.agents_maximized(cx))
+    }
+
+    #[test]
+    fn a_maximized_agents_panel_stays_so_until_it_is_restored() {
+        with_a_project("a_maximized_agents_panel_stays_so_until_it_is_restored", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            drag(window, DockPlacement::Right, px(500.), &cx);
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_maximized(window, cx));
+            assert!(maximized(window, &cx));
+
+            // Hidden and shown again, and hidden over a restart.
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+            assert!(!maximized(window, &cx), "the editor shows while it is hidden");
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+            assert!(maximized(window, &cx));
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_left(true, window, cx));
+            assert!(maximized(window, &cx), "on the other side too");
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_left(false, window, cx));
+            on(window, &cx, |workspace, _, cx| workspace.save_layout_now(cx));
+            let window = open(&root, &cx);
+            assert!(maximized(window, &cx), "after a restart");
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+            on(window, &cx, |workspace, _, cx| workspace.save_layout_now(cx));
+            let window = open(&root, &cx);
+            assert!(!maximized(window, &cx), "still hidden");
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+            assert!(maximized(window, &cx));
+
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_maximized(window, cx));
+            assert!(!maximized(window, &cx));
+            assert_eq!(width(window, DockPlacement::Right, &cx), Some(500), "the width it had");
+            on(window, &cx, |workspace, _, cx| workspace.save_layout_now(cx));
+            assert!(!maximized(open(&root, &cx), &cx), "nothing but the size changed since the last save");
+        });
+    }
+
+    /// What you ask for under a maximized agents panel shows.
+    #[test]
+    fn a_maximized_agents_panel_gives_way_to_what_opens() {
+        with_a_project("a_maximized_agents_panel_gives_way_to_what_opens", |root| {
+            let (one, two) = (root.join("one.txt"), root.join("two.txt"));
+            std::fs::write(&one, "one").unwrap();
+            std::fs::write(&two, "two").unwrap();
+            let cx = app();
+            let window = open(&root, &cx);
+            type Step = Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+            let (new, open_already) = (one.clone(), one);
+            let steps: [(&str, Step); 8] = [
+                ("a new file", Box::new(move |workspace, window, cx| workspace.open_file(new.clone(), window, cx))),
+                ("a file open already", Box::new(move |workspace, window, cx| workspace.open_file(open_already.clone(), window, cx))),
+                ("a file beside it", Box::new(move |workspace, window, cx| workspace.open_file_split(two.clone(), window, cx))),
+                ("the sidebar", Box::new(|workspace, window, cx| workspace.toggle_sidebar(window, cx))),
+                ("the bottom panel", Box::new(|workspace, window, cx| workspace.toggle_bottom_panel(window, cx))),
+                (
+                    "revealing the sidebar",
+                    Box::new(|workspace, window, cx| {
+                        workspace.reveal_sidebar(SidebarTab::Search, window, cx);
+                    }),
+                ),
+                ("maximizing the bottom panel", Box::new(|workspace, window, cx| workspace.toggle_bottom_maximized(window, cx))),
+                ("focusing the editor", Box::new(|workspace, window, cx| workspace.focus_area(keyboard::Area::Editor, window, cx))),
+            ];
+            for (what, step) in steps {
+                on(window, &cx, |workspace, window, cx| workspace.toggle_agents_maximized(window, cx));
+                assert!(maximized(window, &cx), "{what}");
+                on(window, &cx, step);
+                assert!(!maximized(window, &cx), "{what}");
+                on(window, &cx, |_, _, cx| assert!(!narrow::agents_maximized(cx), "{what}: pin updated"));
+            }
+            on(window, &cx, |workspace, _, cx| {
+                assert!(workspace.code_layout.sidebar, "it was shown: the key brought it into sight");
+                assert!(workspace.dock_area.read(cx).is_dock_open(DockPlacement::Bottom));
+            });
+        });
+    }
+
+    #[test]
+    fn a_maximized_agents_panel_fills_a_narrow_window_too() {
+        with_a_project("a_maximized_agents_panel_fills_a_narrow_window_too", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            cx.simulate_window_resize(window.into(), size(px(1000.), px(800.)));
+            cx.run_until_parked();
+            let over = |window: WindowHandle<Workspace>, cx: &gpui_test::TestAppContext| {
+                on(window, cx, |workspace, _, _| (workspace.agents_railed(), workspace.code.over.is_some()))
+            };
+            assert_eq!(over(window, &cx), (true, false), "on its rail");
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_over(window, cx));
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_maximized(window, cx));
+            assert!(maximized(window, &cx));
+            // Ctrl L puts it on its rail and brings it back as it was.
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+            assert_eq!(over(window, &cx), (true, false));
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_panel(window, cx));
+            assert!(maximized(window, &cx));
+            // Restored, it slides over the editor again.
+            on(window, &cx, |workspace, window, cx| workspace.toggle_agents_maximized(window, cx));
+            assert!(!maximized(window, &cx));
+            assert_eq!(over(window, &cx), (true, true));
         });
     }
 

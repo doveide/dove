@@ -747,7 +747,7 @@ impl Render for TasksList {
             .size_full()
             .when(!roomy, |this| {
                 this.child(
-                    div().w_full().flex_none().pt(px(8.)).px(px(10.)).pb(px(2.)).child(
+                    super::column().flex_none().pt(px(8.)).px(px(10.)).pb(px(2.)).child(
                         h_flex()
                             .w_full()
                             .h(px(28.))
@@ -772,8 +772,9 @@ impl Render for TasksList {
             })
             .child(
                 div().id("tasks-list").flex_1().min_h_0().w_full().overflow_y_scroll().track_scroll(&self.scroll).child(
-                    v_flex()
-                        .w_full()
+                    super::column()
+                        .flex()
+                        .flex_col()
                         .gap(px(2.))
                         .when(roomy, |this| this.px(px(10.)).pb(px(6.)))
                         .when(!roomy, |this| this.px(px(8.)).pb(px(8.)))

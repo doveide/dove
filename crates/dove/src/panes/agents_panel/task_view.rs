@@ -2637,10 +2637,13 @@ impl Render for TaskView {
         let t = tokens(cx);
         let this = cx.entity();
         let chat_width = self.list.viewport_bounds().size.width;
-        self.chat_width = chat_width;
-        let chat = list(self.list.clone(), move |ix, window, cx| this.update(cx, |this, cx| this.render_row(ix, window, cx)))
-            .size_full()
-            .into_any_element();
+        self.chat_width = chat_width.min(super::COLUMN_WIDTH);
+        let chat = list(self.list.clone(), move |ix, window, cx| {
+            let row = this.update(cx, |this, cx| this.render_row(ix, window, cx));
+            div().w_full().child(super::column().child(row)).into_any_element()
+        })
+        .size_full()
+        .into_any_element();
         // The plan card reports where it is painted; after the list, `watch`
         // checks that against the chat's view and draws again when the
         // card went out of view or came back (a card scrolled far away is
@@ -2875,11 +2878,17 @@ impl Render for TaskView {
                     .children(latest)
                     .children(selection_bar),
             )
-            .children(held_follow_up)
-            .children(loose)
-            .children(interrupted)
-            .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &self.composer, &t, cx) } else { None })
-            .child(div().flex_none().w_full().px(px(10.)).pb(px(10.)).child(self.composer.clone()))
+            .children(held_follow_up.map(|held| super::column().flex_none().child(held)))
+            .children(loose.into_iter().map(|request| super::column().flex_none().child(request)))
+            .children(interrupted.map(|line| super::column().flex_none().child(line)))
+            .children(
+                self.agent
+                    .is_none()
+                    .then(|| super::queued::queued_rows(&self.session, &self.composer, &t, cx))
+                    .flatten()
+                    .map(|rows| super::column().flex_none().child(rows)),
+            )
+            .child(super::column().flex_none().px(px(10.)).pb(px(10.)).child(self.composer.clone()))
             .children(busy.then(|| super::queued::hint(&t)))
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
             .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))

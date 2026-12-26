@@ -357,6 +357,15 @@ pub struct AgentsPanel {
     _subscriptions: Vec<Subscription>,
 }
 
+/// How wide a chat gets in a panel wider than that.
+const COLUMN_WIDTH: Pixels = px(860.);
+
+/// A row of the panel's body: all its width, up to [`COLUMN_WIDTH`] in the
+/// middle, so a maximized panel's lines stay short enough to read.
+fn column() -> Div {
+    div().w_full().max_w(COLUMN_WIDTH).mx_auto()
+}
+
 impl AgentsPanel {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build(deps, None, window, cx)
@@ -797,10 +806,14 @@ impl AgentsPanel {
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let header = h_flex().flex_none().w_full().h(px(44.)).gap(px(8.)).border_b_1().border_color(t.border_subtle);
-        // Sliding over a narrow window's editor: New task is its + alone,
-        // and the pin keeps the panel docked (`crate::narrow`).
+        // Sliding over a narrow window's editor, the pin keeps the panel
+        // docked (`crate::narrow`).
         let pin = crate::narrow::agents_pin(&t, cx);
-        let new_task = if pin.is_some() {
+        let maximize = crate::narrow::agents_maximize(&t, cx);
+        // Beside a task's title, or the pin, New task is its + alone while
+        // the panel is at a side.
+        let compact = !crate::narrow::agents_maximized(cx);
+        let new_task = if pin.is_some() || (compact && self.task.is_some()) {
             div()
                 .id("agents-panel-new-task")
                 .flex()
@@ -834,6 +847,7 @@ impl AgentsPanel {
                     .child(div().flex_1())
                     .child(new_task)
                     .children(pin)
+                    .child(maximize)
                     .into_any_element();
             }
             let (running, project) = {
@@ -867,6 +881,7 @@ impl AgentsPanel {
                 .child(div().flex_1())
                 .child(new_task)
                 .children(pin)
+                .child(maximize)
                 .into_any_element();
         };
         // Showing an unpromoted `/btw` side thread: live parent tether + sibling
@@ -940,7 +955,7 @@ impl AgentsPanel {
                     this.btw_menu = !this.btw_menu;
                     cx.notify();
                 }));
-            let split_btn: AnyElement = if narrow {
+            let split_btn: AnyElement = if compact {
                 div()
                     .id("agents-panel-btw-split")
                     .control(accesskit::Role::Button, "Open in split", &t)
@@ -977,6 +992,7 @@ impl AgentsPanel {
                 .child(title_switcher)
                 .child(split_btn)
                 .children(pin)
+                .child(maximize)
                 .into_any_element();
         }
         let (back, title, role) = {
@@ -1079,6 +1095,7 @@ impl AgentsPanel {
             .children(btw_chip)
             .child(new_task)
             .children(pin)
+            .child(maximize)
             .into_any_element()
     }
 
@@ -1317,8 +1334,10 @@ impl Panel for AgentsPanel {
         "Agents"
     }
 
+    /// It can take the whole Code view (`Workspace::toggle_agents_maximized`);
+    /// the button is in its own header.
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        None
+        Some(PanelControl::Menu)
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -1396,10 +1415,8 @@ impl Render for AgentsPanel {
                         div()
                             .flex_none()
                             .w_full()
-                            .px(px(10.))
-                            .pb(px(10.))
                             .when(overflows, |this| this.pt(px(8.)).border_t_1().border_color(t.border_subtle))
-                            .child(self.new_task.clone()),
+                            .child(column().px(px(10.)).pb(px(10.)).child(self.new_task.clone())),
                     )
                     .child(task_view::drop_target(&t))
                     .into_any_element()
