@@ -803,7 +803,7 @@ fn a_resumed_run_counts_the_agents_that_ended_before_the_relaunch() {
         match me(ctx).as_str() {
             "W1" | "W2" => tool("yield", json!({ "result": "built my part" })),
             "Rev" => tool("yield", json!({ "result": { "verdict": "approve", "summary": "fine", "issues": [] } })),
-            "Hang" if back => tool("yield", json!({ "result": "Hang went on" })),
+            "Hang" if back => tool("yield", json!({ "result": { "summary": "Hang went on", "files": [] } })),
             "Hang" => tool("inbox", json!({ "wait_seconds": 60 })),
             // A change large enough for Default team to review by itself.
             "Flock" if ran("write") == 0 => {
@@ -893,7 +893,7 @@ fn a_run_resumed_twice_measures_its_change_from_where_it_first_began() {
             |words: &str| user_texts(ctx).iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
         let ran = |name: &str| done.iter().filter(|(tool, _, _)| tool == name).count();
         match me(ctx).as_str() {
-            "Hang" if backs >= 2 => tool("yield", json!({ "result": "Hang went on" })),
+            "Hang" if backs >= 2 => tool("yield", json!({ "result": { "summary": "Hang went on", "files": [] } })),
             "Hang" => tool("inbox", json!({ "wait_seconds": 60 })),
             "Flock" if ran("write") == 0 => {
                 let files: Vec<Json> = (0..5).map(|n| json!({ "path": format!("part{n}.c"), "content": "x = 1;\n".repeat(10) })).collect();
@@ -1800,7 +1800,7 @@ fn asking_for_a_team_clears_earlier_solo_mode() {
                 say("done")
             }
         }
-        _ => tool("yield", json!({ "result": "found it" })),
+        _ => tool("yield", json!({ "result": { "summary": "found it", "files": [] } })),
     });
     h.until_idle();
 

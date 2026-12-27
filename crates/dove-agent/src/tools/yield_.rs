@@ -132,7 +132,7 @@ pub struct YieldTool {
 
 impl YieldTool {
     pub fn new(schema: Option<Json>) -> Self {
-        Self { schema }
+        Self { schema: schema.map(normalize_schema) }
     }
 
     fn parameters(&self) -> Json {
@@ -298,11 +298,215 @@ fn labels(part: &Json) -> Option<Vec<String>> {
     labels.filter(|labels| !labels.is_empty())
 }
 
+/// Normalize a JTD (RFC 8927) output schema—or a mixed schema containing JTD
+/// forms—into standard JSON Schema so both provider tool definitions
+/// ([`YieldTool::parameters`]) and runtime validation ([`check_at`]) enforce
+/// it. Already-standard JSON Schema passes through unchanged (idempotent).
+pub(crate) fn normalize_schema(schema: Json) -> Json {
+    let defs = schema.as_object().and_then(|obj| obj.get("definitions")).and_then(Json::as_object).cloned();
+    let mut resolving = Vec::new();
+    normalize_node(schema, defs.as_ref(), &mut resolving, true)
+}
+
+fn normalize_node(schema: Json, defs: Option<&serde_json::Map<String, Json>>, resolving: &mut Vec<String>, is_root: bool) -> Json {
+    let Json::Object(mut obj) = schema else { return schema };
+
+    // JTD `ref` form: inline local definition when present and non-cyclic.
+    if let Some(target) = obj.get("ref").and_then(Json::as_str).map(str::to_owned)
+        && !obj.contains_key("$ref")
+        && let Some(def) = defs.and_then(|d| d.get(&target)).cloned()
+        && !resolving.contains(&target)
+    {
+        let meta_desc = extract_metadata_description(&mut obj);
+        let top_desc = obj.get("description").and_then(Json::as_str).map(str::to_owned).or(meta_desc);
+        let nullable = obj.get("nullable") == Some(&Json::Bool(true));
+        resolving.push(target);
+        let mut resolved = normalize_node(def, defs, resolving, false);
+        resolving.pop();
+        if let Some(map) = resolved.as_object_mut() {
+            if let Some(desc) = top_desc {
+                map.entry("description".to_owned()).or_insert(Json::String(desc));
+            }
+            if nullable {
+                map.insert("nullable".to_owned(), Json::Bool(true));
+            }
+        }
+        return resolved;
+    }
+
+    // Hoist JTD `metadata.description` -> `description` and drop JTD `metadata`.
+    if let Some(desc) = extract_metadata_description(&mut obj) {
+        obj.entry("description".to_owned()).or_insert(Json::String(desc));
+    }
+
+    // Drop root JTD `definitions` once JTD `ref`s are resolved, preserving JSON Schema `$ref` definitions.
+    if is_root && obj.contains_key("definitions") && !contains_json_schema_ref(&obj) {
+        obj.remove("definitions");
+    }
+
+    // JTD `discriminator` + `mapping` form -> JSON Schema `oneOf`.
+    if let Some(tag) = obj.get("discriminator").and_then(Json::as_str).map(str::to_owned)
+        && let Some(Json::Object(mapping)) = obj.remove("mapping")
+    {
+        obj.remove("discriminator");
+        let mut entries: Vec<(String, Json)> = mapping.into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let branches: Vec<Json> = entries
+            .into_iter()
+            .map(|(variant_name, variant_schema)| {
+                let mut branch = normalize_node(variant_schema, defs, resolving, false);
+                if let Some(map) = branch.as_object_mut() {
+                    map.entry("type".to_owned()).or_insert_with(|| Json::String("object".into()));
+                    let props = map.entry("properties".to_owned()).or_insert_with(|| Json::Object(serde_json::Map::new()));
+                    if let Some(props_map) = props.as_object_mut() {
+                        props_map.insert(tag.clone(), json!({ "const": variant_name }));
+                    }
+                    let req = map.entry("required".to_owned()).or_insert_with(|| Json::Array(Vec::new()));
+                    if let Some(req_arr) = req.as_array_mut()
+                        && !req_arr.iter().any(|v| v.as_str() == Some(tag.as_str()))
+                    {
+                        req_arr.push(Json::String(tag.clone()));
+                        req_arr.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                    }
+                }
+                branch
+            })
+            .collect();
+        obj.insert("oneOf".to_owned(), Json::Array(branches));
+        return Json::Object(obj);
+    }
+
+    // JTD `elements` form -> JSON Schema array (`type: "array"`, `items: ...`).
+    if let Some(elements) = obj.remove("elements") {
+        obj.entry("type".to_owned()).or_insert_with(|| Json::String("array".into()));
+        obj.entry("items".to_owned()).or_insert(elements);
+    }
+
+    // JTD `values` form -> JSON Schema map (`type: "object"`, `additionalProperties: ...`).
+    if let Some(values) = obj.remove("values") {
+        obj.entry("type".to_owned()).or_insert_with(|| Json::String("object".into()));
+        obj.entry("additionalProperties".to_owned()).or_insert(values);
+    }
+
+    // JTD `type` primitives (RFC 8927 §2.2.2) -> JSON Schema types.
+    if let Some(Json::String(ty)) = obj.get("type").cloned()
+        && let Some((mapped, format)) = jtd_type(&ty)
+    {
+        obj.insert("type".to_owned(), Json::String(mapped.into()));
+        if let Some(fmt) = format {
+            obj.entry("format".to_owned()).or_insert_with(|| Json::String(fmt.into()));
+        }
+    }
+
+    // JTD `properties` / `optionalProperties` form.
+    // In JTD, `properties` and `optionalProperties` never appear with `required`,
+    // and every key under `properties` is required.
+    let has_type = obj.contains_key("type");
+    let has_required = obj.contains_key("required");
+    let has_props = obj.get("properties").is_some_and(Json::is_object);
+    let has_opt_props = obj.get("optionalProperties").is_some_and(Json::is_object);
+    let is_jtd_properties = !has_required && ((has_props && !has_type) || has_opt_props);
+
+    if has_props || has_opt_props {
+        let mut required_keys: Vec<String> = Vec::new();
+        let mut merged = serde_json::Map::new();
+        if let Some(Json::Object(props)) = obj.remove("properties") {
+            for (k, v) in props {
+                if is_jtd_properties {
+                    required_keys.push(k.clone());
+                }
+                merged.insert(k, normalize_node(v, defs, resolving, false));
+            }
+        }
+        if let Some(Json::Object(opt_props)) = obj.remove("optionalProperties") {
+            for (k, v) in opt_props {
+                merged.entry(k).or_insert_with(|| normalize_node(v, defs, resolving, false));
+            }
+        }
+        obj.insert("properties".to_owned(), Json::Object(merged));
+        if is_jtd_properties {
+            obj.entry("type".to_owned()).or_insert_with(|| Json::String("object".into()));
+            if !required_keys.is_empty() {
+                required_keys.sort();
+                obj.insert("required".to_owned(), Json::Array(required_keys.into_iter().map(Json::String).collect()));
+            }
+        }
+    }
+
+    // Infer missing `type` for partial object/array schemas when unambiguous.
+    if !obj.contains_key("type")
+        && !obj.contains_key("anyOf")
+        && !obj.contains_key("oneOf")
+        && !obj.contains_key("allOf")
+        && !obj.contains_key("enum")
+        && !obj.contains_key("const")
+    {
+        if obj.contains_key("properties") || obj.contains_key("required") || obj.contains_key("additionalProperties") {
+            obj.insert("type".to_owned(), Json::String("object".into()));
+        } else if obj.contains_key("items") || obj.contains_key("minItems") || obj.contains_key("maxItems") {
+            obj.insert("type".to_owned(), Json::String("array".into()));
+        }
+    }
+
+    // Recurse into nested JSON Schema subschemas.
+    if let Some(items) = obj.remove("items") {
+        let items = match items {
+            Json::Array(arr) => Json::Array(arr.into_iter().map(|s| normalize_node(s, defs, resolving, false)).collect()),
+            other => normalize_node(other, defs, resolving, false),
+        };
+        obj.insert("items".to_owned(), items);
+    }
+    if let Some(addl) = obj.remove("additionalProperties") {
+        let addl = match addl {
+            Json::Object(_) => normalize_node(addl, defs, resolving, false),
+            other => other,
+        };
+        obj.insert("additionalProperties".to_owned(), addl);
+    }
+    for combiner in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Json::Array(branches)) = obj.remove(combiner) {
+            let normalized = branches.into_iter().map(|b| normalize_node(b, defs, resolving, false)).collect();
+            obj.insert(combiner.to_owned(), Json::Array(normalized));
+        }
+    }
+
+    Json::Object(obj)
+}
+
+fn extract_metadata_description(obj: &mut serde_json::Map<String, Json>) -> Option<String> {
+    let meta = obj.remove("metadata")?;
+    meta.as_object().and_then(|m| m.get("description")).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn jtd_type(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    match name {
+        "int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" => Some(("integer", None)),
+        "float32" | "float64" => Some(("number", None)),
+        "timestamp" => Some(("string", Some("date-time"))),
+        _ => None,
+    }
+}
+
+fn contains_json_schema_ref(map: &serde_json::Map<String, Json>) -> bool {
+    if map.contains_key("$ref") {
+        return true;
+    }
+    map.values().any(value_contains_json_schema_ref)
+}
+
+fn value_contains_json_schema_ref(value: &Json) -> bool {
+    match value {
+        Json::Object(map) => contains_json_schema_ref(map),
+        Json::Array(items) => items.iter().any(value_contains_json_schema_ref),
+        _ => false,
+    }
+}
+
 /// What is wrong with `value` against `schema`, each problem with its path
 /// from `result`. Covers what output schemas use: `type` (a name or a list,
 /// `integer`, `null`; `nullable: true`), `properties`, `required`,
-/// `additionalProperties`, `items`, `enum`, `const`, `minItems`/`maxItems`
-/// and `anyOf`/`oneOf` (any branch matching). Other keywords are ignored.
+/// `additionalProperties`, `items`, `enum`, `const`, `minItems`/`maxItems`,
+/// `allOf`, and `anyOf`/`oneOf` (any branch matching). Other keywords are ignored.
 fn check(schema: &Json, value: &Json) -> Vec<String> {
     let mut problems = Vec::new();
     check_at(schema, value, "result", &mut problems);
@@ -316,6 +520,14 @@ fn check_at(schema: &Json, value: &Json, path: &str, problems: &mut Vec<String>)
         }
         return;
     };
+    if value.is_null() && schema.get("nullable") == Some(&Json::Bool(true)) {
+        return;
+    }
+    if let Some(branches) = schema.get("allOf").and_then(Json::as_array) {
+        for branch in branches {
+            check_at(branch, value, path, problems);
+        }
+    }
     let branches = schema.get("anyOf").or_else(|| schema.get("oneOf")).and_then(Json::as_array);
     if let Some(branches) = branches
         && !branches.iter().any(|branch| {
@@ -615,5 +827,212 @@ mod tests {
         let free = YieldTool::new(None).spec();
         assert_eq!(free.parameters["properties"]["result"]["description"], "Your answer: text or JSON.");
         assert_eq!(YieldTool::new(None).concurrency(&json!({})), Concurrency::Shared);
+    }
+
+    #[test]
+    fn bundled_runner_and_reviewer_schemas_reject_invalid_and_accept_valid_payloads() {
+        let runner_def = crate::subagent::defs::parse_agent(crate::subagent::bundled_definition("runner").unwrap()).unwrap();
+        let runner_tool = YieldTool::new(runner_def.output.clone());
+        let runner_param = &runner_tool.spec().parameters["properties"]["result"];
+        assert_eq!(runner_param["type"], "object");
+        assert_eq!(runner_param["required"], json!(["summary", "files"]));
+        assert!(runner_param.get("optionalProperties").is_none());
+        assert!(runner_param["properties"]["files"].get("elements").is_none());
+        assert_eq!(runner_param["properties"]["files"]["type"], "array");
+        assert_eq!(runner_param["properties"]["files"]["items"]["required"], json!(["path", "note"]));
+
+        // Runner rejects empty object, plain string, missing required fields, and bad types.
+        let (y, text) = call(&runner_tool, json!({ "result": {} }));
+        assert_eq!(y, None);
+        assert!(text.contains("result.summary: missing (required)") && text.contains("result.files: missing (required)"), "{text}");
+        let (y, text) = call(&runner_tool, json!({ "result": "Done." }));
+        assert_eq!(y, None);
+        assert!(text.contains("result: expected an object, got \"Done.\""), "{text}");
+        let (y, text) = call(&runner_tool, json!({ "result": { "summary": "ok", "files": [{ "path": "app.py" }] } }));
+        assert_eq!(y, None);
+        assert!(text.contains("result.files[0].note: missing (required)"), "{text}");
+        let (y, text) = call(&runner_tool, json!({ "result": { "summary": "ok", "files": [], "details": 42 } }));
+        assert_eq!(y, None);
+        assert!(text.contains("result.details: expected a string, got 42"), "{text}");
+
+        // Runner accepts valid objects with or without optional `details`.
+        let valid_runner = json!({ "summary": "Found it.", "files": [{ "path": "app.py:1-10", "note": "entry point" }] });
+        assert_eq!(call(&runner_tool, json!({ "result": valid_runner })).0, Some(Yielded::Data(valid_runner)));
+        let with_details = json!({ "summary": "Found it.", "files": [], "details": "Full walkthrough." });
+        assert_eq!(call(&runner_tool, json!({ "result": with_details })).0, Some(Yielded::Data(with_details)));
+
+        let reviewer_def = crate::subagent::defs::parse_agent(crate::subagent::bundled_definition("reviewer").unwrap()).unwrap();
+        let reviewer_tool = YieldTool::new(reviewer_def.output.clone());
+        let reviewer_param = &reviewer_tool.spec().parameters["properties"]["result"];
+        assert_eq!(reviewer_param["type"], "object");
+        assert_eq!(reviewer_param["required"], json!(["verdict", "summary", "issues"]));
+        assert!(reviewer_param["properties"]["issues"].get("elements").is_none());
+        assert_eq!(reviewer_param["properties"]["issues"]["type"], "array");
+        assert_eq!(reviewer_param["properties"]["issues"]["items"]["required"], json!(["path", "severity", "problem", "fix"]));
+
+        // Reviewer rejects malformed issues, missing required fields, plain string, and bad enums.
+        let (y, text) = call(&reviewer_tool, json!({ "result": { "issues": [12345] } }));
+        assert_eq!(y, None);
+        assert!(
+            text.contains("result.verdict: missing (required)")
+                && text.contains("result.summary: missing (required)")
+                && text.contains("result.issues[0]: expected an object, got 12345"),
+            "{text}"
+        );
+        let (y, text) = call(&reviewer_tool, json!({ "result": { "verdict": "approve", "blockers": [] } }));
+        assert_eq!(y, None);
+        assert!(text.contains("result.summary: missing (required)") && text.contains("result.issues: missing (required)"), "{text}");
+        let (y, text) = call(&reviewer_tool, json!({ "result": "Done." }));
+        assert_eq!(y, None);
+        assert!(text.contains("result: expected an object, got \"Done.\""), "{text}");
+        let (y, text) = call(&reviewer_tool, json!({ "result": {} }));
+        assert_eq!(y, None);
+        assert!(text.contains("result.verdict: missing (required)"), "{text}");
+        let (y, text) = call(
+            &reviewer_tool,
+            json!({ "result": { "verdict": "changes", "summary": "bug", "issues": [{ "path": "a.rs:1", "severity": "critical", "problem": "bad", "fix": "fix" }] } }),
+        );
+        assert_eq!(y, None);
+        assert!(text.contains("result.issues[0].severity: expected one of \"blocker\", \"major\", \"minor\", got \"critical\""), "{text}");
+
+        // Reviewer accepts valid approve and changes payloads.
+        let approve = json!({ "verdict": "approve", "summary": "Looks good.", "issues": [] });
+        assert_eq!(call(&reviewer_tool, json!({ "result": approve })).0, Some(Yielded::Data(approve)));
+        let changes = json!({
+            "verdict": "changes",
+            "summary": "One blocker.",
+            "issues": [{ "path": "src/lib.rs:40", "severity": "blocker", "problem": "leaks", "fix": "close handle" }]
+        });
+        assert_eq!(call(&reviewer_tool, json!({ "result": changes })).0, Some(Yielded::Data(changes)));
+    }
+
+    #[test]
+    fn custom_jtd_schemas_normalize_for_parameters_and_validation() {
+        let jtd = json!({
+            "definitions": {
+                "tag": {
+                    "properties": {
+                        "name": { "type": "string", "metadata": { "description": "Tag name" } },
+                        "weight": { "type": "uint16" }
+                    }
+                }
+            },
+            "metadata": { "description": "Custom JTD report" },
+            "properties": {
+                "status": { "enum": ["ok", "warn", "fail"], "metadata": { "description": "Overall status" } },
+                "score": { "type": "float64" },
+                "count": { "type": "int32" },
+                "checkedAt": { "type": "timestamp" },
+                "tags": { "elements": { "ref": "tag" } },
+                "metrics": { "values": { "type": "float32" } }
+            },
+            "optionalProperties": {
+                "note": { "type": "string", "nullable": true, "metadata": { "description": "Optional note" } },
+                "outcome": {
+                    "discriminator": "kind",
+                    "mapping": {
+                        "pass": { "properties": { "elapsedMs": { "type": "uint32" } } },
+                        "skip": { "properties": { "reason": { "type": "string" } } }
+                    }
+                }
+            }
+        });
+
+        let tool = YieldTool::new(Some(jtd.clone()));
+        let param = &tool.spec().parameters["properties"]["result"];
+        assert_eq!(param["type"], "object");
+        assert_eq!(param["description"], "Custom JTD report");
+        assert!(param.get("metadata").is_none());
+        assert!(param.get("optionalProperties").is_none());
+        assert!(param.get("definitions").is_none());
+        assert_eq!(param["required"], json!(["checkedAt", "count", "metrics", "score", "status", "tags"]));
+        assert_eq!(param["properties"]["status"]["description"], "Overall status");
+        assert_eq!(param["properties"]["score"]["type"], "number");
+        assert_eq!(param["properties"]["count"]["type"], "integer");
+        assert_eq!(param["properties"]["checkedAt"]["type"], "string");
+        assert_eq!(param["properties"]["checkedAt"]["format"], "date-time");
+        assert_eq!(param["properties"]["tags"]["type"], "array");
+        assert_eq!(param["properties"]["tags"]["items"]["type"], "object");
+        assert_eq!(param["properties"]["tags"]["items"]["required"], json!(["name", "weight"]));
+        assert_eq!(param["properties"]["tags"]["items"]["properties"]["weight"]["type"], "integer");
+        assert_eq!(param["properties"]["metrics"]["type"], "object");
+        assert_eq!(param["properties"]["metrics"]["additionalProperties"]["type"], "number");
+        assert_eq!(param["properties"]["note"]["description"], "Optional note");
+        assert!(param["properties"]["outcome"]["oneOf"].is_array());
+
+        // Idempotent on already-normalized JSON Schema.
+        assert_eq!(normalize_schema(param.clone()), *param);
+
+        // Enforces required fields, primitive types, nested elements, values map, enum, nullable, and discriminator.
+        let (y, text) = call(&tool, json!({ "result": {} }));
+        assert_eq!(y, None);
+        assert!(text.contains("result.status: missing (required)") && text.contains("…and 1 more"), "{text}");
+        let (y, text) = call(
+            &tool,
+            json!({ "result": { "checkedAt": "2026-12-27T08:00:00Z", "count": 1, "metrics": {}, "score": 1.0, "status": "ok" } }),
+        );
+        assert_eq!(y, None);
+        assert!(text.contains("result.tags: missing (required)"), "{text}");
+
+        let (y, text) = call(&tool, json!({ "result": "Done." }));
+        assert_eq!(y, None);
+        assert!(text.contains("result: expected an object"), "{text}");
+
+        let (y, text) = call(
+            &tool,
+            json!({
+                "result": {
+                    "status": "bad",
+                    "score": "high",
+                    "count": 1.5,
+                    "checkedAt": 99,
+                    "tags": [{ "name": "perf" }],
+                    "metrics": { "cpu": "fast" }
+                }
+            }),
+        );
+        assert_eq!(y, None);
+        assert!(text.contains("result.status: expected one of \"ok\", \"warn\", \"fail\""), "{text}");
+        assert!(text.contains("result.score: expected a number"), "{text}");
+        assert!(text.contains("result.count: expected an integer"), "{text}");
+        assert!(text.contains("result.checkedAt: expected a string"), "{text}");
+
+        let (y, text) = call(
+            &tool,
+            json!({
+                "result": {
+                    "status": "ok",
+                    "score": 9.5,
+                    "count": 3,
+                    "checkedAt": "2026-12-27T08:00:00Z",
+                    "tags": [{ "name": "perf" }],
+                    "metrics": { "cpu": "fast" },
+                    "outcome": { "kind": "pass" }
+                }
+            }),
+        );
+        assert_eq!(y, None);
+        assert!(text.contains("result.tags[0].weight: missing (required)"), "{text}");
+        assert!(text.contains("result.metrics.cpu: expected a number"), "{text}");
+        assert!(text.contains("result.outcome: matches none of the allowed shapes"), "{text}");
+
+        let valid = json!({
+            "status": "ok",
+            "score": 9.5,
+            "count": 3,
+            "checkedAt": "2026-12-27T08:00:00Z",
+            "tags": [{ "name": "perf", "weight": 10 }],
+            "metrics": { "cpu": 0.42 },
+            "note": null,
+            "outcome": { "kind": "pass", "elapsedMs": 120 }
+        });
+        assert_eq!(call(&tool, json!({ "result": valid })).0, Some(Yielded::Data(valid)));
+
+        // Nullable enum accepts null cleanly.
+        let nullable_enum = YieldTool::new(Some(json!({
+            "properties": { "choice": { "enum": ["a", "b"], "nullable": true } }
+        })));
+        assert_eq!(call(&nullable_enum, json!({ "result": { "choice": null } })).0, Some(Yielded::Data(json!({ "choice": null }))));
+        assert_eq!(call(&nullable_enum, json!({ "result": { "choice": "c" } })).0, None);
     }
 }

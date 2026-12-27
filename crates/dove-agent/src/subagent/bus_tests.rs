@@ -1042,6 +1042,115 @@ fn a_wired_flows_brief_and_open_items_come_from_those_who_may_message_the_reader
     );
 }
 
+/// Under `TalkMode::Wired`, `mail_briefing()` (turn start, wake from idle, or
+/// text-only step skipping `take_brief`) must apply the same `may_talk`
+/// predicate as `take_brief()`, advance `last_contract_seq` cleanly without
+/// leaking forbidden entries or duplicating allowed ones, and gate `tasks()`,
+/// `task_claim()`, `roster()` and `search()`.
+#[test]
+fn wired_firewall_isolates_mail_briefing_tasks_and_search() {
+    let lead = Hub::new().join_root(None, None, Arc::new(|_| {}));
+    let (a, b, c): (NodePath, NodePath, NodePath) = ("tainted".into(), "wired".into(), "isolated".into());
+    let mut talk = TalkPolicy::default();
+    talk.pairs.insert((a.clone(), b.clone()));
+    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)));
+
+    let tainted = lead.join_child("TaintedA", "tainted", "m", Some(a));
+    let wired = lead.join_child("WiredPeer", "wired", "m", Some(b));
+    let isolated = lead.join_child("IsolatedB", "isolated", "m", Some(c));
+    for member in [&lead, &tainted, &wired, &isolated] {
+        member.set_presence(Presence::Working, None);
+    }
+
+    // TaintedA posts to #brief AND sends a structured blocker DM to its parent (Flock).
+    tainted.send(Some("#brief"), "API contract: SECRET_BRIEF_LEAK_9911", None, false, &[]).unwrap();
+    tainted.send(Some("@parent"), "[BLOCKER:secret] SECRET_DM_BLOCKER_9911", None, false, &[]).unwrap();
+
+    // Flock sends IsolatedB a benign DM; IsolatedB calls briefing() BEFORE take_brief()
+    // (the exact turn-start / text-only-step / wake ordering).
+    lead.send(Some("IsolatedB"), "parent status check", None, false, &[]).unwrap();
+    let briefing = isolated.briefing().unwrap();
+    assert!(briefing.contains("parent status check"), "{briefing}");
+    assert!(!briefing.contains("SECRET_BRIEF_LEAK_9911"), "wired #brief leaked via mail_briefing: {briefing}");
+    assert!(!briefing.contains("SECRET_DM_BLOCKER_9911"), "wired structured DM leaked via mail_briefing: {briefing}");
+    assert!(!briefing.contains("[A2A MAILBOX DELTA]"), "empty delta section should not be appended: {briefing}");
+    assert_eq!(isolated.take_brief(), None, "forbidden entries must not surface in take_brief either");
+
+    // Idle wake path: TaintedA posts again while IsolatedB is idle, Flock wakes IsolatedB.
+    isolated.set_presence(Presence::Idle, None);
+    tainted.send(Some("#brief"), "wake_secret: SECRET_WAKE_LEAK_7722", None, false, &[]).unwrap();
+    let sent = lead.send(Some("IsolatedB"), "wake up", None, false, &[]).unwrap();
+    assert_eq!(sent.receipts[0].1, Receipt::Woken);
+    let wake_briefing = isolated.briefing().unwrap();
+    assert!(wake_briefing.contains("wake up"), "{wake_briefing}");
+    assert!(!wake_briefing.contains("SECRET_WAKE_LEAK_7722"), "wired #brief leaked on wake: {wake_briefing}");
+    isolated.set_presence(Presence::Working, None);
+
+    // Mixed allowed + forbidden entries: IsolatedB gets Flock's #brief via mail_briefing
+    // and never duplicates it on the subsequent take_brief().
+    lead.send(Some("#brief"), "rules: use scratch dir", None, false, &[]).unwrap();
+    tainted.send(Some("#brief"), "more_secret: SECRET_MIXED_3344", None, false, &[]).unwrap();
+    isolated.send(Some("#brief"), "own_note: isolated self fact", None, false, &[]).unwrap();
+    lead.send(Some("IsolatedB"), "check rules", None, false, &[]).unwrap();
+    let mixed = isolated.briefing().unwrap();
+    assert!(mixed.contains("rules: use scratch dir"), "{mixed}");
+    assert!(!mixed.contains("SECRET_MIXED_3344"), "{mixed}");
+    assert!(!mixed.contains("isolated self fact"), "must not echo self-authored #brief: {mixed}");
+    assert_eq!(isolated.take_brief(), None, "allowed #brief already delivered by mail_briefing must not duplicate");
+
+    // WiredPeer (which HAS a CanTalk wire to TaintedA) receives TaintedA's #brief via
+    // mail_briefing() and does not duplicate it in take_brief().
+    lead.send(Some("WiredPeer"), "sync with tainted", None, false, &[]).unwrap();
+    let wired_briefing = wired.briefing().unwrap();
+    assert!(wired_briefing.contains("SECRET_BRIEF_LEAK_9911"), "wired peer should hear TaintedA: {wired_briefing}");
+    assert!(wired_briefing.contains("rules: use scratch dir"), "{wired_briefing}");
+    assert!(!wired_briefing.contains("isolated self fact"), "WiredPeer has no wire to IsolatedB: {wired_briefing}");
+    assert_eq!(wired.take_brief(), None, "already delivered via mail_briefing");
+
+    // Board isolation: Member::tasks(), task_claim(), task_done(), and roster().
+    let lead_tasks = lead.task_add(&[("shared by lead".into(), None), ("for tainted".into(), None)]).unwrap();
+    tainted.task_add(&[("secret tainted task".into(), Some("SECRET_TASK_BODY".into()))]).unwrap();
+    tainted.task_claim(&lead_tasks[1].id).unwrap();
+    isolated.task_add(&[("isolated own task".into(), None)]).unwrap();
+
+    let iso_tasks: Vec<String> = isolated.tasks().unwrap().into_iter().map(|t| t.title).collect();
+    assert_eq!(iso_tasks, ["shared by lead", "isolated own task"], "IsolatedB must not see TaintedA's created or claimed tasks");
+    let wired_tasks: Vec<String> = wired.tasks().unwrap().into_iter().map(|t| t.title).collect();
+    assert_eq!(wired_tasks, ["shared by lead", "for tainted", "secret tainted task"]);
+    let lead_all: Vec<String> = lead.tasks().unwrap().into_iter().map(|t| t.title).collect();
+    assert_eq!(lead_all.len(), 4, "lead sees all children's tasks");
+
+    // IsolatedB cannot claim or close TaintedA's invisible tasks (nor learn @TaintedA holds T-2).
+    let err_claim_created = isolated.task_claim("T-3").unwrap_err();
+    assert!(err_claim_created.contains("There is no T-3"), "{err_claim_created}");
+    let err_claim_held = isolated.task_claim("T-2").unwrap_err();
+    assert!(err_claim_held.contains("There is no T-2") && !err_claim_held.contains("TaintedA"), "{err_claim_held}");
+    let err_done_held = isolated.task_done("T-2", None).unwrap_err();
+    assert!(err_done_held.contains("There is no T-2") && !err_done_held.contains("TaintedA"), "{err_done_held}");
+
+    let iso_roster = isolated.roster().unwrap();
+    assert!(iso_roster.contains("Board: 2 open, 0 claimed"), "board counts reflect visible tasks only: {iso_roster}");
+    assert!(!iso_roster.contains("TaintedA"), "{iso_roster}");
+
+    // Search isolation: IsolatedB's inbox(query) cannot read TaintedA's #brief or DMs.
+    assert!(isolated.search("SECRET_BRIEF_LEAK", 10).unwrap().is_empty());
+    assert!(isolated.search("SECRET_DM_BLOCKER", 10).unwrap().is_empty());
+    assert_eq!(isolated.search("scratch dir", 10).unwrap().len(), 1, "can search allowed #brief");
+    assert_eq!(isolated.search("parent status check", 10).unwrap().len(), 1, "can search own received DMs");
+    assert_eq!(wired.search("SECRET_BRIEF_LEAK", 10).unwrap().len(), 1, "wired peer can search TaintedA's #brief");
+
+    // Budget overflow in mail_briefing() does NOT drop allowed #brief entries.
+    lead.send(Some("#brief"), "budget_fact: must survive overflow", None, false, &[]).unwrap();
+    for n in 0..12 {
+        lead.send(Some("IsolatedB"), &format!("msg {n} {}", "x".repeat(600)), None, false, &[]).unwrap();
+    }
+    let full = isolated.briefing().unwrap();
+    if !full.contains("budget_fact: must survive overflow") {
+        let next = isolated.take_brief().expect("overflowed allowed brief must still be delivered");
+        assert!(next.contains("budget_fact: must survive overflow"), "{next}");
+    }
+}
+
 /// A revived agent takes back the tasks dove's closing took from it, and
 /// only those: one it dropped by failing earlier reads the same on the
 /// board ("interrupted: … stopped before finishing") and stays anyone's.

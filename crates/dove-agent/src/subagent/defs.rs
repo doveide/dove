@@ -106,7 +106,7 @@ pub fn parse_agent(text: &str) -> Option<AgentDef> {
     let model = field("model").map(string_list).unwrap_or_default();
     let role = string("role").map(|role| role.trim_start_matches('@').to_owned());
     let thinking = string("thinking").and_then(|level| serde_json::from_value::<Effort>(Value::String(level.to_lowercase())).ok());
-    let output = field("output").cloned();
+    let output = field("output").cloned().map(crate::tools::yield_::normalize_schema);
     let mcp = field("mcp").and_then(Value::as_bool).unwrap_or(true);
     let isolated = field("isolated").and_then(Value::as_bool).unwrap_or(false);
     Some(AgentDef { name, description, tools, role, model, thinking, output, mcp, isolated, system_prompt: body.trim().to_owned() })
@@ -274,13 +274,26 @@ mod tests {
         assert_eq!(runner.thinking, Some(Effort::Low));
         assert_eq!(runner.tools.as_deref().unwrap(), ["read", "search", "files", "graph"]);
         let output = runner.output.as_ref().unwrap();
-        assert_eq!(output["properties"]["files"]["elements"]["properties"]["path"]["type"], "string");
-        assert_eq!(output["optionalProperties"]["details"]["type"], "string");
+        assert_eq!(output["type"], "object");
+        assert_eq!(output["required"], json!(["summary", "files"]));
+        assert_eq!(output["properties"]["summary"]["type"], "string");
+        assert_eq!(output["properties"]["files"]["type"], "array");
+        assert_eq!(output["properties"]["files"]["items"]["type"], "object");
+        assert_eq!(output["properties"]["files"]["items"]["required"], json!(["path", "note"]));
+        assert_eq!(output["properties"]["files"]["items"]["properties"]["path"]["type"], "string");
+        assert_eq!(output["properties"]["details"]["type"], "string");
         let reviewer = &agents[2];
         assert_eq!(reviewer.role.as_deref(), Some("reviewer"));
         let output = reviewer.output.as_ref().unwrap();
+        assert_eq!(output["type"], "object");
+        assert_eq!(output["required"], json!(["verdict", "summary", "issues"]));
+        assert_eq!(output["properties"]["verdict"]["type"], "string");
         assert_eq!(output["properties"]["verdict"]["enum"], json!(["approve", "changes"]));
-        let issue = &output["properties"]["issues"]["elements"]["properties"];
+        assert_eq!(output["properties"]["issues"]["type"], "array");
+        assert_eq!(output["properties"]["issues"]["items"]["type"], "object");
+        assert_eq!(output["properties"]["issues"]["items"]["required"], json!(["path", "severity", "problem", "fix"]));
+        let issue = &output["properties"]["issues"]["items"]["properties"];
+        assert_eq!(issue["severity"]["type"], "string");
         assert_eq!(issue["severity"]["enum"], json!(["blocker", "major", "minor"]));
         let fields: Vec<&str> = issue.as_object().unwrap().keys().map(String::as_str).collect();
         for field in ["path", "severity", "problem", "fix"] {
@@ -328,5 +341,43 @@ mod tests {
     fn yaml_subset() {
         let map = parse_yaml("a: 1\nb:\n  c: 'x: y'\n  d: [1, two]\ne: true\n");
         assert_eq!(Value::Object(map), json!({ "a": 1, "b": { "c": "x: y", "d": [1, "two"] }, "e": true }));
+    }
+
+    #[test]
+    fn custom_jtd_agent_definition_normalizes_to_json_schema() {
+        let md = "\
+---
+name: auditor
+description: Checks files.
+output:
+  properties:
+    verdict:
+      enum: [pass, fail]
+      metadata:
+        description: Overall verdict.
+    items:
+      elements:
+        properties:
+          file:
+            type: string
+          line:
+            type: int32
+  optionalProperties:
+    notes:
+      type: string
+---
+Audit the diff.
+";
+        let def = parse_agent(md).unwrap();
+        let output = def.output.unwrap();
+        assert_eq!(output["type"], "object");
+        assert_eq!(output["required"], json!(["items", "verdict"]));
+        assert!(output.get("optionalProperties").is_none());
+        assert_eq!(output["properties"]["verdict"]["description"], "Overall verdict.");
+        assert_eq!(output["properties"]["items"]["type"], "array");
+        assert_eq!(output["properties"]["items"]["items"]["type"], "object");
+        assert_eq!(output["properties"]["items"]["items"]["required"], json!(["file", "line"]));
+        assert_eq!(output["properties"]["items"]["items"]["properties"]["line"]["type"], "integer");
+        assert_eq!(output["properties"]["notes"]["type"], "string");
     }
 }

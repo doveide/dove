@@ -2206,3 +2206,194 @@ fn parallel_isolated_branches_merge_before_joined_run_command() {
     assert!(check_done, "joined RunCommand must succeed after both isolated worktrees merge: {:#?}", h.flow());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Reproduces `chaos-flow-wired-brief-leak` end-to-end: in a `talk: "wired"`
+/// flow with no `CanTalk` wire between `TaintedA` and `IsolatedB`, `TaintedA`
+/// posts a secret to `#brief`, `Flock` sends a benign ping to `IsolatedB`, and
+/// `IsolatedB` emits a text-only step (`ran == false`, skipping `take_brief()`
+/// and calling `flock_briefing()` directly). `IsolatedB` must receive the ping
+/// without ever seeing `TaintedA`'s `#brief` entry.
+#[test]
+fn wired_brief_does_not_leak_through_text_only_step_mail_briefing() {
+    use std::sync::Barrier;
+
+    let posted = Arc::new(Barrier::new(2));
+    let pinged = Arc::new(Barrier::new(2));
+    let posted_a = posted.clone();
+    let posted_lead = posted.clone();
+    let pinged_lead = pinged.clone();
+    let pinged_iso = pinged.clone();
+    let iso_prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let iso_seen = iso_prompts.clone();
+
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx);
+        match name.as_str() {
+            "TaintedA" => {
+                if results(ctx).is_empty() {
+                    return tool("message", json!({ "to": "#brief", "body": "API contract: SECRET_BRIEF_LEAK_9911" }));
+                }
+                posted_a.wait();
+                tool("yield", json!({ "result": "posted" }))
+            }
+            "IsolatedB" => {
+                let all_user: String = ctx
+                    .messages
+                    .iter()
+                    .filter_map(|m| match m {
+                        Message::User(u) => Some(text_of(&u.content)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n---\n");
+                let mut seen = iso_seen.lock().unwrap();
+                seen.push(all_user.clone());
+                let step = seen.len();
+                drop(seen);
+                if step == 1 {
+                    // Wait until TaintedA posted to #brief and Flock queued a DM, then emit
+                    // a text-only step (`ran == false`) so agent_loop skips `take_brief()`
+                    // and invokes `flock_briefing()` directly.
+                    pinged_iso.wait();
+                    // Give the bus a brief moment to enqueue Flock's DM before returning.
+                    std::thread::sleep(Duration::from_millis(40));
+                    return answer("Checking status...");
+                }
+                tool("yield", json!({ "result": "isolated done" }))
+            }
+            _ => {
+                let tools_ran: Vec<String> = results(ctx).into_iter().map(|(t, _)| t).collect();
+                if !tools_ran.iter().any(|t| t == "task") {
+                    return tool(
+                        "task",
+                        json!({
+                            "context": "Run both.",
+                            "blocking": false,
+                            "tasks": [
+                                { "name": "TaintedA", "agent": "tainteda", "task": "Post to #brief." },
+                                { "name": "IsolatedB", "agent": "isolatedb", "task": "Check status then yield." },
+                            ]
+                        }),
+                    );
+                }
+                if !tools_ran.iter().any(|t| t == "message") {
+                    posted_lead.wait();
+                    return tool("message", json!({ "to": "@IsolatedB", "body": "parent status check" }));
+                }
+                if !tools_ran.iter().any(|t| t == "wait_agents") {
+                    pinged_lead.wait();
+                    return tool("wait_agents", json!({ "timeout_seconds": 15 }));
+                }
+                answer("Done.")
+            }
+        }
+    };
+
+    let flow = small_flow(
+        "Wired brief firewall",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Flock", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["editFiles"] }, "purpose": "Lead." },
+            { "id": "tainted", "at": [0, 0], "kind": "agent", "role": "TaintedA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["web"] }, "purpose": "Posts to #brief." },
+            { "id": "isolated", "at": [0, 0], "kind": "agent", "role": "IsolatedB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["editFiles"] }, "purpose": "Isolated worker." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "handsWorkTo", ("lead", "hands"), ("tainted", "task")),
+            wire("w4", "handsWorkTo", ("lead", "hands"), ("isolated", "task")),
+            wire("w5", "runsNext", ("lead", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Spawn TaintedA and IsolatedB.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    let prompts = iso_prompts.lock().unwrap();
+    assert!(prompts.len() >= 2, "IsolatedB should have run at least 2 steps (text-only + briefed yield): {prompts:#?}");
+    assert!(prompts.iter().any(|p| p.contains("parent status check")), "IsolatedB must have received Flock's DM: {prompts:#?}");
+    assert!(
+        prompts.iter().all(|p| !p.contains("SECRET_BRIEF_LEAK_9911")),
+        "TalkMode::Wired leaked TaintedA's #brief entry into IsolatedB: {prompts:#?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Reproduces `chaos-flow-yield-jtd-bypass` end-to-end: bundled `runner` and
+/// `reviewer` agents must reject malformed yields (`{}` and `{"issues": [12345]}`)
+/// and accept valid schema-conforming payloads.
+#[test]
+fn bundled_runner_and_reviewer_enforce_output_schemas_end_to_end() {
+    let runner_rejected = Arc::new(AtomicUsize::new(0));
+    let reviewer_rejected = Arc::new(AtomicUsize::new(0));
+    let rr = runner_rejected.clone();
+    let vr = reviewer_rejected.clone();
+
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let yield_errors = |ctx: &Context| -> Vec<String> {
+            ctx.messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::ToolResult(r) if r.tool_name == "yield" && r.is_error => Some(text_of(&r.content)),
+                    _ => None,
+                })
+                .collect()
+        };
+        match me(ctx).as_str() {
+            "CheckCode" => {
+                let res = results(ctx);
+                if res.is_empty() {
+                    return tool("yield", json!({ "result": {} }));
+                }
+                if yield_errors(ctx).iter().any(|out| out.contains("result.summary: missing")) {
+                    rr.fetch_add(1, Ordering::SeqCst);
+                }
+                tool("yield", json!({ "result": { "summary": "valid fallback", "files": [{ "path": "app.py", "note": "ok" }] } }))
+            }
+            "AuditCode" => {
+                let res = results(ctx);
+                if res.is_empty() {
+                    return tool("yield", json!({ "result": { "issues": [12345] } }));
+                }
+                if yield_errors(ctx).iter().any(|out| out.contains("result.verdict: missing") && out.contains("result.issues[0]")) {
+                    vr.fetch_add(1, Ordering::SeqCst);
+                }
+                tool("yield", json!({ "result": { "verdict": "approve", "summary": "ok", "issues": [] } }))
+            }
+            _ => {
+                if results(ctx).is_empty() {
+                    return tool(
+                        "task",
+                        json!({
+                            "context": "Inspect and review.",
+                            "blocking": true,
+                            "tasks": [
+                                { "name": "CheckCode", "agent": "runner", "task": "Inspect app.py." },
+                                { "name": "AuditCode", "agent": "reviewer", "task": "Review app.py." },
+                            ]
+                        }),
+                    );
+                }
+                answer("Done.")
+            }
+        }
+    };
+
+    let mut setup = Setup::new(FlowChoice::Builtin, script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Inspect and review the change.");
+    h.until("Status::Done", |e| matches!(e, Event::Status(Status::Done)));
+    assert_eq!(runner_rejected.load(Ordering::SeqCst), 1, "runner's empty {{}} yield must be rejected");
+    assert_eq!(reviewer_rejected.load(Ordering::SeqCst), 1, "reviewer's malformed yield must be rejected");
+}

@@ -1415,7 +1415,7 @@ fn a_lead_waiting_for_its_agents_keeps_its_cached_prompt_fresh() {
         if users[0].contains("look at A") {
             // The agent: at work until the gate opens.
             agent_gate.wait(&opts.abort);
-            reply(sink, vec![call("y1", "yield", json!({ "result": "A found" }))], StopReason::ToolUse);
+            reply(sink, vec![call("y1", "yield", json!({ "result": { "summary": "A found", "files": [] } }))], StopReason::ToolUse);
         } else if results(ctx).is_empty() {
             let tasks = json!({ "context": "Survey", "tasks": [{ "agent": "runner", "task": "look at A" }] });
             reply(sink, vec![call("t1", "task", tasks)], StopReason::ToolUse);
