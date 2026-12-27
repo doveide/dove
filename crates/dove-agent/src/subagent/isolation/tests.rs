@@ -654,3 +654,91 @@ fn worktree_merges_cleanly_when_gitignore_ignores_target_and_flock_target() {
     assert!(matches!(&merged, Merged::Clean { files, .. } if files == &["src_clean.rs"]), "{merged:?}");
     assert_eq!(s.read("src_clean.rs"), "pub fn ok() -> bool { true }\n");
 }
+
+#[test]
+fn isolation_create_and_reopen_refuse_traversal_and_leave_outside_canary_untouched() {
+    for s in [Scratch::repo(), Scratch::new()] {
+        let canary = s.dir.join("canary_dir");
+        fs::create_dir_all(&canary).unwrap();
+        let sentinel = canary.join("precious.txt");
+        fs::write(&sentinel, "do not delete").unwrap();
+
+        let worktrees = s.worktrees();
+        let bad_names = [
+            "../../canary_dir",
+            "../../../../../canary_dir",
+            "../canary_dir",
+            "foo/bar",
+            r"foo\bar",
+            "..",
+            ".",
+            "C:foo",
+            "bad\0name",
+            "bad\nname",
+            "Worker1.json",
+            "-rf",
+        ];
+        for name in bad_names {
+            assert!(Isolation::create(&s.project(), &worktrees, name).is_err(), "create should refuse {name:?}");
+            assert!(Isolation::reopen(&s.project(), &worktrees, name).is_err(), "reopen should refuse {name:?}");
+            assert!(merge_held(&s.dir, "session-1", name).is_err(), "merge_held should refuse {name:?}");
+            assert!(discard_held(&s.dir, "session-1", name).is_err(), "discard_held should refuse {name:?}");
+            assert!(apply_saved(&s.dir, "session-1", name, &s.project()).is_err(), "apply_saved should refuse {name:?}");
+        }
+
+        // Unsafe session IDs are refused too.
+        assert!(merge_held(&s.dir, "../../canary_dir", "Worker1").is_err());
+        assert!(discard_held(&s.dir, "../../canary_dir", "Worker1").is_err());
+        assert!(apply_saved(&s.dir, "../../canary_dir", "Worker1", &s.project()).is_err());
+        assert!(held_merges(&s.dir, "../../canary_dir").is_empty());
+        assert!(saved_changes(&s.dir, "../../canary_dir").is_empty());
+
+        // Direct calls to create_worktree / create_copy refuse escaped paths before deleting anything.
+        assert!(create_worktree(&s.project(), &worktrees, &worktrees.join("../../canary_dir")).is_err());
+        assert!(create_copy(&s.project(), &worktrees, &worktrees.join("../../canary_dir")).is_err());
+
+        // A tampered sidecar pointing at the canary directory must never delete it on discard.
+        fs::create_dir_all(&worktrees).unwrap();
+        let fake = Isolation {
+            map: PathMap { main: s.project(), given: None, copy: canary.clone() },
+            cwd: canary.clone(),
+            patch_path: worktrees.join("Evil.patch"),
+            kind: Kind::Copy { base: BTreeMap::new() },
+            name: "Evil".to_owned(),
+        };
+        fs::write(worktrees.join("Evil.json"), serde_json::to_vec(&fake).unwrap()).unwrap();
+        assert!(discard_held(&s.dir, "session-1", "Evil").is_err());
+        fake.remove();
+
+        assert!(canary.is_dir(), "canary directory must remain intact");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do not delete");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn isolation_refuses_symlink_pointing_outside_worktrees_dir() {
+    use std::os::unix::fs::symlink;
+
+    let s = Scratch::new();
+    let canary = s.dir.join("canary_symlink_target");
+    fs::create_dir_all(&canary).unwrap();
+    fs::write(canary.join("keep.txt"), "safe").unwrap();
+
+    let worktrees = s.worktrees();
+    fs::create_dir_all(&worktrees).unwrap();
+    symlink(&canary, worktrees.join("LinkedWorker")).unwrap();
+
+    assert!(Isolation::create(&s.project(), &worktrees, "LinkedWorker").is_err());
+    assert!(canary.is_dir());
+    assert_eq!(fs::read_to_string(canary.join("keep.txt")).unwrap(), "safe");
+}
+
+#[test]
+fn merge_file_temp_dir_does_not_collide_on_dotted_paths() {
+    let dir = Path::new("/tmp/worktrees/session-1");
+    assert_eq!(append_extension(&dir.join("v1.0"), "merge"), dir.join("v1.0.merge"));
+    assert_eq!(append_extension(&dir.join("v1.1"), "merge"), dir.join("v1.1.merge"));
+    assert_ne!(append_extension(&dir.join("v1.0"), "merge"), append_extension(&dir.join("v1.1"), "merge"));
+    assert_eq!(append_extension(&dir.join("Worker1"), "merge"), dir.join("Worker1.merge"));
+}

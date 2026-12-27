@@ -10,7 +10,10 @@ mod tests;
 
 use dove_llm::{Content, Json};
 
-pub use paths::{canonical_key, display_path, home_dir, lexical_normalize, resolve_path, resolve_path_in, slash};
+pub use paths::{
+    canonical_key, display_path, home_dir, is_safe_segment, is_safe_session_id, lexical_normalize, resolve_path, resolve_path_in,
+    safe_session_dir_name, sanitize_agent_name, slash, validate_agent_name,
+};
 pub use recycle::recycle;
 pub use text::{
     TextFile, format_bytes, io_message, json_quote, normalize_to_lf, read_bytes, read_text_file, rename_over, replace_file, split_lines,

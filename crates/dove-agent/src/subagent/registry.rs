@@ -778,6 +778,9 @@ impl Spawner {
                 };
                 spec.agent = Some(agent.clone());
                 let mut name = spec.name.clone().unwrap_or_else(|| default_name(&agent, index));
+                if let Err(reason) = crate::tools::util::validate_agent_name(&name) {
+                    failure = failure.or_else(|| Some(format!("Invalid agent name `{}`: {reason}", name.escape_debug())));
+                }
                 if spec.resume.is_none() {
                     let base = name.clone();
                     let mut n = 2;
@@ -1126,12 +1129,19 @@ impl Spawner {
             }
         };
         let isolation = if spec.isolated || def.isolated {
-            let dir = self.shared.agent_dir.join("worktrees").join(&self.session);
-            // A revived agent goes on in the copy it had: its work so far
-            // is there, and nowhere else until it merges.
-            let (copy, failure) = match revival {
-                Some(_) => (Isolation::reopen(&self.cwd, &dir, id), format!("@{id} can't go on in its own copy of the project")),
-                None => (Isolation::create(&self.cwd, &dir, id), format!("Couldn't give {id} its own copy of the project")),
+            let (copy, failure) = if !crate::tools::util::is_safe_session_id(&self.session) {
+                (
+                    Err(format!("invalid session id `{}`", self.session.escape_debug())),
+                    format!("Couldn't give {id} its own copy of the project"),
+                )
+            } else {
+                let dir = self.shared.agent_dir.join("worktrees").join(&self.session);
+                // A revived agent goes on in the copy it had: its work so far
+                // is there, and nowhere else until it merges.
+                match revival {
+                    Some(_) => (Isolation::reopen(&self.cwd, &dir, id), format!("@{id} can't go on in its own copy of the project")),
+                    None => (Isolation::create(&self.cwd, &dir, id), format!("Couldn't give {id} its own copy of the project")),
+                }
             };
             match copy {
                 Ok(isolation) => Some(isolation),

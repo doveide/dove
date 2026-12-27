@@ -1328,9 +1328,8 @@ impl Hub {
         let run = st.seats.get(&parent).map_or(0, |seat| seat.run);
         st.next += 1;
         let key = st.next;
-        let base = name.trim().trim_start_matches(['@', '#']);
-        let base = if base.is_empty() { "agent" } else { base };
-        let mut unique: Arc<str> = base.into();
+        let base = crate::tools::util::sanitize_agent_name(name);
+        let mut unique: Arc<str> = base.as_str().into();
         let mut n = 2;
         // Finished agents keep their name: a revived one takes it back.
         while st.seats.values().any(|seat| seat.run == run && seat.presence != Presence::Done && seat.name.eq_ignore_ascii_case(&unique)) {

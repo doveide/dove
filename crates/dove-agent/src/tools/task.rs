@@ -347,17 +347,35 @@ fn auto_isolate_overlaps(specs: &mut [TaskSpec]) {
 fn parse_item(index: usize, task: &Json, all_blocking: bool) -> Result<(TaskSpec, bool), String> {
     let text = |key: &str| task.get(key).and_then(Json::as_str).map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
     let body = text("task").ok_or_else(|| format!("tasks[{index}].task is required"))?;
+    for key in ["name", "resume"] {
+        if let Some(raw) = task.get(key).and_then(Json::as_str)
+            && raw.chars().any(char::is_control)
+        {
+            return Err(format!("tasks[{index}].{key} {}", util::validate_agent_name(raw).unwrap_err()));
+        }
+    }
     let name = text("name");
-    if let Some(name) = &name
-        && name.chars().count() > MAX_NAME_CHARS
-    {
-        return Err(format!("tasks[{index}].name must be at most {MAX_NAME_CHARS} characters"));
+    if let Some(name) = &name {
+        if let Err(reason) = util::validate_agent_name(name) {
+            return Err(format!("tasks[{index}].name {reason}"));
+        }
+        if name.chars().count() > MAX_NAME_CHARS {
+            return Err(format!("tasks[{index}].name must be at most {MAX_NAME_CHARS} characters"));
+        }
     }
     let agent = text("agent");
     let resume = text("resume").map(|name| name.trim_start_matches('@').to_owned());
+    if let Some(resume) = &resume
+        && let Err(reason) = util::validate_agent_name(resume)
+    {
+        return Err(format!("tasks[{index}].resume {reason}"));
+    }
     // A revived agent keeps its name; others are named by position in
     // the whole call, whichever group runs them.
     let name = resume.clone().or(name).unwrap_or_else(|| default_name(agent.as_deref().unwrap_or(DEFAULT_AGENT), index));
+    if let Err(reason) = util::validate_agent_name(&name) {
+        return Err(format!("tasks[{index}].name {reason}"));
+    }
     let string_list = |key: &str| -> Vec<String> {
         task.get(key)
             .and_then(Json::as_array)
@@ -1033,5 +1051,60 @@ mod tests {
             harness.run_with_spawner(&one, &spawner, json!({"context": "", "tasks": [{"task": "a"}, {"task": "b", "resume": "Old1"}]}));
         assert!(!output.is_error, "{}", harness.text(&output));
         assert_eq!(roster_agent(0, None, &["ida_agent".to_owned()]), Ok("ida_agent".to_owned()));
+    }
+
+    #[test]
+    fn unsafe_worker_names_and_resume_ids_are_refused() {
+        let harness = Harness::new();
+        let spawner = FakeSpawner::new("ok");
+        for bad in [
+            "../../../../../canary_dir",
+            "../escape",
+            "foo/bar",
+            r"foo\bar",
+            "..",
+            ".",
+            "C:foo",
+            "bad\0name",
+            "bad\nname",
+            "\n",
+            "Worker1.json",
+            "-rf",
+        ] {
+            let output = harness.run_with_spawner(
+                &TaskTool::new(&[], false),
+                &spawner,
+                json!({"context": "c", "tasks": [{"name": bad, "task": "do it", "isolated": true}]}),
+            );
+            assert!(output.is_error, "expected refusal for name {bad:?}, got: {}", harness.text(&output));
+            assert!(harness.text(&output).contains("tasks[0].name"), "{}", harness.text(&output));
+            assert!(early_item(0, &json!({"name": bad, "task": "do it", "isolated": true}), false).is_none());
+        }
+        for bad_resume in ["../../canary", "@../escape", "foo/bar", "..", "@", "bad\0id"] {
+            let output = harness.run_with_spawner(
+                &TaskTool::new(&[], false),
+                &spawner,
+                json!({"context": "c", "tasks": [{"resume": bad_resume, "task": "continue"}]}),
+            );
+            assert!(output.is_error, "expected refusal for resume {bad_resume:?}, got: {}", harness.text(&output));
+            assert!(harness.text(&output).contains("tasks[0].resume"), "{}", harness.text(&output));
+        }
+        assert!(spawner.seen.lock().unwrap().is_empty() && spawner.spawned.lock().unwrap().is_empty());
+
+        // Ordinary names remain accepted.
+        let output = harness.run_with_spawner(
+            &TaskTool::new(&[], false),
+            &spawner,
+            json!({"context": "c", "tasks": [
+                {"name": "Worker1", "task": "a"},
+                {"name": "Auth-Fix", "task": "b"},
+                {"name": "worker_a", "task": "c"},
+                {"resume": "@Worker1", "task": "d"}
+            ]}),
+        );
+        assert!(!output.is_error, "{}", harness.text(&output));
+        let spawned = spawner.spawned.lock().unwrap();
+        let names: Vec<_> = spawned[0].1.iter().map(|spec| spec.name.as_deref().unwrap()).collect();
+        assert_eq!(names, ["Worker1", "Auth-Fix", "worker_a", "Worker1"]);
     }
 }
