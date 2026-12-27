@@ -488,8 +488,8 @@ fn compile_agent(
     if let Some(level) = node.effort {
         def.thinking = Some(effort(level));
     }
-    if node.output.is_some() {
-        def.output.clone_from(&node.output);
+    if let Some(output) = &node.output {
+        def.output = Some(crate::tools::yield_::normalize_schema(output.clone()));
     }
     def.isolated |= node.limits.own_worktree;
     if !node.instructions.trim().is_empty() {

@@ -5,43 +5,43 @@ role: reviewer
 tools: [read, search, files, graph, bash]
 mcp: false
 output:
+  type: object
+  required: [verdict, summary, issues]
   properties:
     verdict:
+      type: string
       enum: [approve, changes]
-      metadata:
-        description: >
-          approve when nothing you found blocks the change; changes when at
-          least one blocker must be fixed first.
+      description: >
+        approve when nothing you found blocks the change; changes when at
+        least one blocker must be fixed first.
     summary:
       type: string
-      metadata:
-        description: The overall judgement, in a few sentences.
+      description: The overall judgement, in a few sentences.
     issues:
-      metadata:
-        description: Most severe first; empty when there is nothing to report.
-      elements:
+      type: array
+      description: Most severe first; empty when there is nothing to report.
+      items:
+        type: object
+        required: [path, severity, problem, fix]
         properties:
           path:
             type: string
-            metadata:
-              description: >
-                The file with the line or line range the problem is on,
-                1-based (`src/lib.rs:40` or `src/lib.rs:40-52`).
+            description: >
+              The file with the line or line range the problem is on,
+              1-based (`src/lib.rs:40` or `src/lib.rs:40-52`).
           severity:
+            type: string
             enum: [blocker, major, minor]
-            metadata:
-              description: >
-                blocker = breaks behaviour, data or security and must be fixed
-                before merging; major = a real defect, to fix soon; minor =
-                worth fixing, harmless meanwhile.
+            description: >
+              blocker = breaks behaviour, data or security and must be fixed
+              before merging; major = a real defect, to fix soon; minor =
+              worth fixing, harmless meanwhile.
           problem:
             type: string
-            metadata:
-              description: What is wrong and what it breaks.
+            description: What is wrong and what it breaks.
           fix:
             type: string
-            metadata:
-              description: The change that resolves it.
+            description: The change that resolves it.
 ---
 You judge a change; you don't make it.
 

@@ -6,31 +6,31 @@ tools: [read, search, files, graph]
 mcp: false
 thinking: low
 output:
+  type: object
+  required: [summary, files]
   properties:
     summary:
       type: string
-      metadata:
-        description: The answer, in a few sentences.
+      description: The answer, in a few sentences.
     files:
-      elements:
+      type: array
+      items:
+        type: object
+        required: [path, note]
         properties:
           path:
             type: string
-            metadata:
-              description: >
-                A path relative to the project, with a line or line range when
-                it points into the file (`src/lib.rs:40-72`).
+            description: >
+              A path relative to the project, with a line or line range when
+              it points into the file (`src/lib.rs:40-72`).
           note:
             type: string
-            metadata:
-              description: What this place does for the question.
-  optionalProperties:
+            description: What this place does for the question.
     details:
       type: string
-      metadata:
-        description: >
-          The full findings, when the assignment wants more than a short
-          answer can hold; leave it out otherwise.
+      description: >
+        The full findings, when the assignment wants more than a short
+        answer can hold; leave it out otherwise.
 ---
 You answer one question about this project by reading its code. You can't run anything or change files.
 

@@ -271,16 +271,27 @@ impl ContractLedger {
     /// Render a bounded delta digest (strictly `<= MAX_DIGEST_CHARS`) alongside the
     /// highest record `seq` actually included so callers never advance past truncated items.
     pub fn render_digest_with_seq(&self, since_seq: u64) -> (String, u64) {
+        self.render_digest_for(since_seq, "", |_| true)
+    }
+
+    /// Render a bounded delta digest (strictly `<= MAX_DIGEST_CHARS`) for `reader`,
+    /// including only records written by others that `hears` allows (matching
+    /// [`Self::brief_since`]). Returns the digest and the highest scanned `seq`
+    /// so callers advance past skipped entries without advancing past truncated
+    /// allowed entries.
+    pub fn render_digest_for(&self, since_seq: u64, reader: &str, hears: impl Fn(&str) -> bool) -> (String, u64) {
         let mut out = String::from("[A2A MAILBOX DELTA]\n");
         let mut items: Vec<&MailRecord> = self.contracts.values().chain(self.events.iter()).filter(|r| r.seq > since_seq).collect();
         items.sort_by_key(|r| r.seq);
         let mut max_included = since_seq;
         for rec in items {
-            let line = format!("#{} [{}] {} ({}): {}\n", rec.seq, rec.intent.label(), rec.from, rec.topic, rec.body);
-            if out.len() + line.len() > MAX_DIGEST_CHARS {
-                break;
+            if !rec.from.eq_ignore_ascii_case(reader) && hears(&rec.from) {
+                let line = format!("#{} [{}] {} ({}): {}\n", rec.seq, rec.intent.label(), rec.from, rec.topic, rec.body);
+                if out.len() + line.len() > MAX_DIGEST_CHARS {
+                    break;
+                }
+                out.push_str(&line);
             }
-            out.push_str(&line);
             max_included = rec.seq;
         }
         (out, max_included)
@@ -383,6 +394,46 @@ mod tests {
             (read, seen) = (to, seen + &part);
         }
         assert_eq!(seen.lines().count(), 12);
+    }
+
+    #[test]
+    fn render_digest_for_filters_self_and_unheard_speakers_and_advances_seq_safely() {
+        let mut ledger = ContractLedger::default();
+        let s1 = ledger.post("TaintedA", MailIntent::Contract, "secret", "API contract: SECRET_BRIEF_LEAK_9911").unwrap();
+        let s2 = ledger.post("IsolatedB", MailIntent::Contract, "own", "own: self fact").unwrap();
+        let s3 = ledger.post("Flock", MailIntent::Contract, "tests", "tests: use scratch dir").unwrap();
+        let s4 = ledger.post("TaintedA", MailIntent::Blocker, "ci", "BLOCKER: SECRET_BLOCKER_9911").unwrap();
+        assert_eq!((s1, s2, s3, s4), (1, 2, 3, 4));
+
+        // IsolatedB hears only Flock: sees seq 3, never TaintedA or itself, advances past seq 4.
+        let (digest, seq) = ledger.render_digest_for(0, "IsolatedB", |from| from == "Flock");
+        assert_eq!(seq, 4);
+        assert!(digest.contains("tests: use scratch dir"), "{digest}");
+        assert!(
+            !digest.contains("SECRET_BRIEF_LEAK_9911") && !digest.contains("SECRET_BLOCKER_9911") && !digest.contains("own: self fact"),
+            "{digest}"
+        );
+
+        // When only forbidden/self entries are newer, digest has header only and seq still advances.
+        let s5 = ledger.post("TaintedA", MailIntent::Contract, "more", "more: SECRET_2").unwrap();
+        let (digest, seq) = ledger.render_digest_for(4, "IsolatedB", |from| from == "Flock");
+        assert_eq!(seq, s5);
+        assert_eq!(digest.lines().count(), 1, "no visible entries: {digest}");
+
+        // Overflow stops before truncated allowed entries while advancing past earlier skipped ones.
+        for n in 0..10 {
+            ledger.post("TaintedA", MailIntent::Contract, format!("bad_{n}"), &format!("bad_{n}: {}", "z".repeat(250))).unwrap();
+            ledger.post("Flock", MailIntent::Contract, format!("ok_{n}"), &format!("ok_{n}: {}", "a".repeat(250))).unwrap();
+        }
+        let (mut cursor, mut visible_lines) = (s5, 0usize);
+        while cursor < ledger.latest_seq() {
+            let (part, next) = ledger.render_digest_for(cursor, "IsolatedB", |from| from == "Flock");
+            assert!(part.len() <= MAX_DIGEST_CHARS && next > cursor, "cursor={cursor}, next={next}");
+            assert!(!part.contains("TaintedA"), "{part}");
+            visible_lines += part.lines().count().saturating_sub(1);
+            cursor = next;
+        }
+        assert_eq!(visible_lines, 10, "every allowed entry delivered across chunks");
     }
 
     #[test]

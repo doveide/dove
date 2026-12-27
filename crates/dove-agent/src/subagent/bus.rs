@@ -882,6 +882,17 @@ impl Store {
         Ok(distant)
     }
 
+    /// All tasks in `session` with who created each.
+    fn tasks_with_creator(&self, session: &str) -> anyhow::Result<Vec<(BoardTask, String)>> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT number, title, detail, status, claimed_by, note, created_by FROM flock_tasks \
+             WHERE session_id = ?1 ORDER BY number",
+        )?;
+        let rows = statement.query_map([session], |row| Ok((task_row(row)?, row.get(6)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// The open ones, and who put each on the board.
     fn open_tasks(&self, session: &str) -> anyhow::Result<Vec<(BoardTask, String)>> {
         let db = self.db();
@@ -900,6 +911,18 @@ impl Store {
                 "SELECT number, title, detail, status, claimed_by, note FROM flock_tasks WHERE session_id = ?1 AND number = ?2",
                 params![session, number],
                 task_row,
+            )
+            .optional()?)
+    }
+
+    fn task_with_creator(&self, session: &str, number: i64) -> anyhow::Result<Option<(BoardTask, String)>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT number, title, detail, status, claimed_by, note, created_by FROM flock_tasks \
+                 WHERE session_id = ?1 AND number = ?2",
+                params![session, number],
+                |row| Ok((task_row(row)?, row.get(6)?)),
             )
             .optional()?)
     }
@@ -1941,6 +1964,42 @@ impl State {
         policy.allows(me.node.as_ref(), them.node.as_ref(), kin)
     }
 
+    /// Whether `reader` may hear from `speaker` (by bus name) in its run:
+    /// always when the run has no [`TalkPolicy`], otherwise only when some
+    /// seat of `speaker` in the run satisfies [`Self::may_talk`] toward
+    /// `reader`.
+    fn may_hear(&self, reader: u64, speaker: &str) -> bool {
+        let Ok((me, run)) = self.run_of(reader) else { return false };
+        if run.talk.is_none() {
+            return true;
+        }
+        self.members(me.run).iter().any(|key| same_name(&self.seats[key].name, speaker) && self.may_talk(*key, reader))
+    }
+
+    /// Whether `reader` may hear from `speaker`, or `speaker` is `reader` itself.
+    fn may_hear_or_self(&self, reader: u64, speaker: &str) -> bool {
+        let Some(me) = self.seats.get(&reader) else { return false };
+        same_name(&me.name, speaker) || self.may_hear(reader, speaker)
+    }
+
+    /// Whether `task` (created by `created_by`) is visible to `reader` under
+    /// the run's [`TalkPolicy`].
+    fn task_visible(&self, reader: u64, task: &BoardTask, created_by: &str) -> bool {
+        self.may_hear_or_self(reader, created_by) && task.claimed_by.as_deref().is_none_or(|holder| self.may_hear_or_self(reader, holder))
+    }
+
+    /// The board tasks `reader` may see: all of them in an open run, or only
+    /// those created (and, when claimed, held) by agents `reader` may hear
+    /// or itself in a wired flow.
+    fn visible_tasks(&self, reader: u64) -> Result<Vec<BoardTask>, String> {
+        let (_, run) = self.run_of(reader)?;
+        if run.talk.is_none() {
+            return run.store.tasks(&run.session).map_err(db_error);
+        }
+        let rows = run.store.tasks_with_creator(&run.session).map_err(db_error)?;
+        Ok(rows.into_iter().filter(|(task, created_by)| self.task_visible(reader, task, created_by)).map(|(task, _)| task).collect())
+    }
+
     /// `written`, one name, is an agent of `from`'s run that finished its
     /// work (not one that was stopped, failed or declined) and that `from`
     /// may ask (in a user's flow, over a can-talk wire), with no live agent
@@ -2770,11 +2829,7 @@ impl Member {
         let mut st = self.hub.lock();
         let (seat, run) = st.run_of(self.key).ok()?;
         let wired = run.talk.is_some();
-        let hears = |name: &str| {
-            let named = |key: &u64| same_name(&st.seats[key].name, name) && st.may_talk(*key, self.key);
-            !wired || st.members(seat.run).iter().any(named)
-        };
-        let (facts, read) = run.contracts.brief_since(seat.last_contract_seq, &self.name, hears);
+        let (facts, read) = run.contracts.brief_since(seat.last_contract_seq, &self.name, |name| st.may_hear(self.key, name));
         let starts = !seat.briefed;
         let mut text = String::new();
         if starts && !wired && seat.parent.is_some() && !run.work.ask.is_empty() {
@@ -2789,7 +2844,8 @@ impl Member {
         }
         if starts && seat.parent.is_some() {
             let board = run.store.open_tasks(&run.session).unwrap_or_default();
-            let open: Vec<String> = board.iter().filter(|(_, by)| hears(by)).map(|(task, _)| item(task)).collect();
+            let open: Vec<String> =
+                board.iter().filter(|(task, by)| st.task_visible(self.key, task, by)).map(|(task, _)| item(task)).collect();
             if !open.is_empty() {
                 let more = open.len().saturating_sub(BRIEF_ITEMS);
                 let more = if more > 0 { format!(" (+{more} more: `tasks`)") } else { String::new() };
@@ -3009,14 +3065,32 @@ impl Member {
     }
 
     /// This run's messages (any sender or recipient) whose text or
-    /// participants contain `query`, newest first.
+    /// participants contain `query`, newest first. In a wired flow, limited to
+    /// messages this agent sent or received and `#brief` entries from speakers
+    /// it may hear.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Stored>, String> {
         if query.trim().len() < 2 {
             return Err("Search for at least two characters.".into());
         }
         let st = self.hub.lock();
         let (_, run) = st.run_of(self.key)?;
-        run.store.search(Some(&run.session), query.trim(), limit).map_err(db_error)
+        if run.talk.is_none() {
+            return run.store.search(Some(&run.session), query.trim(), limit).map_err(db_error);
+        }
+        let rows = run.store.search(Some(&run.session), query.trim(), i32::MAX as usize).map_err(db_error)?;
+        let mut visible = Vec::new();
+        for row in rows {
+            let allowed = same_name(&self.name, &row.from)
+                || (row.conversation == BRIEF && st.may_hear(self.key, &row.from))
+                || run.store.is_recipient(&run.session, &self.name, row.id).map_err(db_error)?;
+            if allowed {
+                visible.push(row);
+                if visible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(visible)
     }
 
     /// The digest of new messages for the agent's next step (≤
@@ -3089,11 +3163,16 @@ impl Member {
             text.push_str(&format!("+{more} more unread: call `inbox`.\n"));
         }
         let last_seq = st.seats.get(&self.key).map_or(0, |s| s.last_contract_seq);
-        let (contract_digest, included_seq) = run.contracts.render_digest_with_seq(last_seq);
+        let (contract_digest, included_seq) = run.contracts.render_digest_for(last_seq, &self.name, |from| st.may_hear(self.key, from));
         let mut advanced_contract_seq = None;
-        if included_seq > last_seq && contract_digest.lines().count() > 1 && text.len() + contract_digest.len() <= BRIEFING_CHARS + 1_600 {
-            text.push_str(&contract_digest);
-            advanced_contract_seq = Some(included_seq);
+        let has_contract_entries = contract_digest.lines().count() > 1;
+        if included_seq > last_seq {
+            if !has_contract_entries {
+                advanced_contract_seq = Some(included_seq);
+            } else if text.len() + contract_digest.len() <= BRIEFING_CHARS + 1_600 {
+                text.push_str(&contract_digest);
+                advanced_contract_seq = Some(included_seq);
+            }
         }
         text.push_str("</flock-briefing>");
         if let Err(error) = run.store.mark(&run.session, &self.name, &shown, Mark::Delivered, now_ms()) {
@@ -3632,8 +3711,7 @@ impl Member {
 
     pub fn tasks(&self) -> Result<Vec<BoardTask>, String> {
         let st = self.hub.lock();
-        let (_, run) = st.run_of(self.key)?;
-        run.store.tasks(&run.session).map_err(db_error)
+        st.visible_tasks(self.key)
     }
 
     pub fn task_add(&self, items: &[(String, Option<String>)]) -> Result<Vec<BoardTask>, String> {
@@ -3727,6 +3805,12 @@ impl Member {
         let number = parse_task_ref(id).ok_or(format!("`{id}` isn't a task id (T-3)."))?;
         let st = self.hub.lock();
         let (_, run) = st.run_of(self.key)?;
+        if run.talk.is_some()
+            && let Some((task, created_by)) = run.store.task_with_creator(&run.session, number).map_err(db_error)?
+            && !st.task_visible(self.key, &task, &created_by)
+        {
+            return Err(format!("There is no {} on the board (`tasks` lists it).", task_ref(number)));
+        }
         if let Some(held) = run.store.claimed_by(&run.session, &self.name).map_err(db_error)?
             && parse_task_ref(&held.id) != Some(number)
         {
@@ -3758,10 +3842,14 @@ impl Member {
         let number = parse_task_ref(id).ok_or(format!("`{id}` isn't a task id (T-3)."))?;
         let st = self.hub.lock();
         let (me, run) = st.run_of(self.key)?;
-        let task = run.store.task(&run.session, number).map_err(db_error)?.ok_or(format!("There is no {}.", task_ref(number)))?;
+        let (task, created_by) =
+            run.store.task_with_creator(&run.session, number).map_err(db_error)?.ok_or(format!("There is no {}.", task_ref(number)))?;
         let orchestrator = me.parent.is_none();
         let mine = task.status == TaskState::Claimed && task.claimed_by.as_deref() == Some(&*self.name);
         if !mine && !orchestrator {
+            if run.talk.is_some() && !st.task_visible(self.key, &task, &created_by) {
+                return Err(format!("There is no {}.", task_ref(number)));
+            }
             return Err(match (task.status, &task.claimed_by) {
                 (TaskState::Claimed, Some(holder)) => format!("{} is claimed by @{holder}, not you.", task.id),
                 (TaskState::Open, _) => format!("{} isn't claimed; `task_claim` it first.", task.id),
@@ -3835,11 +3923,19 @@ impl Member {
         }
         out.push_str("Channels: #flock (everyone)");
         for (name, members) in &run.channels {
-            let names: Vec<String> = members.iter().filter_map(|key| st.seat(*key)).map(|seat| format!("@{}", seat.name)).collect();
+            if run.talk.is_some() && !members.contains(&self.key) {
+                continue;
+            }
+            let names: Vec<String> = members
+                .iter()
+                .filter(|key| **key == self.key || st.may_talk(self.key, **key))
+                .filter_map(|key| st.seat(*key))
+                .map(|seat| format!("@{}", seat.name))
+                .collect();
             out.push_str(&format!(", {name} ({})", names.join(" ")));
         }
         out.push('\n');
-        if let Ok(tasks) = run.store.tasks(&run.session)
+        if let Ok(tasks) = st.visible_tasks(self.key)
             && !tasks.is_empty()
         {
             let count = |state| tasks.iter().filter(|task| task.status == state).count();
