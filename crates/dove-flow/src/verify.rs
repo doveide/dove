@@ -28,12 +28,23 @@
 //!      retry loops without false positives).
 //!    - **V05 (Proof-Carrying Flow Evolution Subsumption `Flow_new ⊑ Flow_old`):** Proves an
 //!      evolved flow neither expands capabilities/sinks (top-level or in swarms), weakens
-//!      `TalkMode::Wired -> Open`, nor introduces any new V01–V06 violation absent in `old`.
+//!      `TalkMode::Wired -> Open`, nor introduces any new V01–V09 violation absent in `old`.
 //!    - **V06 (Liveness & Deadlock Checks):** Provably flags `WaitForAll` joins wired to mutually
 //!      exclusive branch ports (`Branch.yes`/`no`, `RunTests.yes`/`no`, `Build.yes`/`no`,
 //!      `AskMeFirst.approved`/`declined`, `LoopUntil.done`/`gaveUp`, tool `then`/`failed`) as a
 //!      hard error, and emits an advisory diagnostic for background/headless triggers configured
 //!      with `OnBudget::Pause`.
+//!    - **V07 (Static Worktree Lifecycle & Conflict Gating):** Proves isolated agents
+//!      (`own_worktree: true`) with `merge: Some(MergeMode::Review)` never feed into
+//!      `Commit`/`OpenPullRequest` (blocking), and advises when isolated merging agents publish
+//!      without an intermediate verification/approval/branch gate (with deterministic 1-click
+//!      `repair_ops`).
+//!    - **V08 (Static Output-Schema ↔ `Condition::Field` Verification):** Validates every
+//!      agent's JSON Schema / JTD `output` schema and verifies dot-separated `Condition::Field`
+//!      references on `Branch`/`LoopUntil` exist in upstream declared schemas.
+//!    - **V09 (Static Ownership Partitioning `owns`):** Validates project-relative ownership
+//!      globs, rejects overlapping `owns` across concurrent writers, and proves write-disjoint
+//!      shared-worktree writers safe under V03.
 //! 2. **Independent Z3 SMT-LIB2 Encoder & Cross-Checker (`emit_taint_smtlib2`, `verify_taint_with_z3`):**
 //!    Encodes the exact interprocedural port-aware CFG taint-reachability proof obligation in
 //!    standard `QF_LIA` SMT-LIB2 with injective index symbols (`n_0`, `n_1`, ...) over the exact
@@ -50,10 +61,12 @@ use std::{
     process::{Command, Stdio},
 };
 
+use serde_json::Value as Json;
+
 use crate::{
     model::{
-        AfterLimit, Builtin, Flow, Graph, McpGrants, MergeMode, NoAnswer, Node, NodeId, NodeKind, OnBudget, ReportWhen, SwarmId, TalkMode,
-        Wire, WireKind,
+        AfterLimit, AgentNode, Builtin, Condition, Flow, Graph, McpGrants, MergeMode, NoAnswer, Node, NodeId, NodeKind, OnBudget,
+        ReportWhen, SwarmId, TalkMode, Wire, WireKind,
     },
     ops::{FlowOp, NodePatch, StepSpec},
 };
@@ -68,12 +81,19 @@ pub struct VerifyPolicy {
     pub enforce_taint: bool,
     /// Enforce V02: every `OpenPullRequest` / `Commit { push: true }` must be dominated by `AskMeFirst`.
     pub require_approval_for_push: bool,
-    /// Enforce V03: parallel `EditFiles` branches / concurrent copies must use `own_worktree: true`.
+    /// Enforce V03: parallel `EditFiles` branches / concurrent copies must use `own_worktree: true`
+    /// unless provably ownership-disjoint under V09.
     pub enforce_worktree_linearity: bool,
     /// Enforce V04: mutating steps after `RunTests`/`Build` invalidate test witness before Commit/PR.
     pub enforce_test_witness: bool,
     /// Enforce V06: liveness & deadlock checks (mutually exclusive `WaitForAll`, headless `OnBudget::Pause`).
     pub enforce_liveness: bool,
+    /// Enforce V07: isolated worktree merge lifecycle and publish gating.
+    pub enforce_worktree_lifecycle: bool,
+    /// Enforce V08: agent `output` schemas and `Branch`/`LoopUntil` `Condition::Field` paths.
+    pub enforce_output_schema: bool,
+    /// Enforce V09: agent `owns` globs and concurrent ownership partitioning.
+    pub enforce_ownership_partition: bool,
 }
 
 impl Default for VerifyPolicy {
@@ -84,6 +104,9 @@ impl Default for VerifyPolicy {
             enforce_worktree_linearity: true,
             enforce_test_witness: true,
             enforce_liveness: true,
+            enforce_worktree_lifecycle: true,
+            enforce_output_schema: true,
+            enforce_ownership_partition: true,
         }
     }
 }
@@ -114,6 +137,19 @@ pub enum Violation {
     MutuallyExclusiveJoin { join: NodeId, branch: NodeId, ports: Vec<String>, reason: String },
     /// V06 (advisory): Background/headless trigger configured with `OnBudget::Pause`.
     HeadlessBudgetPause { trigger: NodeId, reason: String },
+    /// V07 (blocking): Isolated agent (`own_worktree: true`) has `merge: Some(MergeMode::Review)`
+    /// (changes are held for manual review and not merged) yet feeds `Commit`/`OpenPullRequest`.
+    UnmergedWorktreePublish { agent: NodeId, sink: NodeId, reason: String },
+    /// V07 (advisory): Isolated merging agent feeds `Commit`/`OpenPullRequest` without an intermediate gate.
+    UngatedWorktreePublish { agent: NodeId, sink: NodeId, reason: String },
+    /// V08 (blocking): Agent declares a malformed or empty `output` schema.
+    InvalidOutputSchema { node: NodeId, reason: String },
+    /// V08 (blocking): `Branch`/`LoopUntil` `Condition::Field` references a field absent from upstream schemas.
+    UnknownFieldReference { node: NodeId, field: String, available: Vec<String>, upstream: Vec<NodeId> },
+    /// V09 (blocking): Agent declares an invalid or unsafe `owns` glob pattern.
+    InvalidOwnershipGlob { node: NodeId, pattern: String, reason: String },
+    /// V09 (blocking): Concurrent agents declare overlapping `owns` globs.
+    OverlappingOwnership { parallel: NodeId, left: NodeId, right: NodeId, left_glob: String, right_glob: String },
 }
 
 impl Violation {
@@ -125,6 +161,9 @@ impl Violation {
             Violation::AliasedWorktree { .. } => "V03",
             Violation::StaleTestWitness { .. } => "V04",
             Violation::MutuallyExclusiveJoin { .. } | Violation::HeadlessBudgetPause { .. } => "V06",
+            Violation::UnmergedWorktreePublish { .. } | Violation::UngatedWorktreePublish { .. } => "V07",
+            Violation::InvalidOutputSchema { .. } | Violation::UnknownFieldReference { .. } => "V08",
+            Violation::InvalidOwnershipGlob { .. } | Violation::OverlappingOwnership { .. } => "V09",
         }
     }
 
@@ -136,7 +175,13 @@ impl Violation {
             Violation::ApprovalReplay { .. }
             | Violation::AliasedWorktree { .. }
             | Violation::MutuallyExclusiveJoin { .. }
-            | Violation::HeadlessBudgetPause { .. } => &[],
+            | Violation::HeadlessBudgetPause { .. }
+            | Violation::UnmergedWorktreePublish { .. }
+            | Violation::UngatedWorktreePublish { .. }
+            | Violation::InvalidOutputSchema { .. }
+            | Violation::UnknownFieldReference { .. }
+            | Violation::InvalidOwnershipGlob { .. }
+            | Violation::OverlappingOwnership { .. } => &[],
         }
     }
 
@@ -151,6 +196,9 @@ impl Violation {
     /// - **V03** (`AliasedWorktree`) on explicit structural concurrency (`Parallel` nodes or
     ///   `RunsNext` multi-branch fan-outs launching shared-worktree writers).
     /// - **V06** (`MutuallyExclusiveJoin`: provable `WaitForAll` deadlock).
+    /// - **V07** (`UnmergedWorktreePublish`: isolated agent with `merge: Review` feeding publish).
+    /// - **V08** (`InvalidOutputSchema`, `UnknownFieldReference`).
+    /// - **V09** (`InvalidOwnershipGlob`, `OverlappingOwnership`).
     ///
     /// Advisory diagnostics (non-blocking warnings):
     /// - **V01** on interactive `OnPrompt` flows where in-flow `Web`/`Browser` taint reaches
@@ -160,6 +208,7 @@ impl Violation {
     ///   under a `TeamLead` or `Agent`, such as the built-in `Flock` and `web-app-team` templates).
     /// - **V04** (`StaleTestWitness`).
     /// - **V06** (`HeadlessBudgetPause`: background/headless trigger using `OnBudget::Pause`).
+    /// - **V07** (`UngatedWorktreePublish`: isolated merging agent feeding publish without a gate).
     pub fn tier(&self, flow: &Flow) -> ViolationTier {
         match self {
             Violation::TaintedSink { sink, sources, .. } => match resolve_scoped_node(flow, sink) {
@@ -177,11 +226,17 @@ impl Violation {
                     ViolationTier::Blocking
                 }
             }
-            Violation::MutuallyExclusiveJoin { .. } => ViolationTier::Blocking,
+            Violation::MutuallyExclusiveJoin { .. }
+            | Violation::UnmergedWorktreePublish { .. }
+            | Violation::InvalidOutputSchema { .. }
+            | Violation::UnknownFieldReference { .. }
+            | Violation::InvalidOwnershipGlob { .. }
+            | Violation::OverlappingOwnership { .. } => ViolationTier::Blocking,
             Violation::MissingApprovalDominance { .. }
             | Violation::ApprovalReplay { .. }
             | Violation::StaleTestWitness { .. }
-            | Violation::HeadlessBudgetPause { .. } => ViolationTier::Advisory,
+            | Violation::HeadlessBudgetPause { .. }
+            | Violation::UngatedWorktreePublish { .. } => ViolationTier::Advisory,
         }
     }
 }
@@ -211,6 +266,29 @@ impl std::fmt::Display for Violation {
             }
             Violation::HeadlessBudgetPause { trigger, reason } => {
                 write!(f, "HeadlessBudgetPause: `{trigger}` ({reason})")
+            }
+            Violation::UnmergedWorktreePublish { agent, sink, reason } => {
+                write!(f, "UnmergedWorktreePublish: isolated `{agent}` feeds `{sink}` without merge ({reason})")
+            }
+            Violation::UngatedWorktreePublish { agent, sink, reason } => {
+                write!(f, "UngatedWorktreePublish: isolated `{agent}` feeds `{sink}` without an intermediate gate ({reason})")
+            }
+            Violation::InvalidOutputSchema { node, reason } => {
+                write!(f, "InvalidOutputSchema: `{node}` has an invalid output schema ({reason})")
+            }
+            Violation::UnknownFieldReference { node, field, available, upstream } => {
+                let avail = if available.is_empty() { "none".to_owned() } else { available.join(", ") };
+                let ups = upstream.iter().map(|u| u.as_str()).collect::<Vec<_>>().join(", ");
+                write!(f, "UnknownFieldReference: `{node}` references `{field}` not in upstream [{ups}] schema (available: {avail})")
+            }
+            Violation::InvalidOwnershipGlob { node, pattern, reason } => {
+                write!(f, "InvalidOwnershipGlob: `{node}` has invalid owns pattern `{pattern}` ({reason})")
+            }
+            Violation::OverlappingOwnership { parallel, left, right, left_glob, right_glob } => {
+                write!(
+                    f,
+                    "OverlappingOwnership: concurrent `{left}` (`{left_glob}`) and `{right}` (`{right_glob}`) overlap under `{parallel}`"
+                )
             }
         }
     }
@@ -277,18 +355,6 @@ fn is_direct_taint_source(node: &Node) -> bool {
         }
         _ => false,
     }
-}
-
-fn swarm_has_shared_mutator(flow: &Flow, swarm_id: &SwarmId, visited: &mut BTreeSet<SwarmId>) -> bool {
-    if !visited.insert(swarm_id.clone()) {
-        return false;
-    }
-    let Some(swarm) = flow.swarms.get(swarm_id) else { return false };
-    swarm.graph.nodes.iter().any(|n| {
-        !n.off
-            && (n.kind.agent().is_some_and(|a| a.tools.builtin.contains(&Builtin::EditFiles) && !a.limits.own_worktree)
-                || matches!(&n.kind, NodeKind::Swarm { swarm } if swarm_has_shared_mutator(flow, swarm, visited)))
-    })
 }
 
 fn swarm_has_mutator(flow: &Flow, swarm_id: &SwarmId, visited: &mut BTreeSet<SwarmId>) -> bool {
@@ -1155,13 +1221,14 @@ pub fn verify_flow(flow: &Flow, policy: VerifyPolicy) -> ProofReport {
         }
     }
 
-    // --- 4. V03: Linear WorktreeLease Exclusivity (top-level + all active reachable swarms) ---
-    if policy.enforce_worktree_linearity {
-        check_v03_in_graph(flow, &flow.graph, None, &mut violations);
-        let referenced = active_swarms(flow);
+    let referenced = active_swarms(flow);
+
+    // --- 4. V03 & V09: Linear WorktreeLease Exclusivity & Ownership Partitioning (top-level + active swarms) ---
+    if policy.enforce_worktree_linearity || policy.enforce_ownership_partition {
+        check_v03_v09_in_graph(flow, &flow.graph, None, policy, &mut violations);
         for (sid, swarm) in &flow.swarms {
             if referenced.contains(sid) {
-                check_v03_in_graph(flow, &swarm.graph, Some(sid.as_str()), &mut violations);
+                check_v03_v09_in_graph(flow, &swarm.graph, Some(sid.as_str()), policy, &mut violations);
             }
         }
     }
@@ -1219,6 +1286,26 @@ pub fn verify_flow(flow: &Flow, policy: VerifyPolicy) -> ProofReport {
     if policy.enforce_liveness {
         check_v06_mutually_exclusive_joins(&exp, &analysis, &mut violations);
         check_v06_headless_budget_pause(flow, &mut violations);
+    }
+
+    // --- 7. V07: Static Worktree Lifecycle & Conflict Gating ---
+    if policy.enforce_worktree_lifecycle {
+        check_v07_in_graph(flow, &flow.graph, None, &mut violations);
+        for (sid, swarm) in &flow.swarms {
+            if referenced.contains(sid) {
+                check_v07_in_graph(flow, &swarm.graph, Some(sid.as_str()), &mut violations);
+            }
+        }
+    }
+
+    // --- 8. V08: Static Output-Schema & Condition::Field Verification ---
+    if policy.enforce_output_schema {
+        check_v08_in_graph(flow, &flow.graph, None, &mut violations);
+        for (sid, swarm) in &flow.swarms {
+            if referenced.contains(sid) {
+                check_v08_in_graph(flow, &swarm.graph, Some(sid.as_str()), &mut violations);
+            }
+        }
     }
 
     // Silence unused helper warning if only used by direct callers.
@@ -1291,26 +1378,40 @@ fn compute_top_dominators(graph: &Graph) -> BTreeMap<NodeId, BTreeSet<NodeId>> {
     dom
 }
 
-fn check_v03_in_graph(flow: &Flow, graph: &Graph, scope: Option<&str>, violations: &mut Vec<Violation>) {
+fn check_v03_v09_in_graph(flow: &Flow, graph: &Graph, scope: Option<&str>, policy: VerifyPolicy, violations: &mut Vec<Violation>) {
     let nodes: BTreeMap<NodeId, &Node> = graph.nodes.iter().map(|n| (n.id.clone(), n)).collect();
     let reach_adj = reachability_edges(graph);
     let ctrl_adj = control_edges(graph, &nodes, false);
     let entries = entry_nodes_in(graph);
     let reachable = bfs_reachable(&entries, &reach_adj);
 
-    let is_shared_mutator_node = |nid: &NodeId| {
-        nodes.get(nid).is_some_and(|n| {
-            !n.off
-                && (n.kind.agent().is_some_and(|a| a.tools.builtin.contains(&Builtin::EditFiles) && !a.limits.own_worktree)
-                    || matches!(&n.kind, NodeKind::Swarm { swarm } if swarm_has_shared_mutator(flow, swarm, &mut BTreeSet::new())))
-        })
-    };
+    if policy.enforce_ownership_partition {
+        for node in &graph.nodes {
+            if node.off {
+                continue;
+            }
+            if let Some(a) = node.kind.agent() {
+                for pattern in &a.limits.owns {
+                    if let Err(reason) = validate_ownership_glob(pattern) {
+                        violations.push(Violation::InvalidOwnershipGlob {
+                            node: scope_id(scope, &node.id),
+                            pattern: pattern.clone(),
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let mut seen_v03: BTreeSet<(NodeId, Vec<NodeId>)> = BTreeSet::new();
+    let mut seen_v09: BTreeSet<(NodeId, NodeId, NodeId)> = BTreeSet::new();
+    let mut ctx = ConcurrencyCheck { flow, scope, nodes: &nodes, policy, seen_v03: &mut seen_v03, seen_v09: &mut seen_v09, violations };
     for node in &graph.nodes {
         if !reachable.contains(&node.id) || node.off {
             continue;
         }
-        // 4a. Parallel lanes sharing the working tree.
+        // 4a. Parallel lanes sharing the working tree or overlapping `owns`.
         if matches!(node.kind, NodeKind::Parallel { .. }) {
             let lane_starts: Vec<NodeId> = graph
                 .wires
@@ -1318,82 +1419,47 @@ fn check_v03_in_graph(flow: &Flow, graph: &Graph, scope: Option<&str>, violation
                 .filter(|w| w.from.node == node.id && w.kind == WireKind::HandsWorkTo)
                 .map(|w| w.to.node.clone())
                 .collect();
-            let mut shared_mutators: Vec<NodeId> = Vec::new();
-            let mut lanes_with_shared_mut = 0usize;
-            for start in &lane_starts {
-                let sub = bfs_until_join(start, &ctrl_adj, graph, &nodes);
-                let mut lane_muts: Vec<NodeId> = sub.into_iter().filter(|nid| is_shared_mutator_node(nid)).collect();
-                if !lane_muts.is_empty() {
-                    lanes_with_shared_mut += 1;
-                    shared_mutators.append(&mut lane_muts);
-                }
-            }
-            if lanes_with_shared_mut >= 2 {
-                shared_mutators.sort();
-                shared_mutators.dedup();
-                let p = scope_id(scope, &node.id);
-                let agents: Vec<NodeId> = shared_mutators.iter().map(|a| scope_id(scope, a)).collect();
-                if seen_v03.insert((p.clone(), agents.clone())) {
-                    violations.push(Violation::AliasedWorktree { parallel: p, agents });
-                }
-            }
+            let groups: Vec<Vec<NodeId>> =
+                lane_starts.iter().map(|start| bfs_until_join(start, &ctrl_adj, graph, &nodes).into_iter().collect()).collect();
+            ctx.check_groups(&node.id, &groups);
         }
         // 4b. Single EditFiles agent with `copies > 1` and `own_worktree == false`.
-        if let Some(a) = node.kind.agent()
+        if policy.enforce_worktree_linearity
+            && let Some(a) = node.kind.agent()
             && a.tools.builtin.contains(&Builtin::EditFiles)
             && !a.limits.own_worktree
             && a.limits.copies > 1
         {
             let p = scope_id(scope, &node.id);
             let agents = vec![p.clone()];
-            if seen_v03.insert((p.clone(), agents.clone())) {
-                violations.push(Violation::AliasedWorktree { parallel: p, agents });
+            if ctx.seen_v03.insert((p.clone(), agents.clone())) {
+                ctx.violations.push(Violation::AliasedWorktree { parallel: p, agents });
             }
         }
-        // 4c. TeamLead / delegator handing work (`hands`) to >=2 shared-worktree EditFiles children.
+        // 4c. TeamLead / delegator handing work (`hands`) to >=2 children.
         if node.kind.agent().is_some() {
-            let mut shared_children: Vec<NodeId> = graph
+            let mut children: Vec<NodeId> = graph
                 .wires
                 .iter()
                 .filter(|w| w.from.node == node.id && w.kind == WireKind::HandsWorkTo && w.from.port.as_str() == "hands")
                 .map(|w| w.to.node.clone())
-                .filter(|cid| is_shared_mutator_node(cid))
                 .collect();
-            shared_children.sort();
-            shared_children.dedup();
-            if shared_children.len() >= 2 {
-                let p = scope_id(scope, &node.id);
-                let agents: Vec<NodeId> = shared_children.iter().map(|a| scope_id(scope, a)).collect();
-                if seen_v03.insert((p.clone(), agents.clone())) {
-                    violations.push(Violation::AliasedWorktree { parallel: p, agents });
-                }
+            children.sort();
+            children.dedup();
+            if children.len() >= 2 {
+                let groups: Vec<Vec<NodeId>> = children.into_iter().map(|c| vec![c]).collect();
+                ctx.check_groups(&node.id, &groups);
             }
         }
-        // 4d. Single `RunsNext` output port fanning out in parallel to >=2 branches with shared writers.
+        // 4d. Single `RunsNext` output port fanning out in parallel to >=2 branches.
         let by_port = runs_next_targets_by_port(graph, &node.id);
         for targets in by_port.into_values() {
             if targets.len() < 2 {
                 continue;
             }
-            let mut shared_mutators: Vec<NodeId> = Vec::new();
-            let mut branches_with_mut = 0usize;
-            for start in &targets {
-                let sub = bfs_until_join(start, &ctrl_adj, graph, &nodes);
-                let mut branch_muts: Vec<NodeId> = sub.into_iter().filter(|nid| is_shared_mutator_node(nid)).collect();
-                if !branch_muts.is_empty() {
-                    branches_with_mut += 1;
-                    shared_mutators.append(&mut branch_muts);
-                }
-            }
-            if branches_with_mut >= 2 {
-                shared_mutators.sort();
-                shared_mutators.dedup();
-                let p = scope_id(scope, &node.id);
-                let agents: Vec<NodeId> = shared_mutators.iter().map(|a| scope_id(scope, a)).collect();
-                if seen_v03.insert((p.clone(), agents.clone())) {
-                    violations.push(Violation::AliasedWorktree { parallel: p, agents });
-                }
-            }
+            let groups: Vec<Vec<NodeId>> =
+                targets.iter().map(|start| bfs_until_join(start, &ctrl_adj, graph, &nodes).into_iter().collect()).collect();
+            ctx.check_groups(&node.id, &groups);
         }
     }
 }
@@ -1564,6 +1630,164 @@ fn check_v06_headless_budget_pause(flow: &Flow, violations: &mut Vec<Violation>)
     }
 }
 
+/// V07: Static Worktree Lifecycle & Conflict Gating.
+///
+/// In Dove, `AgentLimits::merge == None` inherits `isolation.merge` (default `MergeMode::Patch`,
+/// which merges). Only `Some(MergeMode::Review)` holds changes in the worktree without merging.
+fn check_v07_in_graph(flow: &Flow, graph: &Graph, scope: Option<&str>, violations: &mut Vec<Violation>) {
+    let nodes: BTreeMap<NodeId, &Node> = graph.nodes.iter().map(|n| (n.id.clone(), n)).collect();
+    let reach_adj = reachability_edges(graph);
+    let entries = entry_nodes_in(graph);
+    let reachable = bfs_reachable(&entries, &reach_adj);
+
+    let publish_sinks: Vec<NodeId> = reachable
+        .iter()
+        .filter(|id| nodes.get(*id).is_some_and(|n| !n.off && matches!(n.kind, NodeKind::Commit { .. } | NodeKind::OpenPullRequest { .. })))
+        .cloned()
+        .collect();
+    if publish_sinks.is_empty() {
+        return;
+    }
+
+    let fwd_all = forward_non_retry_edges(graph);
+    let ungated_ctrl = ungated_publish_control_edges(graph, &nodes);
+    let mut seen_unmerged: BTreeSet<(NodeId, NodeId)> = BTreeSet::new();
+    let mut seen_ungated: BTreeSet<(NodeId, NodeId)> = BTreeSet::new();
+
+    for node in &graph.nodes {
+        if !reachable.contains(&node.id) || node.off {
+            continue;
+        }
+        if let Some(agent) = node.kind.agent()
+            && agent.limits.own_worktree
+        {
+            if agent.limits.merge == Some(MergeMode::Review) {
+                let reach_from = bfs_reachable(std::slice::from_ref(&node.id), &fwd_all);
+                for sink in &publish_sinks {
+                    if sink != &node.id && reach_from.contains(sink) {
+                        let a_id = scope_id(scope, &node.id);
+                        let s_id = scope_id(scope, sink);
+                        if seen_unmerged.insert((a_id.clone(), s_id.clone())) {
+                            violations.push(Violation::UnmergedWorktreePublish {
+                                agent: a_id,
+                                sink: s_id,
+                                reason:
+                                    "isolated worktree has merge: Review (changes are held for manual review and not merged before publish)"
+                                        .into(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                let ungated_reach = bfs_reachable(std::slice::from_ref(&node.id), &ungated_ctrl);
+                for sink in &publish_sinks {
+                    if sink != &node.id && ungated_reach.contains(sink) {
+                        let a_id = scope_id(scope, &node.id);
+                        let s_id = scope_id(scope, sink);
+                        if seen_ungated.insert((a_id.clone(), s_id.clone())) {
+                            violations.push(Violation::UngatedWorktreePublish {
+                                agent: a_id,
+                                sink: s_id,
+                                reason: "feeds publish sink directly without an intermediate RunTests, Build, Branch, or AskMeFirst gate"
+                                    .into(),
+                            });
+                        }
+                    }
+                }
+            }
+        } else if let NodeKind::Swarm { swarm } = &node.kind {
+            let reach_from = bfs_reachable(std::slice::from_ref(&node.id), &fwd_all);
+            let mut inner_unmerged = Vec::new();
+            collect_swarm_unmerged_isolated(flow, swarm, &mut BTreeSet::new(), &mut inner_unmerged);
+            for inner_agent in inner_unmerged {
+                for sink in &publish_sinks {
+                    if reach_from.contains(sink) {
+                        let s_id = scope_id(scope, sink);
+                        if seen_unmerged.insert((inner_agent.clone(), s_id.clone())) {
+                            violations.push(Violation::UnmergedWorktreePublish {
+                                agent: inner_agent.clone(),
+                                sink: s_id,
+                                reason: "isolated swarm worktree has merge: Review (changes are held for manual review and not merged before publish)".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// V08: Static Output-Schema & `Condition::Field` Verification.
+fn check_v08_in_graph(flow: &Flow, graph: &Graph, scope: Option<&str>, violations: &mut Vec<Violation>) {
+    let reach_adj = reachability_edges(graph);
+    let entries = entry_nodes_in(graph);
+    let reachable = bfs_reachable(&entries, &reach_adj);
+
+    let mut invalid_schema_nodes: BTreeSet<NodeId> = BTreeSet::new();
+    for node in &graph.nodes {
+        if node.off {
+            continue;
+        }
+        if let Some(agent) = node.kind.agent()
+            && let Some(schema) = &agent.output
+            && let Err(reason) = validate_output_schema(schema)
+        {
+            let nid = scope_id(scope, &node.id);
+            invalid_schema_nodes.insert(nid.clone());
+            violations.push(Violation::InvalidOutputSchema { node: nid, reason });
+        }
+    }
+    for node in &graph.nodes {
+        if !reachable.contains(&node.id) || node.off {
+            continue;
+        }
+        let (path, is_loop) = match &node.kind {
+            NodeKind::Branch { condition: Condition::Field { path, .. } } => (path, false),
+            NodeKind::LoopUntil { condition: Condition::Field { path, .. }, .. } => (path, true),
+            _ => continue,
+        };
+        let traced = trace_field_producers(flow, graph, scope, &node.id, is_loop);
+        if traced.has_untyped_producer || traced.agents.is_empty() {
+            continue;
+        }
+        // Only enforce when ALL upstream feeding agents declare a valid `output` schema.
+        if traced.agents.iter().any(|(_, agent)| agent.output.is_none()) {
+            continue;
+        }
+        if traced.agents.iter().any(|(aid, agent)| {
+            invalid_schema_nodes.contains(aid) || agent.output.as_ref().is_some_and(|s| validate_output_schema(s).is_err())
+        }) {
+            continue;
+        }
+        let segments = parse_field_segments(path);
+        let matched = segments.as_ref().is_some_and(|segs| {
+            traced.agents.iter().any(|(_, agent)| {
+                agent
+                    .output
+                    .as_ref()
+                    .is_some_and(|schema| matches!(resolve_schema_path(schema, segs, 0), PathMatch::Declared | PathMatch::DynamicAllowed))
+            })
+        });
+        if !matched {
+            let mut available_set = BTreeSet::new();
+            for (_, agent) in &traced.agents {
+                if let Some(schema) = &agent.output {
+                    collect_schema_fields(schema, "", 0, &mut available_set);
+                }
+            }
+            let mut upstream: Vec<NodeId> = traced.agents.into_iter().map(|(id, _)| id).collect();
+            upstream.sort();
+            upstream.dedup();
+            violations.push(Violation::UnknownFieldReference {
+                node: scope_id(scope, &node.id),
+                field: path.clone(),
+                available: available_set.into_iter().collect(),
+                upstream,
+            });
+        }
+    }
+}
+
 /// Split a scoped violation node ID (`swarm/node` or `node`) safely by checking
 /// whether the prefix matches an actual swarm key in `flow`.
 fn split_scoped(flow: &Flow, raw: &NodeId) -> (Option<String>, String) {
@@ -1707,34 +1931,44 @@ pub fn repair_ops(flow: &Flow, report: &ProofReport) -> Vec<FlowOp> {
         try_apply(&mut working, &mut ops, FlowOp::SetBudgetPolicy { on_budget: OnBudget::Stop });
     }
 
-    // --- Phase 1: V03 (AliasedWorktree) — isolate shared writers (resolving Swarm inner writers) ---
+    // --- Phase 1: V03 (AliasedWorktree) & V07 blocking (UnmergedWorktreePublish) ---
     for v in &report.violations {
-        if let Violation::AliasedWorktree { agents, .. } = v {
-            for a in agents {
-                let (scope, id) = split_scoped(&working, a);
-                let mut targets: Vec<(Option<String>, String)> = Vec::new();
-                if let Some(g) = graph_for_scope(&working, scope.as_deref())
-                    && let Some(node) = g.node(&NodeId::new(&id))
-                {
-                    match &node.kind {
-                        NodeKind::Agent(_) | NodeKind::TeamLead(_) => targets.push((scope.clone(), id.clone())),
-                        NodeKind::Swarm { swarm } => {
-                            collect_swarm_shared_mutators(&working, swarm, &mut BTreeSet::new(), &mut targets);
+        match v {
+            Violation::AliasedWorktree { agents, .. } => {
+                for a in agents {
+                    let (scope, id) = split_scoped(&working, a);
+                    let mut targets: Vec<(Option<String>, String)> = Vec::new();
+                    if let Some(g) = graph_for_scope(&working, scope.as_deref())
+                        && let Some(node) = g.node(&NodeId::new(&id))
+                    {
+                        match &node.kind {
+                            NodeKind::Agent(_) | NodeKind::TeamLead(_) => targets.push((scope.clone(), id.clone())),
+                            NodeKind::Swarm { swarm } => {
+                                collect_swarm_shared_mutators(&working, swarm, &mut BTreeSet::new(), &mut targets);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                for (t_scope, t_id) in targets {
-                    if fixed_worktree.insert((t_scope.clone(), t_id.clone())) {
-                        let op = FlowOp::UpdateNode {
-                            id: t_id,
-                            scope: t_scope,
-                            patch: NodePatch { own_worktree: Some(true), merge: Some(MergeMode::Patch), ..Default::default() },
-                        };
-                        try_apply(&mut working, &mut ops, op);
+                    for (t_scope, t_id) in targets {
+                        if fixed_worktree.insert((t_scope.clone(), t_id.clone())) {
+                            let op = FlowOp::UpdateNode {
+                                id: t_id,
+                                scope: t_scope,
+                                patch: NodePatch { own_worktree: Some(true), merge: Some(MergeMode::Patch), ..Default::default() },
+                            };
+                            try_apply(&mut working, &mut ops, op);
+                        }
                     }
                 }
             }
+            Violation::UnmergedWorktreePublish { agent, .. } => {
+                let (scope, id) = split_scoped(&working, agent);
+                if fixed_worktree.insert((scope.clone(), id.clone())) {
+                    let op = FlowOp::UpdateNode { id, scope, patch: NodePatch { merge: Some(MergeMode::Patch), ..Default::default() } };
+                    try_apply(&mut working, &mut ops, op);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1935,6 +2169,48 @@ pub fn repair_ops(flow: &Flow, report: &ProofReport) -> Vec<FlowOp> {
                 patch: NodePatch { report_when: Some(ReportWhen::OnSuccess), ..Default::default() },
             };
             try_apply(&mut working, &mut ops, op);
+        }
+    }
+
+    // --- Phase 4: V07 advisory (UngatedWorktreePublish) — splice RunTests before ungated publish sinks ---
+    let post_v02 = verify_flow(&working, VerifyPolicy::default());
+    let mut gated_publish_edges: BTreeSet<(Option<String>, String, String, String)> = BTreeSet::new();
+    for v in &post_v02.violations {
+        if let Violation::UngatedWorktreePublish { agent, sink, .. } = v {
+            let (agent_scope, agent_id) = split_scoped(&working, agent);
+            let (sink_scope, sink_id) = split_scoped(&working, sink);
+            if agent_scope != sink_scope {
+                continue;
+            }
+            let edge = {
+                let Some(g) = graph_for_scope(&working, sink_scope.as_deref()) else { continue };
+                let nodes_map: BTreeMap<NodeId, &Node> = g.nodes.iter().map(|n| (n.id.clone(), n)).collect();
+                let ungated_ctrl = ungated_publish_control_edges(g, &nodes_map);
+                let agent_nid = NodeId::new(&agent_id);
+                let sink_nid = NodeId::new(&sink_id);
+                shortest_path_avoiding_generic(std::slice::from_ref(&agent_nid), &sink_nid, &ungated_ctrl, |_| false).and_then(|path| {
+                    path.windows(2).rev().find_map(|pair| {
+                        g.wires
+                            .iter()
+                            .find(|w| w.from.node == pair[0] && w.to.node == pair[1] && w.retry.is_none() && w.kind == WireKind::RunsNext)
+                            .map(|w| (pair[0].as_str().to_owned(), pair[1].as_str().to_owned(), w.from.port.as_str().to_owned()))
+                    })
+                })
+            };
+            if let Some((from_id, to_id, from_port)) = edge
+                && gated_publish_edges.insert((sink_scope.clone(), from_id.clone(), to_id.clone(), from_port.clone()))
+            {
+                let Some(g) = graph_for_scope(&working, sink_scope.as_deref()) else { continue };
+                let tests_id = fresh_node_id(g, "tests");
+                let op = FlowOp::InsertBetween {
+                    from: from_id,
+                    to: to_id,
+                    from_port: Some(from_port),
+                    scope: sink_scope,
+                    step: StepSpec::RunTests { id: Some(tests_id), title: "Verify worktree changes".into(), command: None, filter: None },
+                };
+                try_apply(&mut working, &mut ops, op);
+            }
         }
     }
 
@@ -2226,6 +2502,1353 @@ fn shortest_path_avoiding_generic<T: Ord + Clone>(
         }
     }
     None
+}
+
+// ===========================================================================
+// V07: Worktree lifecycle & conflict gating helpers
+// ===========================================================================
+
+/// All forward non-retry control and data wires (excluding `CanTalk`).
+fn forward_non_retry_edges(graph: &Graph) -> BTreeMap<NodeId, Vec<NodeId>> {
+    let mut adj: BTreeMap<NodeId, Vec<NodeId>> = graph.nodes.iter().map(|n| (n.id.clone(), Vec::new())).collect();
+    for w in &graph.wires {
+        if w.kind == WireKind::CanTalk || w.retry.is_some() {
+            continue;
+        }
+        if let Some(list) = adj.get_mut(&w.from.node)
+            && !list.contains(&w.to.node)
+        {
+            list.push(w.to.node.clone());
+        }
+    }
+    adj
+}
+
+/// Whether leaving `from_node` along `wire` crosses an intermediate verification,
+/// approval, or branch gate before publishing isolated worktree changes.
+fn is_publish_gate_edge(graph: &Graph, from_node: &Node, wire: &Wire) -> bool {
+    if from_node.off {
+        return false;
+    }
+    let port = wire.from.port.as_str();
+    match &from_node.kind {
+        NodeKind::RunTests { .. } | NodeKind::Build { .. } => port == "yes" && !has_go_on_bypass(graph, &from_node.id),
+        NodeKind::Branch { .. } => matches!(port, "yes" | "no") && !has_go_on_bypass(graph, &from_node.id),
+        NodeKind::AskMeFirst { if_no_answer, .. } => *if_no_answer != NoAnswer::Approve && port == "approved",
+        _ => false,
+    }
+}
+
+/// Forward control edges omitting edges that pass through an active publish gate
+/// (`RunTests.yes`, `Build.yes`, `Branch.yes|no`, `AskMeFirst.approved`).
+fn ungated_publish_control_edges(graph: &Graph, nodes: &BTreeMap<NodeId, &Node>) -> BTreeMap<NodeId, Vec<NodeId>> {
+    let mut adj: BTreeMap<NodeId, Vec<NodeId>> = graph.nodes.iter().map(|n| (n.id.clone(), Vec::new())).collect();
+    for w in &graph.wires {
+        if !is_control_wire(w, nodes) || w.retry.is_some() {
+            continue;
+        }
+        if nodes.get(&w.from.node).is_some_and(|n| is_publish_gate_edge(graph, n, w)) {
+            continue;
+        }
+        if let Some(list) = adj.get_mut(&w.from.node)
+            && !list.contains(&w.to.node)
+        {
+            list.push(w.to.node.clone());
+        }
+    }
+    adj
+}
+
+fn collect_swarm_unmerged_isolated(flow: &Flow, swarm_id: &SwarmId, visited: &mut BTreeSet<SwarmId>, out: &mut Vec<NodeId>) {
+    if !visited.insert(swarm_id.clone()) {
+        return;
+    }
+    let Some(swarm) = flow.swarms.get(swarm_id) else { return };
+    for node in &swarm.graph.nodes {
+        if node.off {
+            continue;
+        }
+        if let Some(a) = node.kind.agent()
+            && a.limits.own_worktree
+            && a.limits.merge == Some(MergeMode::Review)
+        {
+            out.push(scope_id(Some(swarm_id.as_str()), &node.id));
+        } else if let NodeKind::Swarm { swarm: inner } = &node.kind {
+            collect_swarm_unmerged_isolated(flow, inner, visited, out);
+        }
+    }
+}
+
+// ===========================================================================
+// V08: Output-Schema validation & Condition::Field resolution
+// ===========================================================================
+
+const MAX_SCHEMA_DEPTH: usize = 32;
+
+const JSON_SCHEMA_TYPES: &[&str] = &["string", "number", "integer", "boolean", "object", "array", "null"];
+const JTD_TYPES: &[&str] = &["boolean", "string", "timestamp", "float32", "float64", "int8", "uint8", "int16", "uint16", "int32", "uint32"];
+const STRUCTURAL_SCHEMA_KEYWORDS: &[&str] = &[
+    "type",
+    "properties",
+    "optionalProperties",
+    "elements",
+    "items",
+    "prefixItems",
+    "values",
+    "enum",
+    "const",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "discriminator",
+    "additionalProperties",
+    "patternProperties",
+    "$ref",
+    "ref",
+];
+const ALL_RECOGNIZED_SCHEMA_KEYWORDS: &[&str] = &[
+    "type",
+    "properties",
+    "optionalProperties",
+    "additionalProperties",
+    "required",
+    "items",
+    "prefixItems",
+    "elements",
+    "values",
+    "enum",
+    "const",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "discriminator",
+    "mapping",
+    "nullable",
+    "definitions",
+    "$defs",
+    "$ref",
+    "ref",
+    "$schema",
+    "$id",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "metadata",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "minProperties",
+    "maxProperties",
+    "patternProperties",
+    "dependentRequired",
+];
+
+/// Validate an agent's declared `output` schema (supporting both JSON Schema and RFC 8927 JTD).
+pub fn validate_output_schema(schema: &Json) -> Result<(), String> {
+    validate_schema_node(schema, "output", 0, true)
+}
+
+fn is_valid_schema_type(ty: &str) -> bool {
+    JSON_SCHEMA_TYPES.contains(&ty) || JTD_TYPES.contains(&ty)
+}
+
+fn validate_schema_node(schema: &Json, path: &str, depth: usize, is_root: bool) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!("{path}: schema exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"));
+    }
+    let Some(obj) = schema.as_object() else {
+        return Err(format!("{path}: schema must be a JSON object"));
+    };
+    if obj.is_empty() {
+        return if is_root {
+            Err("output schema cannot be an empty object; declare `properties`, `optionalProperties`, `type`, `elements`, `values`, or `enum`".into())
+        } else {
+            Ok(())
+        };
+    }
+    if is_root && !obj.keys().any(|k| STRUCTURAL_SCHEMA_KEYWORDS.contains(&k.as_str())) {
+        return Err(format!(
+            "{path}: schema has no recognized JSON Schema or JTD structural keywords (`properties`, `optionalProperties`, `type`, `elements`, `items`, `values`, `enum`, ...)"
+        ));
+    }
+    if !is_root && !obj.keys().any(|k| ALL_RECOGNIZED_SCHEMA_KEYWORDS.contains(&k.as_str())) {
+        return Err(format!("{path}: subschema has no recognized JSON Schema or JTD keywords"));
+    }
+
+    if let Some(ty) = obj.get("type") {
+        match ty {
+            Json::String(s) => {
+                if !is_valid_schema_type(s) {
+                    return Err(format!("{path}.type: unknown schema type `{s}`"));
+                }
+            }
+            Json::Array(arr) => {
+                if arr.is_empty() {
+                    return Err(format!("{path}.type: type array cannot be empty"));
+                }
+                for item in arr {
+                    match item.as_str() {
+                        Some(s) if is_valid_schema_type(s) => {}
+                        Some(s) => return Err(format!("{path}.type: unknown schema type `{s}`")),
+                        None => return Err(format!("{path}.type: entries must be type name strings")),
+                    }
+                }
+            }
+            _ => return Err(format!("{path}.type: must be a type string or non-empty array of type strings")),
+        }
+    }
+
+    if let Some(en) = obj.get("enum") {
+        let Some(arr) = en.as_array() else {
+            return Err(format!("{path}.enum: must be a non-empty array"));
+        };
+        if arr.is_empty() {
+            return Err(format!("{path}.enum: cannot be empty"));
+        }
+    }
+
+    let mut prop_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut has_properties_key = false;
+    let mut prop_count = 0usize;
+    if let Some(props) = obj.get("properties") {
+        has_properties_key = true;
+        let Some(map) = props.as_object() else {
+            return Err(format!("{path}.properties: must be a JSON object"));
+        };
+        for (k, v) in map {
+            if k.trim().is_empty() {
+                return Err(format!("{path}.properties: field name cannot be empty"));
+            }
+            prop_keys.insert(k.as_str());
+            prop_count += 1;
+            validate_schema_node(v, &format!("{path}.properties.{k}"), depth + 1, false)?;
+        }
+    }
+
+    let mut opt_prop_count = 0usize;
+    if let Some(opt_props) = obj.get("optionalProperties") {
+        let Some(map) = opt_props.as_object() else {
+            return Err(format!("{path}.optionalProperties: must be a JSON object"));
+        };
+        for (k, v) in map {
+            if k.trim().is_empty() {
+                return Err(format!("{path}.optionalProperties: field name cannot be empty"));
+            }
+            if prop_keys.contains(k.as_str()) {
+                return Err(format!("{path}: field `{k}` cannot appear in both `properties` and `optionalProperties`"));
+            }
+            opt_prop_count += 1;
+            validate_schema_node(v, &format!("{path}.optionalProperties.{k}"), depth + 1, false)?;
+        }
+    }
+
+    let allows_extra = match obj.get("additionalProperties") {
+        None => false,
+        Some(Json::Bool(b)) => *b,
+        Some(sub @ Json::Object(_)) => {
+            validate_schema_node(sub, &format!("{path}.additionalProperties"), depth + 1, false)?;
+            true
+        }
+        Some(_) => return Err(format!("{path}.additionalProperties: must be a boolean or schema object")),
+    };
+
+    if has_properties_key && prop_count == 0 && opt_prop_count == 0 && !allows_extra && !obj.contains_key("patternProperties") {
+        return Err(format!("{path}.properties: cannot be empty unless `optionalProperties` or `additionalProperties` is declared"));
+    }
+    if obj.contains_key("optionalProperties")
+        && prop_count == 0
+        && opt_prop_count == 0
+        && !allows_extra
+        && !obj.contains_key("patternProperties")
+    {
+        return Err(format!("{path}.optionalProperties: cannot be empty"));
+    }
+
+    if let Some(req) = obj.get("required") {
+        let Some(arr) = req.as_array() else {
+            return Err(format!("{path}.required: must be an array of field names"));
+        };
+        for item in arr {
+            let Some(name) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+                return Err(format!("{path}.required: entries must be non-empty field name strings"));
+            };
+            if has_properties_key && !allows_extra && !prop_keys.contains(name) {
+                return Err(format!("{path}.required: field `{name}` is not declared in `properties`"));
+            }
+        }
+    }
+
+    if let Some(items) = obj.get("items") {
+        match items {
+            Json::Object(_) => validate_schema_node(items, &format!("{path}.items"), depth + 1, false)?,
+            Json::Array(arr) => {
+                if arr.is_empty() {
+                    return Err(format!("{path}.items: tuple schema array cannot be empty"));
+                }
+                for (ix, item) in arr.iter().enumerate() {
+                    validate_schema_node(item, &format!("{path}.items[{ix}]"), depth + 1, false)?;
+                }
+            }
+            _ => return Err(format!("{path}.items: must be a schema object")),
+        }
+    }
+    if let Some(elements) = obj.get("elements") {
+        validate_schema_node(elements, &format!("{path}.elements"), depth + 1, false)?;
+    }
+    if let Some(values) = obj.get("values") {
+        validate_schema_node(values, &format!("{path}.values"), depth + 1, false)?;
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = obj.get(kw) {
+            let Some(arr) = branches.as_array() else {
+                return Err(format!("{path}.{kw}: must be a non-empty array of schema objects"));
+            };
+            if arr.is_empty() {
+                return Err(format!("{path}.{kw}: cannot be empty"));
+            }
+            for (ix, br) in arr.iter().enumerate() {
+                validate_schema_node(br, &format!("{path}.{kw}[{ix}]"), depth + 1, false)?;
+            }
+        }
+    }
+    if let Some(disc) = obj.get("discriminator") {
+        if disc.as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(format!("{path}.discriminator: must be a non-empty string"));
+        }
+        let Some(mapping) = obj.get("mapping").and_then(Json::as_object) else {
+            return Err(format!("{path}.mapping: required object when `discriminator` is set"));
+        };
+        if mapping.is_empty() {
+            return Err(format!("{path}.mapping: cannot be empty"));
+        }
+        for (k, v) in mapping {
+            validate_schema_node(v, &format!("{path}.mapping.{k}"), depth + 1, false)?;
+        }
+    }
+    if let Some(defs) = obj.get("definitions").or_else(|| obj.get("$defs")) {
+        let Some(map) = defs.as_object() else {
+            return Err(format!("{path}: `definitions`/`$defs` must be a JSON object"));
+        };
+        for (k, v) in map {
+            validate_schema_node(v, &format!("{path}.$defs.{k}"), depth + 1, false)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathMatch {
+    Declared,
+    DynamicAllowed,
+    Unknown,
+}
+
+fn parse_field_segments(path: &str) -> Option<Vec<&str>> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+        return None;
+    }
+    let segs: Vec<&str> = trimmed.split('.').collect();
+    if segs.iter().any(|s| s.trim().is_empty()) { None } else { Some(segs) }
+}
+
+fn combine_match(a: PathMatch, b: PathMatch) -> PathMatch {
+    match (a, b) {
+        (PathMatch::Declared, _) | (_, PathMatch::Declared) => PathMatch::Declared,
+        (PathMatch::DynamicAllowed, _) | (_, PathMatch::DynamicAllowed) => PathMatch::DynamicAllowed,
+        _ => PathMatch::Unknown,
+    }
+}
+
+fn resolve_schema_path(schema: &Json, segments: &[&str], depth: usize) -> PathMatch {
+    if depth > MAX_SCHEMA_DEPTH {
+        return PathMatch::DynamicAllowed;
+    }
+    let Some((first, rest)) = segments.split_first() else {
+        return PathMatch::Declared;
+    };
+    let Some(obj) = schema.as_object() else {
+        return PathMatch::Unknown;
+    };
+    // Empty `{}` subschema or `$ref`/`ref` allows arbitrary nested fields conservatively.
+    if obj.is_empty() || obj.contains_key("$ref") || obj.contains_key("ref") {
+        return PathMatch::DynamicAllowed;
+    }
+    // Check combinators (`anyOf`/`oneOf`/`allOf`).
+    let mut best = PathMatch::Unknown;
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get(kw).and_then(Json::as_array) {
+            for br in arr {
+                best = combine_match(best, resolve_schema_path(br, segments, depth + 1));
+            }
+        }
+    }
+    if best == PathMatch::Declared {
+        return PathMatch::Declared;
+    }
+    // Check JTD `discriminator` + `mapping`.
+    if let Some(disc) = obj.get("discriminator").and_then(Json::as_str) {
+        if *first == disc && rest.is_empty() {
+            return PathMatch::Declared;
+        }
+        if let Some(mapping) = obj.get("mapping").and_then(Json::as_object) {
+            for variant in mapping.values() {
+                best = combine_match(best, resolve_schema_path(variant, segments, depth + 1));
+            }
+        }
+        if best == PathMatch::Declared {
+            return PathMatch::Declared;
+        }
+    }
+    // Numeric segment indexing into array (`items` or JTD `elements`).
+    if first.parse::<usize>().is_ok() {
+        if let Some(elem) = obj.get("elements").or_else(|| obj.get("items")) {
+            if elem.is_object() {
+                best = combine_match(best, resolve_schema_path(elem, rest, depth + 1));
+            } else if let Some(arr) = elem.as_array()
+                && let Ok(ix) = first.parse::<usize>()
+                && let Some(item_schema) = arr.get(ix)
+            {
+                best = combine_match(best, resolve_schema_path(item_schema, rest, depth + 1));
+            }
+        }
+        if best != PathMatch::Unknown {
+            return best;
+        }
+    }
+    // Explicit `properties` or JTD `optionalProperties`.
+    let props = obj.get("properties").and_then(Json::as_object);
+    let opt_props = obj.get("optionalProperties").and_then(Json::as_object);
+    if let Some(sub) = props.and_then(|m| m.get(*first)).or_else(|| opt_props.and_then(|m| m.get(*first))) {
+        return if rest.is_empty() { PathMatch::Declared } else { resolve_schema_path(sub, rest, depth + 1) };
+    }
+    // JTD `values` map schema.
+    if let Some(values) = obj.get("values") {
+        let sub_match = if rest.is_empty() { PathMatch::DynamicAllowed } else { resolve_schema_path(values, rest, depth + 1) };
+        if sub_match != PathMatch::Unknown {
+            return combine_match(best, PathMatch::DynamicAllowed);
+        }
+    }
+    // JSON Schema `additionalProperties: true` or schema object.
+    match obj.get("additionalProperties") {
+        Some(Json::Bool(true)) => return combine_match(best, PathMatch::DynamicAllowed),
+        Some(sub @ Json::Object(_)) => {
+            let sub_match = if rest.is_empty() { PathMatch::DynamicAllowed } else { resolve_schema_path(sub, rest, depth + 1) };
+            if sub_match != PathMatch::Unknown {
+                return combine_match(best, PathMatch::DynamicAllowed);
+            }
+        }
+        _ => {}
+    }
+    if obj.contains_key("patternProperties") {
+        return combine_match(best, PathMatch::DynamicAllowed);
+    }
+    // Open `type: "object"` with NO declared `properties`/`optionalProperties` and not `additionalProperties: false`.
+    let is_open_object = props.is_none()
+        && opt_props.is_none()
+        && obj.get("additionalProperties") != Some(&Json::Bool(false))
+        && match obj.get("type") {
+            Some(Json::String(t)) => t == "object",
+            Some(Json::Array(arr)) => arr.iter().any(|v| v.as_str() == Some("object")),
+            _ => false,
+        };
+    if is_open_object {
+        return combine_match(best, PathMatch::DynamicAllowed);
+    }
+    best
+}
+
+fn collect_schema_fields(schema: &Json, prefix: &str, depth: usize, out: &mut BTreeSet<String>) {
+    if depth > MAX_SCHEMA_DEPTH {
+        return;
+    }
+    let Some(obj) = schema.as_object() else { return };
+    for map_key in ["properties", "optionalProperties"] {
+        if let Some(map) = obj.get(map_key).and_then(Json::as_object) {
+            for (k, v) in map {
+                let full = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                out.insert(full.clone());
+                collect_schema_fields(v, &full, depth + 1, out);
+            }
+        }
+    }
+    if let Some(elem) = obj.get("elements").or_else(|| obj.get("items"))
+        && elem.is_object()
+    {
+        let arr_prefix = if prefix.is_empty() { "0".to_owned() } else { format!("{prefix}.0") };
+        collect_schema_fields(elem, &arr_prefix, depth + 1, out);
+    }
+    if let Some(disc) = obj.get("discriminator").and_then(Json::as_str) {
+        let full = if prefix.is_empty() { disc.to_owned() } else { format!("{prefix}.{disc}") };
+        out.insert(full);
+        if let Some(mapping) = obj.get("mapping").and_then(Json::as_object) {
+            for variant in mapping.values() {
+                collect_schema_fields(variant, prefix, depth + 1, out);
+            }
+        }
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get(kw).and_then(Json::as_array) {
+            for br in arr {
+                collect_schema_fields(br, prefix, depth + 1, out);
+            }
+        }
+    }
+}
+
+struct TracedProducers<'a> {
+    agents: Vec<(NodeId, &'a AgentNode)>,
+    has_untyped_producer: bool,
+}
+
+/// Trace upstream agent producers feeding a `Branch` or `LoopUntil` `Condition::Field` node.
+/// Prefers explicit `Results` wires into `value`; otherwise traces backwards along incoming
+/// control/data activation edges (`RunsNext`, `HandsWorkTo`, `WaitForAll`, `Swarm`).
+fn trace_field_producers<'a>(flow: &'a Flow, graph: &'a Graph, scope: Option<&str>, target: &NodeId, is_loop: bool) -> TracedProducers<'a> {
+    let mut out = TracedProducers { agents: Vec::new(), has_untyped_producer: false };
+    // Queue entries: (scope_opt, node_id, requested_output_port_opt)
+    let mut queue: VecDeque<(Option<String>, NodeId, Option<String>)> = VecDeque::new();
+    let mut seen: BTreeSet<(Option<String>, NodeId, Option<String>)> = BTreeSet::new();
+    let mut seen_agents: BTreeSet<NodeId> = BTreeSet::new();
+    let scope_owned = scope.map(str::to_owned);
+
+    // 1. Explicit `Results` wire(s) into `target.value`.
+    let value_wires: Vec<&Wire> =
+        graph.wires.iter().filter(|w| w.kind == WireKind::Results && w.to.node == *target && w.to.port.as_str() == "value").collect();
+    if !value_wires.is_empty() {
+        for w in value_wires {
+            let item = (scope_owned.clone(), w.from.node.clone(), Some(w.from.port.as_str().to_owned()));
+            if seen.insert(item.clone()) {
+                queue.push_back(item);
+            }
+        }
+    } else {
+        // 2. Fallback to control token (`check` for Branch; `again` else `start` for LoopUntil).
+        let primary_port = if is_loop { "again" } else { "check" };
+        let mut ctrl_in: Vec<&Wire> = graph
+            .wires
+            .iter()
+            .filter(|w| {
+                w.retry.is_none()
+                    && matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo)
+                    && w.to.node == *target
+                    && w.to.port.as_str() == primary_port
+            })
+            .collect();
+        if ctrl_in.is_empty() && is_loop {
+            ctrl_in = graph
+                .wires
+                .iter()
+                .filter(|w| {
+                    w.retry.is_none()
+                        && matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo)
+                        && w.to.node == *target
+                        && w.to.port.as_str() == "start"
+                })
+                .collect();
+        }
+        for w in ctrl_in {
+            let item = (scope_owned.clone(), w.from.node.clone(), None);
+            if seen.insert(item.clone()) {
+                queue.push_back(item);
+            }
+        }
+    }
+
+    while let Some((cur_scope, nid, out_port)) = queue.pop_front() {
+        let Some(g) = graph_for_scope(flow, cur_scope.as_deref()) else { continue };
+        let Some(node) = g.node(&nid) else { continue };
+
+        if !node.off {
+            match &node.kind {
+                NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
+                    let full_id = scope_id(cur_scope.as_deref(), &node.id);
+                    if seen_agents.insert(full_id.clone()) {
+                        out.agents.push((full_id, agent));
+                    }
+                    continue;
+                }
+                NodeKind::Swarm { swarm } => {
+                    if let Some(sw) = flow.swarms.get(swarm) {
+                        for sw_out in sw.graph.nodes.iter().filter(|n| matches!(n.kind, NodeKind::SwarmOutput { .. })) {
+                            let matched_results: Vec<&Wire> = sw
+                                .graph
+                                .wires
+                                .iter()
+                                .filter(|w| {
+                                    w.kind == WireKind::Results
+                                        && w.to.node == sw_out.id
+                                        && out_port.as_deref().is_none_or(|p| w.to.port.as_str() == p)
+                                })
+                                .collect();
+                            if !matched_results.is_empty() {
+                                for w in matched_results {
+                                    let item =
+                                        (Some(swarm.as_str().to_owned()), w.from.node.clone(), Some(w.from.port.as_str().to_owned()));
+                                    if seen.insert(item.clone()) {
+                                        queue.push_back(item);
+                                    }
+                                }
+                            } else {
+                                for w in sw.graph.wires.iter().filter(|w| {
+                                    w.retry.is_none()
+                                        && matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo)
+                                        && w.to.node == sw_out.id
+                                }) {
+                                    let item = (Some(swarm.as_str().to_owned()), w.from.node.clone(), None);
+                                    if seen.insert(item.clone()) {
+                                        queue.push_back(item);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // WaitForAll wraps lane results into a JSON array (`[lane0, lane1, ...]`),
+                // so downstream `Condition::Field` checks index by numeric lane (e.g. `0.verdict`)
+                // rather than flat upstream object properties. Mark untyped so valid lane-indexed
+                // checks are never falsely blocked.
+                NodeKind::WaitForAll { .. }
+                | NodeKind::RunCommand { .. }
+                | NodeKind::RunTests { .. }
+                | NodeKind::Build { .. }
+                | NodeKind::McpTool { .. }
+                | NodeKind::Commit { .. }
+                | NodeKind::OpenPullRequest { .. }
+                | NodeKind::OnPrompt
+                | NodeKind::OnPrComment { .. }
+                | NodeKind::OnFileSave { .. }
+                | NodeKind::OnSchedule { .. }
+                | NodeKind::OnMerge { .. }
+                | NodeKind::OnIssue { .. }
+                | NodeKind::OnPullRequest { .. } => {
+                    out.has_untyped_producer = true;
+                    continue;
+                }
+                // Pass-through control nodes: keep walking backwards.
+                NodeKind::Parallel { .. }
+                | NodeKind::Branch { .. }
+                | NodeKind::AskMeFirst { .. }
+                | NodeKind::LoopUntil { .. }
+                | NodeKind::SwarmInput
+                | NodeKind::SwarmOutput { .. }
+                | NodeKind::ReportToYou(_) => {}
+            }
+        }
+
+        // Step backwards through incoming wires of a pass-through or turned-off node.
+        let mut pushed_any = false;
+        // Prefer `Results` wires for `value` on `Branch`/`LoopUntil`, or `context` on `AskMeFirst`.
+        let prefer_results = matches!(node.kind, NodeKind::Branch { .. } | NodeKind::LoopUntil { .. } | NodeKind::AskMeFirst { .. });
+        if prefer_results {
+            for w in &g.wires {
+                if w.kind == WireKind::Results && w.to.node == nid {
+                    let item = (cur_scope.clone(), w.from.node.clone(), Some(w.from.port.as_str().to_owned()));
+                    if seen.insert(item.clone()) {
+                        queue.push_back(item);
+                    }
+                    pushed_any = true;
+                }
+            }
+        }
+        if !pushed_any {
+            for w in &g.wires {
+                if w.retry.is_none() && matches!(w.kind, WireKind::RunsNext | WireKind::HandsWorkTo) && w.to.node == nid {
+                    let item = (cur_scope.clone(), w.from.node.clone(), None);
+                    if seen.insert(item.clone()) {
+                        queue.push_back(item);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+// ===========================================================================
+// V09: Ownership globs — validation, matching & sound overlap analysis
+// ===========================================================================
+
+const MAX_BRACE_EXPANSIONS: usize = 64;
+const MAX_DP_CELLS: usize = 4096;
+
+/// Validate a project-relative ownership glob pattern (e.g. `src/auth/**`, `tests/*.rs`).
+/// Rejects empty patterns, NUL/control chars, absolute paths, `..` traversal segments,
+/// and invalid glob metacharacter syntax (`[`, `{`, `}`, reversed ranges, `***`).
+pub fn validate_ownership_glob(pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Err("ownership glob cannot be empty".into());
+    }
+    if pattern != pattern.trim() {
+        return Err("ownership glob cannot have leading or trailing whitespace".into());
+    }
+    if pattern.chars().any(char::is_control) {
+        return Err("ownership glob cannot contain control characters".into());
+    }
+    if pattern.starts_with('/') || pattern.starts_with('\\') {
+        return Err("ownership glob must be project-relative, not an absolute path".into());
+    }
+    let bytes = pattern.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err("ownership glob must be project-relative, not a drive-qualified path".into());
+    }
+    if pattern == "~" || pattern.starts_with("~/") || pattern.starts_with("~\\") {
+        return Err("ownership glob must be project-relative, not home-relative".into());
+    }
+
+    validate_glob_syntax(pattern)?;
+
+    // Check segments across brace expansions (or raw pattern if huge) for `..` traversal and empty segments.
+    let norm = pattern.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    for seg in trimmed.split('/') {
+        if seg == ".." {
+            return Err("ownership glob cannot contain `..` path traversal segments".into());
+        }
+        if seg.is_empty() && !trimmed.is_empty() {
+            return Err("ownership glob cannot contain empty path segments (`//`)".into());
+        }
+        if seg.contains("***") {
+            return Err(format!("invalid glob wildcard `***` in segment `{seg}`"));
+        }
+    }
+    if let Some(expanded) = expand_braces(&norm, MAX_BRACE_EXPANSIONS) {
+        for alt in expanded {
+            let alt = alt.strip_prefix("./").unwrap_or(&alt);
+            let alt = alt.strip_suffix('/').unwrap_or(alt);
+            if alt.starts_with('/') {
+                return Err("ownership glob expansion produces an absolute path".into());
+            }
+            for seg in alt.split('/') {
+                if seg == ".." {
+                    return Err("ownership glob cannot contain `..` path traversal segments".into());
+                }
+                if seg.contains("***") {
+                    return Err(format!("invalid glob wildcard `***` in segment `{seg}`"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_glob_syntax(pattern: &str) -> Result<(), String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut brace_depth = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '[' => {
+                i += 1;
+                if i < chars.len() && matches!(chars[i], '!' | '^') {
+                    i += 1;
+                }
+                let start = i;
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == ']' {
+                        if i == start {
+                            return Err("invalid glob syntax: empty character class `[]`".into());
+                        }
+                        closed = true;
+                        break;
+                    }
+                    if chars[i] == '/' || chars[i] == '\\' {
+                        return Err("invalid glob syntax: path separator inside `[...]`".into());
+                    }
+                    if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+                        let lo = chars[i];
+                        let hi = chars[i + 2];
+                        if hi == '/' || hi == '\\' {
+                            return Err("invalid glob syntax: path separator inside `[...]`".into());
+                        }
+                        if lo > hi {
+                            return Err(format!("invalid glob syntax: reversed character range `{lo}-{hi}`"));
+                        }
+                        i += 3;
+                        continue;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err("invalid glob syntax: unclosed `[` character class".into());
+                }
+            }
+            '{' => {
+                brace_depth += 1;
+                if i + 1 < chars.len() && chars[i + 1] == '}' {
+                    return Err("invalid glob syntax: empty brace group `{}`".into());
+                }
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return Err("invalid glob syntax: unmatched `}`".into());
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if brace_depth > 0 {
+        return Err("invalid glob syntax: unclosed `{` brace group".into());
+    }
+    Ok(())
+}
+
+/// Normalize a valid glob into `/`-separated segments (`.` / `./` -> `["**"]`,
+/// trailing `/` -> trailing `"**"`).
+fn glob_to_segments(pattern: &str) -> Vec<String> {
+    let norm = pattern.replace('\\', "/");
+    let mut s = norm.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    if s.is_empty() || s == "." {
+        return vec!["**".to_owned()];
+    }
+    let trailing_slash = s.ends_with('/');
+    let trimmed = s.trim_end_matches('/');
+    let mut segs: Vec<String> = trimmed.split('/').filter(|seg| !seg.is_empty() && *seg != ".").map(str::to_owned).collect();
+    if (trailing_slash || segs.is_empty()) && segs.last().map(String::as_str) != Some("**") {
+        segs.push("**".to_owned());
+    }
+    segs
+}
+
+/// Expand `{a,b}` brace alternatives up to `limit`; returns `None` if braces are
+/// unbalanced or expansion would exceed `limit`.
+pub fn expand_braces(pattern: &str, limit: usize) -> Option<Vec<String>> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut in_class = false;
+    let mut open_idx = None;
+    for (i, &c) in chars.iter().enumerate() {
+        if in_class {
+            if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        match c {
+            '[' => in_class = true,
+            '{' => {
+                open_idx = Some(i);
+                break;
+            }
+            '}' => return None,
+            _ => {}
+        }
+    }
+    let Some(open) = open_idx else {
+        return Some(vec![pattern.to_owned()]);
+    };
+    let mut depth = 0usize;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut close = None;
+    in_class = false;
+    for (i, &c) in chars.iter().enumerate().skip(open + 1) {
+        if in_class {
+            cur.push(c);
+            if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        match c {
+            '[' => {
+                in_class = true;
+                cur.push(c);
+            }
+            '{' => {
+                depth += 1;
+                cur.push(c);
+            }
+            '}' => {
+                if depth == 0 {
+                    parts.push(cur);
+                    close = Some(i);
+                    break;
+                }
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                parts.push(cur);
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    let close = close?;
+    let prefix: String = chars[..open].iter().collect();
+    let suffix: String = chars[close + 1..].iter().collect();
+    let mut out = Vec::new();
+    for part in parts {
+        let combined = format!("{prefix}{part}{suffix}");
+        let expanded = expand_braces(&combined, limit.saturating_sub(out.len()))?;
+        if out.len() + expanded.len() > limit {
+            return None;
+        }
+        out.extend(expanded);
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug)]
+enum SegTok {
+    Literal(char),
+    AnyChar,
+    Star,
+    Class { negated: bool, ranges: Vec<(char, char)> },
+}
+
+fn parse_segment_tokens(seg: &str) -> Option<Vec<SegTok>> {
+    let chars: Vec<char> = seg.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                // Collapse consecutive `*` within a single segment.
+                if !matches!(toks.last(), Some(SegTok::Star)) {
+                    toks.push(SegTok::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                toks.push(SegTok::AnyChar);
+                i += 1;
+            }
+            '[' => {
+                i += 1;
+                let negated = if i < chars.len() && matches!(chars[i], '!' | '^') {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut ranges = Vec::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == ']' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+                        ranges.push((chars[i], chars[i + 2]));
+                        i += 3;
+                    } else {
+                        ranges.push((chars[i], chars[i]));
+                        i += 1;
+                    }
+                }
+                if !closed || ranges.is_empty() {
+                    return None;
+                }
+                toks.push(SegTok::Class { negated, ranges });
+            }
+            c => {
+                toks.push(SegTok::Literal(c));
+                i += 1;
+            }
+        }
+    }
+    Some(toks)
+}
+
+fn class_matches(negated: bool, ranges: &[(char, char)], ch: char) -> bool {
+    let in_range = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+    if negated { !in_range } else { in_range }
+}
+
+fn token_pair_may_match_same_char(a: &SegTok, b: &SegTok) -> bool {
+    match (a, b) {
+        (SegTok::AnyChar, _) | (_, SegTok::AnyChar) => true,
+        (SegTok::Literal(x), SegTok::Literal(y)) => x == y,
+        (SegTok::Literal(c), SegTok::Class { negated, ranges }) | (SegTok::Class { negated, ranges }, SegTok::Literal(c)) => {
+            class_matches(*negated, ranges, *c)
+        }
+        (SegTok::Class { negated: neg_a, ranges: ra }, SegTok::Class { negated: neg_b, ranges: rb }) => {
+            if *neg_a && *neg_b {
+                return true;
+            }
+            // Check intersection over printable ASCII + endpoints of declared ranges.
+            let mut candidates: Vec<char> = (' '..='~').filter(|&c| c != '/').collect();
+            for &(lo, hi) in ra.iter().chain(rb.iter()) {
+                candidates.push(lo);
+                candidates.push(hi);
+            }
+            candidates.into_iter().any(|c| class_matches(*neg_a, ra, c) && class_matches(*neg_b, rb, c))
+        }
+        (SegTok::Star, _) | (_, SegTok::Star) => true,
+    }
+}
+
+fn segment_matches_text(pat: &str, text: &str) -> bool {
+    let Some(toks) = parse_segment_tokens(pat) else {
+        return false;
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let m = toks.len();
+    let n = chars.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for tok in &toks {
+        let mut next = vec![false; n + 1];
+        match tok {
+            SegTok::Star => {
+                let mut seen_true = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen_true = true;
+                    }
+                    next[j] = seen_true;
+                }
+            }
+            SegTok::AnyChar => {
+                for j in 0..n {
+                    if dp[j] {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            SegTok::Literal(c) => {
+                for j in 0..n {
+                    if dp[j] && chars[j] == *c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            SegTok::Class { negated, ranges } => {
+                for j in 0..n {
+                    if dp[j] && class_matches(*negated, ranges, chars[j]) {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    let _ = m;
+    dp[n]
+}
+
+fn single_segment_may_overlap(a: &str, b: &str) -> bool {
+    // Conservatively treat mixed `**` inside a segment (e.g. `a**b`) as possibly overlapping.
+    if (a.contains("**") && a != "**") || (b.contains("**") && b != "**") {
+        return true;
+    }
+    let (Some(ta), Some(tb)) = (parse_segment_tokens(a), parse_segment_tokens(b)) else {
+        return true;
+    };
+    let (m, n) = (ta.len(), tb.len());
+    if (m + 1) * (n + 1) > MAX_DP_CELLS {
+        return true;
+    }
+    let mut memo: Vec<Vec<Option<bool>>> = vec![vec![None; n + 1]; m + 1];
+    fn solve(ta: &[SegTok], tb: &[SegTok], i: usize, j: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
+        if let Some(cached) = memo[i][j] {
+            return cached;
+        }
+        let ans = if i == ta.len() && j == tb.len() {
+            true
+        } else {
+            let mut ok = false;
+            if i < ta.len()
+                && matches!(ta[i], SegTok::Star)
+                && (solve(ta, tb, i + 1, j, memo) || (j < tb.len() && solve(ta, tb, i, j + 1, memo)))
+            {
+                ok = true;
+            }
+            if !ok
+                && j < tb.len()
+                && matches!(tb[j], SegTok::Star)
+                && (solve(ta, tb, i, j + 1, memo) || (i < ta.len() && solve(ta, tb, i + 1, j, memo)))
+            {
+                ok = true;
+            }
+            if !ok
+                && i < ta.len()
+                && j < tb.len()
+                && !matches!(ta[i], SegTok::Star)
+                && !matches!(tb[j], SegTok::Star)
+                && token_pair_may_match_same_char(&ta[i], &tb[j])
+            {
+                ok = solve(ta, tb, i + 1, j + 1, memo);
+            }
+            ok
+        };
+        memo[i][j] = Some(ans);
+        ans
+    }
+    solve(&ta, &tb, 0, 0, &mut memo)
+}
+
+fn segments_may_overlap(pa: &[String], pb: &[String]) -> bool {
+    let (m, n) = (pa.len(), pb.len());
+    if (m + 1) * (n + 1) > MAX_DP_CELLS {
+        return true;
+    }
+    let mut memo: Vec<Vec<Option<bool>>> = vec![vec![None; n + 1]; m + 1];
+    fn solve(pa: &[String], pb: &[String], i: usize, j: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
+        if let Some(cached) = memo[i][j] {
+            return cached;
+        }
+        let ans = if i == pa.len() && j == pb.len() {
+            true
+        } else {
+            let mut ok = false;
+            if i < pa.len() && pa[i] == "**" && (solve(pa, pb, i + 1, j, memo) || (j < pb.len() && solve(pa, pb, i, j + 1, memo))) {
+                ok = true;
+            }
+            if !ok && j < pb.len() && pb[j] == "**" && (solve(pa, pb, i, j + 1, memo) || (i < pa.len() && solve(pa, pb, i + 1, j, memo))) {
+                ok = true;
+            }
+            if !ok && i < pa.len() && j < pb.len() && pa[i] != "**" && pb[j] != "**" && single_segment_may_overlap(&pa[i], &pb[j]) {
+                ok = solve(pa, pb, i + 1, j + 1, memo);
+            }
+            ok
+        };
+        memo[i][j] = Some(ans);
+        ans
+    }
+    solve(pa, pb, 0, 0, &mut memo)
+}
+
+/// Sound, conservative static overlap analyzer for two project-relative ownership globs.
+/// Returns `false` ONLY when `a` and `b` are provably disjoint (no relative path can match both).
+/// Returns `true` whenever an overlap exists or conservatively when uncertain / invalid.
+pub fn globs_may_overlap(a: &str, b: &str) -> bool {
+    if validate_ownership_glob(a).is_err() || validate_ownership_glob(b).is_err() {
+        return true;
+    }
+    let (Some(exp_a), Some(exp_b)) = (expand_braces(a, MAX_BRACE_EXPANSIONS), expand_braces(b, MAX_BRACE_EXPANSIONS)) else {
+        return true;
+    };
+    for alt_a in &exp_a {
+        let segs_a = glob_to_segments(alt_a);
+        for alt_b in &exp_b {
+            let segs_b = glob_to_segments(alt_b);
+            if segments_may_overlap(&segs_a, &segs_b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Match a normalized project-relative path (e.g. `src/auth/login.rs`) against an ownership glob.
+pub fn glob_matches_path(pattern: &str, rel_path: &str) -> bool {
+    if validate_ownership_glob(pattern).is_err() {
+        return false;
+    }
+    let path_norm = rel_path.replace('\\', "/");
+    let mut p = path_norm.as_str();
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest;
+    }
+    let p = p.trim_end_matches('/');
+    if p.is_empty() || p == "." {
+        return false;
+    }
+    let path_segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if path_segs.is_empty() || path_segs.contains(&"..") {
+        return false;
+    }
+    let Some(alts) = expand_braces(pattern, MAX_BRACE_EXPANSIONS) else {
+        return false;
+    };
+    for alt in alts {
+        let pat_segs = glob_to_segments(&alt);
+        if segments_match_path(&pat_segs, &path_segs) {
+            return true;
+        }
+    }
+    false
+}
+
+fn segments_match_path(pat: &[String], path: &[&str]) -> bool {
+    let (m, n) = (pat.len(), path.len());
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for pseg in pat {
+        let mut next = vec![false; n + 1];
+        if pseg == "**" {
+            let mut seen_true = false;
+            for j in 0..=n {
+                if dp[j] {
+                    seen_true = true;
+                }
+                next[j] = seen_true;
+            }
+        } else {
+            for j in 0..n {
+                if dp[j] && segment_matches_text(pseg, path[j]) {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    let _ = m;
+    dp[n]
+}
+
+fn has_valid_non_empty_owns(agent: &AgentNode) -> bool {
+    !agent.limits.owns.is_empty() && agent.limits.owns.iter().all(|g| validate_ownership_glob(g).is_ok())
+}
+
+fn agents_provably_disjoint(a: &AgentNode, b: &AgentNode) -> bool {
+    has_valid_non_empty_owns(a)
+        && has_valid_non_empty_owns(b)
+        && a.limits.owns.iter().all(|ga| b.limits.owns.iter().all(|gb| !globs_may_overlap(ga, gb)))
+}
+
+struct GroupAgent<'a> {
+    /// ID reported for V09 (`OverlappingOwnership`): scoped inner agent ID if inside a Swarm.
+    v09_id: NodeId,
+    /// ID reported for V03 (`AliasedWorktree`): preserves top-level `Swarm` node ID for `repair_ops`.
+    v03_id: NodeId,
+    agent: &'a AgentNode,
+}
+
+fn expand_node_agents<'a>(
+    flow: &'a Flow,
+    scope: Option<&str>,
+    node: &'a Node,
+    top_v03_id: &NodeId,
+    visited_swarms: &mut BTreeSet<SwarmId>,
+    out: &mut Vec<GroupAgent<'a>>,
+) {
+    if node.off {
+        return;
+    }
+    if let Some(agent) = node.kind.agent() {
+        out.push(GroupAgent { v09_id: scope_id(scope, &node.id), v03_id: top_v03_id.clone(), agent });
+    } else if let NodeKind::Swarm { swarm } = &node.kind
+        && visited_swarms.insert(swarm.clone())
+        && let Some(sub) = flow.swarms.get(swarm)
+    {
+        for inner in &sub.graph.nodes {
+            expand_node_agents(flow, Some(swarm.as_str()), inner, top_v03_id, visited_swarms, out);
+        }
+    }
+}
+
+struct ConcurrencyCheck<'a> {
+    flow: &'a Flow,
+    scope: Option<&'a str>,
+    nodes: &'a BTreeMap<NodeId, &'a Node>,
+    policy: VerifyPolicy,
+    seen_v03: &'a mut BTreeSet<(NodeId, Vec<NodeId>)>,
+    seen_v09: &'a mut BTreeSet<(NodeId, NodeId, NodeId)>,
+    violations: &'a mut Vec<Violation>,
+}
+
+impl ConcurrencyCheck<'_> {
+    fn check_groups(&mut self, parallel_node: &NodeId, groups: &[Vec<NodeId>]) {
+        if groups.len() < 2 {
+            return;
+        }
+        let expanded: Vec<Vec<GroupAgent<'_>>> = groups
+            .iter()
+            .map(|g| {
+                let mut list = Vec::new();
+                for nid in g {
+                    if let Some(node) = self.nodes.get(nid) {
+                        let v03_id = scope_id(self.scope, &node.id);
+                        expand_node_agents(self.flow, self.scope, node, &v03_id, &mut BTreeSet::new(), &mut list);
+                    }
+                }
+                list
+            })
+            .collect();
+
+        let par_scoped = scope_id(self.scope, parallel_node);
+
+        // 1. V09: overlapping `owns` globs across concurrent branches/lanes/delegations.
+        if self.policy.enforce_ownership_partition {
+            for gi in 0..expanded.len() {
+                for gj in (gi + 1)..expanded.len() {
+                    for left in &expanded[gi] {
+                        if !has_valid_non_empty_owns(left.agent) {
+                            continue;
+                        }
+                        for right in &expanded[gj] {
+                            if left.v09_id == right.v09_id || !has_valid_non_empty_owns(right.agent) {
+                                continue;
+                            }
+                            if let Some((lg, rg)) = left
+                                .agent
+                                .limits
+                                .owns
+                                .iter()
+                                .find_map(|a| right.agent.limits.owns.iter().find(|b| globs_may_overlap(a, b)).map(|b| (a, b)))
+                            {
+                                let key = (par_scoped.clone(), left.v09_id.clone(), right.v09_id.clone());
+                                if self.seen_v09.insert(key) {
+                                    self.violations.push(Violation::OverlappingOwnership {
+                                        parallel: par_scoped.clone(),
+                                        left: left.v09_id.clone(),
+                                        right: right.v09_id.clone(),
+                                        left_glob: lg.clone(),
+                                        right_glob: rg.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. V03: concurrent shared-worktree (`own_worktree: false`) `EditFiles` writers,
+        //    exempting pairs whose valid non-empty `owns` globs are provably disjoint.
+        if self.policy.enforce_worktree_linearity {
+            let is_shared_writer =
+                |ga: &GroupAgent<'_>| ga.agent.tools.builtin.contains(&Builtin::EditFiles) && !ga.agent.limits.own_worktree;
+            let mut conflicting: Vec<NodeId> = Vec::new();
+            for gi in 0..expanded.len() {
+                for gj in (gi + 1)..expanded.len() {
+                    for left in expanded[gi].iter().filter(|ga| is_shared_writer(ga)) {
+                        for right in expanded[gj].iter().filter(|ga| is_shared_writer(ga)) {
+                            if !agents_provably_disjoint(left.agent, right.agent) {
+                                conflicting.push(left.v03_id.clone());
+                                conflicting.push(right.v03_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if !conflicting.is_empty() {
+                conflicting.sort();
+                conflicting.dedup();
+                if self.seen_v03.insert((par_scoped.clone(), conflicting.clone())) {
+                    self.violations.push(Violation::AliasedWorktree { parallel: par_scoped, agents: conflicting });
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3577,5 +5200,470 @@ mod tests {
             "untrusted OnPrComment call site must make shared swarm sink blocking V01: {:?}",
             multi_rep.violations
         );
+    }
+
+    #[test]
+    fn v07_review_mode_worktree_publish_is_blocking_and_default_merge_none_is_merging() {
+        // 1. Blocking V07: own_worktree=true, merge=Some(MergeMode::Review) -> Commit (local, push=false)
+        let mut unmerged = blank_flow();
+        unmerged.graph.nodes.push(Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt));
+        apply_ops(
+            &mut unmerged,
+            &[FlowOp::BuildPipeline {
+                after: Some("trig".into()),
+                steps: vec![
+                    StepSpec::Agent {
+                        id: Some("coder".into()),
+                        role: "Coder".into(),
+                        purpose: "Edits code".into(),
+                        instructions: String::new(),
+                        builtin: vec![Builtin::EditFiles],
+                        own_worktree: true,
+                        model: String::new(),
+                        effort: None,
+                        copies: None,
+                        budget_per_task: None,
+                        merge: Some(MergeMode::Review),
+                        mcp: Default::default(),
+                    },
+                    StepSpec::Commit { id: Some("cm".into()), push: false },
+                ],
+            }],
+        )
+        .unwrap();
+
+        let proof = verify_flow(&unmerged, VerifyPolicy::default());
+        assert!(!proof.is_safe());
+        assert!(proof.has_blocking_violations(&unmerged), "UnmergedWorktreePublish must block compile: {:?}", proof.violations);
+        assert!(proof.violations.iter().any(|v| {
+            v.code() == "V07"
+                && v.tier(&unmerged) == ViolationTier::Blocking
+                && matches!(v, Violation::UnmergedWorktreePublish { agent, sink, .. } if agent.as_str() == "coder" && sink.as_str() == "cm")
+        }));
+
+        // repair_ops fixes BOTH merge: Patch AND inserts RunTests gate so flow becomes fully safe!
+        let fixes = repair_ops(&unmerged, &proof);
+        assert!(!fixes.is_empty());
+        let repaired = crate::ai_session::apply_make_safe(&unmerged, &fixes).expect("V07 repair succeeds");
+        assert!(repaired.verify_report.is_safe(), "repaired V07 flow must be safe: {:?}", repaired.verify_report.violations);
+        assert!(repaired.remaining_repairs.is_empty());
+
+        // 2. Advisory V07: own_worktree=true, merge=None (inherits isolation.merge = Patch) -> Commit directly without gate
+        let mut ungated = blank_flow();
+        ungated.graph.nodes.push(Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt));
+        apply_ops(
+            &mut ungated,
+            &[FlowOp::BuildPipeline {
+                after: Some("trig".into()),
+                steps: vec![
+                    agent_spec("coder", "Coder", vec![Builtin::EditFiles], true),
+                    StepSpec::Commit { id: Some("cm".into()), push: false },
+                ],
+            }],
+        )
+        .unwrap();
+        let proof_ungated = verify_flow(&ungated, VerifyPolicy::default());
+        assert!(!proof_ungated.is_safe());
+        assert!(
+            !proof_ungated.has_blocking_violations(&ungated),
+            "merge: None (inherits Patch) without gate must be advisory UngatedWorktreePublish, not blocking: {:?}",
+            proof_ungated.violations
+        );
+        assert!(proof_ungated.violations.iter().any(|v| {
+            v.code() == "V07"
+                && v.tier(&ungated) == ViolationTier::Advisory
+                && matches!(v, Violation::UngatedWorktreePublish { agent, sink, .. } if agent.as_str() == "coder" && sink.as_str() == "cm")
+        }));
+        let fixes_ungated = repair_ops(&ungated, &proof_ungated);
+        let repaired_ungated = crate::ai_session::apply_make_safe(&ungated, &fixes_ungated).expect("advisory V07 repair succeeds");
+        assert!(
+            repaired_ungated.verify_report.is_safe(),
+            "repaired advisory V07 must be safe: {:?}",
+            repaired_ungated.verify_report.violations
+        );
+
+        // 3. Intermediate gates (RunTests, Build, AskMeFirst) all satisfy V07 with merge: None even with direct Results wire!
+        for gate in [
+            StepSpec::RunTests { id: Some("gate".into()), title: "Tests".into(), command: None, filter: None },
+            StepSpec::Build { id: Some("gate".into()), title: "Build".into(), check_only: true },
+            StepSpec::AskMeFirst { id: Some("gate".into()), question: "Commit?".into() },
+        ] {
+            let mut gated = blank_flow();
+            gated.graph.nodes.push(Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt));
+            apply_ops(
+                &mut gated,
+                &[FlowOp::BuildPipeline {
+                    after: Some("trig".into()),
+                    steps: vec![
+                        agent_spec("coder", "Coder", vec![Builtin::EditFiles], true),
+                        gate,
+                        StepSpec::Commit { id: Some("cm".into()), push: false },
+                    ],
+                }],
+            )
+            .unwrap();
+            // Add passive direct `coder.result -> cm.changes` wire: must NOT trigger false-positive UngatedWorktreePublish.
+            gated.graph.wires.push(Wire::new(
+                crate::model::WireId::new("w_pass_res"),
+                WireKind::Results,
+                crate::model::PortRef { node: NodeId::new("coder"), port: crate::model::PortId::new("result") },
+                crate::model::PortRef { node: NodeId::new("cm"), port: crate::model::PortId::new("changes") },
+            ));
+            let p = verify_flow(&gated, VerifyPolicy::default());
+            assert!(p.is_safe(), "gated isolated publish with merge: None must satisfy V07: {:?}", p.violations);
+        }
+    }
+
+    #[test]
+    fn v08_validates_json_schema_and_jtd_and_catches_branch_and_loop_field_typos() {
+        use serde_json::json;
+
+        // 1. Schema validation matrix (valid JSON Schema + JTD vs malformed)
+        assert!(validate_output_schema(&json!({
+            "type": "object",
+            "properties": { "verdict": { "type": "string", "enum": ["approve", "changes"] }, "meta": { "type": "object", "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] } },
+            "required": ["verdict"]
+        })).is_ok());
+        assert!(validate_output_schema(&json!({
+            "properties": { "summary": { "type": "string" }, "issues": { "elements": { "properties": { "severity": { "enum": ["blocker", "minor"] } } } } },
+            "optionalProperties": { "details": { "type": "string" } }
+        })).is_ok());
+        assert!(validate_output_schema(&json!({ "values": { "type": "string" } })).is_ok());
+
+        for bad in [
+            json!("string"),
+            json!(123),
+            json!([]),
+            json!({}),
+            json!({ "verdict": "string" }),
+            json!({ "properties": {} }),
+            json!({ "properties": "not-an-object" }),
+            json!({ "properties": { "": { "type": "string" } } }),
+            json!({ "properties": { "verdict": "string" } }),
+            json!({ "type": "not_a_real_type" }),
+            json!({ "enum": [] }),
+            json!({ "properties": { "a": { "type": "string" } }, "optionalProperties": { "a": { "type": "string" } } }),
+            json!({ "properties": { "verdict": { "type": "string" } }, "required": ["typo"] }),
+        ] {
+            assert!(validate_output_schema(&bad).is_err(), "expected malformed schema to fail: {bad}");
+        }
+
+        // 2. Helper to build OnPrompt -> Agent(output) -> Branch(Condition::Field) -> Report
+        let make_branch_flow = |output: Option<Json>, field_path: &str| -> Flow {
+            let mut f = blank_flow();
+            let mut reviewer = Node::new(
+                NodeId::new("rev"),
+                [200.0, 0.0],
+                NodeKind::Agent(AgentNode { role: "Reviewer".into(), output, ..Default::default() }),
+            );
+            reviewer.name = "Reviewer".into();
+            f.graph.nodes.extend([
+                Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt),
+                reviewer,
+                Node::new(
+                    NodeId::new("br"),
+                    [400.0, 0.0],
+                    NodeKind::Branch { condition: Condition::Field { path: field_path.into(), equals: json!("approve") } },
+                ),
+            ]);
+            f.graph.wires.extend([
+                wire("w1", WireKind::RunsNext, ("trig", "then"), ("rev", "start")),
+                wire("w2", WireKind::RunsNext, ("rev", "then"), ("br", "check")),
+                wire("w3", WireKind::Results, ("rev", "result"), ("br", "value")),
+            ]);
+            f
+        };
+
+        let nested_schema = json!({
+            "type": "object",
+            "properties": {
+                "verdict": { "enum": ["approve", "changes"] },
+                "meta": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+            },
+            "optionalProperties": {
+                "notes": { "type": "string" }
+            }
+        });
+
+        // Valid top-level, nested, and optionalProperties references pass!
+        for valid_field in ["verdict", "meta.ok", "notes"] {
+            let f = make_branch_flow(Some(nested_schema.clone()), valid_field);
+            let p = verify_flow(&f, VerifyPolicy::default());
+            assert!(p.is_safe(), "valid field `{valid_field}` must pass V08: {:?}", p.violations);
+        }
+
+        // Typo'd field -> blocking V08 UnknownFieldReference listing available fields!
+        let bad_branch = make_branch_flow(Some(nested_schema.clone()), "verdcit");
+        let p_bad = verify_flow(&bad_branch, VerifyPolicy::default());
+        assert!(p_bad.has_blocking_violations(&bad_branch));
+        assert!(
+            p_bad.violations.iter().any(|v| matches!(
+                v,
+                Violation::UnknownFieldReference { node, field, available, upstream }
+                    if node.as_str() == "br"
+                        && field == "verdcit"
+                        && available.contains(&"verdict".to_owned())
+                        && available.contains(&"meta.ok".to_owned())
+                        && upstream == &[NodeId::new("rev")]
+            )),
+            "expected UnknownFieldReference: {:?}",
+            p_bad.violations
+        );
+
+        // additionalProperties: true or JTD values permits arbitrary fields without false positive.
+        let open_schema = json!({ "type": "object", "properties": { "verdict": { "type": "string" } }, "additionalProperties": true });
+        assert!(verify_flow(&make_branch_flow(Some(open_schema), "anything_else"), VerifyPolicy::default()).is_safe());
+        let values_schema = json!({ "values": { "type": "string" } });
+        assert!(verify_flow(&make_branch_flow(Some(values_schema), "dynamic_key"), VerifyPolicy::default()).is_safe());
+
+        // Schema-less upstream agent (output: None) never false-positives.
+        assert!(verify_flow(&make_branch_flow(None, "verdict"), VerifyPolicy::default()).is_safe());
+
+        // Malformed output schema emits blocking InvalidOutputSchema.
+        let bad_schema_flow = make_branch_flow(Some(json!({ "verdict": "string" })), "verdict");
+        let p_malformed = verify_flow(&bad_schema_flow, VerifyPolicy::default());
+        assert!(p_malformed.has_blocking_violations(&bad_schema_flow));
+        assert!(p_malformed.violations.iter().any(|v| matches!(v, Violation::InvalidOutputSchema { node, .. } if node.as_str() == "rev")));
+
+        // LoopUntil(Condition::Field) typo caught via V08!
+        let mut loop_flow = blank_flow();
+        loop_flow.graph.nodes.extend([
+            Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt),
+            Node::new(
+                NodeId::new("lp"),
+                [200.0, 0.0],
+                NodeKind::LoopUntil { condition: Condition::Field { path: "meta.typo".into(), equals: json!(true) }, max_rounds: 3 },
+            ),
+            Node::new(
+                NodeId::new("worker"),
+                [400.0, 0.0],
+                NodeKind::Agent(AgentNode { role: "Worker".into(), output: Some(nested_schema.clone()), ..Default::default() }),
+            ),
+        ]);
+        loop_flow.graph.wires.extend([
+            wire("w1", WireKind::RunsNext, ("trig", "then"), ("lp", "start")),
+            wire("w2", WireKind::RunsNext, ("lp", "body"), ("worker", "start")),
+            wire("w3", WireKind::RunsNext, ("worker", "then"), ("lp", "again")),
+            wire("w4", WireKind::Results, ("worker", "result"), ("lp", "value")),
+        ]);
+        let p_loop = verify_flow(&loop_flow, VerifyPolicy::default());
+        assert!(p_loop.has_blocking_violations(&loop_flow));
+        assert!(
+            p_loop.violations.iter().any(|v| matches!(
+                v,
+                Violation::UnknownFieldReference { node, field, .. } if node.as_str() == "lp" && field == "meta.typo"
+            )),
+            "LoopUntil typo must trigger V08: {:?}",
+            p_loop.violations
+        );
+
+        // WaitForAll wraps its lane results into a JSON array `[lane0, lane1]`, so
+        // `WaitForAll -> Branch(Condition::Field { path: "0.verdict" })` must pass cleanly!
+        let mut join_branch = blank_flow();
+        join_branch.graph.nodes.extend([
+            Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt),
+            Node::new(NodeId::new("par"), [150.0, 0.0], NodeKind::Parallel { lanes: 2 }),
+            Node::new(
+                NodeId::new("rev_a"),
+                [300.0, -80.0],
+                NodeKind::Agent(AgentNode { role: "ReviewerA".into(), output: Some(nested_schema.clone()), ..Default::default() }),
+            ),
+            Node::new(
+                NodeId::new("rev_b"),
+                [300.0, 80.0],
+                NodeKind::Agent(AgentNode { role: "ReviewerB".into(), output: Some(nested_schema), ..Default::default() }),
+            ),
+            Node::new(NodeId::new("join"), [480.0, 0.0], NodeKind::WaitForAll { inputs: 2 }),
+            Node::new(
+                NodeId::new("br"),
+                [640.0, 0.0],
+                NodeKind::Branch { condition: Condition::Field { path: "0.verdict".into(), equals: json!("approve") } },
+            ),
+        ]);
+        join_branch.graph.wires.extend([
+            wire("w1", WireKind::RunsNext, ("trig", "then"), ("par", "start")),
+            wire("w2", WireKind::HandsWorkTo, ("par", "a"), ("rev_a", "task")),
+            wire("w3", WireKind::HandsWorkTo, ("par", "b"), ("rev_b", "task")),
+            wire("w4", WireKind::Results, ("rev_a", "result"), ("join", "a")),
+            wire("w5", WireKind::Results, ("rev_b", "result"), ("join", "b")),
+            wire("w6", WireKind::RunsNext, ("join", "then"), ("br", "check")),
+            wire("w7", WireKind::Results, ("join", "all"), ("br", "value")),
+        ]);
+        let p_join = verify_flow(&join_branch, VerifyPolicy::default());
+        assert!(p_join.is_safe(), "WaitForAll -> Branch(Field \"0.verdict\") must pass V08 cleanly: {:?}", p_join.violations);
+    }
+
+    #[test]
+    fn v09_glob_overlap_matrix_invalid_globs_and_disjoint_shared_worktree_exemption() {
+        // 1. Invalid glob rejection matrix
+        for bad in [
+            "",
+            "   ",
+            "/etc/passwd",
+            "\\windows\\system32",
+            "C:/secret.txt",
+            "~/secret.txt",
+            "../outside.rs",
+            "src/../secret.rs",
+            "src//double.rs",
+            "src/[unclosed.rs",
+            "src/[].rs",
+            "src/[z-a].rs",
+            "src/{a,b",
+            "src/a,b}",
+            "src/{}.rs",
+            "src/***/*.rs",
+        ] {
+            assert!(validate_ownership_glob(bad).is_err(), "expected invalid glob `{bad}` to be rejected");
+            assert!(globs_may_overlap(bad, "src/lib.rs"), "invalid glob `{bad}` must fall back conservatively to true");
+        }
+
+        // 2. Disjoint pairs (must return false)
+        for (a, b) in [
+            ("src/auth/**", "src/billing/**"),
+            ("src/auth/", "src/billing/"),
+            ("src/*.rs", "src/*.py"),
+            ("src/**/*.rs", "src/**/*.py"),
+            ("src/a.rs", "src/b.rs"),
+            ("crates/{auth,core}/**", "crates/billing/**"),
+            ("src/foo*.rs", "src/bar*.rs"),
+            ("src/a/b.rs", "src/a/c/b.rs"),
+        ] {
+            assert!(!globs_may_overlap(a, b), "expected `{a}` and `{b}` to be provably disjoint");
+            assert!(!globs_may_overlap(b, a), "disjointness must be symmetric for `{b}` and `{a}`");
+        }
+
+        // 3. Overlapping pairs (must return true)
+        for (a, b) in [
+            ("src/**", "src/auth/**"),
+            ("src/**/*.rs", "src/auth/**"),
+            ("src/auth/**", "src/auth/login.rs"),
+            ("src/auth/", "src/auth/login.rs"),
+            ("src/lib.rs", "src/lib.rs"),
+            ("src/*.rs", "src/lib.rs"),
+            ("src/foo*.rs", "src/*bar.rs"),
+            ("crates/{auth,billing}/**", "crates/billing/*.rs"),
+            ("**", "tests/e2e.rs"),
+        ] {
+            assert!(globs_may_overlap(a, b), "expected `{a}` and `{b}` to overlap");
+            assert!(globs_may_overlap(b, a), "overlap must be symmetric for `{b}` and `{a}`");
+        }
+
+        // 4. Path matching sanity
+        assert!(glob_matches_path("src/auth/**", "src/auth/login.rs"));
+        assert!(glob_matches_path("src/auth/**", "src/auth/sub/jwt.rs"));
+        assert!(glob_matches_path("src/auth/", "src/auth/login.rs"));
+        assert!(!glob_matches_path("src/auth/**", "src/auth2/login.rs"));
+        assert!(!glob_matches_path("src/auth/**", "src/billing/charge.rs"));
+        assert!(glob_matches_path("src/**/*.rs", "src/lib.rs"));
+        assert!(glob_matches_path("src/**/*.rs", "src/a/b/c.rs"));
+        assert!(!glob_matches_path("src/*.rs", "src/a/b.rs"));
+        assert!(glob_matches_path("crates/{auth,core}/*.rs", "crates/core/lib.rs"));
+        assert!(!glob_matches_path("src/auth/**", "../outside.rs"));
+
+        // 5. Parallel shared-worktree (`own_worktree: false`) writers with PROVABLY DISJOINT `owns`
+        //    satisfy BOTH V09 AND V03 (no AliasedWorktree false positive!).
+        let mut disjoint_par = blank_flow();
+        disjoint_par.graph.nodes.push(Node::new(NodeId::new("trig"), [0.0, 0.0], NodeKind::OnPrompt));
+        apply_ops(
+            &mut disjoint_par,
+            &[
+                FlowOp::FanOutParallel {
+                    after: "trig".into(),
+                    branches: vec![
+                        vec![agent_spec("a1", "Auth", vec![Builtin::EditFiles], false)],
+                        vec![agent_spec("a2", "Billing", vec![Builtin::EditFiles], false)],
+                    ],
+                    join_into: None,
+                    parallel_id: Some("par".into()),
+                    join_id: Some("join".into()),
+                    consults: Vec::new(),
+                },
+                FlowOp::UpdateNode {
+                    id: "a1".into(),
+                    scope: None,
+                    patch: NodePatch { owns: Some(vec!["src/auth/**".into()]), ..Default::default() },
+                },
+                FlowOp::UpdateNode {
+                    id: "a2".into(),
+                    scope: None,
+                    patch: NodePatch { owns: Some(vec!["src/billing/**".into()]), ..Default::default() },
+                },
+            ],
+        )
+        .unwrap();
+        let proof_disjoint = verify_flow(&disjoint_par, VerifyPolicy::default());
+        assert!(
+            proof_disjoint.is_safe(),
+            "provably disjoint shared-worktree writers must satisfy V03 and V09: {:?}",
+            proof_disjoint.violations
+        );
+
+        // 6. Overlapping `owns` across parallel lanes emits blocking V09 OverlappingOwnership!
+        let mut overlap_par = disjoint_par.clone();
+        apply_ops_incremental(
+            &mut overlap_par,
+            &[FlowOp::UpdateNode {
+                id: "a2".into(),
+                scope: None,
+                patch: NodePatch { owns: Some(vec!["src/**/*.rs".into()]), ..Default::default() },
+            }],
+        )
+        .unwrap();
+        let proof_overlap = verify_flow(&overlap_par, VerifyPolicy::default());
+        assert!(proof_overlap.has_blocking_violations(&overlap_par));
+        assert!(
+            proof_overlap.violations.iter().any(|v| matches!(
+                v,
+                Violation::OverlappingOwnership { parallel, left, right, left_glob, right_glob }
+                    if parallel.as_str() == "par"
+                        && left.as_str() == "a1"
+                        && right.as_str() == "a2"
+                        && left_glob == "src/auth/**"
+                        && right_glob == "src/**/*.rs"
+            )),
+            "expected OverlappingOwnership: {:?}",
+            proof_overlap.violations
+        );
+
+        // 7. Invalid `owns` traversal glob emits blocking InvalidOwnershipGlob AND does NOT exempt V03.
+        let mut invalid_owns = disjoint_par.clone();
+        apply_ops_incremental(
+            &mut invalid_owns,
+            &[FlowOp::UpdateNode {
+                id: "a1".into(),
+                scope: None,
+                patch: NodePatch { owns: Some(vec!["../escape/**".into()]), ..Default::default() },
+            }],
+        )
+        .unwrap();
+        let proof_invalid = verify_flow(&invalid_owns, VerifyPolicy::default());
+        assert!(proof_invalid.has_blocking_violations(&invalid_owns));
+        assert!(proof_invalid.violations.iter().any(|v| matches!(
+            v,
+            Violation::InvalidOwnershipGlob { node, pattern, .. } if node.as_str() == "a1" && pattern == "../escape/**"
+        )));
+        assert!(
+            proof_invalid.violations.iter().any(|v| matches!(v, Violation::AliasedWorktree { .. })),
+            "invalid owns must not exempt shared-worktree V03"
+        );
+    }
+
+    #[test]
+    fn all_bundled_and_gallery_templates_pass_blocking_v07_v08_v09_checks() {
+        for listed in crate::templates::TEMPLATES {
+            let flow = crate::templates::template(listed.id).expect("template exists");
+            let proof = verify_flow(&flow, VerifyPolicy::default());
+            let blocking: Vec<_> =
+                proof.blocking_violations(&flow).into_iter().filter(|v| matches!(v.code(), "V07" | "V08" | "V09")).collect();
+            assert!(blocking.is_empty(), "bundled template `{}` has blocking V07-V09 violations: {blocking:?}", listed.id);
+        }
+        for entry in crate::gallery::GALLERY {
+            let flow = crate::gallery::gallery(entry.id).expect("gallery exists");
+            let proof = verify_flow(&flow, VerifyPolicy::default());
+            let blocking: Vec<_> =
+                proof.blocking_violations(&flow).into_iter().filter(|v| matches!(v.code(), "V07" | "V08" | "V09")).collect();
+            assert!(blocking.is_empty(), "gallery template `{}` has blocking V07-V09 violations: {blocking:?}", entry.id);
+        }
     }
 }

@@ -98,6 +98,8 @@ pub(crate) struct CompiledAgent {
     pub role: String,
     /// The guards its node turns on (on top of the flow's).
     pub guards: Vec<dove_flow::GuardRef>,
+    /// Project-relative file ownership globs enforced at runtime (`AgentLimits::owns`).
+    pub owns: Vec<String>,
 }
 
 /// The MCP surface an agent gets: a view of the session's frozen snapshot.
@@ -188,7 +190,7 @@ pub(crate) fn definition(def: &AgentDef) -> Definition {
 }
 
 /// Convert static FlowIR verification findings into [`Problem`] entries using the
-/// tiered enforcement policy: hard-blocking violations (V01, V03, V06) are `Error`
+/// tiered enforcement policy: hard-blocking violations (V01, V03, V06, V07, V08, V09) are `Error`
 /// unless `allow_unsafe` is set; advisory diagnostics are always `Warning`.
 pub(crate) fn verify_problems(flow: &Flow, allow_unsafe: bool) -> (ProofReport, Vec<Problem>) {
     let report = verify_flow(flow, VerifyPolicy::default());
@@ -214,6 +216,28 @@ pub(crate) fn verify_problems(flow: &Flow, allow_unsafe: bool) -> (ProofReport, 
                 Violation::AliasedWorktree { parallel, .. } => vec![target(parallel)],
                 Violation::MutuallyExclusiveJoin { join, .. } => vec![target(join)],
                 Violation::HeadlessBudgetPause { trigger, .. } => vec![target(trigger)],
+                Violation::UnmergedWorktreePublish { agent, sink, .. } | Violation::UngatedWorktreePublish { agent, sink, .. } => {
+                    vec![target(agent), target(sink)]
+                }
+                Violation::InvalidOutputSchema { node, .. } | Violation::InvalidOwnershipGlob { node, .. } => vec![target(node)],
+                Violation::UnknownFieldReference { node, upstream, .. } => {
+                    let mut targets = vec![target(node)];
+                    for up in upstream {
+                        let t = target(up);
+                        if !targets.contains(&t) {
+                            targets.push(t);
+                        }
+                    }
+                    targets
+                }
+                Violation::OverlappingOwnership { parallel, left, right, .. } => {
+                    let mut targets = vec![target(left), target(right)];
+                    let p = target(parallel);
+                    if !targets.contains(&p) {
+                        targets.push(p);
+                    }
+                    targets
+                }
             };
             let message = if blocking {
                 let prefix = if allow_unsafe { "Flow verification override" } else { "Flow verification failed" };
@@ -593,6 +617,7 @@ fn compile_agent(
         instructions: node.instructions.trim().to_owned(),
         role: node.role.trim().to_owned(),
         guards: node.guards.clone(),
+        owns: node.limits.owns.clone(),
     }
 }
 

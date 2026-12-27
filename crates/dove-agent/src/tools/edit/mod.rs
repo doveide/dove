@@ -262,6 +262,11 @@ impl Tool for EditTool {
             Ok(entries) => entries,
             Err(failure) => return refused(failure),
         };
+        if !cx.owns.is_empty()
+            && let Err(message) = check_entries_ownership(cx, &entries)
+        {
+            return refused(outcome::Failure::new(outcome::kind::OWNERSHIP, message));
+        }
         // A replacement whose `old` is its `new` changes nothing: skipped,
         // and said so, rather than failing the call.
         let same = args::drop_no_ops(&mut entries);
@@ -281,6 +286,18 @@ impl Tool for EditTool {
             }
             Err(failure) => return refused(failure),
         };
+        if !cx.owns.is_empty() {
+            for file in &staged {
+                if let Err(message) = cx.check_owns(&file.abs) {
+                    return refused(outcome::Failure::new(outcome::kind::OWNERSHIP, message));
+                }
+                if let Outcome::Move { abs, .. } = &file.outcome
+                    && let Err(message) = cx.check_owns(abs)
+                {
+                    return refused(outcome::Failure::new(outcome::kind::OWNERSHIP, message));
+                }
+            }
+        }
         if let Some(check) = cx.commit_check {
             let previews = previews_of(&staged);
             if let Err(message) = check(&previews) {
@@ -312,6 +329,36 @@ impl Tool for EditTool {
         }
         output
     }
+}
+
+/// Check every target path in parsed edit entries against `cx.owns` before staging/reading disk.
+fn check_entries_ownership(cx: &ToolCx, entries: &[args::Entry]) -> Result<(), String> {
+    for entry in entries {
+        if let Some(path) = entry.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            cx.check_owns(&cx.resolve(path))?;
+        }
+        match &entry.kind {
+            args::Kind::Move { to } => {
+                if !to.trim().is_empty() {
+                    cx.check_owns(&cx.resolve(to))?;
+                }
+            }
+            args::Kind::Diff(text) => {
+                if let Ok(files) = udiff::parse(text, entry.path.as_deref()) {
+                    for file in files {
+                        if let Some(old) = file.old_path.as_deref().filter(|p| !p.trim().is_empty()) {
+                            cx.check_owns(&cx.resolve(old))?;
+                        }
+                        if let Some(new) = file.new_path.as_deref().filter(|p| !p.trim().is_empty()) {
+                            cx.check_owns(&cx.resolve(new))?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The result of a written call: per file, what happened, its new version

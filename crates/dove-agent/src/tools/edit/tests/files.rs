@@ -216,3 +216,61 @@ proptest::proptest! {
         proptest::prop_assert!(!h.exists("moved/c.txt"));
     }
 }
+
+#[test]
+fn ownership_boundary_blocks_out_of_scope_replace_delete_move_and_diff() {
+    let mut h = Harness::new();
+    h.owns = vec!["src/auth/**".into()];
+    h.write_file("src/auth/a.rs", "pub fn a() -> i32 { 1 }\n");
+    h.write_file("src/billing/b.rs", "pub fn b() -> i32 { 1 }\n");
+
+    // In-scope replace succeeds.
+    let ok = edit(&h, json!({ "kind": "replace", "path": "src/auth/a.rs", "edits": [{ "old": "1", "new": "2" }] }));
+    assert!(!ok.is_error, "{}", h.text(&ok));
+    assert_eq!(h.read_file("src/auth/a.rs"), "pub fn a() -> i32 { 2 }\n");
+
+    // Out-of-scope replace blocked before touching disk.
+    let bad_rep = edit(&h, json!({ "kind": "replace", "path": "src/billing/b.rs", "edits": [{ "old": "1", "new": "99" }] }));
+    assert!(bad_rep.is_error);
+    assert_eq!(bad_rep.details.error_kind, Some("ownership"));
+    assert!(h.text(&bad_rep).contains("Ownership boundary violation: 'src/billing/b.rs'"), "{}", h.text(&bad_rep));
+    assert_eq!(h.read_file("src/billing/b.rs"), "pub fn b() -> i32 { 1 }\n");
+
+    // Out-of-scope delete blocked.
+    let bad_del = edit(&h, json!({ "kind": "file", "path": "src/billing/b.rs", "op": "delete" }));
+    assert!(bad_del.is_error);
+    assert_eq!(bad_del.details.error_kind, Some("ownership"));
+    assert!(h.exists("src/billing/b.rs"));
+
+    // Move from in-scope to out-of-scope blocked.
+    let bad_mv_dst = edit(&h, json!({ "kind": "file", "path": "src/auth/a.rs", "op": "move", "to": "src/billing/stolen.rs" }));
+    assert!(bad_mv_dst.is_error);
+    assert_eq!(bad_mv_dst.details.error_kind, Some("ownership"));
+    assert!(h.exists("src/auth/a.rs"));
+    assert!(!h.exists("src/billing/stolen.rs"));
+
+    // Move from out-of-scope to in-scope blocked.
+    let bad_mv_src = edit(&h, json!({ "kind": "file", "path": "src/billing/b.rs", "op": "move", "to": "src/auth/stolen.rs" }));
+    assert!(bad_mv_src.is_error);
+    assert_eq!(bad_mv_src.details.error_kind, Some("ownership"));
+    assert!(h.exists("src/billing/b.rs"));
+    assert!(!h.exists("src/auth/stolen.rs"));
+
+    // Unified diff targeting out-of-scope file blocked.
+    let bad_diff = edit(
+        &h,
+        json!({
+            "kind": "diff",
+            "diff": "--- a/src/billing/b.rs\n+++ b/src/billing/b.rs\n@@ -1,1 +1,1 @@\n-pub fn b() -> i32 { 1 }\n+pub fn b() -> i32 { 9 }\n"
+        }),
+    );
+    assert!(bad_diff.is_error);
+    assert_eq!(bad_diff.details.error_kind, Some("ownership"));
+    assert_eq!(h.read_file("src/billing/b.rs"), "pub fn b() -> i32 { 1 }\n");
+
+    // In-scope move succeeds.
+    let ok_mv = edit(&h, json!({ "kind": "file", "path": "src/auth/a.rs", "op": "move", "to": "src/auth/renamed.rs" }));
+    assert!(!ok_mv.is_error, "{}", h.text(&ok_mv));
+    assert!(!h.exists("src/auth/a.rs"));
+    assert!(h.exists("src/auth/renamed.rs"));
+}

@@ -44,4 +44,5 @@ pub mod kind {
     pub const CONFLICT: &str = "conflicting_changes";
     pub const WRITE_FAILED: &str = "write_failed";
     pub const TEAM_OVERLAP: &str = "team_overlap";
+    pub const OWNERSHIP: &str = "ownership";
 }

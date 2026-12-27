@@ -1344,6 +1344,7 @@ impl Spawner {
                     budget_per_task: node.and_then(|node| node.budget_per_task),
                     leads: node.is_some_and(|node| node.leads),
                     static_block: self.static_block.clone(),
+                    owns: node.map(|node| node.owns.clone()).unwrap_or_default(),
                 },
             );
             self.registry.running.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), child.inbox());

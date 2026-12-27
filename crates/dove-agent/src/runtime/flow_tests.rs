@@ -1924,6 +1924,10 @@ fn switching_flows_mid_turn_applies_before_a_queued_follow_up_and_latest_pick_wi
 
     release_tx.send(()).unwrap();
     h.until("Solo loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "Solo"));
+    assert!(
+        h.seen.iter().any(|event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. }))),
+        "first run must emit RunFinished before deferred flow switch loads Solo"
+    );
     h.until("follow up finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
 
     assert!(notices(&h).iter().any(|text| text.starts_with("Report · Solo")), "follow-up run should report under Solo: {:?}", notices(&h));

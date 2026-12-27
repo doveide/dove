@@ -1835,3 +1835,53 @@ fn long_bash_heredocs_execute_without_truncation() {
     assert_eq!(leftover(cx.artifacts_dir), 0, "temp script files must be cleaned up from artifacts");
     assert_eq!(leftover(scratch.dir()), 0, "temp script files must never land in $TMPDIR");
 }
+
+#[test]
+fn ownership_boundary_blocks_out_of_scope_bash_mutations_and_allows_in_scope() {
+    if !is_bash() {
+        return;
+    }
+    let mut h = Harness::new();
+    h.owns = vec!["src/auth/**".into()];
+    h.write_file("src/auth/a.rs", "old\n");
+    h.write_file("src/billing/b.rs", "billing\n");
+
+    // Read-only commands and /dev/null redirections remain allowed.
+    let ro = h.run(&BashTool, json!({ "command": "cat src/billing/b.rs 2>/dev/null" }));
+    assert!(!ro.is_error, "read-only cat must succeed: {}", h.text(&ro));
+
+    // In-scope writes (`>`, `tee`, `cp`, `mv`) succeed cleanly.
+    let ok_redir = h.run(&BashTool, json!({ "command": "printf 'updated\\n' > src/auth/a.rs" }));
+    assert!(!ok_redir.is_error, "in-scope redirect must succeed: {}", h.text(&ok_redir));
+    assert_eq!(h.read_file("src/auth/a.rs"), "updated\n");
+
+    let ok_cp = h.run(&BashTool, json!({ "command": "cp src/billing/b.rs src/auth/copied.rs" }));
+    assert!(!ok_cp.is_error, "copying from read-only file into owned dir must succeed: {}", h.text(&ok_cp));
+    assert_eq!(h.read_file("src/auth/copied.rs"), "billing\n");
+
+    // Out-of-scope redirections and mutating commands are all blocked BEFORE touching disk!
+    for cmd in [
+        "echo pwned > src/billing/b.rs",
+        "echo pwned >> src/billing/b.rs",
+        "sed -i 's/billing/pwned/' src/billing/b.rs",
+        "sed -i '' 's/billing/pwned/' src/billing/b.rs",
+        "rm src/billing/b.rs",
+        "rm -f src/billing/*.rs",
+        "mv src/auth/a.rs src/billing/moved.rs",
+        "mv src/billing/b.rs src/auth/stolen.rs",
+        "cp src/auth/a.rs src/billing/copied.rs",
+        "echo x | tee src/billing/b.rs",
+        "bash -c 'echo sneak > src/billing/b.rs'",
+        "cd src/billing && echo sneak > b.rs",
+    ] {
+        let out = h.run(&BashTool, json!({ "command": cmd }));
+        assert!(out.is_error, "command `{cmd}` must be blocked by owns boundary");
+        assert_eq!(out.details.error_kind, Some("ownership"), "command `{cmd}` error_kind: {:?}", out.details.error_kind);
+        assert!(h.text(&out).contains("Ownership boundary violation:"), "command `{cmd}`: {}", h.text(&out));
+    }
+
+    // Verify disk stayed completely intact for src/billing/b.rs!
+    assert_eq!(h.read_file("src/billing/b.rs"), "billing\n");
+    assert!(!h.exists("src/billing/moved.rs"));
+    assert!(!h.exists("src/billing/copied.rs"));
+}

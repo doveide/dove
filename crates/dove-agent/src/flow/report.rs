@@ -514,6 +514,7 @@ fn deliver(run: &FlowRun, dest: &Destination, vars: &Vars) {
         after: None,
         checks: &checks,
         commit_check: None,
+        owns: &[],
     };
     let output = hub.call_tool(&dest.server, &dest.tool, Json::Object(args), &cx);
     let detail = text_of(&output.content);

@@ -374,3 +374,71 @@ fn live_project_diagnostics() {
     std::fs::write(&path, &before).unwrap();
     println!("{}", harness.text(&output));
 }
+
+#[test]
+fn workspace_edit_and_resource_ops_enforce_owns_boundary() {
+    let (mut harness, fake) = setup();
+    harness.owns = vec!["a.rs".into()];
+
+    // Cross-file rename tries to edit both `a.rs` (owned) and `b.rs` (not owned):
+    // must fail BEFORE mutating either file on disk.
+    let err = call(&harness, &fake, json!({ "op": "rename", "path": "a.rs", "line": 2, "symbol": "greet", "new_name": "hello" }))
+        .expect_err("rename touching unowned b.rs must fail");
+    assert!(err.contains("Ownership boundary violation:"), "{err}");
+    assert_eq!(harness.read_file("a.rs"), A, "owned file must remain untouched when workspace edit fails owns check");
+    assert_eq!(harness.read_file("b.rs"), B, "unowned file must remain untouched");
+
+    // ResourceOps: Create, Rename (old & new), and Delete all enforce `owns`.
+    let cx = harness.cx();
+    let owned_uri = path_to_uri(&harness.path("a.rs"));
+    let owned_new_uri = path_to_uri(&harness.path("a.rs"));
+    let unowned_uri = path_to_uri(&harness.path("b.rs"));
+
+    assert!(
+        check_resource_op_owns(
+            &cx,
+            &lsp::ResourceOp::Create(lsp::CreateFile { uri: owned_uri.clone(), options: None, annotation_id: None })
+        )
+        .is_ok()
+    );
+    assert!(
+        check_resource_op_owns(
+            &cx,
+            &lsp::ResourceOp::Create(lsp::CreateFile { uri: unowned_uri.clone(), options: None, annotation_id: None })
+        )
+        .unwrap_err()
+        .contains("Ownership boundary violation:")
+    );
+    assert!(
+        check_resource_op_owns(
+            &cx,
+            &lsp::ResourceOp::Rename(lsp::RenameFile {
+                old_uri: owned_uri.clone(),
+                new_uri: unowned_uri.clone(),
+                options: None,
+                annotation_id: None
+            })
+        )
+        .unwrap_err()
+        .contains("Ownership boundary violation:")
+    );
+    assert!(
+        check_resource_op_owns(
+            &cx,
+            &lsp::ResourceOp::Rename(lsp::RenameFile {
+                old_uri: unowned_uri.clone(),
+                new_uri: owned_new_uri,
+                options: None,
+                annotation_id: None
+            })
+        )
+        .unwrap_err()
+        .contains("Ownership boundary violation:")
+    );
+    assert!(
+        check_resource_op_owns(&cx, &lsp::ResourceOp::Delete(lsp::DeleteFile { uri: unowned_uri, options: None }))
+            .unwrap_err()
+            .contains("Ownership boundary violation:")
+    );
+    assert!(check_resource_op_owns(&cx, &lsp::ResourceOp::Delete(lsp::DeleteFile { uri: owned_uri, options: None })).is_ok());
+}

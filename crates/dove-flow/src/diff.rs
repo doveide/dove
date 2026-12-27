@@ -543,6 +543,10 @@ fn agent_changes(before: &str, name: &str, a: &AgentNode, b: &AgentNode, model_n
     if a.limits.copies != b.limits.copies {
         out.push(changed(format!("{name} runs ×{}", b.limits.copies), format!("was ×{}", a.limits.copies)));
     }
+    if a.limits.owns != b.limits.owns {
+        let fmt_owns = |owns: &[String]| if owns.is_empty() { "any file".to_owned() } else { owns.join(", ") };
+        out.push(changed(format!("{name} owns {}", fmt_owns(&b.limits.owns)), format!("was {}", fmt_owns(&a.limits.owns))));
+    }
     if a.instructions != b.instructions {
         out.push(changed(format!("{name}'s instructions changed"), short(&b.instructions)));
     }
@@ -556,7 +560,7 @@ fn agent_changes(before: &str, name: &str, a: &AgentNode, b: &AgentNode, model_n
         tools: Default::default(),
         instructions: String::new(),
         purpose: String::new(),
-        limits: crate::model::AgentLimits { copies: 1, ..agent.limits.clone() },
+        limits: crate::model::AgentLimits { copies: 1, owns: Vec::new(), ..agent.limits.clone() },
         ..agent.clone()
     };
     if rest(a) != rest(b) {

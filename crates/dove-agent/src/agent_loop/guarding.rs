@@ -334,6 +334,7 @@ impl Agent {
                 after: None,
                 checks: &run_ctx.checks,
                 commit_check: None,
+                owns: &self.owns,
             };
             let previews = match name.as_str() {
                 write::NAME => write::preview(&args, &cx),

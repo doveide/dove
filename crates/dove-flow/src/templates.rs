@@ -84,7 +84,13 @@ fn reverse_engineering() -> Flow {
                 effort: Some(Effort::High),
                 instructions: "Keep the engine's coding style. Build before you report.".into(),
                 tools: tools(&[Builtin::Terminal, Builtin::EditFiles, Builtin::Debugger], McpGrants::default()),
-                limits: AgentLimits { copies: 3, budget_per_task: Some(3.0), own_worktree: true, merge: Some(MergeMode::Patch) },
+                limits: AgentLimits {
+                    copies: 3,
+                    budget_per_task: Some(3.0),
+                    own_worktree: true,
+                    merge: Some(MergeMode::Patch),
+                    ..AgentLimits::default()
+                },
                 ..agent("C++ Agent", "openai/gpt-6-astra", "Writes and fixes the engine's C++ code; builds and debugs it.")
             }),
         ),
@@ -96,7 +102,7 @@ fn reverse_engineering() -> Flow {
                 effort: Some(Effort::XHigh),
                 instructions: "Name functions as you go. Never patch the binary.".into(),
                 tools: tools(&[Builtin::Terminal, Builtin::Web], McpGrants::Some(BTreeMap::from([("ida".into(), McpGrant::All)]))),
-                limits: AgentLimits { copies: 2, budget_per_task: Some(5.0), own_worktree: true, merge: None },
+                limits: AgentLimits { copies: 2, budget_per_task: Some(5.0), own_worktree: true, merge: None, ..AgentLimits::default() },
                 ..agent(
                     "IDA Agent",
                     "anthropic/claude-opus-5-5",
@@ -117,7 +123,7 @@ fn reverse_engineering() -> Flow {
                         McpGrant::Only(["decompile".to_owned(), "get_function".to_owned()].into()),
                     )])),
                 ),
-                limits: AgentLimits { copies: 12, budget_per_task: Some(0.05), own_worktree: false, merge: None },
+                limits: AgentLimits { copies: 12, budget_per_task: Some(0.05), own_worktree: false, merge: None, ..AgentLimits::default() },
                 output: Some(json!({ "properties": { "name": { "type": "string" }, "note": { "type": "string" } } })),
                 ..agent(
                     "Summarizer",
@@ -290,7 +296,13 @@ fn research_build() -> Flow {
                 NodeKind::Agent(AgentNode {
                     effort: Some(Effort::Medium),
                     tools: tools(&[Builtin::Terminal, Builtin::EditFiles], McpGrants::default()),
-                    limits: AgentLimits { copies: 3, budget_per_task: Some(1.0), own_worktree: true, merge: None },
+                    limits: AgentLimits {
+                        copies: 3,
+                        budget_per_task: Some(1.0),
+                        own_worktree: true,
+                        merge: None,
+                        ..AgentLimits::default()
+                    },
                     ..agent("C++ coder", "openai/gpt-6-astra", "Implements one slice of the C++ change it is handed.")
                 }),
             ),
