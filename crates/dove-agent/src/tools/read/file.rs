@@ -186,7 +186,7 @@ pub(super) fn read(cx: &ToolCx, abs: &Path, display: &str, len: u64, request: &R
             Ok(bytes) => bytes,
             Err(error) => return util::err(util::io_message(&error, display)),
         };
-        let version = cx.snapshots.seen(&key, &bytes);
+        let version = cx.snapshots.seen_for(cx.agent, &key, &bytes);
         let (text, notes) = match String::from_utf8(bytes) {
             Ok(raw) => (util::TextFile::decode(raw).text, Vec::new()),
             Err(error) => (util::normalize_to_lf(&String::from_utf8_lossy(error.as_bytes())).into_owned(), vec![NOT_UTF8.to_owned()]),

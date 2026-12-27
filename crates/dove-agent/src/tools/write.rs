@@ -132,12 +132,6 @@ impl WriteTool {
         if abs.is_dir() {
             return util::err(format!("{display} is a folder; `path` names a file."));
         }
-        let key = util::canonical_key(&abs);
-        let existing = match util::read_bytes(&abs) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return util::err(util::io_message(&error, &display)),
-        };
         let cited = match util::str_arg(args, "version").map(str::trim).filter(|version| !version.is_empty()) {
             Some(raw) => match parse_version(raw) {
                 Some(version) => Some(version),
@@ -152,72 +146,85 @@ impl WriteTool {
         let overwrite = util::bool_arg(args, "overwrite").unwrap_or(false);
         let lf_content = util::normalize_to_lf(content);
 
-        let (bytes, old_text) = match &existing {
-            None => (content.as_bytes().to_vec(), None),
-            Some(old) => {
-                let current = file_version(old);
-                let lines = std::str::from_utf8(old).map_or(0, |text| util::split_lines(&util::normalize_to_lf(text)).len());
-                // The version this session last made or was shown, or one
-                // its own commands made: its own file, replaced without
-                // ceremony.
-                let own =
-                    cx.snapshots.text_of(&key, &current).is_some() || changed_by_own_command(cx.snapshots, &abs, cx.snapshots.knows(&key));
-                match &cited {
-                    Some(version) if *version == current => {}
-                    _ if own || overwrite => {}
-                    Some(version) => {
-                        return refused(format!(
-                            "{display} changed since {version}: it is now {current} ({} lines). Read it to see what changed, or send version: \"{current}\" to replace it anyway.",
-                            thousands(lines)
-                        ));
-                    }
-                    None if cx.snapshots.knows(&key) => {
-                        return refused(format!(
-                            "{display} changed since you last saw it (a command, the user or another agent): it is now {current} ({} lines). Read it to keep what changed, or send version: \"{current}\" to replace it anyway.",
-                            thousands(lines)
-                        ));
-                    }
-                    None => {
-                        return refused(format!(
-                            "{display} already exists ({current}, {} lines) and you haven't read it. To replace all of it, send version: \"{current}\" (or overwrite: true); to change part of it, read it and use edit.",
-                            thousands(lines)
-                        ));
-                    }
-                }
-                match String::from_utf8(old.clone()) {
-                    Ok(raw) => {
-                        let file = util::TextFile::decode(raw);
-                        if cited.is_none()
-                            && !overwrite
-                            && let Some((old_lines, new_lines)) = detect_chunked_clobber(&file.text, &lf_content)
-                        {
-                            return refused_clobber(format!(
-                                "Refused: {display} would shrink from {} lines to {} lines, which looks like a truncated or continuation write rather than a complete file. Use `edit` for partial updates, or re-send `write` with `overwrite: true` (or `version: \"{current}\"`) if you intend to replace the whole file.",
-                                thousands(old_lines),
-                                thousands(new_lines),
-                            ));
+        let (existed, old_text, version) = match super::edit::with_path_locks([&abs], || -> Result<_, Box<ToolOutput>> {
+            let key = util::canonical_key(&abs);
+            let existing = match util::read_bytes(&abs) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(Box::new(util::err(util::io_message(&error, &display)))),
+            };
+            let (bytes, old_text) = match &existing {
+                None => (content.as_bytes().to_vec(), None),
+                Some(old) => {
+                    let current = file_version(old);
+                    let lines = std::str::from_utf8(old).map_or(0, |text| util::split_lines(&util::normalize_to_lf(text)).len());
+                    let known = cx.snapshots.agent_knows(cx.agent, &key);
+                    // The version this agent last made or was shown, or one
+                    // its own commands made: its own file, replaced without
+                    // ceremony.
+                    let own =
+                        cx.snapshots.agent_saw(cx.agent, &key, &current) || changed_by_own_command(cx.snapshots, cx.agent, &abs, known);
+                    match &cited {
+                        Some(version) if *version == current => {}
+                        _ if own || overwrite => {}
+                        Some(version) => {
+                            return Err(Box::new(refused(format!(
+                                "{display} changed since {version}: it is now {current} ({} lines). Read it to see what changed, or send version: \"{current}\" to replace it anyway.",
+                                thousands(lines)
+                            ))));
                         }
-                        (file.persist(&lf_content).into_bytes(), Some(file.text))
+                        None if known => {
+                            return Err(Box::new(refused(format!(
+                                "{display} changed since you last saw it (a command, the user or another agent): it is now {current} ({} lines). Read it to keep what changed, or send version: \"{current}\" to replace it anyway.",
+                                thousands(lines)
+                            ))));
+                        }
+                        None => {
+                            return Err(Box::new(refused(format!(
+                                "{display} already exists ({current}, {} lines) and you haven't read it. To replace all of it, send version: \"{current}\" (or overwrite: true); to change part of it, read it and use edit.",
+                                thousands(lines)
+                            ))));
+                        }
                     }
-                    // Not text dove can keep conventions of: the new text as sent.
-                    Err(_) => (content.as_bytes().to_vec(), None),
+                    match String::from_utf8(old.clone()) {
+                        Ok(raw) => {
+                            let file = util::TextFile::decode(raw);
+                            if cited.is_none()
+                                && !overwrite
+                                && let Some((old_lines, new_lines)) = detect_chunked_clobber(&file.text, &lf_content)
+                            {
+                                return Err(Box::new(refused_clobber(format!(
+                                    "Refused: {display} would shrink from {} lines to {} lines, which looks like a truncated or continuation write rather than a complete file. Use `edit` for partial updates, or re-send `write` with `overwrite: true` (or `version: \"{current}\"`) if you intend to replace the whole file.",
+                                    thousands(old_lines),
+                                    thousands(new_lines),
+                                ))));
+                            }
+                            (file.persist(&lf_content).into_bytes(), Some(file.text))
+                        }
+                        // Not text dove can keep conventions of: the new text as sent.
+                        Err(_) => (content.as_bytes().to_vec(), None),
+                    }
                 }
+            };
+            let version = file_version(&bytes);
+            if existing.as_deref() == Some(bytes.as_slice()) {
+                cx.snapshots.remember_for(cx.agent, &key, &version, &lf_content);
+                return Err(Box::new(util::ok(format!("{display} already holds this text; nothing written · {version}"))));
             }
+            if let Err(error) = util::replace_file(&abs, &bytes) {
+                return Err(Box::new(util::err(format!("Writing {display} failed: {}", util::io_message(&error, &display)))));
+            }
+            cx.snapshots.remember_for(cx.agent, &key, &version, &lf_content);
+            Ok((existing.is_some(), old_text, version))
+        }) {
+            Ok(written) => written,
+            Err(early) => return *early,
         };
-        let version = file_version(&bytes);
-        if existing.as_deref() == Some(bytes.as_slice()) {
-            cx.snapshots.remember(&key, &version, &lf_content);
-            return util::ok(format!("{display} already holds this text; nothing written · {version}"));
-        }
-        if let Err(error) = util::replace_file(&abs, &bytes) {
-            return util::err(format!("Writing {display} failed: {}", util::io_message(&error, &display)));
-        }
-        cx.snapshots.remember(&key, &version, &lf_content);
         let count = util::split_lines(&lf_content).len();
         let (changed, added, removed) = diff_summary(old_text.as_deref().unwrap_or(""), &lf_content);
-        let mut text = match (&existing, &old_text) {
-            (None, _) => format!("Created {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" }),
-            (Some(_), Some(old)) => {
+        let mut text = match (existed, &old_text) {
+            (false, _) => format!("Created {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" }),
+            (true, Some(old)) => {
                 format!(
                     "Replaced {display}: {} {} (was {}, delta +{added}/-{removed}) · {version}",
                     thousands(count),
@@ -225,7 +232,7 @@ impl WriteTool {
                     thousands(util::split_lines(old).len())
                 )
             }
-            (Some(_), None) => {
+            (true, None) => {
                 format!("Replaced {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" })
             }
         };
@@ -315,12 +322,12 @@ fn diff_summary(old: &str, new: &str) -> (Vec<(u32, u32)>, u32, u32) {
     (spans, added, removed)
 }
 
-/// The file last changed while one of the session's commands ran, and it
-/// is the session's: one it has seen, or one such a command created. A
-/// file that was there before the session and that it never saw is not.
-fn changed_by_own_command(store: &EditStore, abs: &Path, known: bool) -> bool {
+/// The file last changed while one of `agent`'s commands ran, and it is
+/// `agent`'s: one it has seen, or one such a command created. A file that
+/// was there before and that this agent never saw is not.
+fn changed_by_own_command(store: &EditStore, agent: Option<&str>, abs: &Path, known: bool) -> bool {
     let Ok(meta) = std::fs::metadata(abs) else { return false };
-    let during = |time: std::io::Result<SystemTime>| time.is_ok_and(|time| store.during_command(time));
+    let during = |time: std::io::Result<SystemTime>| time.is_ok_and(|time| store.during_agent_command(agent, time));
     during(meta.modified()) && (known || during(meta.created()))
 }
 
@@ -614,5 +621,125 @@ mod tests {
         let allowed = h.run(&WriteTool, json!({ "path": "src/big.rs", "content": "pub fn fresh() {}\n", "overwrite": true }));
         assert!(!allowed.is_error, "{}", h.text(&allowed));
         assert!(h.text(&allowed).contains("delta +"), "{}", h.text(&allowed));
+    }
+
+    #[test]
+    fn parallel_workers_cannot_silently_overwrite_each_others_writes() {
+        let h = Harness::new();
+        h.write_file("shared.rs", "v1\n");
+
+        // Both WorkerA and WorkerB read v1 through the shared EditStore.
+        let read_a = h.run_as(Some("WorkerA"), &crate::tools::read::ReadTool, json!({ "path": "shared.rs" }));
+        let read_b = h.run_as(Some("WorkerB"), &crate::tools::read::ReadTool, json!({ "path": "shared.rs" }));
+        assert!(!read_a.is_error && !read_b.is_error);
+
+        // WorkerA writes v2.
+        let write_a = h.run_as(Some("WorkerA"), &WriteTool, json!({ "path": "shared.rs", "content": "from WorkerA\n" }));
+        assert!(!write_a.is_error, "{}", h.text(&write_a));
+        let v2 = file_version(b"from WorkerA\n");
+
+        // WorkerB's stale write without version/overwrite is refused with error_kind == Some("version").
+        let write_b = h.run_as(Some("WorkerB"), &WriteTool, json!({ "path": "shared.rs", "content": "from WorkerB\n" }));
+        assert!(write_b.is_error, "WorkerB's stale write should be refused");
+        assert_eq!(write_b.details.error_kind, Some("version"));
+        let msg = h.text(&write_b);
+        assert!(msg.contains("changed since you last saw it"), "{msg}");
+        assert!(msg.contains(&v2), "{msg}");
+        assert_eq!(h.read_file("shared.rs"), "from WorkerA\n", "WorkerA's write must stay intact");
+
+        // WorkerA can still write its own latest version without ceremony.
+        let write_a2 = h.run_as(Some("WorkerA"), &WriteTool, json!({ "path": "shared.rs", "content": "from WorkerA v3\n" }));
+        assert!(!write_a2.is_error, "{}", h.text(&write_a2));
+        assert_eq!(h.read_file("shared.rs"), "from WorkerA v3\n");
+
+        // WorkerB re-reads v3, then WorkerA modifies it with `edit`: WorkerB's
+        // write without version/overwrite is again refused.
+        let reread_b = h.run_as(Some("WorkerB"), &crate::tools::read::ReadTool, json!({ "path": "shared.rs" }));
+        assert!(!reread_b.is_error);
+        let edit_a = h.run_as(
+            Some("WorkerA"),
+            &crate::tools::edit::EditTool::default(),
+            json!({ "kind": "replace", "path": "shared.rs", "edits": [{ "old": "v3", "new": "v4" }] }),
+        );
+        assert!(!edit_a.is_error, "{}", h.text(&edit_a));
+        let stale_b = h.run_as(Some("WorkerB"), &WriteTool, json!({ "path": "shared.rs", "content": "clobber v4\n" }));
+        assert!(stale_b.is_error);
+        assert_eq!(stale_b.details.error_kind, Some("version"));
+        assert!(h.text(&stale_b).contains("changed since you last saw it"), "{}", h.text(&stale_b));
+        assert_eq!(h.read_file("shared.rs"), "from WorkerA v4\n");
+    }
+
+    #[test]
+    fn worker_cannot_overwrite_file_created_by_another_worker_without_reading() {
+        let h = Harness::new();
+        let created = h.run_as(Some("WorkerA"), &WriteTool, json!({ "path": "foo.py", "content": "print('A')\n" }));
+        assert!(!created.is_error, "{}", h.text(&created));
+
+        // WorkerB never read foo.py: refused with "you haven't read it".
+        let overwrite_b = h.run_as(Some("WorkerB"), &WriteTool, json!({ "path": "foo.py", "content": "print('B')\n" }));
+        assert!(overwrite_b.is_error);
+        assert_eq!(overwrite_b.details.error_kind, Some("version"));
+        let msg = h.text(&overwrite_b);
+        assert!(msg.contains("you haven't read it"), "{msg}");
+        assert_eq!(h.read_file("foo.py"), "print('A')\n");
+
+        // Lead agent (None) also never read foo.py: refused the same way.
+        let overwrite_lead = h.run(&WriteTool, json!({ "path": "foo.py", "content": "print('lead')\n" }));
+        assert!(overwrite_lead.is_error);
+        assert_eq!(overwrite_lead.details.error_kind, Some("version"));
+        assert!(h.text(&overwrite_lead).contains("you haven't read it"), "{}", h.text(&overwrite_lead));
+        assert_eq!(h.read_file("foo.py"), "print('A')\n");
+    }
+
+    #[test]
+    fn worker_bash_command_does_not_grant_ownership_to_other_workers() {
+        let h = Harness::new();
+        let ran = h.run_as(Some("WorkerA"), &crate::tools::bash::BashTool, json!({ "command": "echo generated > from_cmd.txt" }));
+        assert!(!ran.is_error, "{}", h.text(&ran));
+
+        // WorkerB did not run that command and never read the file: refused.
+        let write_b = h.run_as(Some("WorkerB"), &WriteTool, json!({ "path": "from_cmd.txt", "content": "from B\n" }));
+        assert!(write_b.is_error);
+        assert_eq!(write_b.details.error_kind, Some("version"));
+        assert!(h.text(&write_b).contains("you haven't read it"), "{}", h.text(&write_b));
+
+        // WorkerA ran that command: its own write succeeds.
+        let write_a = h.run_as(Some("WorkerA"), &WriteTool, json!({ "path": "from_cmd.txt", "content": "from A\n" }));
+        assert!(!write_a.is_error, "{}", h.text(&write_a));
+        assert_eq!(h.read_file("from_cmd.txt"), "from A\n");
+    }
+
+    #[test]
+    fn concurrent_worker_writes_serialize_without_silent_clobber() {
+        use std::sync::{Arc, Barrier};
+
+        let h = Harness::new();
+        for round in 0..12 {
+            h.write_file("race.txt", &format!("initial-{round}\n"));
+            let read_a = h.run_as(Some("WorkerA"), &crate::tools::read::ReadTool, json!({ "path": "race.txt" }));
+            let read_b = h.run_as(Some("WorkerB"), &crate::tools::read::ReadTool, json!({ "path": "race.txt" }));
+            assert!(!read_a.is_error && !read_b.is_error);
+
+            let barrier = Arc::new(Barrier::new(2));
+            let (out_a, out_b) = std::thread::scope(|scope| {
+                let h_ref = &h;
+                let ba = barrier.clone();
+                let ta = scope.spawn(move || {
+                    ba.wait();
+                    h_ref.run_as(Some("WorkerA"), &WriteTool, json!({ "path": "race.txt", "content": format!("A-{round}\n") }))
+                });
+                let bb = barrier.clone();
+                let tb = scope.spawn(move || {
+                    bb.wait();
+                    h_ref.run_as(Some("WorkerB"), &WriteTool, json!({ "path": "race.txt", "content": format!("B-{round}\n") }))
+                });
+                (ta.join().unwrap(), tb.join().unwrap())
+            });
+
+            assert_ne!(out_a.is_error, out_b.is_error, "round {round}: exactly one concurrent write must succeed");
+            let (winner, loser) = if !out_a.is_error { ("A", &out_b) } else { ("B", &out_a) };
+            assert_eq!(loser.details.error_kind, Some("version"));
+            assert_eq!(h.read_file("race.txt"), format!("{winner}-{round}\n"));
+        }
     }
 }

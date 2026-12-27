@@ -101,17 +101,32 @@ struct Inner {
     /// Every remembered version, oldest first, for eviction.
     order: VecDeque<(PathBuf, String)>,
     bytes: usize,
+    /// Versions each agent (`None` for the lead agent, `Some(name)` for a
+    /// subagent) has seen or written for a given canonical path.
+    agent_seen: HashMap<(Option<String>, PathBuf), VecDeque<String>>,
+}
+
+/// One command execution's owning agent and time window (`end` is `None`
+/// while the command still runs).
+struct CommandWindow {
+    agent: Option<String>,
+    start: SystemTime,
+    end: Option<SystemTime>,
 }
 
 /// Versions this session (and its subagents) were shown, with their text
 /// (LF line endings, no BOM). Keys are canonical paths, compared without
 /// regard to case on Windows.
+///
+/// The text cache is shared across the session to stay memory-bounded, while
+/// version ownership (`agent_saw`, `agent_knows`) and command windows are
+/// tracked per agent so parallel workers do not treat each other's writes as
+/// their own.
 #[derive(Default)]
 pub struct EditStore {
     inner: Mutex<Inner>,
-    /// When the session's commands (bash) ran: start and end, `None` while
-    /// one still runs.
-    commands: Mutex<Vec<(SystemTime, Option<SystemTime>)>>,
+    /// When each agent's commands (bash, write-tier MCP) ran.
+    commands: Mutex<Vec<CommandWindow>>,
 }
 
 /// A command of the session running; its end is noted when this drops.
@@ -123,7 +138,7 @@ pub struct CommandRun<'a> {
 impl Drop for CommandRun<'_> {
     fn drop(&mut self) {
         let mut commands = self.store.commands.lock().unwrap_or_else(PoisonError::into_inner);
-        commands[self.index].1 = Some(SystemTime::now());
+        commands[self.index].end = Some(SystemTime::now());
     }
 }
 
@@ -136,28 +151,50 @@ impl EditStore {
         Self::default()
     }
 
-    /// Remember that the file at `key` was shown with bytes `raw`; returns
-    /// its version. Non-UTF-8 and oversized files are versioned but not
-    /// remembered.
+    /// Remember that the file at `key` was shown to the lead agent with bytes
+    /// `raw`; returns its version. Non-UTF-8 and oversized files are versioned
+    /// but not remembered.
     pub fn seen(&self, key: &Path, raw: &[u8]) -> String {
+        self.seen_for(None, key, raw)
+    }
+
+    /// Remember that the file at `key` was shown to `agent` (`None` for the
+    /// lead agent) with bytes `raw`; returns its version. Non-UTF-8 and
+    /// oversized files are versioned but not remembered.
+    pub fn seen_for(&self, agent: Option<&str>, key: &Path, raw: &[u8]) -> String {
         let version = file_version(raw);
         if raw.len() <= MAX_REMEMBERED_BYTES
             && let Ok(text) = std::str::from_utf8(raw)
         {
             let text = crate::tools::util::TextFile::decode(text.to_owned()).text;
-            self.remember(key, &version, &text);
+            self.remember_for(agent, key, &version, &text);
         }
         version
     }
 
-    /// Remember `text` (LF) as version `version` of `key`.
+    /// Remember `text` (LF) as version `version` of `key` for the lead agent.
     pub fn remember(&self, key: &Path, version: &str, text: &str) {
-        if text.len() > MAX_REMEMBERED_BYTES {
-            return;
-        }
+        self.remember_for(None, key, version, text);
+    }
+
+    /// Remember `text` (LF) as version `version` of `key`, recording ownership
+    /// for `agent` (`None` for the lead agent) and caching `text` in the
+    /// shared text pool when within [`MAX_REMEMBERED_BYTES`].
+    pub fn remember_for(&self, agent: Option<&str>, key: &Path, version: &str, text: &str) {
         let key = fold(key);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let inner = &mut *inner;
+        let seen = inner.agent_seen.entry((agent.map(str::to_owned), key.clone())).or_default();
+        if let Some(pos) = seen.iter().position(|known| known == version) {
+            seen.remove(pos);
+        }
+        seen.push_back(version.to_owned());
+        if seen.len() > VERSIONS_PER_FILE {
+            seen.pop_front();
+        }
+        if text.len() > MAX_REMEMBERED_BYTES {
+            return;
+        }
         let versions = inner.files.entry(key.clone()).or_default();
         if versions.iter().any(|(known, _)| known == version) {
             return;
@@ -188,24 +225,51 @@ impl EditStore {
         inner.files.get(&fold(key))?.iter().find(|(known, _)| known == version).map(|(_, text)| text.clone())
     }
 
-    /// Whether any version of `key` was shown.
+    /// Whether any version of `key` was shown to the session.
     pub fn knows(&self, key: &Path) -> bool {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.files.get(&fold(key)).is_some_and(|versions| !versions.is_empty())
     }
 
-    /// Notes that one of the session's commands starts now, until the
+    /// Whether `agent` (`None` for the lead agent) was shown or wrote
+    /// `version` of `key`.
+    pub fn agent_saw(&self, agent: Option<&str>, key: &Path, version: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.agent_seen.get(&(agent.map(str::to_owned), fold(key))).is_some_and(|versions| versions.iter().any(|known| known == version))
+    }
+
+    /// Whether `agent` (`None` for the lead agent) was shown or wrote any
+    /// version of `key`.
+    pub fn agent_knows(&self, agent: Option<&str>, key: &Path) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.agent_seen.get(&(agent.map(str::to_owned), fold(key))).is_some_and(|versions| !versions.is_empty())
+    }
+
+    /// Notes that one of the lead agent's commands starts now, until the
     /// returned guard drops.
     pub fn command_started(&self) -> CommandRun<'_> {
+        self.command_started_for(None)
+    }
+
+    /// Notes that one of `agent`'s commands starts now, until the returned
+    /// guard drops.
+    pub fn command_started_for(&self, agent: Option<&str>) -> CommandRun<'_> {
         let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
-        commands.push((SystemTime::now(), None));
+        commands.push(CommandWindow { agent: agent.map(str::to_owned), start: SystemTime::now(), end: None });
         CommandRun { store: self, index: commands.len() - 1 }
     }
 
-    /// Whether one of the session's commands was running at `at` (a file's
+    /// Whether one of the lead agent's commands was running at `at` (a file's
     /// time).
     pub fn during_command(&self, at: SystemTime) -> bool {
+        self.during_agent_command(None, at)
+    }
+
+    /// Whether one of `agent`'s commands was running at `at` (a file's time).
+    pub fn during_agent_command(&self, agent: Option<&str>, at: SystemTime) -> bool {
         let commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
-        commands.iter().any(|(start, end)| at + COMMAND_SLACK >= *start && end.is_none_or(|end| at <= end + COMMAND_SLACK))
+        commands.iter().any(|window| {
+            window.agent.as_deref() == agent && at + COMMAND_SLACK >= window.start && window.end.is_none_or(|end| at <= end + COMMAND_SLACK)
+        })
     }
 }

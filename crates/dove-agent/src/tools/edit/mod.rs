@@ -25,6 +25,7 @@ use dove_agent_model::{Diff, ToolCard};
 use dove_llm::{Json, ToolSpec};
 use serde_json::json;
 
+pub(crate) use commit::with_path_locks;
 pub use display::{card_from_args, introduced_text, replaced_text, touched_paths};
 pub use version::{EditStore, file_version};
 
@@ -235,8 +236,14 @@ impl Tool for EditTool {
         for entry in entries {
             let path = entry.get("path").and_then(Json::as_str).map(str::trim).filter(|path| !path.is_empty());
             let diff = entry.get("kind").and_then(Json::as_str) == Some("diff") || entry.get("diff").is_some();
+            let is_move = entry.get("op").and_then(Json::as_str).map(str::trim) == Some("move");
             match path {
-                Some(path) if !diff => paths.push(path.to_owned()),
+                Some(path) if !diff => {
+                    paths.push(path.to_owned());
+                    if is_move && let Some(to) = entry.get("to").and_then(Json::as_str).map(str::trim).filter(|to| !to.is_empty()) {
+                        paths.push(to.to_owned());
+                    }
+                }
                 _ => return Concurrency::Exclusive,
             }
         }
@@ -321,7 +328,7 @@ fn report(cx: &ToolCx, staged: Vec<stage::Staged>) -> ToolOutput {
             }
             Outcome::Write { text, bytes } => {
                 let version = file_version(bytes);
-                cx.snapshots.remember(&file.key, &version, text);
+                cx.snapshots.remember_for(cx.agent, &file.key, &version, text);
                 let preview = render::preview(old_text.as_deref().unwrap_or(""), text);
                 let head = match &file.old_version {
                     None => format!("Created {}: {} lines · {version}", file.display, numbered::thousands(util::split_lines(text).len())),
@@ -342,7 +349,7 @@ fn report(cx: &ToolCx, staged: Vec<stage::Staged>) -> ToolOutput {
                 let version = file_version(bytes);
                 let mut section = format!("Moved {} → {display} · {version}", file.display);
                 if let Some(text) = text {
-                    cx.snapshots.remember(key, &version, text);
+                    cx.snapshots.remember_for(cx.agent, key, &version, text);
                     if old_text.as_deref() != Some(text.as_str()) {
                         let preview = render::preview(old_text.as_deref().unwrap_or(""), text);
                         section.push_str(&format!(" · changed {}\n{}", spans(&preview.changed), preview.body));

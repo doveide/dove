@@ -1005,7 +1005,7 @@ impl<'a> Call<'a> {
             }
             let shown = self.display(&path);
             util::write_file(&path, &persisted).map_err(|error| format!("{shown}: {error}"))?;
-            let version = self.cx.snapshots.seen(&util::canonical_key(&path), persisted.as_bytes());
+            let version = self.cx.snapshots.seen_for(self.cx.agent, &util::canonical_key(&path), persisted.as_bytes());
             let mut lines = staged.lines;
             lines.sort_unstable();
             lines.dedup();

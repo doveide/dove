@@ -71,13 +71,20 @@ impl Harness {
 
     /// A context whose progress output and cards are dropped.
     pub fn cx(&self) -> ToolCx<'_> {
+        self.cx_as(None)
+    }
+
+    /// A context acting as `agent` (`None` for the lead agent) whose progress
+    /// output and cards are dropped.
+    pub fn cx_as<'a>(&'a self, agent: Option<&'a str>) -> ToolCx<'a> {
         fn ignore(_: &str) {}
         fn no_card(_: ToolCard) {}
-        self.cx_with(None, &ignore, &no_card)
+        self.cx_with(agent, None, &ignore, &no_card)
     }
 
     fn cx_with<'a>(
         &'a self,
+        agent: Option<&'a str>,
         spawner: Option<&'a dyn SubagentSpawner>,
         progress: &'a (dyn Fn(&str) + Sync),
         card: &'a (dyn Fn(ToolCard) + Sync),
@@ -86,7 +93,7 @@ impl Harness {
             cwd: &self.root,
             call_id: "call-test",
             item_id: "dove-tool-test",
-            agent: None,
+            agent,
             abort: &self.abort,
             progress,
             card,
@@ -103,15 +110,19 @@ impl Harness {
     }
 
     pub fn run(&self, tool: &dyn Tool, args: Json) -> ToolOutput {
+        self.run_as(None, tool, args)
+    }
+
+    pub fn run_as(&self, agent: Option<&str>, tool: &dyn Tool, args: Json) -> ToolOutput {
         let progress = |chunk: &str| self.progress.lock().unwrap().push_str(chunk);
         let card = |card: ToolCard| self.cards.lock().unwrap().push(card);
-        tool.run(args, &self.cx_with(None, &progress, &card))
+        tool.run(args, &self.cx_with(agent, None, &progress, &card))
     }
 
     pub fn run_with_spawner(&self, tool: &dyn Tool, spawner: &dyn SubagentSpawner, args: Json) -> ToolOutput {
         let progress = |chunk: &str| self.progress.lock().unwrap().push_str(chunk);
         let card = |card: ToolCard| self.cards.lock().unwrap().push(card);
-        tool.run(args, &self.cx_with(Some(spawner), &progress, &card))
+        tool.run(args, &self.cx_with(None, Some(spawner), &progress, &card))
     }
 
     /// The first text block.
