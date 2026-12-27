@@ -22,7 +22,7 @@ pub mod thumb;
 pub mod versions;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -39,9 +39,11 @@ use gpui_kit::*;
 
 use self::data::{DEFAULT_TEAM_SUMMARY, Entry, FlowRef, Loaded, Models};
 use crate::{
-    kit::{Control as _, Menu, MenuEvent, MenuItem},
+    agents::{AgentSession, AgentSessionEvent, AgentStore, AgentStoreEvent},
+    kit::{Control as _, Menu, MenuEvent, MenuItem, dot},
     panes::PaneDeps,
     project::NoticeLevel,
+    tasks,
     theme::{Tokens, tokens, with_alpha},
     workspace::notify,
 };
@@ -67,6 +69,11 @@ pub fn shown(root: &Path, cx: &App) -> bool {
 /// front; another project's stays as it was.
 pub fn show(flows: bool, cx: &mut App) {
     let Some(root) = cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()) else { return };
+    show_in(root, flows, cx);
+}
+
+/// [`show`] in the Agents view of the project at `root`.
+pub fn show_in(root: PathBuf, flows: bool, cx: &mut App) {
     let shown = cx.default_global::<Shown>();
     if flows {
         shown.roots.insert(root);
@@ -153,9 +160,20 @@ pub struct FlowsPage {
     stamp: Vec<(PathBuf, std::time::SystemTime)>,
     menu: Option<(Entity<Menu>, Subscription)>,
     renaming: Option<Renaming>,
+    /// The project's tasks running a flow now, each with its flow's id
+    /// ([`crate::flow_runs::running_flow`]). Kept as tasks change, so
+    /// drawing the cards looks at no other task.
+    running: Vec<(Arc<str>, Entity<AgentSession>)>,
+    watched: HashMap<EntityId, Subscription>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
+
+/// The page asks for the live graph of a task (a card's Watch live): the
+/// Agents view it is in opens it.
+pub struct OpenGraph(pub Entity<AgentSession>);
+
+impl EventEmitter<OpenGraph> for FlowsPage {}
 
 impl FlowsPage {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -185,6 +203,11 @@ impl FlowsPage {
         subscriptions.push(cx.observe_global::<crate::ai::models::Roles>(|this, cx| {
             this.models = Models::read(cx);
             cx.notify();
+        }));
+        subscriptions.push(cx.subscribe(&AgentStore::global(cx), |this, _, event: &AgentStoreEvent, cx| {
+            if matches!(event, AgentStoreEvent::Changed) {
+                this.watch_tasks(cx);
+            }
         }));
         // The project's folder, every few seconds while dove is open: a pull
         // or an edit in another program shows without a click.
@@ -219,6 +242,8 @@ impl FlowsPage {
             stamp: Vec::new(),
             menu: None,
             renaming: None,
+            running: Vec::new(),
+            watched: HashMap::new(),
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -238,8 +263,86 @@ impl FlowsPage {
         cx.notify();
     }
 
+    /// Follow every open task, and read which run a flow: when a task opens
+    /// or closes, and when the page reads its project again.
+    fn watch_tasks(&mut self, cx: &mut Context<Self>) {
+        let sessions = AgentStore::read_global(cx).sessions().to_vec();
+        self.watched.retain(|id, _| sessions.iter().any(|session| session.entity_id() == *id));
+        for session in &sessions {
+            self.watched.entry(session.entity_id()).or_insert_with(|| {
+                cx.subscribe(session, |this, session, event: &AgentSessionEvent, cx| {
+                    if matches!(
+                        event,
+                        AgentSessionEvent::StatusChanged | AgentSessionEvent::NeedsYouChanged | AgentSessionEvent::FlowChanged
+                    ) {
+                        this.task_changed(&session, cx);
+                    }
+                })
+            });
+        }
+        let root = self.root(cx);
+        self.running = sessions
+            .into_iter()
+            .filter_map(|session| Some((crate::flow_runs::running_flow(session.read(cx), root.as_deref())?.clone(), session)))
+            .collect();
+        cx.notify();
+    }
+
+    /// `session`'s task started, finished or went on: a flow's run says so
+    /// many times a second, so only this task is read, and the page redraws
+    /// only when it runs another flow than before, or none.
+    fn task_changed(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
+        let now = crate::flow_runs::running_flow(session.read(cx), self.root(cx).as_deref()).cloned();
+        let known = self.running.iter().position(|(_, task)| task == session);
+        if known.map(|ix| &self.running[ix].0) == now.as_ref() {
+            return;
+        }
+        if let Some(ix) = known {
+            self.running.remove(ix);
+        }
+        self.running.extend(now.map(|flow| (flow, session.clone())));
+        cx.notify();
+    }
+
+    /// The tasks running flow `id` now.
+    fn tasks_running(&self, id: &str) -> Vec<Entity<AgentSession>> {
+        self.running.iter().filter(|(flow, _)| **flow == *id).map(|(_, task)| task.clone()).collect()
+    }
+
+    /// A card's Watch live: the live graph of the task running flow `id`;
+    /// with several, a list of them to pick from.
+    fn watch_live(&mut self, id: &str, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let running = self.tasks_running(id);
+        if let [task] = running.as_slice() {
+            cx.emit(OpenGraph(task.clone()));
+            return;
+        }
+        if running.is_empty() {
+            return;
+        }
+        let page = cx.entity().downgrade();
+        let mut items = vec![MenuItem::section("Watch live")];
+        items.extend(running.into_iter().map(|task| {
+            let page = page.clone();
+            let title = crate::pages::agents::summary(&tasks::title_of(&task, cx), WATCH_TITLE_CHARS);
+            MenuItem::new(title).icon(IconName::Workflow).detail(tasks::column_of(&task, cx).label()).on_select(move |_, cx| {
+                let _ = page.update(cx, |_, cx| cx.emit(OpenGraph(task.clone())));
+            })
+        }));
+        self.open_menu(items, WATCH_MENU_W, position, window, cx);
+    }
+
+    /// List `entries`, as if they were read.
+    #[cfg(test)]
+    pub(crate) fn list(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        self.loading = None;
+        self.loaded = Some(Loaded { entries, ..Loaded::default() });
+        cx.notify();
+    }
+
     /// Read every flow again (off the UI thread).
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        self.watch_tasks(cx);
         let root = self.root(cx);
         let agent_dir = dove_agents::native::agent_dir();
         self.models = Models::read(cx);
@@ -753,6 +856,7 @@ impl FlowsPage {
             let cost = entry.average.unwrap_or_else(|| crate::flow_editor::models::run_cost(flow));
             format!("{} · about {} a run", data::shape(flow, &self.models), data::money(cost))
         });
+        let running = entry.flow.as_deref().and_then(|flow| self.render_running(ix, flow, cx));
         let at = entry.at.clone();
         let set_default_at = entry.at.clone();
         let menu_entry = entry.clone();
@@ -927,16 +1031,59 @@ impl FlowsPage {
                         None if entry.conflicted => this.child(
                             div()
                                 .flex()
-                                .flex_none()
+                                .min_w_0()
+                                // Whole, unless it shares the line with the running pill.
+                                .when(running.is_none(), |this| this.flex_none())
                                 .items_center()
                                 .gap(px(5.))
-                                .child(Icon::new(IconName::GitCompare).size(px(12.)).text_color(t.orange))
-                                .child(div().text_color(t.orange).child("Both of you changed it · Solve the merge")),
+                                .child(Icon::new(IconName::GitCompare).flex_none().size(px(12.)).text_color(t.orange))
+                                .child(div().truncate().text_color(t.orange).child("Both of you changed it · Solve the merge")),
                         ),
+                        None if running.is_some() => this,
                         None => this.children(data::used(entry.runs).map(|used| div().text_color(t.text_faint).child(used))),
-                    }),
+                    })
+                    .children(running),
             )
             .into_any_element()
+    }
+
+    /// What a card says while tasks run its flow: click for the task's live
+    /// graph. Nothing while none does.
+    fn render_running(&self, ix: usize, flow: &Flow, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let count = self.tasks_running(flow.id.as_str()).len();
+        let label: SharedString = running_label(count)?.into();
+        let id = flow.id.clone();
+        Some(
+            div()
+                .id(("flow-card-running", ix))
+                .debug_selector(|| format!("flow-card-running-{}", flow.id.as_str()))
+                .control(gpui_kit::accesskit::Role::Button, label.clone(), &t)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                // Taller than its line, which stays as high as without it.
+                .h(px(20.))
+                .my(px(-3.))
+                .px(px(7.))
+                .rounded(px(6.))
+                .bg(with_alpha(t.blue, 0x22))
+                .border_1()
+                .border_color(with_alpha(t.blue, 0x55))
+                .cursor_pointer()
+                .hover(|this| this.bg(with_alpha(t.blue, 0x38)))
+                .whitespace_nowrap()
+                .child(dot(t.blue))
+                .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(label))
+                .when(count > 1, |this| this.child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_secondary)))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let at = event.position();
+                    this.watch_live(id.as_str(), point(at.x + px(11.), at.y + px(14.)), window, cx);
+                }))
+                .into_any_element(),
+        )
     }
 
     fn render_blank(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1147,6 +1294,20 @@ impl Render for FlowsPage {
 }
 
 // Shared pieces.
+
+/// What a card says of the tasks running its flow; nothing for none.
+fn running_label(tasks: usize) -> Option<String> {
+    match tasks {
+        0 => None,
+        1 => Some("Running · Watch live".into()),
+        n => Some(format!("{n} tasks running")),
+    }
+}
+
+/// The list of the tasks running a flow: its width, and how much of a
+/// title fits beside where the task stands.
+const WATCH_MENU_W: f32 = 330.;
+const WATCH_TITLE_CHARS: usize = 32;
 
 pub(crate) fn workspace(cx: &App) -> Option<Entity<crate::workspace::Workspace>> {
     cx.try_global::<PaneDeps>().and_then(|deps| deps.workspace.upgrade())

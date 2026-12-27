@@ -1960,13 +1960,8 @@ impl FlowEditor {
             Mode::Versions => 2,
         };
         let weak = cx.entity().downgrade();
-        let live_for_flow: Option<(String, dove_flow::FlowId)> = (!replaying)
-            .then(|| {
-                crate::flow_runs::live_runs(cx).into_iter().find_map(|(run_id, sess)| {
-                    sess.read(cx).flow().is_some_and(|fv| fv.id.as_ref() == flow.id.as_str()).then(|| (run_id, flow.id.clone()))
-                })
-            })
-            .flatten();
+        let live_for_flow: Option<(String, dove_flow::FlowId)> =
+            (!replaying).then(|| crate::flow_runs::live_run_of(flow.id.as_str(), cx).map(|run_id| (run_id, flow.id.clone()))).flatten();
         let modes = h_flex()
             .pl(px(12.))
             .gap(px(8.))
