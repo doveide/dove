@@ -76,6 +76,14 @@ config:
                          print resolved settings with per-key provenance (default, user, profile,
                          OS, project, CLI --config overlay) and active config file paths
 
+relay:
+  flock relay [--listen ADDR:PORT]
+                         let a dove without a sign-in, such as one in a container, use the Claude sign-in
+                         saved on this computer: prints the relay's address and a one-time pass as JSON,
+                         then passes model requests on until it is stopped (default: 127.0.0.1, a free port).
+                         The other dove's models.yml needs, under `providers: anthropic:`, `auth: oauth`,
+                         the pass as `apiKey` and the address followed by /anthropic as `baseUrl`
+
 guards:
   flock guards list [--cwd DIR] [--json]
                          the guards a session in the project runs (built-in packs, .dove/guards,
@@ -547,6 +555,10 @@ fn main() -> ExitCode {
         args.remove(0);
         return config_cli(args);
     }
+    if args.first().is_some_and(|first| first == "relay") {
+        args.remove(0);
+        return relay_cli(args);
+    }
     if args.first().is_some_and(|first| first == "sessions") {
         args.remove(0);
         return sessions_cli(args);
@@ -657,6 +669,49 @@ fn apply_global_config_flags(args: &mut Vec<String>) -> Result<(), String> {
         dove_config::set_cli_overlays(configs).map_err(|err| format!("{err:#}"))?;
     }
     Ok(())
+}
+
+/// `flock relay [--listen ADDR:PORT]`: pass a container's model requests on
+/// with the sign-in saved here.
+fn relay_cli(args: Vec<String>) -> ExitCode {
+    let listen = match parse_relay_args(args) {
+        Ok(listen) => listen,
+        Err(error) => {
+            eprintln!("flock: {error}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    native::use_saved_logins();
+    let serve = || -> anyhow::Result<()> {
+        let auth = native::auth()?;
+        let relay = dove_llm::auth::relay::Relay::bind(listen)?;
+        println!("{}", serde_json::json!({ "url": format!("http://{}", relay.address()?), "pass": relay.pass() }));
+        std::io::stdout().flush()?;
+        relay.serve(auth);
+        Ok(())
+    };
+    match serve() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("flock: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_relay_args(args: Vec<String>) -> Result<std::net::SocketAddr, String> {
+    let mut listen = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let given = match arg.split_once('=') {
+            Some(("--listen", given)) => Some(given.to_owned()),
+            None if arg == "--listen" => args.next(),
+            _ => return Err(format!("unexpected `{arg}`")),
+        };
+        let given = given.ok_or("--listen needs an address, such as 127.0.0.1:4000")?;
+        listen = given.parse().map_err(|_| format!("--listen takes an address and port, such as 127.0.0.1:4000, not `{given}`"))?;
+    }
+    Ok(listen)
 }
 
 /// `flock config [--cwd DIR] [--json]`: inspect resolved settings and per-key

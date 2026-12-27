@@ -20,6 +20,7 @@ pub mod oauth;
 pub mod oauth_code;
 pub mod openai_codex;
 pub mod refresh;
+pub mod relay;
 pub mod store;
 
 pub use check::{check_key, key_refused, server_models};

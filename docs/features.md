@@ -1051,7 +1051,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   is never written over. A global OS file watcher hot-reloads external edits automatically regardless
   of which view is open. Both `dove` and `flock` read the same unified `settings.jsonc` (migrating
   legacy `agent/config.json` once with a `.bak` backup), support isolated profiles (`--profile NAME`;
-  `flock --saved-logins` runs one on the sign-ins dove has already saved, for tests with a live model),
+  `flock --saved-logins` runs one on the sign-ins dove has already saved, for tests with a live model; `flock relay` lets a dove in a
+  container use the saved Claude sign-in without receiving it),
   repeatable read-only `--config FILE` overlays, and per-key provenance badges (also inspectable via
   `flock config`). **Import from VS Code or Cursor** brings their settings, keys, theme and language
   servers across (backing up settings first).
