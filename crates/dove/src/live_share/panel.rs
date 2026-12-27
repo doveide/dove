@@ -18,7 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Live, LiveShare, Mate, State, health};
+use super::{Live, LiveShare, Mate, State, TEAMMATE_STEPS, health};
 use crate::{
     panes::{PaneDeps, file_icon, problems::tile},
     theme::{Tokens, tokens},
@@ -262,10 +262,10 @@ impl TeamPanel {
         let mine = live.team.as_ref().and_then(|team| team.mine());
         let mut card = card(t);
         if mates.is_empty() {
-            let text = match (live.role(), live.admitted) {
-                (Role::Host, _) => "Nobody else yet. Send the link to your team.",
-                (Role::Guest, false) => "You'll see everyone once you're in.",
-                (Role::Guest, true) => "Nobody else is here.",
+            let text: SharedString = match (live.role(), live.admitted) {
+                (Role::Host, _) => format!("Nobody else yet. {TEAMMATE_STEPS}").into(),
+                (Role::Guest, false) => "You'll see everyone once you're in.".into(),
+                (Role::Guest, true) => "Nobody else is here.".into(),
             };
             card = card.child(row(t).child(meta(text, t)));
         }

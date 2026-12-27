@@ -661,14 +661,7 @@ impl Palette {
     /// Open on `mode`'s list with `context`, or start over when open.
     pub fn open(&mut self, mode: PaletteMode, context: PaletteContext, window: &mut Window, cx: &mut Context<Self>) {
         self.commands = actions::commands(&context.shell, &active_theme(cx), context.nest, context.project);
-        self.command_keys = self
-            .commands
-            .iter()
-            .map(|command| match &command.detail {
-                Some(detail) => format!("{} {}", command.label, detail),
-                None => command.label.to_string(),
-            })
-            .collect();
+        self.command_keys = self.commands.iter().map(command_key).collect();
         self.command_chips = self.commands.iter().map(|command| keys_for(command.action.as_ref(), cx)).collect();
         self.context = Some(context);
         self.line_disk.take();
@@ -1476,8 +1469,8 @@ impl Palette {
         }
     }
 
-    /// Typing a sentence: start a task with it, ask in this chat, and what
-    /// might be related.
+    /// Typing a sentence: start a task with it, ask in this chat, the
+    /// commands that say it, and what might be related.
     fn sentence(&self, query: &str, cx: &App) -> Vec<Entry> {
         let mut entries = vec![Entry::Start];
         if let Some(task) = agents_panel::shown_task(cx) {
@@ -1494,6 +1487,11 @@ impl Palette {
                 mono: false,
                 dot: false,
             }));
+        }
+        let saying = commands_saying(&self.commands, &self.command_keys, query);
+        if !saying.is_empty() {
+            entries.push(Entry::Section("Commands".into()));
+            entries.extend(saying.into_iter().take(PER_GROUP).map(|ix| Entry::Row(self.command_row(ix))));
         }
         let words = keywords(query);
         let mut related: Vec<Entry> = Vec::new();
@@ -2693,12 +2691,27 @@ fn symbol_detail(symbol: &Symbol, root: Option<&Path>) -> String {
     }
 }
 
+/// What a command is matched on: its name, its detail and its extra words.
+fn command_key(command: &CommandSpec) -> String {
+    format!("{} {} {}", command.label, command.detail.as_deref().unwrap_or_default(), command.words)
+}
+
 /// The commands listed for `query` (`keys`: what each is matched on), best
-/// first. One that can't run now (it needs a project and none is open) is
-/// listed only once the query names it, after those that can.
+/// first. One known by an extra word ("pair": Start Live Share) counts as
+/// named, after the labels the query is in and before those it is only
+/// scattered through. One that can't run now (it needs a project and none
+/// is open) is listed only once the query names it, after those that can.
 fn listed_commands(commands: &[CommandSpec], keys: &[String], query: &str) -> Vec<fuzzy::Hit> {
-    let mut ranked =
-        fuzzy::rank_labeled(query, commands.iter().zip(keys).map(|(command, key)| (command.label.as_str(), key.as_str())), usize::MAX);
+    // Lower case: a capital would make the match case-sensitive.
+    let typed = query.trim().to_lowercase();
+    let ranked =
+        fuzzy::rank_labeled(&typed, commands.iter().zip(keys).map(|(command, key)| (command.label.as_str(), key.as_str())), usize::MAX);
+    let in_label = |hit: &fuzzy::Hit| commands[hit.ix].label.to_lowercase().contains(&typed);
+    let (known, mut others): (Vec<fuzzy::Hit>, Vec<fuzzy::Hit>) =
+        ranked.into_iter().partition(|hit| !in_label(hit) && commands[hit.ix].known_as(&typed));
+    let at = others.iter().position(|hit| !in_label(hit)).unwrap_or(others.len());
+    others.splice(at..at, known.into_iter().map(|hit| fuzzy::Hit { score: hit.score.max(1), ..hit }));
+    let mut ranked = others;
     if query.is_empty() {
         ranked.retain(|hit| commands[hit.ix].unavailable.is_none());
     } else {
@@ -2706,6 +2719,13 @@ fn listed_commands(commands: &[CommandSpec], keys: &[String], query: &str) -> Ve
         ranked.sort_by_key(|hit| commands[hit.ix].unavailable.is_some());
     }
     ranked
+}
+
+/// The commands that can run now whose name or detail has `sentence` as
+/// typed ("work with a teammate": Start and Join Live Share).
+fn commands_saying(commands: &[CommandSpec], keys: &[String], sentence: &str) -> Vec<usize> {
+    let typed = sentence.trim().to_lowercase();
+    (0..commands.len()).filter(|ix| commands[*ix].unavailable.is_none() && keys[*ix].to_lowercase().contains(&typed)).collect()
 }
 
 /// How often each command was run from Ctrl K, by its action's name.
@@ -2969,6 +2989,47 @@ mod tests {
         assert!(listed.iter().all(|hit| commands[hit.ix].unavailable.is_none()));
         let named = listed_commands(&commands, &keys, "new terminal");
         assert!(named.iter().any(|hit| commands[hit.ix].unavailable.is_some()));
+    }
+
+    #[test]
+    fn words_for_working_with_a_teammate_find_live_share() {
+        let commands = actions::commands("in ~", &ThemeKey::dark(), true, true);
+        let keys: Vec<String> = commands.iter().map(command_key).collect();
+        // What a typed name lists: the first few commands it names.
+        let listed = |query: &str| -> Vec<&str> {
+            let hits = listed_commands(&commands, &keys, query);
+            hits.iter().filter(|hit| hit.score > 0).take(PER_GROUP).map(|hit| commands[hit.ix].label.as_ref()).collect()
+        };
+        for query in ["teammate", "Teammates", "collaborate", "collab", "pair", "pair programming", "together"] {
+            let found = listed(query);
+            assert!(found.contains(&"Start Live Share") && found.contains(&"Join Live Share…"), "{query}: {found:?}");
+        }
+        // A command whose name has the query stays ahead of them.
+        assert_eq!(listed("team").first(), Some(&"Team"));
+        assert!(listed("to").iter().all(|label| label.to_lowercase().contains("to")), "{:?}", listed("to"));
+        assert_eq!(listed("new terminal").first(), Some(&"New terminal"));
+        // Too few letters to mean them.
+        for query in ["col", "mu", "pai", "tog"] {
+            let found = listed(query);
+            assert!(!found.contains(&"Start Live Share") && !found.contains(&"Join Live Share…"), "{query}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_lists_only_the_commands_that_say_it() {
+        let commands = actions::commands("in ~", &ThemeKey::dark(), true, true);
+        let keys: Vec<String> = commands.iter().map(command_key).collect();
+        let saying =
+            |query: &str| -> Vec<&str> { commands_saying(&commands, &keys, query).iter().map(|ix| commands[*ix].label.as_ref()).collect() };
+        // The words of the Agents page's button.
+        assert!(is_sentence("Work with a teammate"));
+        assert_eq!(saying("Work with a teammate"), ["Start Live Share", "Join Live Share…"]);
+        assert!(saying("work with the parser module").is_empty());
+        assert!(saying("fix the failing test").is_empty());
+        // Without a project neither can run.
+        let closed = actions::commands("in ~", &ThemeKey::dark(), true, false);
+        let keys: Vec<String> = closed.iter().map(command_key).collect();
+        assert!(commands_saying(&closed, &keys, "work with a teammate").iter().all(|ix| closed[*ix].unavailable.is_none()));
     }
 
     #[test]

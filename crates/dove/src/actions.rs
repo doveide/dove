@@ -727,6 +727,8 @@ pub struct CommandSpec {
     pub detail: Option<SharedString>,
     pub icon: IconName,
     pub action: Box<dyn Action>,
+    /// Extra words the palette finds it by, not shown.
+    pub words: &'static str,
     /// Why it can't run now (it needs a project and none is open): the
     /// palette lists it disabled with this as its detail.
     pub unavailable: Option<SharedString>,
@@ -740,10 +742,31 @@ impl Clone for CommandSpec {
             detail: self.detail.clone(),
             icon: self.icon,
             action: self.action.boxed_clone(),
+            words: self.words,
             unavailable: self.unavailable.clone(),
         }
     }
 }
+
+impl CommandSpec {
+    /// Extra words the palette finds the command by.
+    fn words(mut self, words: &'static str) -> Self {
+        self.words = words;
+        self
+    }
+
+    /// Whether a word of `query` (lowercase) starts one of the command's
+    /// extra words. Fewer than four letters may start anything ("col").
+    pub fn known_as(&self, query: &str) -> bool {
+        query
+            .split_whitespace()
+            .filter(|typed| typed.chars().count() >= 4)
+            .any(|typed| self.words.split_whitespace().any(|word| word.starts_with(typed)))
+    }
+}
+
+/// What people call working through Live Share, for Start and Join.
+const LIVE_SHARE_WORDS: &str = "teammates collaborate collaboration collaborator pair pairing programming together multiplayer";
 
 fn spec(group: CommandGroup, label: &str, detail: Option<&str>, icon: IconName, action: impl Action) -> CommandSpec {
     CommandSpec {
@@ -752,6 +775,7 @@ fn spec(group: CommandGroup, label: &str, detail: Option<&str>, icon: IconName, 
         detail: detail.map(|detail| SharedString::from(detail.to_string())),
         icon,
         action: Box::new(action),
+        words: "",
         unavailable: None,
     }
 }
@@ -855,11 +879,19 @@ pub fn commands(shell: &str, active_theme: &ThemeKey, nest: bool, project: bool)
         spec(
             Agents,
             "Start Live Share",
-            Some("work with teammates on this repository: their agents and yours coordinate"),
+            Some("work with a teammate on this repository: their agents and yours coordinate"),
             IconName::Users,
             StartLiveShare,
-        ),
-        spec(Agents, "Join Live Share…", Some("paste a teammate's link"), IconName::Link, JoinLiveShare),
+        )
+        .words(LIVE_SHARE_WORDS),
+        spec(
+            Agents,
+            "Join Live Share…",
+            Some("work with a teammate: open the same repository, then paste their link"),
+            IconName::Link,
+            JoinLiveShare,
+        )
+        .words(LIVE_SHARE_WORDS),
         spec(Agents, "Team", Some("who's in the Live Share session, their work and predicted conflicts"), IconName::Users, ShowTeam),
         spec(Agents, "Copy Live Share link", None, IconName::Copy, CopyLiveShareLink),
         spec(Agents, "Stop Live Share", Some("end the session you host, or leave"), IconName::LogOut, StopLiveShare),
