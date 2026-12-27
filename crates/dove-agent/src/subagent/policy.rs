@@ -44,9 +44,22 @@ static ASKS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:review(?:s|ed|er|ers|ing)?|audit(?:s|ed|ing)?|second opinion)\b").expect("valid regex"));
 /// A prompt asking the lead to work alone without spawning a team or subagents.
 static SOLO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:no\s+(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)|(?:do|handle|work|build|write|fix)\s+(?:it\s+|this\s+)?(?:all\s+)?(?:by\s+)?yourself|work\s+alone|don'?t\s+(?:spawn|start|use|spin\s+up|create)\s+(?:a\s+|any\s+)?(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)|without\s+(?:a\s+)?(?:team|sub-?agents?|workers?|helpers?|reviewers?))\b",
-    )
+    Regex::new(concat!(
+        r"(?i)\b(?:",
+        r"no\s+(?:(?:extra|other)\s+)?(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)",
+        r"|by\s+yourself",
+        r"|(?:do|handle|work|build|write|fix|complete|finish|implement)\s+",
+        r"(?:(?:all\s+(?:of\s+)?)?(?:it|this|that)(?:\s+all)?\s+|all\s+|everything\s+)?",
+        r"(?:yourself|on\s+your\s+own)",
+        r"|work\s+alone",
+        r"|(?:don'?t|do\s+not)\s+",
+        r"(?:spawn|start|use|spin\s+up|create|launch|invoke|delegate(?:\s+(?:it|this|that|work|anything))?\s+to)\s+",
+        r"(?:(?:a|any)\s+)?(?:(?:extra|other)\s+)?(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)",
+        r"|without\s+",
+        r"(?:(?:starting|spawning|using|spinning\s+up|creating|launching|invoking|delegating(?:\s+(?:it|this|that|work|anything))?\s+to)\s+)?",
+        r"(?:(?:a|any)\s+)?(?:(?:extra|other)\s+)?(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)",
+        r")\b",
+    ))
     .expect("valid regex")
 });
 /// A prompt asking the lead to use a team or subagents (clears a previous
@@ -59,7 +72,7 @@ static TEAM: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// An agent's name that says it reviews, probes or audits
 /// (`SpecReviewer`, `ApiProber`, `Audit2`).
-static REVIEWS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)review|prob(?:e|er|ing)|audit|verif").expect("valid regex"));
+static REVIEWS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)review|prob(?:e|er|ing)|audit").expect("valid regex"));
 /// A path to security-sensitive code.
 static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)auth|crypt|secur|permission|passw|secret|credential|login|payment|billing|sanitiz").expect("valid regex")
@@ -494,11 +507,36 @@ mod tests {
     #[test]
     fn prompts_that_ask_to_work_alone_decline_subagents_and_auto_review() {
         assert!(asks_for_solo("Do it all yourself, no team"));
+        assert!(asks_for_solo("Do all of this yourself, without starting any workers or team"));
+        assert!(asks_for_solo("Do all of this yourself"));
+        assert!(asks_for_solo("Handle all of this yourself"));
+        assert!(asks_for_solo("Complete everything yourself"));
+        assert!(asks_for_solo("Do it all on your own"));
+        assert!(asks_for_solo("Work on your own"));
+        assert!(asks_for_solo("Do this on your own"));
+        assert!(asks_for_solo("Fix the parser by yourself"));
+        assert!(asks_for_solo("Implement this without starting any workers or team"));
+        assert!(asks_for_solo("Ship it without spawning any subagents"));
+        assert!(asks_for_solo("Fix it without using a team"));
+        assert!(asks_for_solo("Do it without delegating to agents"));
+        assert!(asks_for_solo("Finish without launching workers"));
+        assert!(asks_for_solo("Run without spinning up extra sub-agents"));
+        assert!(asks_for_solo("Don't launch any workers"));
+        assert!(asks_for_solo("Don't delegate to agents"));
+        assert!(asks_for_solo("Don't delegate this to workers"));
+        assert!(asks_for_solo("Don't invoke any reviewers"));
+        assert!(asks_for_solo("Do not start a team"));
         assert!(asks_for_solo("Build the synth. Work alone on this."));
         assert!(asks_for_solo("Don't spawn any workers or reviewers"));
         assert!(asks_for_solo("Handle this yourself without a team"));
         assert!(!asks_for_solo("Build a solo racing game"));
+        assert!(!asks_for_solo("Write a parser by itself"));
         assert!(!asks_for_solo("Add a team roster view"));
+        assert!(!asks_for_solo("Fix the worker thread leak"));
+        assert!(!asks_for_solo("Write a CLI that runs on your own machine"));
+        assert!(!asks_for_solo("Parse JSON without using serde"));
+        assert!(!asks_for_solo("Run tests without starting the server"));
+        assert!(!asks_for_solo("Check how a request without an agent header behaves"));
 
         let worker = spec("AudioSynth", Some("worker"));
         let reviewer = spec("Reviewer1", Some("reviewer"));
@@ -535,9 +573,32 @@ mod tests {
         assert!(mixed.contains("SpecProber") && mixed.contains("without the review for the other agents"), "{mixed}");
         let revive = TaskSpec { name: None, agent: None, resume: Some("ApiReviewer".into()), ..worker.clone() };
         assert!(review_declined(&[revive], false, small).is_some());
-        // Plain workers and runners never read the tree.
+        // Plain workers (including ones named `Verify*`) and runners never read the tree.
         let unread = || -> Option<Change> { panic!("the change is read only for a review") };
-        assert_eq!(review_declined(&[worker, spec("Finder", Some("runner"))], false, unread), None);
+        assert_eq!(
+            review_declined(
+                &[
+                    worker.clone(),
+                    spec("Finder", Some("runner")),
+                    spec("VerifyFix", Some("worker")),
+                    spec("VerifyTests", Some("worker")),
+                    spec("VerifyScript", Some("worker")),
+                    spec("VerifyFix", None),
+                ],
+                false,
+                unread,
+            ),
+            None
+        );
+        // Actual review agents and review/audit/probe-named agents are still declined on small changes.
+        for review_spec in [
+            spec("VerifyFix", Some("reviewer")),
+            spec("SpecReviewer", Some("worker")),
+            spec("Audit2", Some("worker")),
+            spec("ApiProber", Some("worker")),
+        ] {
+            assert!(review_declined(std::slice::from_ref(&review_spec), false, small).is_some(), "{review_spec:?} should be declined");
+        }
     }
 
     #[test]

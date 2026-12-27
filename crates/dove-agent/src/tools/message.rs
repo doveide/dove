@@ -42,9 +42,16 @@ pub(crate) const NAMES: [&str; 13] = [
     "task_release",
 ];
 
-/// Those every agent has in its tool list; the rest are on demand, except
-/// in a user's flow of several agents.
+/// Those every agent has in its tool list (`wait_agents` is in `gateway::CORE`
+/// alongside `task`); the rest are on demand, except in a user's flow of
+/// several agents.
 pub(crate) const LISTED: [&str; 2] = ["message", "ask_agent"];
+
+/// The static schema of `wait_agents`, used when building the session's listed
+/// core tools without instantiating a `FlockTool` per member.
+pub(crate) fn wait_agents_spec() -> ToolSpec {
+    spec_for(Kind::WaitAgents)
+}
 
 /// The coordination tools for `member`.
 pub(crate) fn flock_tools(member: &Arc<Member>) -> Vec<Arc<dyn Tool>> {
@@ -161,134 +168,138 @@ have all finished, or as soon as someone writes to you (a question from a worker
 the new messages; answer what needs answering, then call it again until everyone is done.\n\n\
 - `names`: wait for these workers only (default: all of yours still running).";
 
-impl Tool for FlockTool {
-    fn spec(&self) -> ToolSpec {
-        let id = json!({ "type": "string", "description": "A task id, e.g. \"T-3\"" });
-        let (name, description, parameters) = match self.kind {
-            Kind::Message => (
-                "message",
-                MESSAGE,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "to": { "type": "string", "description": "Agent name(s), @parent, @children, @<role>, #flock, #brief, #<channel>" },
-                        "body": { "type": "string" },
-                        "reply_to": { "type": ["integer", "string"], "description": "Id of the message this replies to" },
-                        "requires_ack": { "type": "boolean" },
-                        "members": { "type": "array", "items": { "type": "string" }, "description": "Create/extend the #channel with these agents" },
-                    },
-                    "required": ["body"],
-                }),
-            ),
-            Kind::Inbox => (
-                "inbox",
-                INBOX,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "unread_only": { "type": "boolean" },
-                        "wait_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_INBOX_WAIT_SECS },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                        "query": { "type": "string", "description": "Search this run's messages instead" },
-                    },
-                }),
-            ),
-            Kind::Ack => (
-                "ack",
-                ACK,
-                json!({
-                    "type": "object",
-                    "properties": { "message": { "type": ["integer", "string"] } },
-                    "required": ["message"],
-                }),
-            ),
-            Kind::AskAgent => (
-                "ask_agent",
-                ASK_AGENT,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "to": { "type": "string" },
-                        "question": { "type": "string" },
-                        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": MAX_ASK_WAIT_SECS },
-                    },
-                    "required": ["to", "question"],
-                }),
-            ),
-            Kind::Answer => (
-                "answer",
-                ANSWER,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "question_id": { "type": ["integer", "string"] },
-                        "text": { "type": "string" },
-                    },
-                    "required": ["question_id", "text"],
-                }),
-            ),
-            Kind::Agents => ("agents", AGENTS, json!({ "type": "object", "properties": {} })),
-            Kind::Handoff => (
-                "handoff",
-                HANDOFF,
-                json!({
-                    "type": "object",
-                    "properties": { "to": { "type": "string" }, "summary": { "type": "string" } },
-                    "required": ["to", "summary"],
-                }),
-            ),
-            Kind::Tasks => ("tasks", TASKS, json!({ "type": "object", "properties": {} })),
-            Kind::TaskAdd => (
-                "task_add",
-                TASK_ADD,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "title": { "type": "string" },
-                        "detail": { "type": "string" },
+fn spec_for(kind: Kind) -> ToolSpec {
+    let id = json!({ "type": "string", "description": "A task id, e.g. \"T-3\"" });
+    let (name, description, parameters) = match kind {
+        Kind::Message => (
+            "message",
+            MESSAGE,
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": "Agent name(s), @parent, @children, @<role>, #flock, #brief, #<channel>" },
+                    "body": { "type": "string" },
+                    "reply_to": { "type": ["integer", "string"], "description": "Id of the message this replies to" },
+                    "requires_ack": { "type": "boolean" },
+                    "members": { "type": "array", "items": { "type": "string" }, "description": "Create/extend the #channel with these agents" },
+                },
+                "required": ["body"],
+            }),
+        ),
+        Kind::Inbox => (
+            "inbox",
+            INBOX,
+            json!({
+                "type": "object",
+                "properties": {
+                    "unread_only": { "type": "boolean" },
+                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_INBOX_WAIT_SECS },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "query": { "type": "string", "description": "Search this run's messages instead" },
+                },
+            }),
+        ),
+        Kind::Ack => (
+            "ack",
+            ACK,
+            json!({
+                "type": "object",
+                "properties": { "message": { "type": ["integer", "string"] } },
+                "required": ["message"],
+            }),
+        ),
+        Kind::AskAgent => (
+            "ask_agent",
+            ASK_AGENT,
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string" },
+                    "question": { "type": "string" },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": MAX_ASK_WAIT_SECS },
+                },
+                "required": ["to", "question"],
+            }),
+        ),
+        Kind::Answer => (
+            "answer",
+            ANSWER,
+            json!({
+                "type": "object",
+                "properties": {
+                    "question_id": { "type": ["integer", "string"] },
+                    "text": { "type": "string" },
+                },
+                "required": ["question_id", "text"],
+            }),
+        ),
+        Kind::Agents => ("agents", AGENTS, json!({ "type": "object", "properties": {} })),
+        Kind::Handoff => (
+            "handoff",
+            HANDOFF,
+            json!({
+                "type": "object",
+                "properties": { "to": { "type": "string" }, "summary": { "type": "string" } },
+                "required": ["to", "summary"],
+            }),
+        ),
+        Kind::Tasks => ("tasks", TASKS, json!({ "type": "object", "properties": {} })),
+        Kind::TaskAdd => (
+            "task_add",
+            TASK_ADD,
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "detail": { "type": "string" },
+                    "items": {
+                        "type": "array",
                         "items": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": { "title": { "type": "string" }, "detail": { "type": "string" } },
-                                "required": ["title"],
-                            },
+                            "type": "object",
+                            "properties": { "title": { "type": "string" }, "detail": { "type": "string" } },
+                            "required": ["title"],
                         },
                     },
-                }),
-            ),
-            Kind::TaskClaim => ("task_claim", TASK_CLAIM, json!({ "type": "object", "properties": { "id": id }, "required": ["id"] })),
-            Kind::TaskDone => (
-                "task_done",
-                TASK_DONE,
-                json!({
-                    "type": "object",
-                    "properties": { "id": id, "note": { "type": "string" } },
-                    "required": ["id"],
-                }),
-            ),
-            Kind::TaskRelease => (
-                "task_release",
-                TASK_RELEASE,
-                json!({
-                    "type": "object",
-                    "properties": { "id": id, "note": { "type": "string" }, "drop": { "type": "boolean" } },
-                    "required": ["id"],
-                }),
-            ),
-            Kind::WaitAgents => (
-                "wait_agents",
-                WAIT_AGENTS,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "names": { "type": "array", "items": { "type": "string" } },
-                        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": MAX_AGENTS_WAIT_SECS },
-                    },
-                }),
-            ),
-        };
-        ToolSpec { name: name.into(), description: description.into(), parameters, strict: false }
+                },
+            }),
+        ),
+        Kind::TaskClaim => ("task_claim", TASK_CLAIM, json!({ "type": "object", "properties": { "id": id }, "required": ["id"] })),
+        Kind::TaskDone => (
+            "task_done",
+            TASK_DONE,
+            json!({
+                "type": "object",
+                "properties": { "id": id, "note": { "type": "string" } },
+                "required": ["id"],
+            }),
+        ),
+        Kind::TaskRelease => (
+            "task_release",
+            TASK_RELEASE,
+            json!({
+                "type": "object",
+                "properties": { "id": id, "note": { "type": "string" }, "drop": { "type": "boolean" } },
+                "required": ["id"],
+            }),
+        ),
+        Kind::WaitAgents => (
+            "wait_agents",
+            WAIT_AGENTS,
+            json!({
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" } },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": MAX_AGENTS_WAIT_SECS },
+                },
+            }),
+        ),
+    };
+    ToolSpec { name: name.into(), description: description.into(), parameters, strict: false }
+}
+
+impl Tool for FlockTool {
+    fn spec(&self) -> ToolSpec {
+        spec_for(self.kind)
     }
 
     fn tier(&self, _args: &Json) -> ToolTier {

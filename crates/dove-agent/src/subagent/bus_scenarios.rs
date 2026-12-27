@@ -1387,6 +1387,65 @@ fn a_helpers_request_starts_with_its_leads_static_and_project_blocks() {
     assert_eq!(lead.tools[..], listed[..], "the lead's tool list, byte for byte");
 }
 
+/// `wait_agents` is directly listed right after `task` for the lead (not
+/// on-demand), refused for a worker with the exact same listed schema prefix,
+/// still resolvable via `tool(name: "wait_agents")`, and a plain worker named
+/// `VerifyFix` is not falsely declined by the small-change review gate.
+#[test]
+fn wait_agents_is_directly_listed_for_the_lead_and_refused_for_a_worker() {
+    let dir = scratch();
+    crate::subagent::isolation::git(&dir.join("project"), &["init", "-q"]).unwrap();
+    let mut h = Harness::start(
+        dir,
+        None,
+        |ctx| match me(ctx).as_str() {
+            "VerifyFix" => {
+                if !ran(ctx, "wait_agents") {
+                    tool("wait_agents", json!({}))
+                } else {
+                    tool("yield", json!({ "result": "verified" }))
+                }
+            }
+            _ if !ran(ctx, "task") => tool(
+                "task",
+                json!({
+                    "context": "Run checks.",
+                    "tasks": [{ "agent": "worker", "name": "VerifyFix", "task": "run checks" }]
+                }),
+            ),
+            _ if !results(ctx).iter().any(|(name, text, failed)| name == "tool" && !failed && text.starts_with("Every awaited worker")) => {
+                tool("tool", json!({ "name": "wait_agents", "args": { "timeout_seconds": 30 } }))
+            }
+            _ => say("all set"),
+        },
+        lead_tools,
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "check the fix".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    let lead = h.requests().into_iter().find(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let lead_names: Vec<&str> = lead.tools.iter().map(|spec| spec.name.as_str()).collect();
+    let task_at = lead_names.iter().position(|name| *name == "task").expect("task listed");
+    assert_eq!(lead_names.get(task_at + 1), Some(&"wait_agents"), "wait_agents directly follows task: {lead_names:?}");
+    let on_demand = lead.system[0].split("On demand:").nth(1).unwrap_or("");
+    assert!(!on_demand.contains("`wait_agents`"), "wait_agents must not appear under On demand:\n{on_demand}");
+
+    let worker_requests = h.requests_of("VerifyFix");
+    assert_eq!(worker_requests.len(), 2, "VerifyFix was not declined, tried wait_agents, then yielded");
+    let (last_tool, worker_listed) = worker_requests[0].tools.split_last().expect("worker tools");
+    assert_eq!(last_tool.name, "yield");
+    assert_eq!(lead.tools[..], worker_listed[..], "worker shares exact listed tool prefix with lead");
+    let worker_wait = results(&worker_requests[1]).into_iter().find(|(name, _, _)| name == "wait_agents").unwrap();
+    assert!(worker_wait.2, "worker wait_agents must be refused");
+    assert_eq!(worker_wait.1, "This agent has no workers to wait on.");
+
+    let lead_last = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let waited = results(&lead_last).into_iter().find(|(name, _, _)| name == "tool").unwrap();
+    assert!(!waited.2 && waited.1.starts_with("Every awaited worker"), "gateway wait_agents still works: {waited:?}");
+    assert!(seen_text(&lead_last).contains("verified"), "worker result reached lead: {}", seen_text(&lead_last));
+}
+
 /// A lead that hands two digs out, then (`lead_waits`) waits for mail in the
 /// same turn; its workers wait for mail too. Back after dove closed, a
 /// worker hands in what it remembers.

@@ -941,7 +941,8 @@ impl Agent {
             return;
         }
         if let Some(flock) = &self.flock {
-            tools.extend(flock_tools(flock));
+            let can_spawn = tools.iter().any(|tool| tool.spec().name == "task");
+            tools.extend(flock_tools(flock).into_iter().filter(|tool| can_spawn || tool.spec().name != "wait_agents"));
             // A user's flow names its entry agent as its node's copies would be.
             let alias = agent.filter(|_| !compiled.is_builtin()).map(|agent| default_name(&agent.def.name, 0));
             flock.set_flow(node.clone(), alias, compiled.talk.clone());
@@ -997,7 +998,8 @@ impl Agent {
             flock.connect(Arc::new(move || {
                 let _ = ping.send(Inbox::Flock);
             }));
-            local_tools.extend(flock_tools(flock));
+            let can_spawn = local_tools.iter().any(|tool| tool.spec().name == "task");
+            local_tools.extend(flock_tools(flock).into_iter().filter(|tool| can_spawn || tool.spec().name != "wait_agents"));
         }
         let run_ctx = Arc::new(RunCtx {
             cwd: setup.cwd.clone(),
@@ -4504,7 +4506,8 @@ impl Agent {
         }
         // The session's list, the same for its lead and every helper (they
         // share the prompt cache): the lead's core tools fitted to this
-        // model, `message` and `ask_agent` (all of Flock's coordination
+        // model (including `wait_agents` whenever the lead has `task` and
+        // Flock), `message` and `ask_agent` (all of Flock's coordination
         // tools in a user's flow of several agents), the lead's MCP tools.
         // What this agent wasn't given is refused when called; everything else of its own is on demand
         // behind `tool`; its `yield` ends the list.
@@ -4516,10 +4519,19 @@ impl Agent {
             Some(_) => self.shared.agent_tools(&compiled, root.as_ref(), 0),
             None => tools.clone(),
         };
+        let lead_has_wait_agents =
+            self.flock.is_some() && !self.shared.settings.read_only && lead_tools.iter().any(|tool| tool.spec().name == "task");
         let mut listed: Vec<ToolSpec> = gateway::CORE
             .iter()
-            .filter_map(|name| lead_tools.iter().find(|tool| tool.spec().name == *name))
-            .map(|tool| tool.for_model(model_id).map_or_else(|| tool.spec(), |fitted| fitted.spec()))
+            .filter_map(|name| {
+                if *name == "wait_agents" && lead_has_wait_agents {
+                    return Some(crate::tools::message::wait_agents_spec());
+                }
+                lead_tools
+                    .iter()
+                    .find(|tool| tool.spec().name == *name)
+                    .map(|tool| tool.for_model(model_id).map_or_else(|| tool.spec(), |fitted| fitted.spec()))
+            })
             .collect();
         let team = match &root {
             Some(_) => !compiled.children_of(root.as_ref()).is_empty(),
@@ -4531,7 +4543,10 @@ impl Agent {
             false => &[],
         };
         if !flock.is_empty() {
-            let flock = flock.iter().filter_map(|name| tools.iter().find(|tool| tool.spec().name == *name).map(|tool| tool.spec()));
+            let flock = flock
+                .iter()
+                .filter(|name| !listed.iter().any(|spec| spec.name == **name))
+                .filter_map(|name| tools.iter().find(|tool| tool.spec().name == *name).map(|tool| tool.spec()));
             listed.extend(flock.collect::<Vec<_>>());
         }
         let lead_grant = match root.as_deref() {
