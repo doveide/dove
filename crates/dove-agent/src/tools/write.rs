@@ -445,6 +445,7 @@ mod tests {
             truncated: false,
             at_ms: 0,
             seq: 0,
+            supports_delta: false,
         });
         team.set_work(
             "peer",
@@ -460,6 +461,7 @@ mod tests {
                 truncated: false,
                 at_ms: 0,
                 seq: 0,
+                supports_delta: false,
             },
         );
         let found = team.overlaps_content("bom.txt", previews[0].current.as_version(), previews[0].planned.as_version());
@@ -504,6 +506,7 @@ mod tests {
                 truncated: false,
                 at_ms: 1000,
                 seq: 0,
+                supports_delta: false,
             },
         );
         team.set_mine(WorkState {
@@ -518,6 +521,7 @@ mod tests {
             truncated: false,
             at_ms: 1000,
             seq: 0,
+            supports_delta: false,
         });
 
         // 1. Overwrite existing binary file with `write`.

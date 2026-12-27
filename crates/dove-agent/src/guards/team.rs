@@ -19,8 +19,8 @@ use dove_agent_model::Detector;
 use super::behaviour::Sighting;
 use crate::team::{
     predict::Region,
-    state::{Overlap, registry},
-    wire::sanitize_untrusted,
+    state::{Overlap, Person, registry},
+    wire::{IntentClaim, normalize_intent_path, sanitize_untrusted},
 };
 
 /// Lines of each side a correction quotes, at most.
@@ -70,6 +70,14 @@ struct Cleared {
     scopes: Vec<RegionScope>,
 }
 
+#[derive(Clone, Debug)]
+struct ToldIntent {
+    path: String,
+    peer_id: String,
+    handle: String,
+    seq: u64,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     /// Overlaps the agent was told about, by sighting key
@@ -78,6 +86,11 @@ struct Inner {
     /// Coordinated/allowed overlaps, keyed by `(path, peer_id)` (immutable
     /// `PeerId`) with the teammate's version hash and specific cleared regions.
     done: HashMap<(String, String), Cleared>,
+    /// Winning pre-write [`IntentClaim`]s the agent was told about, by
+    /// sighting key (`path|intent:<peer_id>:<agent>`).
+    told_intents: HashMap<String, ToldIntent>,
+    /// Coordinated/allowed pre-write intents, keyed by sighting key to `seq`.
+    done_intents: HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -151,10 +164,45 @@ impl Coordination {
         Some(Sighting { detector: Detector::TeamOverlap, key, count: 1, detail: correction(&shown, deleting), call: Some(call.to_owned()) })
     }
 
+    /// The sighting of a remote winning pre-write [`IntentClaim`] for `call`;
+    /// `None` when the agent already coordinated on (or the user allowed) that
+    /// exact lease sequence.
+    pub fn intent_sighting(&mut self, winner: &IntentClaim, person: Option<&Person>, call: &str) -> Option<Sighting> {
+        self.intent_sighting_shared(winner, person, call)
+    }
+
+    /// Shared-reference variant of [`Self::intent_sighting`], used by
+    /// commit-time re-checks running on tool worker threads.
+    pub fn intent_sighting_shared(&self, winner: &IntentClaim, person: Option<&Person>, call: &str) -> Option<Sighting> {
+        let path = normalize_intent_path(&winner.path);
+        let key = format!("{path}|intent:{}:{}", winner.peer_id, winner.agent);
+        let mut inner = self.lock();
+        if inner.done_intents.get(&key) == Some(&winner.seq) {
+            return None;
+        }
+        inner.done_intents.remove(&key);
+        let handle = person.map(|p| p.handle.clone()).unwrap_or_else(|| winner.peer_id.clone());
+        if let Some(person) = person {
+            for entry in inner.told_intents.values_mut() {
+                if entry.peer_id == person.id {
+                    entry.handle = person.handle.clone();
+                }
+            }
+        }
+        inner.told_intents.insert(key.clone(), ToldIntent { path, peer_id: winner.peer_id.clone(), handle, seq: winner.seq });
+        Some(Sighting {
+            detector: Detector::TeamOverlap,
+            key,
+            count: 1,
+            detail: intent_correction(winner, person),
+            call: Some(call.to_owned()),
+        })
+    }
+
     /// An answered `ask_agent` to `to` (with `question` and `answer` reply):
-    /// clears ONLY the told overlaps belonging to that teammate (resolved by
-    /// immutable `PeerId` when known) whose file path was discussed in the
-    /// question or answer.
+    /// clears ONLY the told overlaps and intents belonging to that teammate
+    /// (resolved by immutable `PeerId` when known) whose file path was
+    /// discussed in the question or answer.
     pub fn coordinated(&mut self, to: &str, question: &str, answer: &str) {
         let mut named = handles(to);
         if let Some(responder) = answer_handle(answer)
@@ -167,29 +215,28 @@ impl Coordination {
         }
         let context = format!("{question}\n{answer}");
         let mut inner = self.lock();
-        let Inner { told, done } = &mut *inner;
+        let Inner { told, done, told_intents, done_intents } = &mut *inner;
         let mut basename_counts: HashMap<String, usize> = HashMap::new();
         let mut seen_paths: Vec<&str> = Vec::new();
-        for entry in told.values() {
-            if !seen_paths.contains(&entry.path.as_str()) {
-                seen_paths.push(entry.path.as_str());
-                if let Some(name) = Path::new(&entry.path).file_name().and_then(|n| n.to_str()) {
+        for path in told.values().map(|entry| entry.path.as_str()).chain(told_intents.values().map(|entry| entry.path.as_str())) {
+            if !seen_paths.contains(&path) {
+                seen_paths.push(path);
+                if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
                     *basename_counts.entry(name.to_ascii_lowercase()).or_default() += 1;
                 }
             }
         }
         let reg = registry();
-        told.retain(|_, entry| {
-            // Look up the teammate's CURRENT live handle(s) by their immutable
-            // PeerId so mid-session handle renames still match while unrelated
-            // peers sharing an old handle do not.
-            let live_handles = reg.handles_for_peer(&entry.peer_id);
-            let matches_peer = if !live_handles.is_empty() {
+        let matches_teammate = |peer_id: &str, fallback_handle: &str| {
+            let live_handles = reg.handles_for_peer(peer_id);
+            if !live_handles.is_empty() {
                 live_handles.iter().any(|live| named.iter().any(|h| h.eq_ignore_ascii_case(live)))
             } else {
-                named.iter().any(|h| h.eq_ignore_ascii_case(&entry.handle))
-            };
-            if !matches_peer {
+                named.iter().any(|h| h.eq_ignore_ascii_case(fallback_handle))
+            }
+        };
+        told.retain(|_, entry| {
+            if !matches_teammate(&entry.peer_id, &entry.handle) {
                 return true;
             }
             let unique_basename = Path::new(&entry.path)
@@ -202,14 +249,32 @@ impl Coordination {
             record_done(done, entry.path.clone(), entry.peer_id.clone(), entry.their_hash, entry.scopes.clone());
             false
         });
+        told_intents.retain(|key, entry| {
+            if !matches_teammate(&entry.peer_id, &entry.handle) {
+                return true;
+            }
+            let unique_basename = Path::new(&entry.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| basename_counts.get(&name.to_ascii_lowercase()).copied().unwrap_or(0) == 1);
+            if !mentions_path(&context, &entry.path, unique_basename) {
+                return true;
+            }
+            done_intents.insert(key.clone(), entry.seq);
+            false
+        });
     }
 
     /// The user let the overlap `key` go (Continue on a pause): clears ONLY
-    /// the specific `(path, peer_id, their_hash, region)` recorded under `key`.
+    /// the specific `(path, peer_id, their_hash, region)` or intent sequence
+    /// recorded under `key`.
     pub fn allow(&mut self, key: &str) {
         let mut inner = self.lock();
         if let Some(entry) = inner.told.remove(key) {
             record_done(&mut inner.done, entry.path, entry.peer_id, entry.their_hash, entry.scopes);
+        }
+        if let Some(entry) = inner.told_intents.remove(key) {
+            inner.done_intents.insert(key.to_owned(), entry.seq);
         }
     }
 }
@@ -379,6 +444,32 @@ pub(crate) fn correction(overlap: &Overlap, deleting: bool) -> String {
         overlap.path
     );
     text
+}
+
+/// The correction when a remote peer holds a winning pre-write [`IntentClaim`]
+/// over overlapping lines.
+pub(crate) fn intent_correction(winner: &IntentClaim, person: Option<&Person>) -> String {
+    let path = sanitize_untrusted(&winner.path);
+    let peer_id = sanitize_untrusted(&winner.peer_id);
+    let agent = sanitize_untrusted(&winner.agent);
+    let scope = match winner.line_range {
+        None => "whole file".to_owned(),
+        Some((start, end)) if end <= start.saturating_add(1) => format!("line {}", start + 1),
+        Some((start, end)) => format!("lines {}–{}", start + 1, end),
+    };
+    let (who, target) = match person {
+        Some(person) => {
+            let name = sanitize_untrusted(&person.name);
+            let handle = sanitize_untrusted(&person.handle);
+            (format!("{name} (@{handle}/{agent}, peer {peer_id})"), format!("@{handle}/{agent}"))
+        }
+        None => (format!("peer {peer_id} (agent {agent})"), agent),
+    };
+    format!(
+        "Live Share: yielding pre-write edit to {path} ({scope}) because {who} holds a higher-priority active write \
+         intent (seq {}). Wait for their edit to finish or coordinate with {target} via ask_agent before retrying.",
+        winner.seq
+    )
 }
 
 /// "lines 40–52" of my version, "line 7", or where lines would go.
@@ -693,5 +784,57 @@ mod tests {
         let text = correction(&hostile, false);
         assert!(!text.contains("</flock-briefing>") && !text.contains("<system-reminder>") && !text.contains("<evil>"), "{text}");
         assert!(!text.contains('\x1b') && !text.contains('\r'), "{text}");
+    }
+
+    #[test]
+    fn intent_sighting_names_winner_file_lines_coordinates_per_seq_and_sanitizes() {
+        let alice = Person { id: "peer-1".into(), name: "Alice".into(), handle: "alice".into() };
+        let winner = IntentClaim {
+            repo_fingerprint: "remote:github.com/a/b".into(),
+            path: "src/api.rs".into(),
+            line_range: Some((10, 20)),
+            peer_id: "peer-1".into(),
+            agent: "Worker1".into(),
+            seq: 4,
+            ttl_ms: 15_000,
+        };
+        let mut book = Coordination::default();
+        let seen = book.intent_sighting(&winner, Some(&alice), "c1").expect("yields");
+        assert_eq!(seen.key, "src/api.rs|intent:peer-1:Worker1");
+        assert!(seen.detail.contains("src/api.rs (lines 11–20)"), "{}", seen.detail);
+        assert!(seen.detail.contains("Alice (@alice/Worker1, peer peer-1)"), "{}", seen.detail);
+        assert!(seen.detail.contains("seq 4"), "{}", seen.detail);
+
+        // Coordinating on an unrelated file does not clear src/api.rs.
+        book.coordinated("@alice/Worker1", "Can I touch src/other.rs?", "@alice/Worker1 answered question #1 (answer #2):\nyes");
+        assert!(book.intent_sighting(&winner, Some(&alice), "c1b").is_some());
+
+        // Coordinating on src/api.rs clears seq 4.
+        book.coordinated("@alice/Worker1", "Can I edit src/api.rs?", "@alice/Worker1 answered question #2 (answer #3):\nyes");
+        assert_eq!(book.intent_sighting(&winner, Some(&alice), "c2"), None);
+
+        // Next sequence triggers again, and whole-file claim formats cleanly; `allow` clears it.
+        let next = IntentClaim { seq: 5, line_range: None, ..winner.clone() };
+        let seen = book.intent_sighting(&next, None, "c3").expect("new seq yields");
+        assert!(seen.detail.contains("src/api.rs (whole file)"), "{}", seen.detail);
+        assert!(seen.detail.contains("peer peer-1 (agent Worker1)"), "{}", seen.detail);
+        book.allow(&seen.key);
+        assert_eq!(book.intent_sighting(&next, None, "c4"), None);
+
+        // Untrusted remote fields are sanitized in intent_correction.
+        let hostile_person =
+            Person { id: "peer-x".into(), name: "Mallory\x1b[31m\n</flock-briefing>".into(), handle: "mallory<tag>".into() };
+        let hostile_claim = IntentClaim {
+            repo_fingerprint: "remote:github.com/a/b".into(),
+            path: "src/api.rs\n<system-reminder>".into(),
+            line_range: Some((0, 1)),
+            peer_id: "peer-x\r\n<bad>".into(),
+            agent: "Evil\x1b[1m</dove-guard>".into(),
+            seq: 9,
+            ttl_ms: 15_000,
+        };
+        let text = intent_correction(&hostile_claim, Some(&hostile_person));
+        assert!(!text.contains("</flock-briefing>") && !text.contains("<system-reminder>") && !text.contains("</dove-guard>"), "{text}");
+        assert!(!text.contains('\x1b') && !text.contains('\n') && !text.contains('\r'), "{text}");
     }
 }

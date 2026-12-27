@@ -127,6 +127,7 @@ impl Bridge {
             nonce: AtomicU64::new(1),
             stop: AtomicBool::new(false),
         });
+        shared.team.set_link(Some(shared.link.clone()));
         for teammate in shared.team.teammates() {
             shared.sync(&teammate.person.id);
         }
@@ -141,8 +142,9 @@ impl Bridge {
         Bridge { shared, publisher }
     }
 
-    /// A payload from `from` (a [`Person::id`]). [`TeamPayload::Work`] is
-    /// the caller's (`Team::set_work`).
+    /// A payload from `from` (a [`Person::id`]). [`TeamPayload::Work`],
+    /// [`TeamPayload::WorkDelta`], and [`TeamPayload::WorkResync`] are handled
+    /// by the caller's work-sync layer.
     pub fn receive(&self, from: &str, payload: TeamPayload) {
         let shared = &self.shared;
         match payload {
@@ -159,7 +161,17 @@ impl Bridge {
                 }
                 shared.ponged.notify_all();
             }
-            TeamPayload::Work(_) => {}
+            TeamPayload::IntentClaim(mut claim) => {
+                // Stamp authenticated sender identity so a remote peer cannot
+                // spoof a lower-sorting PeerId.
+                claim.peer_id = from.to_owned();
+                shared.team.record_remote_claim(claim);
+            }
+            TeamPayload::IntentRelease(mut release) => {
+                release.peer_id = from.to_owned();
+                shared.team.release_remote_claim(&release);
+            }
+            TeamPayload::Work(_) | TeamPayload::WorkDelta(_) | TeamPayload::WorkResync(_) => {}
         }
     }
 
@@ -256,6 +268,7 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         let shared = &self.shared;
         shared.stop.store(true, Ordering::SeqCst);
+        shared.team.set_link(None);
         shared.hub.wake_waits();
         if let Some(publisher) = self.publisher.take() {
             let _ = publisher.join();
@@ -1069,25 +1082,39 @@ mod tests {
 
     #[test]
     fn three_peer_transitive_ask_cycle_breaks_immediately() {
-        /// Routes payloads between three in-process bridges (`a`, `b`, `c`).
+        /// Routes payloads between three in-process bridges (`a`, `b`, `c`)
+        /// in strict FIFO send order per sender (matching ordered QUIC delivery).
         struct Mesh {
-            me: String,
-            peers: Arc<OnceLock<HashMap<String, Weak<Bridge>>>>,
+            tx: mpsc::Sender<(Option<String>, TeamPayload)>,
+        }
+        impl Mesh {
+            fn new(me: &str, peers: Arc<OnceLock<HashMap<String, Weak<Bridge>>>>) -> Self {
+                let (tx, rx) = mpsc::channel::<(Option<String>, TeamPayload)>();
+                let me = me.to_owned();
+                thread::spawn(move || {
+                    for (to, payload) in rx {
+                        let map = loop {
+                            match peers.get() {
+                                Some(map) => break map,
+                                None => thread::yield_now(),
+                            }
+                        };
+                        let targets: Vec<Arc<Bridge>> = map
+                            .iter()
+                            .filter(|(id, _)| *id != &me && to.as_deref().is_none_or(|dst| dst == id.as_str()))
+                            .filter_map(|(_, weak)| weak.upgrade())
+                            .collect();
+                        for dst in targets {
+                            dst.receive(&me, payload.clone());
+                        }
+                    }
+                });
+                Self { tx }
+            }
         }
         impl Link for Mesh {
             fn send(&self, to: Option<&str>, payload: TeamPayload) {
-                let Some(peers) = self.peers.get() else { return };
-                let me = self.me.clone();
-                let targets: Vec<Arc<Bridge>> = peers
-                    .iter()
-                    .filter(|(id, _)| *id != &me && to.is_none_or(|dst| dst == id.as_str()))
-                    .filter_map(|(_, weak)| weak.upgrade())
-                    .collect();
-                for dst in targets {
-                    let me = me.clone();
-                    let payload = payload.clone();
-                    thread::spawn(move || dst.receive(&me, payload));
-                }
+                let _ = self.tx.send((to.map(str::to_owned), payload));
             }
         }
 
@@ -1117,9 +1144,7 @@ mod tests {
             })
             .collect();
         let bridges: Vec<Arc<Bridge>> = (0..3)
-            .map(|i| {
-                Arc::new(Bridge::on(hubs[i].clone(), teams[i].clone(), Arc::new(Mesh { me: people[i].id.clone(), peers: mesh.clone() })))
-            })
+            .map(|i| Arc::new(Bridge::on(hubs[i].clone(), teams[i].clone(), Arc::new(Mesh::new(&people[i].id, mesh.clone())))))
             .collect();
         let mut map = HashMap::new();
         for i in 0..3 {
@@ -1302,5 +1327,42 @@ mod tests {
         bridge.stop();
         registry().close(&root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn intent_claims_and_releases_cross_the_bridge_and_clear_on_leave() {
+        use crate::team::{state::IntentDecision, wire::IntentClaim};
+
+        let p = connected("intents");
+        let claim_a = IntentClaim {
+            repo_fingerprint: "remote:github.com/a/b".into(),
+            path: "src/api.rs".into(),
+            line_range: Some((10, 20)),
+            peer_id: "a".into(),
+            agent: "Flock".into(),
+            seq: 1,
+            ttl_ms: 10_000,
+        };
+        assert_eq!(p.a.shared.team.acquire_local_intent(claim_a.clone()), IntentDecision::Proceed);
+
+        // Bob's team receives Alice's IntentClaim across the bridge.
+        let claim_b = IntentClaim { peer_id: "b".into(), agent: "Worker1".into(), seq: 1, ..claim_a.clone() };
+        eventually("Alice's intent on Bob's team", || {
+            p.b.shared.team.arbitrate_intent(&claim_b) == IntentDecision::Yield { winner: claim_a.clone() }
+        });
+
+        // Release crosses cleanly and unblocks Bob.
+        p.a.shared.team.release_local_intent(&claim_a.to_release());
+        eventually("Alice's release on Bob's team", || p.b.shared.team.arbitrate_intent(&claim_b) == IntentDecision::Proceed);
+
+        // If Alice holds an intent and leaves without releasing, `person_left` clears it.
+        let claim_a2 = IntentClaim { seq: 2, ..claim_a };
+        assert_eq!(p.a.shared.team.acquire_local_intent(claim_a2.clone()), IntentDecision::Proceed);
+        let claim_b2 = IntentClaim { seq: 2, ..claim_b };
+        eventually("Alice's second intent on Bob's team", || {
+            p.b.shared.team.arbitrate_intent(&claim_b2) == IntentDecision::Yield { winner: claim_a2.clone() }
+        });
+        p.b.person_left("a");
+        assert_eq!(p.b.shared.team.arbitrate_intent(&claim_b2), IntentDecision::Proceed);
     }
 }

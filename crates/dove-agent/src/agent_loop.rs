@@ -766,6 +766,7 @@ pub(crate) struct Agent {
     scan: Option<StreamScan>,
     guard_answers: VecDeque<(Arc<str>, dove_agent_model::GuardAnswer)>,
     ran_calls: Vec<RanCall>,
+    active_intents: guarding::ActiveIntents,
     guard_problems: Vec<dove_agent_model::GuardProblem>,
     /// The user's corrections, for learned guards (the lead's).
     learner: learning::Learner,
@@ -927,6 +928,7 @@ impl Agent {
             scan: None,
             guard_answers: VecDeque::new(),
             ran_calls: Vec::new(),
+            active_intents: guarding::ActiveIntents::default(),
             guard_problems: Vec::new(),
             learner: learning::Learner::default(),
             auto: None,
@@ -1138,6 +1140,7 @@ impl Agent {
             scan: None,
             guard_answers: VecDeque::new(),
             ran_calls: Vec::new(),
+            active_intents: guarding::ActiveIntents::default(),
             guard_problems: Vec::new(),
             learner: learning::Learner::default(),
             auto: setup.auto,
@@ -5211,6 +5214,7 @@ impl Agent {
     }
 
     fn finish_call(&mut self, call: &mut Call, mut output: ToolOutput) {
+        self.active_intents.release_call(&call.id);
         if self.shared.stops.end(self.agent_name.as_deref(), &call.item.id) {
             let text = crate::stops::stopped_text(&call.name, &text_of(&output.content));
             output = ToolOutput { details: output.details, ..error_output(text) };

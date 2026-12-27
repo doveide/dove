@@ -3,13 +3,15 @@
 use dove_agent::team::{bridge::Link, wire::TeamPayload};
 use dove_share::{PeerId, Session};
 
-use super::work::work_json;
+use super::work::{work_delta_value, work_json, work_resync_value};
 
 pub(crate) struct ShareLink(pub Session);
 
 impl Link for ShareLink {
-    /// Queues `payload` (the session's `send` doesn't block); work goes on a
-    /// stream of its own, pre-encoded to JSON bytes without a `Value` DOM pass.
+    /// Queues `payload` (the session's `send` doesn't block); full work
+    /// snapshots go on a bulk stream pre-encoded to JSON bytes, while deltas,
+    /// resyncs, intents, agents, mail, and pings go in order on the control
+    /// stream.
     fn send(&self, to: Option<&str>, payload: TeamPayload) {
         let to = to.map(PeerId::from);
         match &payload {
@@ -18,6 +20,8 @@ impl Link for ShareLink {
                     self.0.send_bulk_raw(to.as_ref(), bytes);
                 }
             }
+            TeamPayload::WorkDelta(delta) => self.0.send(to.as_ref(), work_delta_value(delta)),
+            TeamPayload::WorkResync(req) => self.0.send(to.as_ref(), work_resync_value(req)),
             _ => match serde_json::to_value(&payload) {
                 Ok(value) => self.0.send(to.as_ref(), value),
                 Err(err) => log::warn!("live share: can't encode a payload: {err}"),
@@ -104,6 +108,7 @@ mod tests {
             truncated: false,
             at_ms,
             seq,
+            supports_delta: false,
         }
     }
 
