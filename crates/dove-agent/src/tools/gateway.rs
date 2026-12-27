@@ -33,8 +33,8 @@ pub const LIST: &str = "tools";
 pub const RUN: &str = GATEWAY;
 
 /// The listed tools, in their order, when the session's lead has them:
-/// files, the shell, the plan, the user, handing work out.
-pub const CORE: [&str; 10] = ["read", "write", "edit", "bash", "search", "files", "graph", "plan", "ask", "task"];
+/// files, the shell, the plan, the user, handing work out and waiting on it.
+pub const CORE: [&str; 11] = ["read", "write", "edit", "bash", "search", "files", "graph", "plan", "ask", "task", "wait_agents"];
 
 /// An agent's request tools: each of `listed` (the session's list, the
 /// same for all its agents) as the agent's own tool, shown with the
@@ -72,6 +72,7 @@ fn refusal(name: &str) -> String {
             .into(),
         "bash" => "This agent has no shell. Use read, search and files, and say in your result what should be run.".into(),
         "task" => "This agent can't start other agents: do the work yourself.".into(),
+        "wait_agents" => "This agent has no workers to wait on.".into(),
         "ask" => "There is no one to ask from here: take the conventional choice, go on, and say in your result \
                   which you took."
             .into(),
@@ -596,5 +597,60 @@ mod tests {
     fn a_purpose_is_the_first_sentence() {
         assert_eq!(purpose("Fetch a page. Then more."), "Fetch a page.");
         assert_eq!(purpose("One line\nsecond"), "One line");
+    }
+
+    #[test]
+    fn wait_agents_is_listed_directly_after_task_refused_for_workers_and_resolvable_via_gateway() {
+        let task_at = CORE.iter().position(|name| *name == "task").expect("task in CORE");
+        assert_eq!(CORE.get(task_at + 1), Some(&"wait_agents"), "wait_agents follows task in CORE");
+
+        let hub = crate::subagent::bus::Hub::new();
+        let root = hub.join_root(None, None, Arc::new(|_| {}));
+        let mut lead_own = builtin_tools();
+        lead_own.extend(crate::tools::message::flock_tools(&root));
+        let mut session_listed: Vec<ToolSpec> =
+            CORE.iter().filter_map(|name| lead_own.iter().find(|tool| tool.spec().name == *name)).map(|tool| tool.spec()).collect();
+        for name in crate::tools::message::LISTED {
+            if let Some(tool) = lead_own.iter().find(|tool| tool.spec().name == name) {
+                session_listed.push(tool.spec());
+            }
+        }
+
+        let (lead_direct, lead_gateway) = layout(&session_listed, lead_own, None);
+        let lead_names = names(&lead_direct);
+        let direct_task_at = lead_names.iter().position(|name| name == "task").expect("task listed");
+        assert_eq!(lead_names.get(direct_task_at + 1).map(String::as_str), Some("wait_agents"), "{lead_names:?}");
+        assert!(!lead_gateway.names().iter().any(|name| name == "wait_agents"), "wait_agents stays out of on-demand");
+
+        // Gateway backwards compatibility: `tool(name: "wait_agents", args: {})` still resolves via `find_any`.
+        let (resolved_tool, resolved_name, resolved_args) =
+            lead_gateway.resolve(&json!({ "name": "wait_agents", "args": {} })).expect("gateway resolves listed wait_agents");
+        assert_eq!((resolved_tool.spec().name, resolved_name, resolved_args), ("wait_agents".into(), "wait_agents".into(), json!({})));
+        assert!(lead_gateway.teach(&resolved_tool.spec()).is_none(), "listed tool carries no one-time teach note");
+
+        // A worker without `task` or `wait_agents` keeps the exact same listed ToolSpec prefix (cache parity)
+        // and refuses `wait_agents` both directly and via the `tool` gateway.
+        let worker_seat = root.join_child("Worker1", "worker", "fake/m1", None);
+        let mut worker_own: Vec<Arc<dyn Tool>> =
+            builtin_tools().into_iter().filter(|tool| ["read", "search", "files"].contains(&tool.spec().name.as_str())).collect();
+        worker_own.extend(crate::tools::message::flock_tools(&worker_seat).into_iter().filter(|tool| tool.spec().name != "wait_agents"));
+        let (worker_direct, worker_gateway) =
+            layout(&session_listed, worker_own, Some(Arc::new(crate::tools::yield_::YieldTool::new(None))));
+        let specs = |tools: &[Arc<dyn Tool>]| tools.iter().map(|tool| tool.spec()).collect::<Vec<_>>();
+        assert_eq!(specs(&worker_direct[..worker_direct.len() - 1]), specs(&lead_direct));
+        assert!(!worker_gateway.names().iter().any(|name| name == "wait_agents"));
+
+        let harness = Harness::new();
+        let direct_wait = worker_direct.iter().find(|tool| tool.spec().name == "wait_agents").unwrap();
+        let refused_direct = harness.run(direct_wait.as_ref(), json!({}));
+        assert!(refused_direct.is_error);
+        assert_eq!(refused_direct.details.error_kind, Some("not_granted"));
+        assert_eq!(harness.text(&refused_direct), "This agent has no workers to wait on.");
+
+        let run = worker_direct.iter().find(|tool| tool.spec().name == RUN).unwrap();
+        let refused_gateway = harness.run(run.as_ref(), json!({ "name": "wait_agents", "args": {} }));
+        assert!(refused_gateway.is_error);
+        assert_eq!(refused_gateway.details.error_kind, Some("not_granted"));
+        assert_eq!(harness.text(&refused_gateway), "This agent has no workers to wait on.");
     }
 }
