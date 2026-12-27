@@ -12,13 +12,14 @@ use std::{
 
 use super::index::RepoGraph;
 
-/// One agent's patch: relative file path -> full replacement bytes, plus the
-/// set of upstream patch IDs this patch depends on.
+/// One agent's patch: relative file path -> replacement bytes (`Some`) or
+/// file deletion (`None`), plus the set of upstream patch IDs this patch
+/// depends on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Patch {
     pub id: String,
     pub deps: BTreeSet<String>,
-    pub files: BTreeMap<String, Vec<u8>>,
+    pub files: BTreeMap<String, Option<Vec<u8>>>,
 }
 
 /// Content-addressed base snapshot plus a collection of named agent patches.
@@ -95,27 +96,50 @@ impl PatchStore {
         }
     }
 
-    /// Merge the selected subset of patch IDs onto `base` using 3-way line merge.
+    /// Merge the selected subset of patch IDs onto `base` using 3-way line merge,
+    /// handling both file replacements (`Some`) and deletions (`None`).
     pub fn apply_subset(&self, subset: &BTreeSet<String>) -> MergeOutcome {
         let mut files = self.base.clone();
         let mut conflicts = Vec::new();
-        let mut by_file: BTreeMap<&str, Vec<&[u8]>> = BTreeMap::new();
+        let mut by_file: BTreeMap<&str, Vec<Option<&[u8]>>> = BTreeMap::new();
         for pid in subset {
             if let Some(p) = self.patches.get(pid) {
-                for (rel, bytes) in &p.files {
-                    by_file.entry(rel.as_str()).or_default().push(bytes.as_slice());
+                for (rel, change) in &p.files {
+                    by_file.entry(rel.as_str()).or_default().push(change.as_deref());
                 }
             }
         }
         for (rel, versions) in by_file {
             if versions.len() == 1 {
-                files.insert(rel.to_owned(), versions[0].to_vec());
+                match versions[0] {
+                    Some(bytes) => {
+                        files.insert(rel.to_owned(), bytes.to_vec());
+                    }
+                    None => {
+                        files.remove(rel);
+                    }
+                }
                 continue;
             }
-            let base_bytes = self.base.get(rel).map(Vec::as_slice).unwrap_or(&[]);
-            let mut acc = versions[0].to_vec();
+            let base_opt = self.base.get(rel).map(Vec::as_slice);
+            let has_delete = versions.iter().any(Option::is_none);
+            if has_delete {
+                let any_real_edit = versions.iter().flatten().any(|&bytes| Some(bytes) != base_opt);
+                if any_real_edit {
+                    conflicts.push(rel.to_owned());
+                } else {
+                    files.remove(rel);
+                }
+                continue;
+            }
+            let base_bytes = base_opt.unwrap_or(&[]);
+            let mut present = versions.into_iter().flatten();
+            let Some(first) = present.next() else {
+                continue;
+            };
+            let mut acc = first.to_vec();
             let mut conflicted = false;
-            for &other in &versions[1..] {
+            for other in present {
                 match merge_three_way(base_bytes, &acc, other) {
                     Some(merged) => acc = merged,
                     None => {

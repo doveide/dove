@@ -1228,7 +1228,7 @@ public:
             ("p_fmt", "src/fmt.rs", b"use crate::util::tag;\npub fn banner() -> &'static str { tag() }\n".to_vec()),
         ] {
             let mut files = std::collections::BTreeMap::new();
-            files.insert(file.to_owned(), body);
+            files.insert(file.to_owned(), Some(body));
             store.record(patch::Patch { id: pid.to_owned(), deps: std::collections::BTreeSet::new(), files });
         }
         store.infer_deps_from_graph(&g);

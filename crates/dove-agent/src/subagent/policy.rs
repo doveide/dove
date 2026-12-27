@@ -120,9 +120,10 @@ pub(crate) struct Change {
 impl Change {
     /// What changed in `cwd` from `before` to `now`.
     fn between(cwd: &Path, before: &Snapshot, now: &Snapshot) -> Option<Self> {
-        let args = ["diff", "--numstat", "--no-renames", "--no-textconv", "--no-ext-diff", &before.tree, &now.tree];
+        let args = ["diff", "-z", "--numstat", "--no-renames", "--no-textconv", "--no-ext-diff", &before.tree, &now.tree];
         let numstat = git(cwd, &args).ok()?;
-        let mut candidates: BTreeSet<String> = numstat.lines().filter_map(|line| line.splitn(3, '\t').nth(2).map(str::to_owned)).collect();
+        let entries: Vec<&str> = numstat.split('\0').filter(|entry| !entry.is_empty()).collect();
+        let mut candidates: BTreeSet<String> = entries.iter().filter_map(|line| line.splitn(3, '\t').nth(2).map(str::to_owned)).collect();
         for path in before.big.keys().chain(now.big.keys()) {
             if before.big.get(path) != now.big.get(path) {
                 candidates.insert(path.clone());
@@ -133,7 +134,7 @@ impl Change {
         // exclude untracked paths currently ignored by git so the count matches
         // `git status` / Changes.
         let ignored = ignored_untracked(cwd, &candidates);
-        let mut change = Self::parse_excluding(&numstat, &ignored);
+        let mut change = Self::parse_entries(entries.into_iter(), &ignored);
         // Big untracked files, by size and time.
         let big: BTreeSet<&String> = before.big.keys().chain(now.big.keys()).collect();
         for path in big {
@@ -150,12 +151,12 @@ impl Change {
     /// binary file).
     #[cfg_attr(not(test), allow(dead_code))] // Kept as the convenience wrapper used by tests.
     fn parse(numstat: &str) -> Self {
-        Self::parse_excluding(numstat, &BTreeSet::new())
+        Self::parse_entries(numstat.lines(), &BTreeSet::new())
     }
 
-    fn parse_excluding(numstat: &str, ignored: &BTreeSet<String>) -> Self {
+    fn parse_entries<'a>(entries: impl Iterator<Item = &'a str>, ignored: &BTreeSet<String>) -> Self {
         let mut change = Self::default();
-        for line in numstat.lines() {
+        for line in entries {
             let mut fields = line.splitn(3, '\t');
             let (Some(added), Some(removed), Some(path)) = (fields.next(), fields.next(), fields.next()) else { continue };
             if ignored.contains(path) {
@@ -794,6 +795,18 @@ mod tests {
         let change = changed(&dir, &base);
         assert_eq!(change.files, 2, "{change:?}");
         assert_eq!(change.paths, vec![".gitignore".to_owned(), "src/main.cpp".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_paths_preserve_spaces_and_special_characters_verbatim() {
+        let dir = repo("spaces-unicode");
+        let base = Base::take(&dir).expect("a repository");
+        std::fs::create_dir_all(dir.join("dir with spaces")).unwrap();
+        let rel = "dir with spaces/café [note] 1.txt";
+        std::fs::write(dir.join(rel), "hello\n").unwrap();
+        let change = changed(&dir, &base);
+        assert_eq!(change.paths, vec![rel.to_owned()], "diff -z must not C-quote paths");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

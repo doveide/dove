@@ -742,3 +742,18 @@ fn merge_file_temp_dir_does_not_collide_on_dotted_paths() {
     assert_ne!(append_extension(&dir.join("v1.0"), "merge"), append_extension(&dir.join("v1.1"), "merge"));
     assert_eq!(append_extension(&dir.join("Worker1"), "merge"), dir.join("Worker1.merge"));
 }
+
+#[test]
+fn snapshot_for_localization_captures_file_deletions() {
+    let s = Scratch::repo();
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Deleter1").unwrap();
+    fs::remove_file(worker.cwd().join("a.txt")).unwrap();
+
+    let (base, changes) = worker.snapshot_for_localization().expect("deletion must produce a localization snapshot");
+    assert_eq!(base.get("a.txt").map(Vec::as_slice), Some(b"one\ntwo\nthree\nfour\nfive\nsix\nseven\n".as_slice()));
+    assert_eq!(changes.get("a.txt"), Some(&None), "deleted file must be recorded as None");
+
+    let merged = worker.finish(MergeMode::Patch, true);
+    assert!(matches!(&merged, Merged::Clean { files, .. } if files == &["a.txt"]), "{merged:?}");
+    assert!(!s.project().join("a.txt").exists());
+}

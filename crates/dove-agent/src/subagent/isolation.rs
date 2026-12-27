@@ -508,10 +508,11 @@ impl Isolation {
         env
     }
 
-    /// Snapshot the pre-merge base bytes and worker-modified bytes for changed files
-    /// before `finish` merges and removes the worktree, enabling zero-token `p-ddmin`
-    /// fault localization if downstream tests fail.
-    pub fn snapshot_for_localization(&self) -> Option<(BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>)> {
+    /// Snapshot the pre-merge base bytes and worker changes (`Some(bytes)` for
+    /// created/modified files, `None` for deleted files) before `finish` merges
+    /// and removes the worktree, enabling zero-token `p-ddmin` fault localization
+    /// if downstream tests fail.
+    pub fn snapshot_for_localization(&self) -> Option<(BTreeMap<String, Vec<u8>>, BTreeMap<String, Option<Vec<u8>>>)> {
         let (changes, _) = self.changes().ok()?;
         if changes.is_empty() {
             return None;
@@ -533,9 +534,7 @@ impl Isolation {
             if let Some(b) = pre_base {
                 base.insert(ch.rel.clone(), b);
             }
-            if let Some(t) = ch.theirs {
-                theirs.insert(ch.rel, t);
-            }
+            theirs.insert(ch.rel, ch.theirs);
         }
         (!theirs.is_empty()).then_some((base, theirs))
     }
