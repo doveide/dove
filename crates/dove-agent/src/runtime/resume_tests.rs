@@ -294,3 +294,310 @@ fn a_cut_off_call_through_tool_is_named_by_the_tool_it_ran() {
         "{last:?}"
     );
 }
+
+/// Compaction retries transient `429`/`529` (`ErrorClass::Retryable`) errors
+/// on both in-place and retold requests (retrying only failed slots in parallel
+/// retold batches), and rejects `StopReason::ToolUse` replies even when their
+/// text opens with a `## ` heading.
+#[test]
+fn compaction_retries_transient_429_and_rejects_tool_use_in_place_notes() {
+    // Part 1: in-place compaction hits 429 on attempt 1, succeeds in-place on attempt 2.
+    let in_place_ok_attempts = Arc::new(AtomicUsize::new(0));
+    let retold_unused = Arc::new(AtomicUsize::new(0));
+    let ip_ok = in_place_ok_attempts.clone();
+    let rt_unused = retold_unused.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if asked_for_notes(ctx) {
+            if ip_ok.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = sink(StreamEvent::Done(message(
+                    Vec::new(),
+                    StopReason::Error,
+                    Some("HTTP 429 (retry after 0.01s): rate_limit_error: Slow down"),
+                )));
+            } else {
+                reply(sink, vec![text("## Goal\nIN-PLACE-RECOVERED-AFTER-429")], StopReason::Stop);
+            }
+        } else if ctx.tools.is_empty() {
+            rt_unused.fetch_add(1, Ordering::SeqCst);
+            reply(sink, vec![text("## Goal\nSHOULD-NOT-BE-USED")], StopReason::Stop);
+        } else {
+            let last = user_texts(ctx).pop().unwrap_or_default();
+            reply(sink, vec![text(&format!("answer to {last} {}", "x".repeat(400)))], StopReason::Stop);
+        }
+    });
+    setup.config = Some(json!({ "compaction": { "keepRecentTokens": 1 } }));
+    setup.retry_delay = Some(Arc::new(|_| Duration::from_millis(1)));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    for prompt in ["first", "second", "third"] {
+        h.send(Command::Prompt { text: prompt.into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+    }
+    h.send(Command::Compact);
+    let Event::Compaction(CompactionEvent::Done { summary, .. }) =
+        h.until("done", |e| matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. })))
+    else {
+        panic!("compaction failed: {:#?}", h.seen.last())
+    };
+    assert_eq!(in_place_ok_attempts.load(Ordering::SeqCst), 2, "in-place retried once after 429");
+    assert_eq!(retold_unused.load(Ordering::SeqCst), 0, "retold not needed once in-place recovered");
+    assert!(summary.contains("IN-PLACE-RECOVERED-AFTER-429"), "{summary}");
+
+    // Part 2: in-place retries 429 then returns `ToolUse` prose with a `## `
+    // heading -> rejected; retold runs history + turn_prefix in parallel where
+    // prefix succeeds immediately and only history retries across 429 & 529.
+    let in_place_attempts = Arc::new(AtomicUsize::new(0));
+    let history_attempts = Arc::new(AtomicUsize::new(0));
+    let prefix_attempts = Arc::new(AtomicUsize::new(0));
+    let ip = in_place_attempts.clone();
+    let hist = history_attempts.clone();
+    let pref = prefix_attempts.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if asked_for_notes(ctx) {
+            match ip.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let _ = sink(StreamEvent::Done(message(
+                        Vec::new(),
+                        StopReason::Error,
+                        Some("HTTP 429 (retry after 0.01s): rate_limit_error: Slow down"),
+                    )));
+                }
+                _ => {
+                    reply(
+                        sink,
+                        vec![text("## Goal\nChecking one file first"), call("c_bad", "read", json!({ "path": "a.txt" }))],
+                        StopReason::ToolUse,
+                    );
+                }
+            }
+        } else if ctx.tools.is_empty() {
+            let prompt_text = user_texts(ctx).into_iter().next().unwrap_or_default();
+            if prompt_text.contains("beginning of a turn too long to keep whole") {
+                // Split-turn prefix request: succeeds on first try and must not be re-sent.
+                pref.fetch_add(1, Ordering::SeqCst);
+                reply(sink, vec![text("PREFIX-OK-ONCE")], StopReason::Stop);
+            } else {
+                // History summary request: fails 429, then 529, then succeeds.
+                match hist.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let _ = sink(StreamEvent::Done(message(
+                            Vec::new(),
+                            StopReason::Error,
+                            Some("HTTP 429: rate_limit_error: Too many requests"),
+                        )));
+                    }
+                    1 => {
+                        let _ =
+                            sink(StreamEvent::Done(message(Vec::new(), StopReason::Error, Some("HTTP 529: overloaded_error: Overloaded"))));
+                    }
+                    _ => reply(sink, vec![text("## Goal\nRETOLD-AFTER-429-RETRY")], StopReason::Stop),
+                }
+            }
+        } else {
+            let last = user_texts(ctx).pop().unwrap_or_default();
+            reply(sink, vec![text(&format!("answer to {last} {}", "x".repeat(400)))], StopReason::Stop);
+        }
+    });
+    setup.config = Some(json!({ "compaction": { "keepRecentTokens": 1 } }));
+    setup.retry_delay = Some(Arc::new(|_| Duration::from_millis(1)));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    for prompt in ["first", "second", "third"] {
+        h.send(Command::Prompt { text: prompt.into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+    }
+
+    h.send(Command::Compact);
+    let Event::Compaction(CompactionEvent::Done { summary, .. }) =
+        h.until("done", |e| matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. })))
+    else {
+        panic!("compaction failed: {:#?}", h.seen.last())
+    };
+    assert_eq!(in_place_attempts.load(Ordering::SeqCst), 2, "in-place retried after 429");
+    assert_eq!(history_attempts.load(Ordering::SeqCst), 3, "retold history retried after 429 and 529");
+    assert_eq!(prefix_attempts.load(Ordering::SeqCst), 1, "succeeded prefix slot was not re-sent");
+    assert!(summary.contains("RETOLD-AFTER-429-RETRY"), "{summary}");
+    assert!(summary.contains("PREFIX-OK-ONCE"), "{summary}");
+    assert!(!summary.contains("Checking one file first"), "{summary}");
+    assert!(h.tool_items().is_empty(), "tool call from rejected in-place reply never ran");
+}
+
+/// Resuming a session whose plan was shrunk preserves `Plan.next`, so new items
+/// added after restart never reuse old IDs and match `plan::replay` identically.
+#[test]
+fn resumed_shrunk_plan_preserves_next_item_id_across_restart() {
+    let dir;
+    let session_id;
+    {
+        let respond = |ctx: &Context, _: &StreamOptions, sink: Sink| {
+            if title_reply(ctx, sink) {
+                return;
+            }
+            match results(ctx).len() {
+                0 => reply(sink, vec![call("p1", "plan", json!({ "set": ["Step 1", "Step 2", "Step 3"] }))], StopReason::ToolUse),
+                1 => reply(
+                    sink,
+                    vec![call("p2", "plan", json!({ "set": [{ "id": 1, "text": "Step 1", "status": "done" }] }))],
+                    StopReason::ToolUse,
+                ),
+                _ => reply(sink, vec![text("Shrank plan.")], StopReason::Stop),
+            }
+        };
+        let mut setup = Setup::new(respond);
+        setup.tools = Some(Box::new(|| vec![Arc::new(PlanTool::new()) as Arc<dyn Tool>]));
+        let mut h = Harness::start(setup);
+        h.until_status(Status::Idle);
+        h.send(Command::Prompt { text: "make and shrink plan".into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+        session_id = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
+        dir = h.dir.clone();
+        h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let respond_resumed = |ctx: &Context, _: &StreamOptions, sink: Sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        match results(ctx).len() {
+            2 => reply(
+                sink,
+                vec![call("p3", "plan", json!({ "set": [{ "id": 1, "text": "Step 1", "status": "done" }, "Step 4"] }))],
+                StopReason::ToolUse,
+            ),
+            3 => reply(sink, vec![call("p4", "plan", json!({ "update": [{ "id": 4, "status": "done" }] }))], StopReason::ToolUse),
+            _ => reply(sink, vec![text("Finished step 4.")], StopReason::Stop),
+        }
+    };
+    let mut setup = Setup::new(respond_resumed);
+    setup.dir = Some(dir);
+    setup.resume = true;
+    setup.tools = Some(Box::new(|| vec![Arc::new(PlanTool::new()) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "add and finish next step".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    let branch = h.store.branch(&session_id).unwrap();
+    let (items, next) = crate::tools::plan::replay_state(&branch);
+    assert_eq!(next, 5);
+    assert_eq!(
+        items.iter().map(|i| (i.id, i.text.as_str(), i.status)).collect::<Vec<_>>(),
+        [(1, "Step 1", crate::tools::PlanState::Done), (4, "Step 4", crate::tools::PlanState::Done)]
+    );
+}
+
+/// Opening a session while another live process holds its lock (`elsewhere`)
+/// uses a distinct ephemeral scratch directory and closing it leaves the live
+/// owner's `<tmp>/dove/<session_id>` intact.
+#[test]
+fn elsewhere_session_uses_isolated_scratch_and_preserves_live_owners_folder() {
+    struct ScratchProbeTool {
+        observed: Arc<Mutex<Option<PathBuf>>>,
+    }
+    impl Tool for ScratchProbeTool {
+        fn spec(&self) -> dove_llm::ToolSpec {
+            dove_llm::ToolSpec {
+                name: "read".into(),
+                description: "Probe scratch dir".into(),
+                parameters: json!({ "type": "object" }),
+                strict: false,
+            }
+        }
+        fn tier(&self, _args: &Json) -> ToolTier {
+            ToolTier { tier: Tier::Read, override_reason: None }
+        }
+        fn run(&self, _args: Json, cx: &ToolCx) -> ToolOutput {
+            let scratch = cx.scratch.expect("session scratch");
+            assert!(scratch.ensure());
+            let dir = scratch.dir().to_path_buf();
+            std::fs::write(dir.join("elsewhere.txt"), "ephemeral").unwrap();
+            *self.observed.lock().unwrap() = Some(dir.clone());
+            text_output(dir.display().to_string(), false)
+        }
+    }
+
+    let respond_initial = |ctx: &Context, _: &StreamOptions, sink: Sink| {
+        if !title_reply(ctx, sink) {
+            reply(sink, vec![text("Hello.")], StopReason::Stop);
+        }
+    };
+    let (dir, session_id);
+    {
+        let mut h = Harness::start(Setup::new(respond_initial));
+        h.until_status(Status::Idle);
+        h.send(Command::Prompt { text: "hi".into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+        session_id = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
+        dir = h.dir.clone();
+        h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    assert_eq!(
+        crate::session::owner::holder(&dir.join("agent"), &session_id),
+        crate::session::owner::Holder::Nobody,
+        "initial owner releases the session lock before Exited"
+    );
+
+    // Simulate the live owner process: holds the session lock and has active files in `<tmp>/dove/<session_id>`.
+    let lock = crate::session::owner::lock_path(&dir.join("agent"), &session_id);
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let owner_lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).unwrap();
+    owner_lock.try_lock().expect("lock held by simulated live owner");
+
+    let owner_scratch = crate::tools::Scratch::for_session(&session_id);
+    assert!(owner_scratch.ensure());
+    let owner_file = owner_scratch.dir().join("live.txt");
+    std::fs::write(&owner_file, "live owner work").unwrap();
+
+    let observed: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let observed_for_tool = observed.clone();
+    let respond_elsewhere = |ctx: &Context, _: &StreamOptions, sink: Sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("probe1", "read", json!({}))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Probed.")], StopReason::Stop);
+        }
+    };
+    let elsewhere_dir;
+    {
+        let mut setup = Setup::new(respond_elsewhere);
+        setup.dir = Some(dir.clone());
+        setup.resume = true;
+        setup.tools = Some(Box::new(move || vec![Arc::new(ScratchProbeTool { observed: observed_for_tool.clone() }) as Arc<dyn Tool>]));
+        let mut h = Harness::start(setup);
+        h.until_status(Status::Idle);
+        let notices = h.notices(NoticeLevel::Warning).join("\n");
+        assert!(notices.contains("open in another dove"), "{notices}");
+
+        h.send(Command::Prompt { text: "probe".into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+        elsewhere_dir = observed.lock().unwrap().clone().expect("probe ran");
+        assert_ne!(elsewhere_dir, owner_scratch.dir(), "elsewhere session must not share owner scratch dir");
+        assert!(elsewhere_dir.exists(), "ephemeral scratch dir exists while session is open");
+
+        h.send(Command::Close);
+        h.until("exited", |e| matches!(e, Event::Exited { .. }));
+        h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
+    }
+
+    assert!(!elsewhere_dir.exists(), "closing elsewhere session removes only its own ephemeral scratch dir");
+    assert_eq!(
+        std::fs::read_to_string(&owner_file).unwrap(),
+        "live owner work",
+        "closing elsewhere session must leave live owner's scratch folder intact"
+    );
+
+    drop(owner_scratch);
+    drop(owner_lock);
+}

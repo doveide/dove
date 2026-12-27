@@ -52,6 +52,19 @@ impl Scratch {
         Self::new(&std::env::temp_dir(), name)
     }
 
+    /// An isolated ephemeral folder beside session `name` under `temp`, used
+    /// when another live process already owns `name`'s session lock so closing
+    /// this process removes only its own scratch folder.
+    pub fn ephemeral_beside(temp: &Path, name: &str) -> Self {
+        Self::new(temp, &format!("{name}-elsewhere-{}", uuid::Uuid::now_v7()))
+    }
+
+    /// An isolated ephemeral folder beside session `name` under the system's
+    /// temp folder.
+    pub fn for_elsewhere_session(name: &str) -> Self {
+        Self::ephemeral_beside(&std::env::temp_dir(), name)
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -310,5 +323,29 @@ mod tests {
         assert!(canary.is_dir(), "canary directory outside temp/dove must stay intact");
         assert_eq!(fs::read_to_string(canary.join("keep.txt")).unwrap(), "precious");
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn ephemeral_beside_isolates_elsewhere_session_from_live_owner() {
+        let root = std::env::temp_dir().join(format!("dove-scratch-elsewhere-{}", uuid::Uuid::now_v7()));
+        let owner = Scratch::new(&root, "s1");
+        assert!(owner.ensure());
+        let owner_file = owner.dir().join("live.txt");
+        fs::write(&owner_file, "owner data").unwrap();
+
+        let other = Scratch::ephemeral_beside(&root, "s1");
+        assert_ne!(other.dir(), owner.dir());
+        assert!(!owner.holds(other.dir()));
+        assert!(!other.holds(owner.dir()));
+        assert!(other.ensure());
+        let other_dir = other.dir().to_path_buf();
+        fs::write(other.dir().join("other.txt"), "elsewhere data").unwrap();
+
+        drop(other);
+        assert!(!other_dir.exists(), "ephemeral scratch dir is cleaned up on close");
+        assert_eq!(fs::read_to_string(&owner_file).unwrap(), "owner data", "live owner scratch dir stays intact");
+
+        drop(owner);
+        let _ = fs::remove_dir_all(root);
     }
 }

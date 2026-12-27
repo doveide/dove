@@ -878,6 +878,26 @@ fn stainless_arch() -> &'static str {
 // ----- response stream ------------------------------------------------------
 
 fn read_stream(turn: &mut Turn<'_>, body: impl Read, oauth: bool) -> Result<StopReason, Ending> {
+    let mut saw_final_output_usage = false;
+    let outcome = read_stream_events(turn, body, oauth, &mut saw_final_output_usage);
+    // `message_start` often reports placeholder `output_tokens: 1`, with the
+    // real count only arriving in `message_delta`. When the stream terminates,
+    // errors, or aborts before `message_delta`, estimate output tokens from
+    // the streamed characters so billed/logged usage is not stuck at 1.
+    if !saw_final_output_usage {
+        let streamed_chars = turn.streamed_chars();
+        if streamed_chars > 0 {
+            let estimated = (streamed_chars as u64).div_ceil(4);
+            if estimated > turn.msg.usage.output {
+                turn.msg.usage.output = estimated;
+                turn.msg.usage.estimated = true;
+            }
+        }
+    }
+    outcome
+}
+
+fn read_stream_events(turn: &mut Turn<'_>, body: impl Read, oauth: bool, saw_final_output_usage: &mut bool) -> Result<StopReason, Ending> {
     // Wire content index -> message content index.
     let mut blocks: Vec<Option<usize>> = Vec::new();
     let mut stop = None;
@@ -949,6 +969,9 @@ fn read_stream(turn: &mut Turn<'_>, body: impl Read, oauth: bool) -> Result<Stop
                     let (mapped, detail) = map_stop_reason(reason);
                     stop = Some(mapped);
                     stop_detail = detail;
+                }
+                if data["usage"].get("output_tokens").and_then(Value::as_u64).is_some() {
+                    *saw_final_output_usage = true;
                 }
                 apply_usage(turn, &data["usage"]);
             }
@@ -1670,6 +1693,85 @@ data: {"type":"message_stop"}
         let (base, _requests) = serve(vec![sse(truncated)]);
         let (_, message) = collect(&AnthropicProvider, &claude(&base), &ctx, &StreamOptions::default(), &api_key("k"));
         assert!(message.error_message.unwrap().starts_with("stream_incomplete"));
+    }
+
+    #[test]
+    fn mid_stream_drop_error_and_abort_before_message_delta_estimate_output_tokens() {
+        let ctx = Context { system: vec![], messages: vec![user("hi")], tools: vec![] };
+        let thinking = "t".repeat(1200);
+        let text = "a".repeat(1600);
+        // 1200 chars of tool input JSON: `{"path":"` (9) + 1189 'x' + `"}` (2) = 1200.
+        let tool_json = format!("{{\"path\":\"{}\"}}", "x".repeat(1189));
+        assert_eq!(tool_json.len(), 1200);
+        let partial_stream = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":1}}}}}}\n\n\
+             event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}\n\n\
+             event: content_block_delta\ndata: {}\n\n\
+             event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+             event: content_block_delta\ndata: {}\n\n\
+             event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\",\"input\":{{}}}}}}\n\n\
+             event: content_block_delta\ndata: {}\n\n",
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": thinking } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": text } }),
+            json!({ "type": "content_block_delta", "index": 2, "delta": { "type": "input_json_delta", "partial_json": tool_json } }),
+        );
+
+        // 1. Mid-stream EOF before message_delta: 4000 streamed chars -> 1000 estimated output tokens (not 1).
+        let (base, _requests) = serve(vec![sse(&partial_stream)]);
+        let (_, message) = collect(&AnthropicProvider, &claude(&base), &ctx, &StreamOptions::default(), &api_key("k"));
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert!(message.error_message.as_deref().unwrap().starts_with("stream_incomplete"));
+        assert_eq!(message.usage.input, 500);
+        assert_eq!(message.usage.output, 1000);
+        assert!(message.usage.estimated);
+        assert!(message.usage.cost.output > 0.0);
+
+        // 2. Mid-stream SSE error event before message_delta: same estimate applies.
+        let with_error = format!(
+            "{partial_stream}event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}}}\n\n"
+        );
+        let (base, _requests) = serve(vec![sse(&with_error)]);
+        let (_, message) = collect(&AnthropicProvider, &claude(&base), &ctx, &StreamOptions::default(), &api_key("k"));
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(message.usage.output, 1000);
+        assert!(message.usage.estimated);
+
+        // 3. Mid-stream abort before message_delta: estimates from what streamed so far.
+        let abort_stream = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m2\",\"usage\":{{\"input_tokens\":50,\"output_tokens\":1}}}}}}\n\n\
+             event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+             event: content_block_delta\ndata: {}\n\n\
+             event: content_block_delta\ndata: {}\n\n",
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "b".repeat(800) } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "c".repeat(800) } }),
+        );
+        let (base, _requests) = serve(vec![sse(&abort_stream)]);
+        let opts = StreamOptions::default();
+        let abort = opts.abort.clone();
+        let mut done = None;
+        AnthropicProvider.stream(&claude(&base), &ctx, &opts, &api_key("k"), &mut |event| {
+            match event {
+                StreamEvent::Done(message) => done = Some(message),
+                StreamEvent::TextDelta { .. } => abort.abort(),
+                _ => {}
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        let aborted = done.unwrap();
+        assert_eq!(aborted.stop_reason, StopReason::Aborted);
+        assert_eq!(aborted.usage.output, 200);
+        assert!(aborted.usage.estimated);
+
+        // 4. Normal completion with message_delta keeps the authoritative output_tokens.
+        let complete = format!(
+            "{partial_stream}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":42}}}}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        );
+        let (base, _requests) = serve(vec![sse(&complete)]);
+        let (_, message) = collect(&AnthropicProvider, &claude(&base), &ctx, &StreamOptions::default(), &api_key("k"));
+        assert_eq!(message.stop_reason, StopReason::ToolUse);
+        assert_eq!(message.usage.output, 42);
+        assert!(!message.usage.estimated);
     }
 
     #[test]

@@ -599,6 +599,7 @@ const TRANSIENT_PATTERNS: &[&str] = &[
     "retry your request",
     "provider returned error",
     "network error",
+    "network_error",
     "connection error",
     "connection refused",
     "connection reset",
@@ -785,6 +786,8 @@ mod tests {
         assert_eq!(classify_error(Some(400), "messages.1.content.0: Invalid `signature` in `thinking` block"), Fatal);
         assert_eq!(classify_error(Some(400), "timeout parameter invalid"), Fatal);
         assert_eq!(classify_error(None, "network error: connection reset by peer"), Retryable);
+        assert_eq!(classify_error(None, "Provider finish_reason: network_error"), Retryable);
+        assert_eq!(classify_error(Some(400), "network_error"), Fatal);
         assert_eq!(classify_error(None, "stream_incomplete: ended before message_stop"), Retryable);
         assert_eq!(classify_error(None, "HTTP 503: upstream"), Retryable);
         assert_eq!(classify_error(None, "HTTP 401: invalid token"), Auth);

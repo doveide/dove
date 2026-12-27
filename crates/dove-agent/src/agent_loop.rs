@@ -108,6 +108,8 @@ const OUTPUT_LIMIT: usize = 256 * 1024;
 const PLAN_ID: &str = "plan";
 /// How often a compaction's notes report how far they are.
 const NOTES_PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// Retries for transient compaction LLM errors (4 total attempts: initial + 3 retries).
+const COMPACTION_MAX_RETRIES: u32 = 3;
 /// The error saved on a reply the user stopped (and on a compaction they
 /// stopped).
 pub(crate) const ABORTED: &str = "The user stopped this step.";
@@ -685,6 +687,9 @@ pub(crate) struct Agent {
     /// The plan as the last change left it: the stop reminder reads it,
     /// and a rebuilt `plan` tool goes on with it.
     plan: Vec<PlanItem>,
+    /// Next item number for a rebuilt `plan` tool, preserved across resume
+    /// and flow switches so shrinking a plan never reuses earlier numbers.
+    plan_next: u32,
     /// The session has no title yet and none was requested.
     title_wanted: bool,
     closed: bool,
@@ -787,8 +792,14 @@ impl Agent {
             crate::prompt::digest::prewarm(&options.cwd);
         }
         let name = session.as_deref().map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
+        let owned = session.as_deref().map(|id| owner::own(&shared.agent_dir, id));
+        let elsewhere = matches!(owned, Some(Err(owner::Elsewhere)));
         let safe_name = crate::tools::util::safe_session_dir_name(&name);
         let artifacts_dir = shared.agent_dir.join("artifacts").join(&*safe_name);
+        // When another live process already owns this session, never bind to
+        // `<tmp>/dove/<session_id>`: closing this process calls `scratch.remove()`
+        // and would delete the live owner's active scratch directory.
+        let scratch = session_scratch(&name, elsewhere);
         let run_ctx = Arc::new(RunCtx {
             cwd: options.cwd.clone(),
             snapshots: Arc::new(EditStore::new()),
@@ -796,12 +807,10 @@ impl Agent {
             agent_dir: shared.agent_dir.clone(),
             ui: Arc::new(InboxUi(tx.clone())),
             env: Vec::new(),
-            scratch: Arc::new(Scratch::for_session(&name)),
+            scratch: Arc::new(scratch),
             paths: None,
             checks: Default::default(),
         });
-        let owned = session.as_deref().map(|id| owner::own(&shared.agent_dir, id));
-        let elsewhere = matches!(owned, Some(Err(owner::Elsewhere)));
         let flock = match session.as_deref() {
             Some(id) if elsewhere => Hub::global().join_root_beside(Some(shared.sessions.clone()), id, emit.clone()),
             id => Hub::global().join_root(Some(shared.sessions.clone()), id, emit.clone()),
@@ -886,6 +895,7 @@ impl Agent {
             status: None,
             plan_shown: false,
             plan: Vec::new(),
+            plan_next: 1,
             title_wanted: resume.as_ref().is_none_or(|info| info.title.is_none()),
             closed: false,
             stop_asked: false,
@@ -1090,6 +1100,7 @@ impl Agent {
             status: None,
             plan_shown: false,
             plan: Vec::new(),
+            plan_next: 1,
             title_wanted: false,
             closed: false,
             stop_asked: false,
@@ -1201,6 +1212,9 @@ impl Agent {
         if let Some(flock) = &self.flock {
             flock.leave();
         }
+        // Release the session lock before signaling exit so callers reopening
+        // the session on `Exited` never race with `Agent` teardown.
+        self.owned = None;
         (self.emit)(Event::Exited { code: Some(0), error: None });
     }
 
@@ -4422,8 +4436,10 @@ impl Agent {
     }
 
     /// Run requests without showing them and add what they used to the
-    /// totals; `None` when aborted. `notes`: they write a compaction's notes
-    /// condensing that many messages, reported as
+    /// totals; `None` when aborted. Retries individual requests on transient
+    /// [`ErrorClass::Retryable`] errors up to [`COMPACTION_MAX_RETRIES`] times
+    /// (honoring `retry_after_hint` and `self.abort`). `notes`: they write a
+    /// compaction's notes condensing that many messages, reported as
     /// [`CompactionEvent::Progress`] as their text streams in.
     fn complete_all(
         &mut self,
@@ -4432,48 +4448,108 @@ impl Agent {
         auth: &ResolvedAuth,
         notes: Option<usize>,
     ) -> Option<Vec<AssistantMessage>> {
-        let mut ids = Vec::new();
-        for (context, options) in requests {
-            self.requests += 1;
-            ids.push(self.requests);
-            spawn_stream(
-                self.shared.providers.clone(),
-                model.clone(),
-                Arc::new(context),
-                options,
-                auth.clone(),
-                self.tx.clone(),
-                self.requests,
-            );
-        }
-        let mut replies: Vec<Option<AssistantMessage>> = vec![None; ids.len()];
-        // Characters of notes written, and when progress last went out (a
-        // few times a second is enough for a bar).
-        let mut written = 0u64;
+        let requests: Vec<(Arc<Context>, StreamOptions)> =
+            requests.into_iter().map(|(context, options)| (Arc::new(context), options)).collect();
+        let mut replies: Vec<Option<AssistantMessage>> = vec![None; requests.len()];
+        let mut pending: Vec<usize> = (0..requests.len()).collect();
+        let max_retries = COMPACTION_MAX_RETRIES.min(self.shared.hooks.max_retries);
+        let mut attempt = 0u32;
+        // Characters of notes written per request slot, and when progress last
+        // went out (a few times a second is enough for a bar).
+        let mut written = vec![0u64; requests.len()];
         let mut reported = Instant::now();
-        while replies.iter().any(Option::is_none) {
+        while !pending.is_empty() {
+            let mut inflight: Vec<(u64, usize)> = Vec::with_capacity(pending.len());
+            for &slot in &pending {
+                written[slot] = 0;
+                self.requests += 1;
+                let req_id = self.requests;
+                inflight.push((req_id, slot));
+                let (context, options) = &requests[slot];
+                spawn_stream(
+                    self.shared.providers.clone(),
+                    model.clone(),
+                    context.clone(),
+                    options.clone(),
+                    auth.clone(),
+                    self.tx.clone(),
+                    req_id,
+                );
+            }
+            let mut remaining = inflight.len();
+            while remaining > 0 {
+                if self.abort.is_aborted() {
+                    return None;
+                }
+                match self.next(None) {
+                    Some(Inbox::Stream(id, StreamEvent::Done(mut message))) => {
+                        if let Some(&(_, slot)) = inflight.iter().find(|(req_id, _)| *req_id == id)
+                            && replies[slot].is_none()
+                        {
+                            self.account_aside(model, &mut message);
+                            replies[slot] = Some(message);
+                            remaining -= 1;
+                        }
+                    }
+                    Some(Inbox::Stream(id, StreamEvent::TextDelta { delta, .. })) => {
+                        let Some(messages) = notes else { continue };
+                        let Some(&(_, slot)) = inflight.iter().find(|(req_id, _)| *req_id == id) else { continue };
+                        written[slot] += delta.chars().count() as u64;
+                        if reported.elapsed() >= NOTES_PROGRESS_EVERY {
+                            reported = Instant::now();
+                            let total: u64 = written.iter().sum();
+                            (self.emit)(Event::Compaction(CompactionEvent::Progress {
+                                messages,
+                                written: total.div_ceil(4),
+                                expected: NOTES_TOKENS,
+                            }));
+                        }
+                    }
+                    Some(Inbox::Stream(..)) | None => {}
+                    Some(other) => self.background(other),
+                }
+            }
             if self.abort.is_aborted() {
                 return None;
             }
-            match self.next(None) {
-                Some(Inbox::Stream(id, StreamEvent::Done(mut message))) => {
-                    if let Some(at) = ids.iter().position(|known| *known == id) {
-                        self.account_aside(model, &mut message);
-                        replies[at] = Some(message);
-                    }
-                }
-                Some(Inbox::Stream(id, StreamEvent::TextDelta { delta, .. })) => {
-                    let Some(messages) = notes.filter(|_| ids.contains(&id)) else { continue };
-                    written += delta.chars().count() as u64;
-                    if reported.elapsed() >= NOTES_PROGRESS_EVERY {
-                        reported = Instant::now();
-                        let written = written.div_ceil(4);
-                        (self.emit)(Event::Compaction(CompactionEvent::Progress { messages, written, expected: NOTES_TOKENS }));
-                    }
-                }
-                Some(Inbox::Stream(..)) | None => {}
-                Some(other) => self.background(other),
+            if attempt >= max_retries {
+                break;
             }
+            let mut retry_slots = Vec::new();
+            let mut retry_after: Option<Duration> = None;
+            let mut last_error: Option<String> = None;
+            for &slot in &pending {
+                let Some(reply) = replies[slot].as_ref() else { continue };
+                if let Some(error) = retryable_compaction_error(reply) {
+                    retry_slots.push(slot);
+                    if let Some(asked) = retry_after_hint(error) {
+                        retry_after = Some(retry_after.map_or(asked, |prev| prev.max(asked)));
+                    }
+                    last_error = Some(error.to_owned());
+                }
+            }
+            if retry_slots.is_empty() {
+                break;
+            }
+            attempt += 1;
+            let mut delay = (self.shared.hooks.retry_delay)(attempt);
+            if let Some(asked) = retry_after {
+                delay = delay.max(asked.min(Duration::from_millis(MAX_DELAY_MS)));
+                self.shared.hold_requests(model, auth, delay);
+            }
+            if let Some(error) = &last_error {
+                log::warn!(
+                    "compaction request failed ({error}); retrying in {} (attempt {attempt} of {max_retries})",
+                    format_duration(delay)
+                );
+            }
+            if !self.backoff(delay) {
+                return None;
+            }
+            for &slot in &retry_slots {
+                replies[slot] = None;
+            }
+            pending = retry_slots;
         }
         Some(replies.into_iter().flatten().collect())
     }
@@ -5190,6 +5266,8 @@ impl Agent {
         if let Some(items) = &output.details.plan {
             self.show_plan(items);
             self.plan = items.clone();
+            let high = items.iter().map(|item| item.id).max().unwrap_or(0).saturating_add(1);
+            self.plan_next = self.plan_next.max(high);
             if let Some(auto) = &mut self.auto {
                 auto.plan(items.len());
             }
@@ -5277,8 +5355,13 @@ impl Agent {
     /// A resumed agent's plan, as its calls left it: the tool goes on with
     /// it and the chat shows it again.
     fn restore_plan(&mut self, branch: &[Entry]) {
-        let items = plan::replay(branch);
+        let (items, next) = plan::replay_state(branch);
+        self.plan_next = next;
         if items.is_empty() {
+            self.plan.clear();
+            if next > 1 {
+                self.install_plan();
+            }
             return;
         }
         self.show_plan(&items);
@@ -5289,11 +5372,11 @@ impl Agent {
     /// A `plan` tool over the plan so far, for one built fresh (after a
     /// resume or a flow change) that would start empty.
     fn install_plan(&mut self) {
-        if self.plan.is_empty() {
+        if self.plan.is_empty() && self.plan_next <= 1 {
             return;
         }
         if let Some(tool) = self.local_tools.iter_mut().find(|tool| tool.spec().name == plan::NAME) {
-            *tool = Arc::new(PlanTool::with_items(self.plan.clone()));
+            *tool = Arc::new(PlanTool::with_state(self.plan.clone(), self.plan_next));
             self.tools_dirty = true;
         }
     }
@@ -6982,6 +7065,22 @@ pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
+/// The error message of a compaction reply when it failed with a transient
+/// [`ErrorClass::Retryable`] error and should be retried.
+fn retryable_compaction_error(reply: &AssistantMessage) -> Option<&str> {
+    if reply.stop_reason != StopReason::Error {
+        return None;
+    }
+    let error = reply.error_message.as_deref()?;
+    (classify_error(None, error) == ErrorClass::Retryable).then_some(error)
+}
+
+/// The scratch directory for a session: `<tmp>/dove/<name>` for the owner, or
+/// an isolated ephemeral sibling when another live process owns the session.
+fn session_scratch(name: &str, elsewhere: bool) -> Scratch {
+    if elsewhere { Scratch::for_elsewhere_session(name) } else { Scratch::for_session(name) }
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -7109,5 +7208,50 @@ mod tests {
         let safer = with_command(&gateway, "npm install && npm run dev", "npm install --ignore-scripts && npm run dev");
         assert_eq!(safer["args"]["command"], "npm install --ignore-scripts && npm run dev");
         assert_eq!(with_command(&gateway, "something else", "x"), gateway, "only the command asked about");
+    }
+
+    #[test]
+    fn retryable_compaction_error_filters_transient_errors() {
+        let msg = |stop_reason, error_message: Option<&str>| AssistantMessage {
+            content: Vec::new(),
+            api: dove_llm::Api::AnthropicMessages,
+            provider: "test".into(),
+            model: "m".into(),
+            usage: Usage::default(),
+            stop_reason,
+            error_message: error_message.map(str::to_owned),
+            response_id: None,
+            timestamp: 0,
+        };
+        assert!(retryable_compaction_error(&msg(StopReason::Error, Some("HTTP 429 (retry after 1s): rate_limit_error"))).is_some());
+        assert!(retryable_compaction_error(&msg(StopReason::Error, Some("HTTP 529: overloaded_error"))).is_some());
+        assert!(retryable_compaction_error(&msg(StopReason::Error, Some("Provider finish_reason: network_error"))).is_some());
+        assert!(retryable_compaction_error(&msg(StopReason::Error, Some("stream_incomplete: ended with [DONE]"))).is_some());
+        assert!(retryable_compaction_error(&msg(StopReason::Error, Some("HTTP 400: prompt is too long"))).is_none());
+        assert!(retryable_compaction_error(&msg(StopReason::Error, Some("HTTP 401: invalid x-api-key"))).is_none());
+        assert!(retryable_compaction_error(&msg(StopReason::Error, None)).is_none());
+        assert!(retryable_compaction_error(&msg(StopReason::Stop, Some("HTTP 429"))).is_none());
+        assert!(retryable_compaction_error(&msg(StopReason::Aborted, Some("aborted"))).is_none());
+    }
+
+    #[test]
+    fn elsewhere_session_scratch_is_isolated_from_owner() {
+        let name = format!("agent-loop-elsewhere-{}", uuid::Uuid::now_v7());
+        let owner = session_scratch(&name, false);
+        assert!(owner.ensure());
+        let sentinel = owner.dir().join("owner.txt");
+        std::fs::write(&sentinel, "alive").unwrap();
+
+        let other = session_scratch(&name, true);
+        assert_ne!(other.dir(), owner.dir());
+        assert!(other.ensure());
+        let other_dir = other.dir().to_path_buf();
+        std::fs::write(other.dir().join("tmp.txt"), "ephemeral").unwrap();
+        other.remove();
+        drop(other);
+
+        assert!(!other_dir.exists());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "alive");
+        drop(owner);
     }
 }

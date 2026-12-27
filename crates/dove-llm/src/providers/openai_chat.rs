@@ -672,7 +672,7 @@ fn read_stream(turn: &mut Turn<'_>, body: impl Read, model: &Model, reported_cos
         // generation degenerated, so nothing of it is kept. Latched; the rest
         // of the stream is still read for its usage.
         repetition = repetition.or_else(|| repetition_stop(choice));
-        if let Some(reason) = choice["finish_reason"].as_str() {
+        if let Some(reason) = choice["finish_reason"].as_str().filter(|reason| !reason.is_empty()) {
             finish = Some(map_finish_reason(reason));
         }
         turn.check()?;
@@ -697,7 +697,7 @@ fn read_stream(turn: &mut Turn<'_>, body: impl Read, model: &Model, reported_cos
     }
     let Some((stop, error)) = finish else {
         if saw_done {
-            return Ok(if turn.has_tool_calls() { StopReason::ToolUse } else { StopReason::Stop });
+            return Err(Ending::Error("stream_incomplete: stream ended with [DONE] before a finish_reason was received".into()));
         }
         return Err(Ending::Error("stream_incomplete: stream closed before a finish_reason was received".into()));
     };
@@ -1014,6 +1014,35 @@ mod tests {
         let (_, message) =
             collect(&ChatProvider, &chat(&base, "openai", "gpt", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
         assert_eq!(crate::classify_error(None, message.error_message.as_deref().unwrap()), crate::ErrorClass::Retryable);
+
+        // `[DONE]` without any `finish_reason` is an incomplete stream (retryable), never a clean stop.
+        let done_without_finish = "data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\ndata: [DONE]\n\n";
+        let (base, _requests) = serve(vec![sse(done_without_finish)]);
+        let (_, message) =
+            collect(&ChatProvider, &chat(&base, "openai", "gpt", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
+        assert_eq!(message.stop_reason, StopReason::Error);
+        let error = message.error_message.as_deref().unwrap();
+        assert!(error.starts_with("stream_incomplete:"), "{error}");
+        assert_eq!(crate::classify_error(None, error), crate::ErrorClass::Retryable);
+        assert_eq!(crate::failure_kind(error), crate::http::FailureKind::Cut);
+
+        // Same when tool calls streamed before `[DONE]` with no `finish_reason`.
+        let done_tool_without_finish = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"\"}}]}}]}\n\ndata: [DONE]\n\n";
+        let (base, _requests) = serve(vec![sse(done_tool_without_finish)]);
+        let (_, message) =
+            collect(&ChatProvider, &chat(&base, "openai", "gpt", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(crate::classify_error(None, message.error_message.as_deref().unwrap()), crate::ErrorClass::Retryable);
+
+        // OpenAI-compatible `finish_reason: "network_error"` classifies as retryable.
+        let net_err = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"network_error\"}]}\n\ndata: [DONE]\n\n";
+        let (base, _requests) = serve(vec![sse(net_err)]);
+        let (_, message) =
+            collect(&ChatProvider, &chat(&base, "openai", "gpt", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
+        assert_eq!(message.stop_reason, StopReason::Error);
+        let error = message.error_message.as_deref().unwrap();
+        assert_eq!(error, "Provider finish_reason: network_error");
+        assert_eq!(crate::classify_error(None, error), crate::ErrorClass::Retryable);
     }
 
     #[test]
