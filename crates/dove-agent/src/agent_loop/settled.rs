@@ -398,6 +398,16 @@ mod tests {
         // A subsequent edit after a check is caught again if no new check runs.
         let mut code2 = [result("edit", "Edited src/main.rs", false)];
         settled.observe(cwd, &[call("edit", json!({ "path": "src/main.rs" }))], &mut code2);
+        // Spoofed echo / git commit naming a test runner must NOT clear unchecked edits.
+        let mut spoofed = [result("bash", "ready to run pytest", false), result("bash", "[main abc123] fix cargo test", false)];
+        settled.observe(
+            cwd,
+            &[
+                call("bash", json!({ "command": "echo 'ready to run pytest'" })),
+                call("bash", json!({ "command": "git commit -m \"fix cargo test\"" })),
+            ],
+            &mut spoofed,
+        );
         assert!(settled.unchecked_edit_reminder(cwd).is_some());
 
         // Bare directory with no project manifest and no prior checks: zero false fire.

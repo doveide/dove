@@ -4,14 +4,17 @@
 //! threshold and climbs its ladder on every sighting after that.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
     path::{Component, Path, PathBuf},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
 use dove_agent_model::{Detector, Diff};
 use dove_llm::Json;
+use regex::Regex;
 
 use crate::tools::{
     Scratch, bash,
@@ -121,14 +124,31 @@ fn hash_of(parts: &[&str]) -> u64 {
     hasher.finish()
 }
 
+/// Per-call spilled output links (`artifact://bash-toolu_01aBcD`) and temp
+/// script names (`dove-cmd-<uuid>.sh`) carry random/hex identifiers whose
+/// letters survive digit-collapsing and would make identical runs hash
+/// differently.
+static ARTIFACT_URI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"artifact://[^\s\]\)\"';,]+"#).expect("artifact uri pattern"));
+static TEMP_SCRIPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"dove-cmd-[0-9a-fA-F-]+").expect("temp script pattern"));
+
+fn strip_ephemeral(text: &str) -> Cow<'_, str> {
+    match ARTIFACT_URI.replace_all(text, "artifact://#") {
+        Cow::Borrowed(borrowed) => TEMP_SCRIPT.replace_all(borrowed, "dove-cmd-#"),
+        Cow::Owned(owned) => match TEMP_SCRIPT.replace_all(&owned, "dove-cmd-#") {
+            Cow::Borrowed(_) => Cow::Owned(owned),
+            Cow::Owned(replaced) => Cow::Owned(replaced),
+        },
+    }
+}
+
 /// Output with what varies between identical failures (timings, counts,
-/// addresses, temp names) blurred.
+/// addresses, temp names, spilled artifact URIs) blurred.
 fn normalized(output: &str) -> String {
     let mut start = output.len().saturating_sub(4096);
     while !output.is_char_boundary(start) {
         start += 1;
     }
-    let tail = &output[start..];
+    let tail = strip_ephemeral(&output[start..]);
     let mut out = String::with_capacity(tail.len());
     let mut digits = false;
     let mut space = false;
@@ -154,10 +174,12 @@ fn normalized(output: &str) -> String {
     out
 }
 
-/// A result as a loop sees it: the output with timings blurred (`0.52s`,
-/// `12 ms`), nothing else, so a count or a value that changed (`3 passed`
-/// then `4 passed`, a counter after a click) makes it a different result.
+/// A result as a loop sees it: the output with timings (`0.52s`, `12 ms`)
+/// and per-call artifact/temp-script ids blurred, nothing else, so a count
+/// or a value that changed (`3 passed` then `4 passed`, a counter after a
+/// click) makes it a different result.
 fn loop_signature(output: &str) -> String {
+    let output = strip_ephemeral(output);
     let bytes = output.as_bytes();
     let mut out = String::with_capacity(output.len());
     let mut at = 0;
@@ -395,10 +417,11 @@ impl Behaviour {
             }
             for diff in &call.diffs {
                 progress = true;
-                // A changed file: loops over it are over, failures may go
-                // another way, its reads are stale.
+                // A changed file: repeated calls and stale reads start over.
+                // Keep `failures` intact so an edit -> same failing check spiral
+                // still increments; a different failure hashes differently, and
+                // a passing check clears `failures` below.
                 self.calls.clear();
-                self.failures.clear();
                 if !self.edited.contains(&diff.path) {
                     self.edited.push(diff.path.clone());
                 }
@@ -435,7 +458,10 @@ impl Behaviour {
                 }
             }
             match check_outcome(call) {
-                Some(true) => self.failed = None,
+                Some(true) => {
+                    self.failed = None;
+                    self.failures.clear();
+                }
                 Some(false) => self.failed = Some(call.output.to_owned()),
                 None => {}
             }
@@ -934,4 +960,128 @@ fn written_call(text: &str, tools: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn count(seen: &[Sighting], detector: Detector) -> Option<u32> {
+        seen.iter().find(|s| s.detector == detector).map(|s| s.count)
+    }
+
+    #[test]
+    fn artifact_uris_and_temp_scripts_collapse_in_normalized_and_loop_signature() {
+        let first = "FAILED test_a\n\n[Lines 51-200 of 250 (150 lines, 15 KB) are not shown. Full output: artifact://bash-call_a1b2c3d4; read it with \"offset\": 51, \"limit\": 150 to see them.]";
+        let second = "FAILED test_a\n\n[Lines 51-200 of 250 (150 lines, 15 KB) are not shown. Full output: artifact://bash-call_f9e8d7c6; read it with \"offset\": 51, \"limit\": 150 to see them.]";
+        assert_eq!(normalized(first), normalized(second));
+        assert_eq!(loop_signature(first), loop_signature(second));
+
+        let bracket_a = "3 failed, 9 passed in 0.52s\n[Full output: artifact://bash-toolu_01aBcD]";
+        let bracket_b = "3 failed, 9 passed in 0.61s\n[Full output: artifact://bash-toolu_99XyZw]";
+        let bracket_changed = "1 failed, 11 passed in 0.52s\n[Full output: artifact://bash-toolu_77QrSt]";
+        assert_eq!(loop_signature(bracket_a), loop_signature(bracket_b));
+        assert_ne!(loop_signature(bracket_a), loop_signature(bracket_changed), "changed counts still differ");
+
+        let script_a = "/tmp/dove-scripts/dove-cmd-019678ab-cdef-7012-3456-789abcdef012.sh: line 3: syntax error";
+        let script_b = "/tmp/dove-scripts/dove-cmd-019678ff-0011-7099-aabb-ccddeeff0011.sh: line 3: syntax error";
+        assert_eq!(normalized(script_a), normalized(script_b));
+        assert_eq!(loop_signature(script_a), loop_signature(script_b));
+    }
+
+    #[test]
+    fn same_failure_survives_file_edits_and_varying_artifact_uris_until_a_check_passes() {
+        let mut behaviour = Behaviour::default();
+        let test_args = json!({ "command": "pytest -q" });
+        let edit_args = json!({ "path": "src/app.py" });
+
+        let fail = |artifact: &str, line: u32| {
+            format!(
+                "FAILED src/app.py:{line} - AssertionError: expected 4, got 3\n\n\
+                 [Full output: artifact://bash-{artifact}]"
+            )
+        };
+
+        // Fail 1 -> edit -> Fail 2 (new artifact id, shifted line) -> edit -> Fail 3.
+        let out1 = fail("a1b2c3d4", 12);
+        let seen =
+            behaviour.after(&[Ran { id: "b1", name: "bash", args: &test_args, is_error: true, output: &out1, diffs: vec![], plan: false }]);
+        assert_eq!(count(&seen, Detector::SameFailure), Some(1));
+
+        let diff1 = Diff { path: "src/app.py".into(), old_text: Some("v1".into()), new_text: "v2".into() };
+        behaviour.after(&[Ran {
+            id: "e1",
+            name: "edit",
+            args: &edit_args,
+            is_error: false,
+            output: "ok",
+            diffs: vec![&diff1],
+            plan: false,
+        }]);
+
+        let out2 = fail("f9e8d7c6", 15);
+        let seen =
+            behaviour.after(&[Ran { id: "b2", name: "bash", args: &test_args, is_error: true, output: &out2, diffs: vec![], plan: false }]);
+        assert_eq!(count(&seen, Detector::SameFailure), Some(2), "edit must not wipe SameFailure");
+
+        let diff2 = Diff { path: "src/app.py".into(), old_text: Some("v2".into()), new_text: "v3".into() };
+        behaviour.after(&[Ran {
+            id: "e2",
+            name: "edit",
+            args: &edit_args,
+            is_error: false,
+            output: "ok",
+            diffs: vec![&diff2],
+            plan: false,
+        }]);
+
+        let out3 = fail("deadbeef", 19);
+        let seen =
+            behaviour.after(&[Ran { id: "b3", name: "bash", args: &test_args, is_error: true, output: &out3, diffs: vec![], plan: false }]);
+        assert_eq!(count(&seen, Detector::SameFailure), Some(3));
+
+        // A distinct failure starts its own count at 1.
+        let other = "TypeError: unsupported operand\n[Full output: artifact://bash-cafe0001]";
+        let seen =
+            behaviour.after(&[Ran { id: "b4", name: "bash", args: &test_args, is_error: true, output: other, diffs: vec![], plan: false }]);
+        assert_eq!(count(&seen, Detector::SameFailure), Some(1));
+
+        // A passing check clears the failure counts.
+        behaviour.after(&[Ran {
+            id: "b5",
+            name: "bash",
+            args: &test_args,
+            is_error: false,
+            output: "3 passed in 0.10s",
+            diffs: vec![],
+            plan: false,
+        }]);
+        let out4 = fail("1122aabb", 20);
+        let seen =
+            behaviour.after(&[Ran { id: "b6", name: "bash", args: &test_args, is_error: true, output: &out4, diffs: vec![], plan: false }]);
+        assert_eq!(count(&seen, Detector::SameFailure), Some(1), "passing check resets SameFailure");
+    }
+
+    #[test]
+    fn same_call_and_no_progress_ignore_fresh_artifact_uris() {
+        let mut behaviour = Behaviour::default();
+        let args = json!({ "command": "cargo test" });
+        let out1 = "3 failed, 1 passed in 0.42s\n[Lines 10-90 of 100 (80 lines, 8 KB) are not shown. Full output: artifact://bash-abc123; read it with \"offset\": 10, \"limit\": 80 to see them.]";
+        let out2 = "3 failed, 1 passed in 0.57s\n[Lines 10-90 of 100 (80 lines, 8 KB) are not shown. Full output: artifact://bash-def456; read it with \"offset\": 10, \"limit\": 80 to see them.]";
+        let out3 = "3 failed, 1 passed in 0.49s\n[Lines 10-90 of 100 (80 lines, 8 KB) are not shown. Full output: artifact://bash-987fed; read it with \"offset\": 10, \"limit\": 80 to see them.]";
+
+        let s1 = behaviour.after(&[Ran { id: "c1", name: "bash", args: &args, is_error: true, output: out1, diffs: vec![], plan: false }]);
+        assert_eq!(count(&s1, Detector::SameCall), Some(1));
+        assert_eq!(count(&s1, Detector::NoProgress), None);
+
+        let s2 = behaviour.after(&[Ran { id: "c2", name: "bash", args: &args, is_error: true, output: out2, diffs: vec![], plan: false }]);
+        assert_eq!(count(&s2, Detector::SameCall), Some(2));
+        assert_eq!(count(&s2, Detector::NoProgress), Some(1));
+
+        let s3 = behaviour.after(&[Ran { id: "c3", name: "bash", args: &args, is_error: true, output: out3, diffs: vec![], plan: false }]);
+        assert_eq!(count(&s3, Detector::SameCall), Some(3));
+        assert_eq!(count(&s3, Detector::NoProgress), Some(2));
+    }
 }
