@@ -311,6 +311,7 @@ impl Host {
 
     /// Takes a guest out of the session and tells everyone.
     fn drop_guest(&mut self, peer: PeerId, reason: String) {
+        self.admitted.remove(&peer);
         let Some(guest) = self.guests.remove(&peer) else { return };
         if let Some(wire) = guest.wire {
             drop(wire.close(None));
