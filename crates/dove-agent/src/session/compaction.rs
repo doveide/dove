@@ -12,6 +12,7 @@
 //! has not reported a measurement.
 
 mod files;
+mod requests;
 mod transcript;
 
 use std::borrow::Cow;
@@ -21,6 +22,8 @@ use dove_llm::{AssistantMessage, Content, Message, Model, StopReason, Usage, Use
 pub use files::FileAccess;
 pub(crate) use files::abandoned_edits;
 use files::files_block;
+pub use requests::UserRequest;
+use requests::{current_request_block, user_requests_block};
 
 use super::{
     Entry, EntryBody, EntryId,
@@ -151,6 +154,13 @@ pub struct CompactionPlan {
     pub files: Vec<(String, FileAccess)>,
     /// The active `plan` items at the moment of compaction, preserved verbatim.
     pub plan: Vec<PlanItem>,
+    /// Real user messages replayed from the full branch in chronological order
+    /// (oldest first, with permanent 1-based sequence numbers).
+    pub user_requests: Vec<UserRequest>,
+    /// The active user message `(seq, verbatim_text)` when the cut drops it
+    /// before `first_kept_entry_id`; `None` when the latest user message is
+    /// already kept verbatim in the tail.
+    pub current_request: Option<(usize, String)>,
 }
 
 /// A retold summary request.
@@ -282,6 +292,7 @@ fn reported_tokens(usage: &Usage) -> u64 {
 
 /// One message of the span a plan looks at.
 struct Item<'a> {
+    branch_idx: usize,
     entry: &'a Entry,
     message: Cow<'a, Message>,
     tokens: u64,
@@ -294,10 +305,11 @@ impl Item<'_> {
         !matches!(*self.message, Message::ToolResult(_))
     }
 
-    /// The user's own message: where a turn starts. Guard corrections and
-    /// branch summaries read as user messages but start no turn.
+    /// The user's own message: where a turn starts. Guard corrections, branch
+    /// summaries, and dove-injected user blocks (`<flock-briefing>`,
+    /// `<system-reminder>`, etc.) read as user messages but start no turn.
     fn starts_turn(&self) -> bool {
-        matches!(self.entry.body, EntryBody::Message { message: Message::User(_) })
+        matches!(&self.entry.body, EntryBody::Message { message: Message::User(user) } if !requests::is_synthetic_only(user))
     }
 }
 
@@ -317,14 +329,15 @@ pub fn plan_compaction(branch: &[Entry], s: &CompactionSettings, model: Option<&
     };
     let items: Vec<Item> = branch[start..]
         .iter()
-        .filter_map(|entry| {
+        .enumerate()
+        .filter_map(|(offset, entry)| {
             let message = match &entry.body {
                 EntryBody::Message { message } => Cow::Borrowed(message),
                 EntryBody::Compaction { .. } => return None,
                 _ => Cow::Owned(entry_message(entry)?),
             };
             let tokens = estimate_tokens(&message);
-            Some(Item { entry, message, tokens })
+            Some(Item { branch_idx: start + offset, entry, message, tokens })
         })
         .collect();
     if items.is_empty() {
@@ -358,6 +371,11 @@ pub fn plan_compaction(branch: &[Entry], s: &CompactionSettings, model: Option<&
         files::merge_older(&mut files, files::parse_blocks(previous));
     }
     let plan = plan::replay(branch);
+    let indexed_requests = requests::collect_indexed(branch);
+    let first_kept_branch_idx = items[first_kept].branch_idx;
+    let current_request =
+        indexed_requests.last().filter(|(branch_idx, _)| *branch_idx < first_kept_branch_idx).map(|(_, req)| (req.seq, req.text.clone()));
+    let user_requests: Vec<UserRequest> = indexed_requests.into_iter().map(|(_, req)| req).collect();
     Some(CompactionPlan {
         first_kept_entry_id: items[first_kept].entry.id.clone(),
         to_summarize,
@@ -366,6 +384,8 @@ pub fn plan_compaction(branch: &[Entry], s: &CompactionSettings, model: Option<&
         tokens_before,
         files,
         plan,
+        user_requests,
+        current_request,
     })
 }
 
@@ -458,7 +478,7 @@ pub fn notes_max_tokens(model: &Model, s: &CompactionSettings) -> u32 {
 /// When the cut falls mid-turn, tells the model to capture the start of the
 /// current turn too since it will be replaced by the notes.
 pub fn in_place_prompt(plan: &CompactionPlan) -> Cow<'static, str> {
-    if plan.turn_prefix.is_empty() {
+    if plan.turn_prefix.is_empty() && plan.current_request.is_none() {
         Cow::Borrowed(COMPACTION_IN_PLACE_PROMPT.trim())
     } else {
         Cow::Owned(format!(
@@ -522,19 +542,41 @@ fn plan_block(items: &[PlanItem]) -> String {
     lines.join("\n")
 }
 
-/// Remove dove-managed `<plan>` and `<files>` blocks from `text`.
+/// Remove dove-managed `<files>`, `<plan>`, `<user-requests>`, and
+/// `<current-request>` blocks from `text`.
 fn strip_managed_blocks(text: &str) -> String {
-    let without_files = files::strip_blocks(text);
-    strip_tag_blocks(&without_files, PLAN_OPEN, PLAN_CLOSE)
+    let text = files::strip_blocks(text);
+    let text = strip_tag_blocks(&text, PLAN_OPEN, PLAN_CLOSE);
+    let text = strip_tag_blocks(&text, requests::USER_REQUESTS_OPEN, requests::USER_REQUESTS_CLOSE);
+    strip_tag_blocks(&text, requests::CURRENT_REQUEST_OPEN, requests::CURRENT_REQUEST_CLOSE)
 }
 
 fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
-    while let Some(rel) = text[at..].find(open) {
-        let start = at + rel;
+    let mut search = 0;
+    while let Some(rel) = text[search..].find(open) {
+        let start = search + rel;
         let inner = start + open.len();
-        let Some(end_rel) = text[inner..].find(close) else { break };
+        // Skip inline code mentions like `` `<user-requests>` `` in prose.
+        if start > 0 && text.as_bytes()[start - 1] == b'`' && text[inner..].starts_with('`') {
+            search = inner;
+            continue;
+        }
+        let line_block =
+            (start == 0 || text.as_bytes()[start - 1] == b'\n') && (text[inner..].starts_with('\n') || text[inner..].starts_with("\r\n"));
+        let end_rel = if line_block {
+            find_line_close(&text[inner..], close).or_else(|| text[inner..].find(close))
+        } else {
+            text[inner..].find(close)
+        };
+        let Some(end_rel) = end_rel else { break };
+        // If a non-line mention (e.g. "See <user-requests> below") precedes a real
+        // line-delimited opening tag before `close`, skip the prose mention.
+        if !line_block && let Some(real_rel) = find_line_open(&text[inner..inner + end_rel], open) {
+            search = inner + real_rel;
+            continue;
+        }
         let end = inner + end_rel + close.len();
         let before = text[at..start].trim_end();
         if !before.is_empty() {
@@ -544,6 +586,7 @@ fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
             out.push_str(if out.is_empty() { before } else { before.trim_start() });
         }
         at = end;
+        search = end;
     }
     let rest = text[at..].trim();
     if !rest.is_empty() {
@@ -555,8 +598,44 @@ fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
     out
 }
 
+/// Find the byte offset of `open` in `haystack` where `open` starts its own line.
+fn find_line_open(haystack: &str, open: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(open) {
+        let pos = offset + rel;
+        let starts_line = pos == 0 || haystack.as_bytes()[pos - 1] == b'\n';
+        let after = &haystack[pos + open.len()..];
+        let ends_line = after.starts_with('\n') || after.starts_with("\r\n");
+        if starts_line && ends_line {
+            return Some(pos);
+        }
+        offset = pos + open.len();
+    }
+    None
+}
+
+/// Find the byte offset of `close` in `haystack` where `close` stands on its
+/// own line, so an inline mention of the closing tag inside user text cannot
+/// terminate the block prematurely.
+fn find_line_close(haystack: &str, close: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(close) {
+        let pos = offset + rel;
+        let starts_line = pos == 0 || haystack.as_bytes()[pos - 1] == b'\n';
+        let after = &haystack[pos + close.len()..];
+        let ends_line = after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n");
+        if starts_line && ends_line {
+            return Some(pos);
+        }
+        offset = pos + close.len();
+    }
+    None
+}
+
 /// The summary to store: the notes (`history`, else the previous notes),
-/// then the summary of a cut turn's start, then the live `<plan>` block
+/// then the summary of a cut turn's start, then the verbatim `<current-request>`
+/// (when an active turn's user message was cut before `first_kept_entry_id`),
+/// then the chronological `<user-requests>` block, then the live `<plan>` block
 /// (when a plan exists), then the `<files>` list in place of any earlier
 /// dove-managed blocks.
 pub fn assemble_summary(plan: &CompactionPlan, history: Option<&str>, turn_prefix: Option<&str>) -> String {
@@ -569,15 +648,16 @@ pub fn assemble_summary(plan: &CompactionPlan, history: Option<&str>, turn_prefi
         (None, Some(turn)) => format!("{TURN_CAPTION}\n\n{turn}"),
         (None, None) => NOTHING_EARLIER.to_owned(),
     };
-    let plan_text = plan_block(&plan.plan);
-    if !plan_text.is_empty() {
-        summary.push_str("\n\n");
-        summary.push_str(&plan_text);
-    }
-    let block = files_block(&plan.files);
-    if !block.is_empty() {
-        summary.push_str("\n\n");
-        summary.push_str(&block);
+    for block in [
+        current_request_block(plan.current_request.as_ref()),
+        user_requests_block(&plan.user_requests),
+        plan_block(&plan.plan),
+        files_block(&plan.files),
+    ] {
+        if !block.is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(&block);
+        }
     }
     summary
 }
@@ -813,17 +893,21 @@ pub fn algebraic_summary(plan: &CompactionPlan) -> String {
         out.push('\n');
     }
 
-    // Preserve active `<plan>` verbatim alongside `<files>` (never drop plans on compaction!).
-    let pblock = plan_block(&plan.plan);
-    if !pblock.is_empty() {
-        out.push_str(&pblock);
-        out.push('\n');
+    // Preserve deterministic managed blocks (`<current-request>`, `<user-requests>`,
+    // `<plan>`, and `<files>`) verbatim alongside algebraic checkpoints.
+    let mut out = out.trim_end().to_owned();
+    for block in [
+        current_request_block(plan.current_request.as_ref()),
+        user_requests_block(&plan.user_requests),
+        plan_block(&plan.plan),
+        files_block(&plan.files),
+    ] {
+        if !block.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&block);
+        }
     }
-    let block = files_block(&plan.files);
-    if !block.is_empty() {
-        out.push_str(&block);
-    }
-    out.trim_end().to_owned()
+    out
 }
 
 #[cfg(test)]
@@ -921,6 +1005,11 @@ mod formal_compaction_tests {
             tokens_before: 180_000,
             files: files.clone(),
             plan: plan_items.clone(),
+            user_requests: vec![UserRequest {
+                seq: 1,
+                text: "Build a deterministic skate physics engine with grind rails and combo HUD.".into(),
+            }],
+            current_request: None,
         };
         let ckpt1 = algebraic_summary(&plan1);
         assert!(ckpt1.contains("deterministic skate physics engine"), "must preserve original goal");
