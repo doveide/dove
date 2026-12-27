@@ -59,6 +59,10 @@ const AGENTS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the team is looked at for changes to redraw and recheck.
 const TICK: Duration = Duration::from_secs(1);
 
+/// What the host's teammate does with the link, and what happens then.
+const TEAMMATE_STEPS: &str = "Send the link to your teammate. They open their own clone of this repository in dove, run Join Live Share \
+     and paste the link. Then you let them in.";
+
 /// The Live Share session, if any, and the join overlay.
 pub(crate) struct LiveShare {
     /// This dove's key, once read.
@@ -221,6 +225,11 @@ pub(crate) fn service(cx: &App) -> Option<Entity<LiveShare>> {
     cx.try_global::<LiveShareGlobal>().map(|global| global.0.clone())
 }
 
+/// Whether a session is on, or starting.
+pub(crate) fn is_on(cx: &App) -> bool {
+    service(cx).is_some_and(|service| matches!(service.read(cx).state, State::Starting { .. } | State::On(_)))
+}
+
 /// Where this dove's Live Share key is kept.
 fn identity_path() -> PathBuf {
     settings::config_dir().join("live-share").join("identity.key")
@@ -334,7 +343,7 @@ pub(crate) fn show_team(cx: &mut App) {
 }
 
 /// Open the join overlay in the active project window.
-fn open_join(cx: &mut App) {
+pub(crate) fn open_join(cx: &mut App) {
     let Some(window) = project_window(cx) else { return };
     cx.defer(move |cx| {
         let _ = window.update(cx, |_, window, cx| toggle_join(window, cx));
@@ -486,7 +495,7 @@ impl LiveShare {
             if let Some(link) = live.session.link() {
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
             }
-            notify(NoticeLevel::Success, "Live Share started. Link copied — send it to your team.", cx);
+            notify(NoticeLevel::Success, format!("Live Share started, link copied. {TEAMMATE_STEPS}"), cx);
         }
         self.state = State::On(Box::new(live));
         show_team(cx);

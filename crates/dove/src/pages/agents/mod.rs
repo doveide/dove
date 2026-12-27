@@ -70,6 +70,8 @@ pub(super) const BOARD_SINGLE_COL_BELOW: f32 = 540.;
 pub(super) const BOARD_HINT_MIN_WIDTH: f32 = 660.;
 /// Below this board width, the column tab switch wraps onto a second row.
 pub(super) const BOARD_WRAP_TABS_BELOW: f32 = 480.;
+/// Below this board width, the header's "Work with a teammate" is its icon.
+pub(super) const BOARD_TEAMMATE_WORDS_MIN_WIDTH: f32 = 1040.;
 /// The invisible hit strip along the task column's left edge.
 pub(super) const TASK_GRIP: f32 = 7.;
 /// The blue highlight bar shown while the edge is hovered or dragged.
@@ -122,6 +124,8 @@ enum Popup {
     Compact { session: Entity<AgentSession>, anchor: Point<Pixels> },
     /// Clear: hiding today's done tasks.
     Clear { count: usize, anchor: Point<Pixels> },
+    /// Work with a teammate: what Live Share does, Start and Join.
+    Teammate { anchor: Point<Pixels>, focus: FocusHandle },
 }
 
 /// A file a request names, for See files.
@@ -1775,8 +1779,15 @@ impl Render for AgentsPage {
             .track_focus(&self.focus_handle)
             // An open popover takes Esc before the open task's box would
             // take it as Stop.
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && this.popup.take().is_some() {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.modified()
+                    && let Some(popup) = this.popup.take()
+                {
+                    // The one popover with the focus gives it back.
+                    if matches!(popup, Popup::Teammate { .. }) {
+                        this.focus_handle.focus(window, cx);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -2060,6 +2071,78 @@ mod tests {
                 assert!(!page.board_tabs(window));
             })
             .expect("the window is open");
+    }
+
+    #[test]
+    fn work_with_a_teammate_explains_live_share_and_starts_nothing_by_itself() {
+        // With its words, and a narrow window's icon.
+        for width in [1440., 1000., 700.] {
+            let cx = gpui_test::TestAppContext::single();
+            let (handle, page) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+                crate::agents::tests::install_store_with(Vec::new(), cx);
+                crate::live_share::init(cx);
+                let project = cx.new(|cx| crate::project::Project::new(PathBuf::from("/work/teammate-demo"), cx));
+                cx.set_global(PaneDeps { project: project.clone(), workspace: WeakEntity::new_invalid() });
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(width), px(900.)), cx))),
+                    ..WindowOptions::default()
+                };
+                let mut page_entity = None;
+                let handle = cx
+                    .open_window(options, |window, cx| {
+                        let view = cx.new(|cx| {
+                            let mut page = AgentsPage::new(PaneDeps { project, workspace: WeakEntity::new_invalid() }, window, cx);
+                            page.past_read = true;
+                            page.past_load = None;
+                            page
+                        });
+                        page_entity = Some(view.clone());
+                        cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+                    })
+                    .expect("the test platform opens windows");
+                (handle, page_entity.expect("window built AgentsPage"))
+            });
+            let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+            let draw = |vcx: &mut gpui_test::VisualTestContext| {
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            // The search has the focus, which a narrow window's gives up its
+            // width for on the press.
+            vcx.update(|window, cx| {
+                let search = page.read(cx).search.read(cx).focus_handle(cx);
+                window.focus(&search, cx);
+            });
+            draw(&mut vcx);
+            draw(&mut vcx);
+            let button = vcx.update(|_, cx| page.read(cx).test_bounds.borrow()[&(page.entity_id(), "teammate")]);
+            assert!(button.left() >= px(0.) && button.right() <= px(width), "at {width}: {button:?}");
+
+            vcx.simulate_click(button.center(), Modifiers::default());
+            draw(&mut vcx);
+            vcx.update(|_, cx| {
+                assert!(matches!(page.read(cx).popup, Some(Popup::Teammate { .. })), "at {width}: the click opens the explanation");
+                assert!(!crate::live_share::is_on(cx), "at {width}: opening it starts no session");
+            });
+
+            // Tab goes to its Join and Start; Esc gives the board the keys.
+            vcx.update(|window, cx| {
+                let Some(Popup::Teammate { focus, .. }) = page.read(cx).popup.clone() else { panic!("at {width}: it is open") };
+                assert!(focus.is_focused(window), "at {width}: it takes the focus");
+                for button in ["Join", "Start"] {
+                    window.focus_next(cx);
+                    assert!(!focus.is_focused(window) && focus.contains_focused(window, cx), "at {width}: Tab reaches {button}");
+                }
+            });
+            vcx.simulate_keystrokes("escape");
+            vcx.update(|window, cx| {
+                assert!(page.read(cx).popup.is_none(), "at {width}: Esc closes it");
+                assert!(page.read(cx).focus_handle.is_focused(window), "at {width}: the board has the keys again");
+            });
+        }
     }
 
     #[test]

@@ -170,7 +170,7 @@ Under the hood, dove is an editor first: Tree-sitter syntax highlighting, langua
 
 | | |
 | --- | --- |
-| **Live Share** | Peer-to-peer collaboration over QUIC (`iroh`) with no central account — share a `dove://join/` link, see teammates' active files and agents, and spot predicted merge conflicts early. |
+| **Live Share** | Work with a teammate, each in your own dove with your own agents: see each other's changes, let the agents message one another, and spot predicted merge conflicts early. Start it from **Work with a teammate** on the Agents page and send the `dove://join/` link; peer to peer over QUIC (`iroh`), with no central account. |
 | **Live Browser & Computer Use** | Agents drive a real Chromium with a live preview overlay (outlined targets, console, network) or drive native desktop apps with an explicit heads-up, visual outline, and instant `Esc` stop. |
 | **Remote Projects (SSH & WSL)** | Keep multiple local, SSH, and WSL projects open in one window, each with its own layout, persistent daemon terminals, builds, and running agents. |
 | **Profiler & Disassembly** | Record CPU profiles with `samply`, `pprof`, `py-spy`, and `dotnet-trace` into call trees and flame graphs; inspect source-mapped disassembly, loops, `llvm-mca`, and optimization remarks. |

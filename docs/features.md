@@ -99,10 +99,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   needs you (an agent's request, with Allow), where you were and what you run often. Typing
   a name lists what matches, grouped: files, the project's symbols, tasks, settings and
   commands, under a first row that asks AI about it (Tab); a sentence offers to start a task
-  with it or to ask in the chat you're in. A first character narrows it down: `?` lists
-  them, `>` the commands, `@` the symbols of this file or the whole project, `:` goes to a
-  line, `#` lists tasks, flows and runs. Files an agent, the terminal or git makes or removes
-  are found (or no longer listed) a moment later, without opening the project again.
+  with it or to ask in the chat you're in, and lists the commands that say it. A first
+  character narrows it down: `?` lists them, `>` the commands, `@` the symbols of this file or
+  the whole project, `:` goes to a line, `#` lists tasks, flows and runs. Files an agent, the
+  terminal or git makes or removes are found (or no longer listed) a moment later, without
+  opening the project again.
 - **Agents** (`crates/dove-agents`) — dove runs one agent, **Flock**, its own. Each session is
   an agent block (transcript, tool cards with the first rows of each edit's change and Show
   full, plan, inline approvals, a composer to prompt, steer or stop). The status bar's
@@ -1740,11 +1741,15 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   blocks survive the window, not this PC going away (no `dove remote serve` yet).
 - **Live Share** (`crates/dove-share`, `crates/dove-agent/src/team`, `src/live_share`) —
   teammates working on one repository, each in their own dove, see each other's work and their
-  agents coordinate instead of colliding. "Start Live Share" (palette, Flock menu) shares the
-  shown project's git repository and copies a `dove://join/…` link; a teammate opens the same
-  repository (their own clone), runs "Join Live Share…" and pastes it. The host lets each
-  person in from a card ("Hana wants to join Live Share", with the key the joining dove
-  shows; Allow / Deny, also in the Team block). Doves connect peer to peer over iroh (QUIC,
+  agents coordinate instead of colliding. **Work with a teammate** in the Agents page's header
+  (its icon in a narrow window) says what it does and offers Start and Join; while a session is
+  on it reads **Team** and opens the Team block. Ctrl K finds both by "teammate",
+  "collaborate", "pair" or "together" too. "Start Live Share" (there, palette, Flock menu)
+  shares the shown project's git repository, copies a `dove://join/…` link and says what the
+  teammate does with it: they open the same repository (their own clone), run "Join Live
+  Share…" and paste it. The host lets each person in from a card ("Hana wants to join Live
+  Share", with the key the joining dove shows; Allow / Deny, also in the Team block). Doves
+  connect peer to peer over iroh (QUIC,
   encrypted, hole punching; no server of ours): Settings › General › Sharing › Network is Public
   (across networks, through an encrypted relay when no direct path can be made) or Local
   (same network or VPN only). **What's shared**: every dove's branch, where it left the

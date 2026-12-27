@@ -8,7 +8,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    AgentsPage, BOARD_HINT_MIN_WIDTH, BOARD_SINGLE_COL_BELOW, BOARD_WRAP_TABS_BELOW, OpenTask, Popup, ResizeTask, TASK_EDGE_LIT, TASK_GRIP,
+    AgentsPage, BOARD_HINT_MIN_WIDTH, BOARD_SINGLE_COL_BELOW, BOARD_TEAMMATE_WORDS_MIN_WIDTH, BOARD_WRAP_TABS_BELOW, OpenTask, Popup,
+    ResizeTask, TASK_EDGE_LIT, TASK_GRIP,
     board::{self, Day},
     card::Card,
 };
@@ -153,6 +154,9 @@ impl AgentsPage {
                         .items_center()
                         .gap(px(10.))
                         .child(crate::pages::flows::tasks_flows_switch(false, &t))
+                        // Here a press on it, which narrows the focused
+                        // search, can't move it from under the pointer.
+                        .child(self.teammate_button(false, cx))
                         .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.text_muted).truncate().child(state)),
                 )
                 .child(controls)
@@ -171,11 +175,42 @@ impl AgentsPage {
             .border_b_1()
             .border_color(t.border_subtle)
             .child(crate::pages::flows::tasks_flows_switch(false, &t))
-            .child(div().text_size(px(12.5)).text_color(t.text_muted).whitespace_nowrap().child(format!("in {project} · {state}")))
+            .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text_muted).child(format!("in {project} · {state}")))
             .child(div().flex_1())
+            .child(self.teammate_button(board_width >= BOARD_TEAMMATE_WORDS_MIN_WIDTH, cx))
             .child(search)
             .when(new_task, |this| this.child(self.new_task_button(cx)))
             .into_any_element()
+    }
+
+    /// "Work with a teammate": what Live Share does, with its Start and
+    /// Join; "Team" while a session is on, which opens the Team block. Only
+    /// its icon without `words`.
+    fn teammate_button(&self, words: bool, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let on = crate::live_share::is_on(cx);
+        let label = if on { "Team" } else { "Work with a teammate" };
+        let click = cx.listener(move |this, event: &ClickEvent, window, cx| {
+            if on {
+                crate::live_share::show_team(cx);
+            } else {
+                // Tab goes on to its Join and Start.
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                this.popup = Some(Popup::Teammate { anchor: event.position(), focus });
+                cx.notify();
+            }
+        });
+        let button = if words {
+            Btn::new("teammate", label).ghost().tall().icon(IconName::Users).text_color(t.text_secondary).on_click(click).into_any_element()
+        } else {
+            IconBtn::new("teammate", IconName::Users).tooltip(label).on_click(click).into_any_element()
+        };
+        let place = div().relative().flex_none();
+        // Before the button: it is laid out where the next child starts.
+        #[cfg(test)]
+        let place = place.child(super::card::track_bounds(&self.test_bounds, cx.entity_id(), "teammate"));
+        place.child(button)
     }
 
     /// "New task": the board's composer, when nothing else shows it.

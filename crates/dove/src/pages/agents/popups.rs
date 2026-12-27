@@ -1,6 +1,7 @@
 //! The board's popovers: the ⋯ menus of a card and of a done card, what an
 //! agent did (on hover), the files a request touches, what compacting
-//! keeps, and Clear's question. Change model opens the model picker.
+//! keeps, Clear's question, and what working with a teammate takes. Change
+//! model opens the model picker.
 
 use std::sync::Arc;
 
@@ -92,6 +93,7 @@ impl AgentsPage {
                 (anchor, 320., self.compact_popover(card, &t, cx))
             }
             Popup::Clear { count, anchor } => (anchor, 290., self.clear_popover(count, &t, cx)),
+            Popup::Teammate { anchor, focus } => (anchor, 340., self.teammate_popover(&focus, &t, cx)),
         };
         // Below the pointer, its right edge at the button the menu came from.
         let at = if matches!(self.popup, Some(Popup::Agent { .. })) {
@@ -620,6 +622,54 @@ impl AgentsPage {
                         cx.notify();
                     })))
                     .child(Btn::new("clear-go", "Clear").primary().on_click(cx.listener(|this, _, _, cx| this.clear_done(cx)))),
+            )
+            .into_any_element()
+    }
+
+    /// Work with a teammate: what Live Share does, what each of the two
+    /// does, and its Start and Join.
+    fn teammate_popover(&self, focus: &FocusHandle, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let line = |text: &'static str| div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(text);
+        let step = |icon: IconName, text: &'static str| {
+            div()
+                .flex()
+                .gap(px(7.))
+                .child(Icon::new(icon).size(px(14.)).mt(px(2.)).text_color(t.text_muted))
+                .child(line(text).flex_1().min_w_0())
+        };
+        popover(t)
+            .track_focus(focus)
+            .tab_group()
+            .tab_stop(false)
+            .gap(px(10.))
+            .py(px(12.))
+            .px(px(14.))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Work with a teammate"))
+            .child(line(
+                "Live Share connects your dove to a teammate's. You see each other's changes in this repository, and your agents can message \
+                 each other.",
+            ))
+            .child(step(IconName::Users, "One of you starts it and sends the other the link, then lets them in."))
+            .child(step(IconName::Link, "The other opens their own clone of the same repository, then joins with the link."))
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1())
+                    .child(Btn::new("teammate-join", "Join Live Share…").on_click(cx.listener(|this, _, window, cx| {
+                        this.popup = None;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        crate::live_share::open_join(cx);
+                    })))
+                    .child(Btn::new("teammate-start", "Start Live Share").primary().on_click(cx.listener(|this, _, window, cx| {
+                        this.popup = None;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        crate::live_share::start(None, cx);
+                    }))),
             )
             .into_any_element()
     }

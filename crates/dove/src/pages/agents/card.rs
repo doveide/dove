@@ -1278,7 +1278,7 @@ fn compacting_bar(id: EntityId, done: Option<f32>, t: &Tokens, cx: &App) -> AnyE
 }
 
 #[cfg(test)]
-fn track_bounds(
+pub(super) fn track_bounds(
     bounds_map: &std::rc::Rc<std::cell::RefCell<std::collections::HashMap<(EntityId, &'static str), Bounds<Pixels>>>>,
     id: EntityId,
     key: &'static str,
