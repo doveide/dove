@@ -11,7 +11,9 @@
 //! It is dove's only model picker: every place that chooses a model opens it
 //! at its control with a [`Request`] (the model in use there, the filters it
 //! starts with, the Agents panel's effort row, what a pick applies to) and
-//! the window draws it once, over everything ([`overlay`]).
+//! the window draws it once, over everything ([`overlay`]). Only Add a
+//! provider draws it inside itself, on the models of the provider just added
+//! ([`ModelPicker::of_provider`]).
 //!
 //! Keys: ↑↓ move, Enter picks (or opens a provider), S stars (with an empty
 //! search), Tab changes what a pick applies to, ← or Esc leave a provider,
@@ -338,6 +340,9 @@ pub struct ModelPicker {
     search: Entity<InputState>,
     filters: Filters,
     provider: Option<Arc<str>>,
+    /// Part of a dialog that chose the provider: no card around it, no way
+    /// to the other providers.
+    embedded: bool,
     selected: Option<usize>,
     scroll: ScrollHandle,
     _subscription: Subscription,
@@ -376,10 +381,23 @@ impl ModelPicker {
             search,
             filters: request.filters,
             provider: None,
+            embedded: false,
             selected: None,
             scroll: ScrollHandle::new(),
             _subscription: subscription,
         }
+    }
+
+    /// The picker as part of a dialog, on `provider`'s models only, for the
+    /// model chats and new tasks run on. Its search takes the focus: make it
+    /// outside of drawing a frame (see [`dialog::open`]).
+    pub(super) fn of_provider(provider: Arc<str>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new(&Request::new("provider-dialog", tasks::default_model(cx)).tools(), window, cx);
+        let count = models::picker_models(cx).iter().filter(|(choice, _)| choice.provider == provider).count();
+        this.search.update(cx, |search, cx| search.set_placeholder(format!("Search {count} models"), window, cx));
+        this.provider = Some(provider);
+        this.embedded = true;
+        this
     }
 
     /// Which of the scopes a pick applies to (0 without scopes).
@@ -455,7 +473,7 @@ impl ModelPicker {
     }
 
     fn back(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.provider.is_some() && self.query(cx).is_empty() {
+        if self.provider.is_some() && !self.embedded && self.query(cx).is_empty() {
             cx.stop_propagation();
             self.leave_provider(window, cx);
         }
@@ -481,7 +499,7 @@ impl ModelPicker {
 
     fn dismiss(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if self.provider.is_some() {
+        if self.provider.is_some() && !self.embedded {
             self.leave_provider(window, cx);
         } else {
             cx.emit(ModelPickerEvent::Dismissed);
@@ -751,7 +769,7 @@ impl Render for ModelPicker {
             })))
             .child(div().flex_1())
             .child(div().text_size(px(11.)).line_height(px(13.)).text_color(t.text_faint).child("context · price per 1M"));
-        let back = self.provider.is_some().then(|| {
+        let back = (self.provider.is_some() && !self.embedded).then(|| {
             div()
                 .id("model-picker-back")
                 .role(accesskit::Role::Button)
@@ -774,7 +792,7 @@ impl Render for ModelPicker {
         let rows: Vec<AnyElement> =
             lines.iter().enumerate().map(|(ix, line)| self.render_line(ix, line, subtitles[ix].clone(), grouped[ix], &t, cx)).collect();
         let empty = rows.is_empty().then(|| {
-            div().px(px(9.)).py(px(10.)).text_size(px(12.)).text_color(t.text_muted).child(if query.trim().is_empty() {
+            div().px(px(9.)).py(px(10.)).text_size(px(12.)).text_color(t.text_muted).child(if query.trim().is_empty() && !self.embedded {
                 "No model is connected yet. Add a provider to pick one."
             } else {
                 "No model matches."
@@ -865,14 +883,17 @@ impl Render for ModelPicker {
             .flex()
             .flex_col()
             .gap(px(1.))
-            .w(px(if self.effort.is_some() { 330. } else { 440. }))
-            .p(px(6.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(t.border_default)
-            .bg(t.raised_bg)
-            .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
-            .occlude()
+            .when(self.embedded, |this| this.w_full())
+            .when(!self.embedded, |this| {
+                this.w(px(if self.effort.is_some() { 330. } else { 440. }))
+                    .p(px(6.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(t.border_default)
+                    .bg(t.raised_bg)
+                    .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
+                    .occlude()
+            })
             .capture_action(cx.listener(Self::move_up))
             .capture_action(cx.listener(Self::move_down))
             .capture_action(cx.listener(Self::back))
@@ -908,19 +929,21 @@ impl Render for ModelPicker {
                     .px(px(9.))
                     .border_t_1()
                     .border_color(t.border_subtle)
-                    .child(
-                        div()
-                            .id("model-picker-add-provider")
-                            .role(accesskit::Role::Link)
-                            .aria_label("Add a provider")
-                            .text_size(px(12.))
-                            .line_height(px(15.))
-                            .text_color(t.blue)
-                            .cursor_pointer()
-                            .hover(|this| this.underline())
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ModelPickerEvent::AddProvider)))
-                            .child("Add a provider"),
-                    )
+                    .when(!self.embedded, |this| {
+                        this.child(
+                            div()
+                                .id("model-picker-add-provider")
+                                .role(accesskit::Role::Link)
+                                .aria_label("Add a provider")
+                                .text_size(px(12.))
+                                .line_height(px(15.))
+                                .text_color(t.blue)
+                                .cursor_pointer()
+                                .hover(|this| this.underline())
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(ModelPickerEvent::AddProvider)))
+                                .child("Add a provider"),
+                        )
+                    })
                     .child(div().flex_1())
                     .child(div().text_size(px(11.)).line_height(px(13.)).text_color(t.text_faint).child(keys)),
             )
