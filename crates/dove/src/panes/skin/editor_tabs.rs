@@ -371,7 +371,7 @@ fn render_tab(
     let id = tab.id;
     let (hovered, insert, drawn) = {
         let bar = state.read(cx);
-        (bar.hovered == Some(ix), bar.insert, bar.bounds.clone())
+        (bar.hovered == Some(ix), bar.insert.filter(|_| !drop::over_side(cx)), bar.bounds.clone())
     };
     let pinned = is_pinned(id, cx);
     let name = tab.name(cx);

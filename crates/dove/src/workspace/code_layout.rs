@@ -1305,13 +1305,12 @@ impl Workspace {
         }
         let maximized = self.agents_maximized(cx);
         let place = self.code_layout.agents_place();
-        let at_side = place != DockPlacement::Center && !maximized;
         cx.set_global(narrow::AgentsPin {
             sliding: over == Some(Over::Agents),
-            pinned: self.code.pinned_agents && fit.agents_rail && at_side,
+            pinned: self.code.pinned_agents && fit.agents_rail && place != DockPlacement::Center && !maximized,
             maximized,
             place: Some(place),
-            docked: at_side.then(|| self.agents_node(cx)).flatten(),
+            group: (!maximized).then(|| self.agents_node(cx)).flatten(),
         });
         let left = (view == ViewKind::Code && self.code.rail_sidebar.is_some())
             .then(|| narrow::left_rail(self.code.tab, over == Some(Over::Sidebar), &t).into_any_element());
@@ -1454,6 +1453,37 @@ impl Workspace {
             self.save_code_layout(self.code_layout, cx);
         }
         true
+    }
+
+    /// The agents panel dropped at the left or right side: moved there as its
+    /// header's Move button does.
+    pub(crate) fn drop_agents_at_side(&mut self, panel: PanelId, side: DockPlacement, window: &mut Window, cx: &mut Context<Self>) {
+        if self.part_panel(Part::Agents, cx).is_some_and(|agents| agents.panel_id(cx) == panel) {
+            self.set_agents_place(side, window, cx);
+        }
+    }
+
+    /// The sides the agents panel can be dropped at, over the Code view while
+    /// it is dragged.
+    pub(super) fn agents_side_drops(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        let from = skin::agents_dragged_from(cx)?;
+        if self.views.current() != ViewKind::Code || self.agents_node(cx) != Some(from) {
+            return None;
+        }
+        let place = self.code_layout.agents_place();
+        let area = self.views.code().dock.read(cx);
+        let docks = [DockPlacement::Left, DockPlacement::Right]
+            .map(|side| area.dock_size(side).filter(|_| area.has_dock(side) && area.is_dock_open(side)));
+        // As wide as it is, or was when it last sat at a side.
+        let state = area.dump(cx);
+        let width = [&state.left_dock, &state.right_dock]
+            .into_iter()
+            .zip(docks)
+            .find_map(|(dock, total)| pane_width(dock.as_ref()?.panel(), AGENTS_PANEL, total?))
+            .or_else(|| self.dock_fit.hidden.agents.map(|share| window.viewport_size().width * share))
+            .unwrap_or_else(|| default_size(DockPlacement::Right, area.arrangement(), AGENTS_ALONE, window, cx));
+        let rail = if self.sidebar_railed() { narrow::RAIL_WIDTH + px(1.) } else { px(0.) };
+        Some(skin::agents_sides(place, rail, docks, width, &self.weak, cx))
     }
 
     /// The docked agents panel to where Settings › Layout has it.
@@ -2121,6 +2151,187 @@ mod tests {
             assert_eq!(width(window, DockPlacement::Right, &cx), None);
             assert!(!dropped(true), "in the editor area the dock moves it, as any tab");
             on(window, &cx, |workspace, _, _| assert!(workspace.code_layout.agents_center));
+        });
+    }
+
+    /// With a model to run tasks on, the agents panel shows its header; it
+    /// asks for one before that.
+    fn pick_a_lead_model() {
+        let dir = dove_agents::native::agent_dir().unwrap();
+        dove_agent::save_role(&dir, "lead", Some("ollama/test")).unwrap();
+    }
+
+    /// Drag the agents panel by its header with the mouse to `to`; `held`
+    /// runs before the button is let go there.
+    fn drag_header(
+        window: WindowHandle<Workspace>,
+        to: Point<Pixels>,
+        cx: &gpui_test::TestAppContext,
+        held: impl FnOnce(&mut gpui_test::VisualTestContext),
+    ) {
+        let grip = header_of_chat(window, cx);
+        let mut cx = gpui_test::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::default());
+        // The first move starts the drag, the next ones go on with it.
+        for share in [0.5, 1., 1.] {
+            cx.simulate_mouse_move(grip + (to - grip) * share, Some(MouseButton::Left), Modifiers::default());
+        }
+        held(&mut cx);
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// A spot on the agents panel's header with no button.
+    fn header_of_chat(window: WindowHandle<Workspace>, cx: &gpui_test::TestAppContext) -> Point<Pixels> {
+        on(window, cx, |workspace, window, cx| {
+            let bounds = workspace.area_bounds(keyboard::Area::Agents, window, cx).expect("the panel shows");
+            let tabs = if workspace.code_layout.agents_center { tokens(cx).editor_bar() } else { px(0.) };
+            bounds.origin + point(px(20.), tabs + px(22.))
+        })
+    }
+
+    fn place(window: WindowHandle<Workspace>, cx: &gpui_test::TestAppContext) -> DockPlacement {
+        on(window, cx, |workspace, _, cx| {
+            let place = workspace.code_layout.agents_place();
+            assert_eq!(workspace.agents_location(cx).map(|(at, _)| at), Some(place), "it is where the settings say");
+            place
+        })
+    }
+
+    #[test]
+    fn the_chat_dragged_by_its_header_moves_to_each_place() {
+        with_a_project("the_chat_dragged_by_its_header_moves_to_each_place", |root| {
+            use DockPlacement::{Center, Left, Right};
+            pick_a_lead_model();
+            let cx = app();
+            let window = chat_in_the_editor_area(&root, &cx);
+            on(window, &cx, |workspace, window, cx| workspace.set_agents_place(Right, window, cx));
+            drag(window, Right, px(500.), &cx);
+
+            drag_header(window, point(px(120.), px(500.)), &cx, |_| {});
+            assert_eq!(place(window, &cx), Left);
+            assert_eq!(width(window, Left, &cx), Some(765), "beside the sidebar, as wide as it was");
+            assert_eq!(width(window, Right, &cx), None);
+            on(window, &cx, |workspace, _, cx| workspace.save_layout_now(cx));
+            let window = open(&root, &cx);
+            assert_eq!(place(window, &cx), Left, "after a restart");
+
+            // Straight along the header's own height, over the editor's tabs.
+            let edge = point(px(1430.), header_of_chat(window, &cx).y);
+            drag_header(window, edge, &cx, |_| {});
+            assert_eq!(place(window, &cx), Right);
+            assert_eq!(width(window, Left, &cx), Some(265));
+            assert_eq!(width(window, Right, &cx), Some(500));
+
+            drag_header(window, point(px(600.), px(300.)), &cx, |_| {});
+            assert_eq!(place(window, &cx), Center);
+            assert_eq!(centre(window, &cx), [("one two chat*".into(), 1000)]);
+            drag_header(window, point(px(1430.), px(300.)), &cx, |_| {});
+            assert_eq!(place(window, &cx), Right, "out of the editor area by its header too");
+            assert_eq!(centre(window, &cx), [("one two*".into(), 1000)]);
+        });
+    }
+
+    #[test]
+    fn beside_the_sidebars_rail_the_chat_lands_where_the_preview_was() {
+        with_a_project("beside_the_sidebars_rail_the_chat_lands_where_the_preview_was", |root| {
+            pick_a_lead_model();
+            let cx = app();
+            let window = open(&root, &cx);
+            cx.simulate_window_resize(window.into(), size(px(1150.), WINDOW.height));
+            cx.run_until_parked();
+            on(window, &cx, |workspace, _, _| assert!(workspace.sidebar_railed() && !workspace.agents_railed()));
+            let mut preview = None;
+            drag_header(window, point(px(110.), px(500.)), &cx, |cx| {
+                cx.run_until_parked();
+                preview = cx.debug_bounds("agents-side-preview");
+            });
+            assert_eq!(place(window, &cx), DockPlacement::Left);
+            let landed = on(window, &cx, |workspace, window, cx| workspace.area_bounds(keyboard::Area::Agents, window, cx).unwrap());
+            let preview = preview.expect("the preview shows");
+            assert_eq!(preview.left(), px(45.), "right of the rail");
+            assert_eq!(landed.left(), preview.left());
+        });
+    }
+
+    /// The agents panel's header alone in a window that counts the moves it
+    /// lets through.
+    struct Header {
+        panel: PanelId,
+        node: NodeId,
+        moves: usize,
+    }
+
+    impl Render for Header {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let header = skin::agents_handle(div().id("header").w(px(200.)).h(px(44.)), self.panel, self.node, window, cx);
+            // As its buttons do, this one keeps the click to itself.
+            let button = div().id("button").absolute().left(px(150.)).size(px(24.)).on_click(|_, _, cx| cx.stop_propagation());
+            div().size_full().on_mouse_move(cx.listener(|this, _, _, _| this.moves += 1)).child(header.child(button))
+        }
+    }
+
+    #[test]
+    fn a_header_let_go_keeps_no_later_moves() {
+        with_a_project("a_header_let_go_keeps_no_later_moves", |root| {
+            let cx = app();
+            let window = open(&root, &cx);
+            let (panel, node) = on(window, &cx, |workspace, _, cx| {
+                (workspace.part_panel(Part::Agents, cx).unwrap().panel_id(cx), workspace.agents_node(cx).unwrap())
+            });
+            let header =
+                cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Header { panel, node, moves: 0 })).unwrap());
+            let moves = |cx: &gpui_test::TestAppContext| {
+                cx.update(|cx| header.update(cx, |header, _, _| std::mem::take(&mut header.moves)).unwrap())
+            };
+            let mut held = gpui_test::VisualTestContext::from_window(header.into(), &cx);
+            held.run_until_parked();
+            for (at, up) in [((20., 20.), (20., 20.)), ((160., 12.), (160., 12.)), ((20., 42.), (20., 47.))] {
+                let [at, up] = [at, up].map(|(x, y)| point(px(x), px(y)));
+                held.simulate_mouse_move(at, None, Modifiers::default());
+                held.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+                moves(&cx);
+                held.simulate_mouse_move(at + point(px(2.), px(0.)), Some(MouseButton::Left), Modifiers::default());
+                assert_eq!(moves(&cx), 0, "{at:?}: a click that moves a little");
+                held.simulate_mouse_up(up, MouseButton::Left, Modifiers::default());
+                held.simulate_mouse_move(at + point(px(2.), px(0.)), Some(MouseButton::Left), Modifiers::default());
+                assert_eq!(moves(&cx), 1, "{at:?}: pressed elsewhere, passing by");
+            }
+        });
+    }
+
+    #[test]
+    fn a_cancelled_drag_or_a_click_leaves_the_chat_where_it_was() {
+        with_a_project("a_cancelled_drag_or_a_click_leaves_the_chat_where_it_was", |root| {
+            pick_a_lead_model();
+            let cx = app();
+            let window = open(&root, &cx);
+            let left = point(px(120.), px(500.));
+            let stays = |what: &str| {
+                assert_eq!(place(window, &cx), DockPlacement::Right, "{what}");
+                assert_eq!(width(window, DockPlacement::Right, &cx), Some(345), "{what}");
+            };
+            drag_header(window, left, &cx, |cx| {
+                assert!(cx.update(|_, cx| cx.has_active_drag()));
+                cx.simulate_keystrokes("escape");
+                assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            });
+            stays("Escape");
+            for (what, to) in [
+                ("the top bar", point(px(700.), px(10.))),
+                ("the bottom panel", point(px(700.), px(800.))),
+                ("its own side", point(px(1430.), px(500.))),
+                ("outside the window", point(px(-20.), px(500.))),
+            ] {
+                drag_header(window, to, &cx, |_| {});
+                stays(what);
+            }
+            // A click that moves a little is still a click.
+            let nudge = header_of_chat(window, &cx) + point(px(4.), px(3.));
+            drag_header(window, nudge, &cx, |cx| assert!(!cx.update(|_, cx| cx.has_active_drag())));
+            stays("a click");
+            drag_header(window, left, &cx, |_| {});
+            assert_eq!(place(window, &cx), DockPlacement::Left, "the same drag let go over a side");
         });
     }
 

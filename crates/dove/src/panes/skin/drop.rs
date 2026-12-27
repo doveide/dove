@@ -6,15 +6,16 @@
 //! half of the group offers a split; Esc cancels.
 //!
 //! The agents panel at a side has no tab: its header drags as one
-//! ([`agents_handle`]). It lands in the editor area only ([`agents_land`]):
-//! in another dock it would cover the panes there.
+//! ([`agents_handle`]). It lands in the editor area ([`agents_land`]) or at
+//! the left or right side ([`agents_sides`]), beside the panes there; in the
+//! bottom panel it would cover them.
 
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Placement,
-    dock::{DockArea, DragPanel, InsertTarget, NodeId, PanelId, TabGroupContext},
+    dock::{DockArea, DockPlacement, DragPanel, InsertTarget, NodeId, PanelId, TabGroupContext},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -37,6 +38,12 @@ const PREVIEW_INSET: Pixels = px(2.);
 const BREADCRUMB: Pixels = px(28.);
 /// Where the ghost hangs from the pointer.
 const GHOST_FROM_POINTER: Pixels = px(4.);
+/// How far the pointer goes with the agents panel's header held before the
+/// panel is dragged: a click on a button there may move a little.
+const HEADER_THRESHOLD: f64 = 6.;
+/// How deep a side with no dock of its own reaches into the Code view while
+/// the agents panel is dragged.
+const SIDE_BAND: Pixels = px(80.);
 
 /// The group whose tab bar a tab is dragged over, if any.
 #[derive(Default)]
@@ -67,6 +74,10 @@ struct TabDrag {
     from: Option<NodeId>,
     /// The tab is the agents panel's.
     agents: bool,
+    /// The side of the Code view it is dragged over ([`agents_sides`]).
+    side: Option<DockPlacement>,
+    /// Esc ends the drag where it began, whatever has the focus.
+    _esc: Option<Subscription>,
 }
 
 impl Global for TabDrag {}
@@ -74,24 +85,181 @@ impl Global for TabDrag {}
 /// A tab of group `node`, the agents panel's (`agents`) or another, started
 /// being dragged.
 pub(super) fn tab_drag_started(node: NodeId, agents: bool, cx: &mut App) {
-    cx.set_global(TabDrag { from: Some(node), agents });
+    // Before any key binding sees the key: Esc in the focused pane has a use
+    // of its own.
+    let esc = cx.intercept_keystrokes(|event, window, cx| {
+        if event.keystroke.key == "escape" && cx.stop_active_drag(window) {
+            cx.set_global(OverBar(None));
+            cx.stop_propagation();
+        }
+    });
+    cx.set_global(TabDrag { from: Some(node), agents, side: None, _esc: Some(esc) });
 }
 
-/// `header`, of the agents panel `panel` alone in the group `node` of a side
-/// dock, dragged like a tab.
-pub(crate) fn agents_handle(header: Stateful<Div>, panel: PanelId, node: NodeId) -> Stateful<Div> {
-    header.on_drag(DragPanel::new(panel, node), move |drag, offset, _, cx| {
-        cx.stop_propagation();
-        tab_drag_started(node, true, cx);
-        drag.set_drag_offset(offset);
-        drag.set_preview_size(GHOST_SIZE);
-        cx.new(|_| GhostTab::of(None, "Agents".into()).grabbed_at(offset))
-    })
+/// The group the agents panel is being dragged out of, if it is.
+pub(crate) fn agents_dragged_from(cx: &App) -> Option<NodeId> {
+    cx.try_global::<TabDrag>().filter(|drag| drag.agents && cx.has_active_drag()).and_then(|drag| drag.from)
 }
 
-/// Drop the agents panel dragged from its side dock at `target`: the
-/// workspace moves it, as it keeps where the panel sits. False for any other
+/// Whether the agents panel is dragged over a side of the Code view, which
+/// takes it whatever is under it there.
+pub(super) fn over_side(cx: &App) -> bool {
+    agents_dragged_from(cx).is_some() && cx.global::<TabDrag>().side.is_some()
+}
+
+/// `header`, of the agents panel `panel` in the group `node`, dragged like a
 /// tab.
+pub(crate) fn agents_handle(header: Stateful<Div>, panel: PanelId, node: NodeId, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    let pressed = window.use_keyed_state("agents-panel-header-pressed", cx, |_, _| None::<Point<Pixels>>);
+    let (from, over, out) = (pressed.clone(), pressed.clone(), pressed.clone());
+    header
+        .relative()
+        // Over the header, under its buttons: it hears of the pointer before
+        // the header does, and keeps the small moves from it.
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, move |event, _, cx| pressed.update(cx, |pressed, _| *pressed = Some(event.position)))
+                .on_mouse_move(move |event, _, cx| {
+                    let near = from.read(cx).is_some_and(|from| (event.position - from).magnitude() <= HEADER_THRESHOLD);
+                    if near && event.pressed_button == Some(MouseButton::Left) && !cx.has_active_drag() {
+                        cx.stop_propagation();
+                    }
+                })
+                // Let go anywhere (a button under the pointer keeps the event
+                // to itself), a later drag passing here is not the header's.
+                .capture_any_mouse_up(move |_, _, cx| over.update(cx, |pressed, _| *pressed = None))
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| out.update(cx, |pressed, _| *pressed = None)),
+        )
+        .on_drag(DragPanel::new(panel, node), move |drag, offset, _, cx| {
+            cx.stop_propagation();
+            tab_drag_started(node, true, cx);
+            drag.set_drag_offset(offset);
+            drag.set_preview_size(GHOST_SIZE);
+            cx.new(|_| GhostTab::of(None, "Agents".into()).grabbed_at(offset))
+        })
+}
+
+/// The part of the Code view that puts the agents panel dragged there at
+/// `side`: from that edge `width` in, below `top`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SideZone {
+    side: DockPlacement,
+    width: Pixels,
+    top: Pixels,
+}
+
+impl SideZone {
+    /// The zones for the panel dragged from `place`, none at the side it is
+    /// at: the dock there (`docks`, the left one's width and the right
+    /// one's), else a band along the edge; the left one with the sidebar's
+    /// `rail` outside it. A tab dragged along the editor area's top `bar`
+    /// moves among the tabs, so there the band starts below it.
+    fn all(place: DockPlacement, rail: Pixels, docks: [Option<Pixels>; 2], bar: Pixels) -> Vec<Self> {
+        [DockPlacement::Left, DockPlacement::Right]
+            .into_iter()
+            .zip(docks)
+            .filter(|(side, _)| *side != place)
+            .map(|(side, dock)| Self {
+                side,
+                width: dock.unwrap_or(SIDE_BAND) + if side == DockPlacement::Left { rail } else { px(0.) },
+                top: if dock.is_none() && place == DockPlacement::Center { bar } else { px(0.) },
+            })
+            .collect()
+    }
+
+    /// The side the pointer at `position` picks in the Code view at `view`;
+    /// none over the editor area, whose groups have zones of their own
+    /// ([`Zone::at`]), and outside the view.
+    fn at(zones: &[Self], view: Bounds<Pixels>, position: Point<Pixels>) -> Option<DockPlacement> {
+        let inside = |zone: &&Self| {
+            let in_from_edge = match zone.side {
+                DockPlacement::Left => position.x - view.left(),
+                _ => view.right() - position.x,
+            };
+            view.contains(&position) && in_from_edge < zone.width && position.y >= view.top() + zone.top
+        };
+        zones.iter().find(inside).map(|zone| zone.side)
+    }
+}
+
+/// Over the Code view while the agents panel is dragged from `place`: the
+/// sides it can be dropped at, and over one the space it takes there, `width`
+/// wide. `rail` is the width of the sidebar's rail (none shows on the right
+/// while the panel is docked, as it is here), `docks` those of the left dock
+/// and the right one.
+pub(crate) fn agents_sides(
+    place: DockPlacement,
+    rail: Pixels,
+    docks: [Option<Pixels>; 2],
+    width: Pixels,
+    workspace: &WeakEntity<Workspace>,
+    cx: &App,
+) -> AnyElement {
+    let t = tokens(cx);
+    let zones = SideZone::all(place, rail, docks, t.editor_bar());
+    let preview = cx.try_global::<TabDrag>().and_then(|drag| drag.side).map(|side| {
+        let space = div().debug_selector(|| "agents-side-preview".into()).absolute().top_0().bottom_0().w(width).p(PREVIEW_INSET);
+        // The sidebar stays outermost.
+        if side == DockPlacement::Left {
+            space.left(rail + docks[0].unwrap_or_default()).child(preview_card(IconName::PanelLeft, "Move to the left", &t))
+        } else {
+            space.right_0().child(preview_card(IconName::PanelRight, "Move to the right", &t))
+        }
+    });
+    div()
+        .id("dove-agents-sides")
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .on_drag_move::<DragPanel>({
+            let zones = zones.clone();
+            move |event, window, cx| {
+                let side = SideZone::at(&zones, event.bounds, event.event.position);
+                if cx.default_global::<TabDrag>().side != side {
+                    cx.global_mut::<TabDrag>().side = side;
+                    window.refresh();
+                }
+            }
+        })
+        .children(zones.into_iter().map(|zone| {
+            let workspace = workspace.clone();
+            div()
+                .absolute()
+                .top(zone.top)
+                .bottom_0()
+                .w(zone.width)
+                .map(|this| if zone.side == DockPlacement::Left { this.left_0() } else { this.right_0() })
+                .on_drop::<DragPanel>(move |drag, window, cx| {
+                    let _ = workspace.update(cx, |workspace, cx| workspace.drop_agents_at_side(drag.panel(), zone.side, window, cx));
+                })
+        }))
+        .children(preview)
+        .into_any_element()
+}
+
+/// The space a dragged tab takes where it is dropped, saying what dropping
+/// it does.
+fn preview_card(icon: IconName, label: &'static str, t: &Tokens) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .rounded(px(6.))
+        .bg(with_alpha(t.blue, 0x29))
+        .border_2()
+        .border_color(t.blue)
+        .child(Icon::new(icon).size(px(15.)).text_color(t.text))
+        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(label))
+}
+
+/// Drop the agents panel dragged from its side dock at `target` in the
+/// editor area: the workspace moves it, as it keeps where the panel sits.
+/// False for any other tab.
 pub(super) fn agents_land(
     drag: &DragPanel,
     target: InsertTarget,
@@ -194,7 +362,8 @@ pub(super) fn over_content(
     let node = group.node();
     let zone = window.use_keyed_state(ease_id("dove-drop-zone", node.as_u64()), cx, |_, _| None::<Zone>);
     let dragging = cx.has_active_drag() && cx.try_global::<TabDrag>().is_some_and(|drag| drag.from.is_some());
-    // The agents panel dropped outside the editor area stays where it is.
+    // The agents panel dropped outside the editor area stays where it is
+    // (a side takes it over this: `agents_sides`).
     let refused = dragging && region != Region::Editor && cx.global::<TabDrag>().agents;
     // A drag that ended elsewhere (or was cancelled) leaves nothing behind.
     if !cx.has_active_drag() {
@@ -216,7 +385,7 @@ pub(super) fn over_content(
         .flex_col()
         .child(content)
         .when(dragging && !refused && region != Region::Bare, |this| this.child(zones(group, zone, area, workspace, cx)))
-        .when(refused, |this| this.child(div().absolute().inset_0().on_drop::<DragPanel>(|_, _, _| {}).child(EscCancels)))
+        .when(refused, |this| this.child(div().absolute().inset_0().on_drop::<DragPanel>(|_, _, _| {})))
         .into_any_element()
 }
 
@@ -230,8 +399,9 @@ fn zones(
     let t = tokens(cx);
     let node = group.node();
     let panels = group.panels().len();
-    let current = *zone.read(cx);
-    let over_bar = cx.try_global::<OverBar>().and_then(|over| over.0) == Some(node);
+    let over_side = over_side(cx);
+    let current = zone.read(cx).filter(|_| !over_side);
+    let over_bar = !over_side && cx.try_global::<OverBar>().and_then(|over| over.0) == Some(node);
     // "Esc cancels" once, in the group the tab came from.
     let source = cx.try_global::<TabDrag>().and_then(|drag| drag.from) == Some(node);
     let below = if group.active_panel().is_some_and(|panel| panel.view().downcast::<FilePanel>().is_ok()) { BREADCRUMB } else { px(0.) };
@@ -246,21 +416,7 @@ fn zones(
             .w(relative(right - left))
             .h(relative(bottom - top))
             .p(PREVIEW_INSET)
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .bg(with_alpha(t.blue, 0x29))
-                    .border_2()
-                    .border_color(t.blue)
-                    .child(Icon::new(icon).size(px(15.)).text_color(t.text))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(label)),
-            );
+            .child(preview_card(icon, label, &t));
         div().absolute().top(below).bottom_0().left_0().right_0().child(space)
     });
     // Over the tab bar, the right half says a drop there splits.
@@ -334,71 +490,6 @@ fn zones(
                     .child(div().text_size(px(11.5)).text_color(t.text).child("cancels")),
             )
         })
-        .child(EscCancels)
-}
-
-/// Esc while a tab is dragged ends the drag where it began.
-struct EscCancels;
-
-impl IntoElement for EscCancels {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for EscCancels {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        (window.request_layout(Style::default(), None, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Self::PrepaintState {
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
-        window: &mut Window,
-        _: &mut App,
-    ) {
-        window.on_key_event(|event: &KeyDownEvent, phase, window, cx| {
-            if phase.capture() && event.keystroke.key == "escape" && cx.stop_active_drag(window) {
-                cx.set_global(OverBar(None));
-                cx.stop_propagation();
-                window.refresh();
-            }
-        });
-    }
 }
 
 /// The tab that follows the pointer while it is dragged: a tab-like chip
@@ -426,7 +517,7 @@ impl GhostTab {
 impl Render for GhostTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let over_bar = cx.try_global::<OverBar>().is_some_and(|over| over.0.is_some());
+        let over_bar = !over_side(cx) && cx.try_global::<OverBar>().is_some_and(|over| over.0.is_some());
         // Over a tab bar the chip shows a blue page, as drawn ("Editor tabs ·
         // interactions", Dragging a tab); over the panes, the file's own icon.
         let icon = match &self.file {
@@ -498,5 +589,64 @@ mod tests {
         assert_eq!(Zone::at(group(), point(px(860.), px(90.))), Zone::Split(Placement::Right));
         // 10% from the right, 5% from the top.
         assert_eq!(Zone::at(group(), point(px(820.), px(70.))), Zone::Split(Placement::Top));
+    }
+
+    /// Where the agents panel dragged from `place` goes, let go at (`x`, `y`)
+    /// in a view from (100, 50) to (900, 450).
+    fn side(place: DockPlacement, docks: [Option<Pixels>; 2], x: f32, y: f32) -> Option<DockPlacement> {
+        side_with_rail(place, px(0.), docks, x, y)
+    }
+
+    /// The same with the sidebar's rail, `rail` wide, at the view's left.
+    fn side_with_rail(place: DockPlacement, rail: Pixels, docks: [Option<Pixels>; 2], x: f32, y: f32) -> Option<DockPlacement> {
+        SideZone::at(&SideZone::all(place, rail, docks, px(38.)), group(), point(px(x), px(y)))
+    }
+
+    #[test]
+    fn a_side_is_its_dock_or_a_band_at_the_edge() {
+        use DockPlacement::{Left, Right};
+        let sidebar = [Some(px(265.)), None];
+        assert_eq!(side(Right, sidebar, 100., 60.), Some(Left));
+        assert_eq!(side(Right, sidebar, 364., 440.), Some(Left), "over the sidebar");
+        assert_eq!(side(Right, sidebar, 365., 250.), None, "over the editor area");
+        assert_eq!(side(Right, [None, Some(px(345.))], 179., 250.), Some(Left), "the sidebar is hidden");
+        assert_eq!(side(Right, [None, Some(px(345.))], 180., 250.), None);
+        assert_eq!(side(Left, sidebar, 821., 60.), Some(Right));
+        assert_eq!(side(Left, sidebar, 820., 60.), None);
+    }
+
+    /// The band is as deep over the editor area as with no rail.
+    #[test]
+    fn the_left_side_reaches_past_the_sidebars_rail() {
+        use DockPlacement::{Center, Left, Right};
+        let rail = px(45.);
+        assert_eq!(side_with_rail(Right, rail, [None, None], 100., 250.), Some(Left), "over the rail");
+        assert_eq!(side_with_rail(Right, rail, [None, None], 224., 250.), Some(Left));
+        assert_eq!(side_with_rail(Right, rail, [None, None], 225., 250.), None);
+        assert_eq!(side_with_rail(Right, rail, [Some(px(200.)), None], 344., 250.), Some(Left), "and past a dock beside it");
+        assert_eq!(side_with_rail(Right, rail, [Some(px(200.)), None], 345., 250.), None);
+        assert_eq!(side_with_rail(Center, rail, [None, None], 821., 250.), Some(Right), "the right side has none");
+        assert_eq!(side_with_rail(Center, rail, [None, None], 820., 250.), None);
+    }
+
+    #[test]
+    fn the_side_it_is_at_and_outside_the_view_are_no_place() {
+        use DockPlacement::{Left, Right};
+        let docks = [Some(px(265.)), Some(px(345.))];
+        assert_eq!(side(Right, docks, 880., 250.), None);
+        assert_eq!(side(Left, docks, 110., 250.), None);
+        for (x, y) in [(99., 250.), (901., 250.), (110., 49.), (110., 451.)] {
+            assert_eq!(side(DockPlacement::Center, docks, x, y), None, "{x}, {y}");
+        }
+    }
+
+    /// Its tab still goes first or last in the bar.
+    #[test]
+    fn from_the_editor_area_the_bands_start_below_the_tabs() {
+        use DockPlacement::{Center, Left, Right};
+        assert_eq!(side(Center, [None, None], 110., 87.), None);
+        assert_eq!(side(Center, [None, None], 110., 88.), Some(Left));
+        assert_eq!(side(Center, [None, None], 890., 88.), Some(Right));
+        assert_eq!(side(Center, [Some(px(265.)), None], 110., 60.), Some(Left), "the sidebar has no tabs of the editor's");
     }
 }

@@ -49,8 +49,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   empty layout is restored empty. A block opened or a tab dropped there takes the centre.
   The agents panel sits on the right, on the left or in the editor area, where it is a tab
   like a file's and can be split and dragged: the Move button in its header and Layout › pick
-  the place, and its header drags into the editor area. It stays there when it is hidden and
-  shown, in a narrow window, and after a restart.
+  the place, and so does dragging its header (or its tab) to the left or right side or into the
+  editor area, which shows where it will land; Esc, or letting go anywhere else, leaves it where
+  it was. The header doesn't drag while the panel is maximized or slides over the editor from its
+  rail. It stays there when it is hidden and shown, in a narrow window, and after a restart.
   The docks follow the window: in a window smaller than the design's 1440 × 900 the sidebar,
   the agents panel and the bottom panel take their share of it (down to 200, 280 and 160 px)
   instead of their design sizes; a dock you drag keeps its share of the window as it resizes
