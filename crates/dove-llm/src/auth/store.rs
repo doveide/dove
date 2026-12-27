@@ -12,10 +12,11 @@
 //! `credential_manager_caps_secrets_at_2560_bytes`).
 
 use std::{
+    fs::{File, OpenOptions, TryLockError},
     io::Write as _,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError, RwLock},
-    time::Duration,
+    sync::{Mutex, MutexGuard, PoisonError, RwLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, anyhow};
@@ -50,6 +51,12 @@ const NONCE_LEN: usize = 12;
 /// A credential rejected this soon after it was written isn't refreshed
 /// again; it's disabled.
 const REJECTED_AFTER_WRITE_SECS: i64 = 60;
+/// Locked by the process that is refreshing a login, beside `auth.db`.
+const REFRESH_LOCK_FILE: &str = "auth.refresh.lock";
+/// How long to wait for another process's refresh: longer than one request
+/// to a token endpoint may take (30 s).
+const REFRESH_WAIT: Duration = Duration::from_secs(45);
+const REFRESH_POLL: Duration = Duration::from_millis(50);
 /// `PRAGMA user_version` of `auth.db` once Anthropic API keys moved from
 /// the Claude subscription (`anthropic`) to `anthropic-api`.
 const VERSION_ANTHROPIC_API: i64 = 1;
@@ -80,8 +87,16 @@ pub struct AuthStore {
     /// server), looked up before the bundled catalog.
     #[cfg(test)]
     test_specs: Vec<ProviderSpec>,
-    /// Single-flights refreshes.
+    /// Single-flights refreshes in this process ([`Self::refreshing`]).
     refresh_lock: Mutex<()>,
+}
+
+/// Held while a login is refreshed: no other thread, and no other process
+/// that shares the store, refreshes one meanwhile. The file unlocks as it
+/// closes, also when its process dies.
+struct Refreshing<'a> {
+    _process: Option<File>,
+    _thread: MutexGuard<'a, ()>,
 }
 
 /// A decrypted row.
@@ -396,7 +411,7 @@ impl AuthStore {
             if !credentials.needs_refresh(now_ms()) {
                 return Ok(Some(credentials.access));
             }
-            let _single_flight = self.refresh_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _single_flight = self.refreshing();
             let current = self.row(row.id)?.and_then(|row| serde_json::from_value::<OAuthCredentials>(row.data).ok());
             let Some(current) = current else { continue };
             if !current.needs_refresh(now_ms()) {
@@ -413,6 +428,9 @@ impl AuthStore {
                 }
                 Err(err) => match err.downcast_ref::<TokenError>() {
                     Some(rejected) if matches!(rejected.status, 400 | 401 | 403) => {
+                        if let Some(renewed) = self.renewed_elsewhere(row.id, &current)? {
+                            return Ok(Some(renewed.access));
+                        }
                         log::warn!("the login for MCP server {server_url} was rejected on refresh ({})", rejected.status);
                         self.disable(row.id, &format!("refresh rejected ({})", rejected.status))?;
                     }
@@ -682,6 +700,42 @@ impl AuthStore {
         engine::refresh(spec, current, &env)
     }
 
+    /// Wait for the right to refresh a login. A provider takes each refresh
+    /// token once, so two processes sending the same one would sign each
+    /// other out. Where the file can't be locked, or its holder hangs, the
+    /// refresh goes ahead without it.
+    fn refreshing(&self) -> Refreshing<'_> {
+        let thread = self.refresh_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = self.agent_dir.join(REFRESH_LOCK_FILE);
+        let file = match OpenOptions::new().create(true).truncate(false).write(true).open(&path) {
+            Ok(file) => file,
+            Err(err) => {
+                log::warn!("can't open {}: {err}", path.display());
+                return Refreshing { _process: None, _thread: thread };
+            }
+        };
+        let deadline = Instant::now() + REFRESH_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Refreshing { _process: Some(file), _thread: thread },
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(REFRESH_POLL),
+                Err(err) => {
+                    log::warn!("can't lock {}: {err}", path.display());
+                    return Refreshing { _process: None, _thread: thread };
+                }
+            }
+        }
+    }
+
+    /// The login in row `id` when another process replaced `rejected` while
+    /// its refresh was under way: a dove too old to take the lock.
+    fn renewed_elsewhere(&self, id: i64, rejected: &OAuthCredentials) -> anyhow::Result<Option<OAuthCredentials>> {
+        Ok(self
+            .row(id)?
+            .and_then(|row| serde_json::from_value::<OAuthCredentials>(row.data).ok())
+            .filter(|now| now.access != rejected.access && !now.needs_refresh(now_ms())))
+    }
+
     /// The first usable stored login, refreshed when it expires within 60 s.
     /// A refresh the provider rejects disables that login and moves on.
     fn resolve_oauth(&self, provider: &str) -> anyhow::Result<Option<ResolvedAuth>> {
@@ -693,8 +747,9 @@ impl AuthStore {
             if !self.refreshes(provider) {
                 continue;
             }
-            let _single_flight = self.refresh_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Another thread may have refreshed it while this one waited.
+            let _single_flight = self.refreshing();
+            // Another thread or process may have refreshed it while this
+            // one waited.
             let current = self.row(row.id)?.and_then(|row| serde_json::from_value::<OAuthCredentials>(row.data).ok());
             let Some(current) = current else { continue };
             if !current.needs_refresh(now_ms()) {
@@ -707,6 +762,9 @@ impl AuthStore {
                 }
                 Err(err) => match err.downcast_ref::<TokenError>() {
                     Some(rejected) if matches!(rejected.status, 400 | 401 | 403) => {
+                        if let Some(renewed) = self.renewed_elsewhere(row.id, &current)? {
+                            return Self::oauth_auth(provider, &renewed, row.id).map(Some);
+                        }
                         log::warn!("the {provider} login was rejected on refresh ({}); disabling it", rejected.status);
                         self.disable(row.id, &format!("refresh rejected ({})", rejected.status))?;
                     }
@@ -1442,6 +1500,80 @@ mod tests {
         assert!(store.revoked_login("mock-oauth").is_some_and(|cause| cause.contains("400")));
         assert!(store.rows("mock-oauth", None, true).unwrap().is_empty());
         assert_eq!(store.rows("mock-oauth", None, false).unwrap().len(), 1);
+    }
+
+    /// An expired `mock-oauth` login whose refresh token is `refresh-1`.
+    fn expired_login() -> OAuthCredentials {
+        OAuthCredentials { access: "access-1".into(), refresh: "refresh-1".into(), expires: 0, ..Default::default() }
+    }
+
+    /// Two stores on one folder, as two processes have them: each with its
+    /// own connection and its own in-process lock.
+    fn two_processes(dir: &Path, base: &str) -> [Arc<AuthStore>; 2] {
+        let key = random_key();
+        [(); 2].map(|()| {
+            let mut store = AuthStore::open_with_key(dir, &key).unwrap();
+            store.test_specs.push(mock_spec(base));
+            Arc::new(store)
+        })
+    }
+
+    /// The provider takes a refresh token once: a second process that sent
+    /// it too would be rejected, and disable the login the first renewed.
+    #[test]
+    fn two_processes_refresh_a_login_once() {
+        let dir = TempDir::new("two-processes");
+        let used = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&used);
+        let (base, _) = mock_server(Arc::new(move |_: &Request| {
+            if counter.fetch_add(1, Ordering::SeqCst) > 0 {
+                return (400, r#"{"error":"invalid_grant"}"#.into());
+            }
+            // Long enough for the other process to find the login expired.
+            thread::sleep(Duration::from_millis(300));
+            (200, json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600}).to_string())
+        }));
+        let stores = two_processes(&dir.0, &base);
+        stores[0].save_oauth("mock-oauth", &expired_login()).unwrap();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let threads = stores.clone().map(|store| {
+            let start = Arc::clone(&start);
+            thread::spawn(move || {
+                start.wait();
+                store.resolve("mock-oauth").unwrap().map(|auth| auth.token)
+            })
+        });
+        for thread in threads {
+            assert_eq!(thread.join().unwrap().as_deref(), Some("access-2"));
+        }
+        assert_eq!(used.load(Ordering::SeqCst), 1);
+        assert_eq!(stores[0].revoked_login("mock-oauth"), None);
+    }
+
+    /// An older dove doesn't wait for the lock: when it renewed the login
+    /// first, this one's rejected refresh uses the new login.
+    #[test]
+    fn a_rejected_refresh_keeps_a_login_renewed_elsewhere() {
+        let dir = TempDir::new("renewed-elsewhere");
+        let other: Arc<Mutex<Option<Arc<AuthStore>>>> = Arc::default();
+        let renewing = Arc::clone(&other);
+        let (base, _) = mock_server(Arc::new(move |_: &Request| {
+            let store = renewing.lock().unwrap().clone().unwrap();
+            let row = store.rows("mock-oauth", None, true).unwrap().remove(0);
+            let renewed = OAuthCredentials {
+                access: "access-2".into(),
+                refresh: "refresh-2".into(),
+                expires: now_ms() + 3_600_000,
+                ..Default::default()
+            };
+            store.update_oauth(row.id, "mock-oauth", &renewed).unwrap();
+            (400, r#"{"error":"invalid_grant"}"#.into())
+        }));
+        let [store, older] = two_processes(&dir.0, &base);
+        store.save_oauth("mock-oauth", &expired_login()).unwrap();
+        *other.lock().unwrap() = Some(older);
+        assert_eq!(store.resolve("mock-oauth").unwrap().map(|auth| auth.token).as_deref(), Some("access-2"));
+        assert_eq!(store.revoked_login("mock-oauth"), None);
     }
 
     #[test]
