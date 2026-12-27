@@ -28,7 +28,7 @@ use super::{
     ui,
 };
 use crate::{
-    kit,
+    kit::{self, Control as _},
     tasks::{self, ModelChoice},
     theme::{Tokens, tokens, with_alpha},
 };
@@ -394,6 +394,49 @@ fn matches_compatible(query: &str) -> bool {
     query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
 }
 
+/// What the way to add an unlisted provider says, here and in the first
+/// run's list.
+pub const UNLISTED: &str = "Can't find yours?";
+pub const UNLISTED_HOW: &str = "Add it with a link and a key. Works with any OpenAI-compatible server";
+
+/// The search as typed when it finds nothing in `list`, not even "Any
+/// OpenAI-compatible server": the provider to add by hand. `None` while the
+/// list is still being read.
+fn unlisted(list: &[Provider], query: &str) -> Option<String> {
+    let query = query.trim();
+    let nothing =
+        !query.is_empty() && !list.is_empty() && !list.iter().any(|provider| matches_query(provider, query)) && !matches_compatible(query);
+    nothing.then(|| query.to_string())
+}
+
+/// Whether a search is a server's address ("https://api.acme.com/v1",
+/// "localhost:8000") rather than a name; "together.ai" and "AI/ML" are
+/// names.
+fn is_address(query: &str) -> bool {
+    if query.contains(char::is_whitespace) {
+        return false;
+    }
+    if query.contains("://") {
+        return true;
+    }
+    let (host, path) = query.split_once('/').map_or((query, None), |(host, path)| (host, Some(path)));
+    let has_port = host.rsplit_once(':').is_some_and(|(name, port)| !name.is_empty() && port.parse::<u16>().is_ok());
+    has_port || (path.is_some() && host.contains('.'))
+}
+
+/// A searched address with its scheme: one typed without is `http://` on
+/// this machine or the local network (localhost, an IP address, a name with
+/// no dot), else `https://`.
+fn with_scheme(address: &str) -> String {
+    if address.contains("://") {
+        return address.to_string();
+    }
+    let host = address.split('/').next().unwrap_or_default();
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    let local = host.starts_with('[') || !name.contains('.') || name.parse::<std::net::Ipv4Addr>().is_ok();
+    format!("{}://{address}", if local { "http" } else { "https" })
+}
+
 /// How a provider gets connected in the Connect step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Way {
@@ -444,6 +487,9 @@ pub struct ProviderDialog {
     server_key: Entity<InputState>,
     probe: Probe,
     probe_task: Option<Task<()>>,
+    /// The form's server was added: the next step empties the form, so its
+    /// key can't go to another server.
+    server_added: bool,
     budget: Entity<InputState>,
     /// The provider's models you used most (from the session store), most
     /// answers first, for "Show the 20 most used instead"; read when its
@@ -469,10 +515,11 @@ impl ProviderDialog {
         let server_key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Leave empty if the server doesn't need one"));
         let budget = cx.new(|cx| InputState::new(window, cx).placeholder("$20"));
         let subscriptions = vec![
-            cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    cx.notify();
-                }
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                // Nothing found: the lit "Add" row is what Enter takes.
+                InputEvent::PressEnter { .. } if this.unlisted(cx).is_some() => this.add_unlisted(window, cx),
+                _ => {}
             }),
             cx.subscribe(&model_search, |_, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
@@ -520,6 +567,7 @@ impl ProviderDialog {
             server_key,
             probe: Probe::None,
             probe_task: None,
+            server_added: false,
             budget,
             used: None,
             used_task: None,
@@ -662,6 +710,9 @@ impl ProviderDialog {
     fn enter(&mut self, step: Dialog, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_login();
         self.reset(step.clone());
+        if std::mem::take(&mut self.server_added) {
+            self.clear_server(window, cx);
+        }
         self.focus_handle.focus(window, cx);
         match step {
             Dialog::Catalog => self.search.update(cx, |field, cx| field.focus(window, cx)),
@@ -702,6 +753,41 @@ impl ProviderDialog {
             }
         }
         cx.notify();
+    }
+
+    /// The search when it finds nothing (see [`unlisted`]).
+    fn unlisted(&self, cx: &mut Context<Self>) -> Option<String> {
+        let query = self.search.read(cx).value().to_string();
+        unlisted(&providers::providers(cx), &query)
+    }
+
+    /// Go on to adding a server by hand. A search that found nothing comes
+    /// along as its name, or as its address when it is one, with the other
+    /// of the two focused.
+    fn add_unlisted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let carried = self.unlisted(cx);
+        self.enter(Dialog::Compatible, window, cx);
+        let Some(query) = carried else { return };
+        let (filled, next, value) = if is_address(&query) {
+            (self.url.clone(), self.name.clone(), with_scheme(&query))
+        } else {
+            (self.name.clone(), self.url.clone(), query)
+        };
+        if *filled.read(cx).value() != *value {
+            // Another server than the form was last filled in for: its key
+            // must not go to this one.
+            self.clear_server(window, cx);
+            filled.update(cx, |field, cx| field.set_value(value, window, cx));
+        }
+        next.update(cx, |field, cx| field.focus(window, cx));
+        self.probe_later(cx);
+    }
+
+    /// Empty the OpenAI-compatible server's form.
+    fn clear_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for field in [&self.name, &self.url, &self.server_key] {
+            field.update(cx, |field, cx| field.set_value("", window, cx));
+        }
     }
 
     fn cancel_login(&mut self) {
@@ -935,6 +1021,7 @@ impl ProviderDialog {
                     this.busy = false;
                     match result {
                         Ok(()) => {
+                            this.server_added = true;
                             this.from_catalog = true;
                             this.added(id.clone(), cx);
                         }
@@ -1075,6 +1162,45 @@ impl ProviderDialog {
                     )
                 }),
         );
+        let missing = unlisted(&list, &query);
+        let title: SharedString = missing.as_ref().map_or_else(|| UNLISTED.into(), |name| format!("Add \"{name}\"").into());
+        let add = div().w_full().pb(px(10.)).px(px(18.)).child(
+            div()
+                .id("add-compatible")
+                .control(accesskit::Role::Button, format!("{title} {UNLISTED_HOW}"), t)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.border_strong)
+                .cursor_pointer()
+                .map(|this| if missing.is_some() { this.bg(with_alpha(t.blue, 0x29)) } else { this.hover(|this| this.bg(t.surface_hover)) })
+                .on_click(cx.listener(|this, _, window, cx| this.add_unlisted(window, cx)))
+                .child(Icon::new(IconName::Braces).size(px(14.)).text_color(t.text_secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(title),
+                        )
+                        .child(div().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(UNLISTED_HOW)),
+                )
+                .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)),
+        );
         let cats = div()
             .flex()
             .flex_col()
@@ -1127,7 +1253,7 @@ impl ProviderDialog {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .hover(|this| this.bg(t.surface_hover))
-                    .on_click(cx.listener(|this, _, window, cx| this.enter(Dialog::Compatible, window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.add_unlisted(window, cx)))
                     .child(
                         div()
                             .flex_1()
@@ -1272,12 +1398,11 @@ impl ProviderDialog {
             );
         }
         let empty = rows.is_empty().then(|| {
-            div()
-                .px(px(10.))
-                .py(px(12.))
-                .text_size(px(12.5))
-                .text_color(t.text_muted)
-                .child("No provider matches. Not listed? Add it as an OpenAI-compatible server.")
+            div().px(px(10.)).py(px(12.)).text_size(px(12.5)).text_color(t.text_muted).child(if missing.is_some() {
+                "No provider matches. Add yours above with a link and a key."
+            } else {
+                "No provider matches."
+            })
         });
         div()
             .flex()
@@ -1285,6 +1410,7 @@ impl ProviderDialog {
             .w_full()
             .child(self.head("Add a provider".into(), false, t, cx))
             .child(search)
+            .child(add)
             .child(
                 div().flex().w_full().h(px(336.)).child(cats).child(
                     div()
@@ -1313,11 +1439,6 @@ impl ProviderDialog {
                     .px(px(18.))
                     .border_t_1()
                     .border_color(t.border_subtle)
-                    .child(Icon::new(IconName::Braces).size(px(12.)).text_color(t.text_muted))
-                    .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Not listed?"))
-                    .child(kit::link("add-compatible", "Add any OpenAI-compatible server", 12., t, |window, cx| {
-                        open(Dialog::Compatible, window, cx)
-                    }))
                     .child(div().flex_1())
                     .child(
                         div()
@@ -2026,7 +2147,14 @@ impl ProviderDialog {
                                 ),
                             ),
                     )
-                    .child(mono(if models.is_empty() { self.url.read(cx).value().trim().to_string() } else { models.join(" · ") }, t))
+                    // A provider can list hundreds: they scroll, so Add stays
+                    // in the window.
+                    .child(
+                        div().id("compatible-models").max_h(px(120.)).overflow_y_scroll().child(mono(
+                            if models.is_empty() { self.url.read(cx).value().trim().to_string() } else { models.join(" · ") },
+                            t,
+                        )),
+                    )
                     .into_any_element(),
             ),
             Probe::Failed(why) => Some(error_line(why.clone(), t)),
@@ -2272,6 +2400,169 @@ mod tests {
         assert!(matches_compatible("vllm"));
         assert!(matches_compatible("self-hosted server"));
         assert!(!matches_compatible("groq"));
+    }
+
+    /// Every provider of the catalog, none connected.
+    fn catalog() -> Vec<Provider> {
+        dove_llm::catalog::spec::providers()
+            .login_roster()
+            .map(|spec| {
+                let entry = crate::ai::provider_roster::roster::Entry::from_spec(spec);
+                Provider {
+                    local: crate::ai::is_local_provider(&entry.id),
+                    entry,
+                    models: 0,
+                    base_url: String::new(),
+                    key_hint: None,
+                    login: false,
+                    env_var: None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_is_a_provider_to_add() {
+        let list = catalog();
+        assert_eq!(unlisted(&list, "  Acme Cloud ").as_deref(), Some("Acme Cloud"));
+        assert_eq!(unlisted(&list, "groq"), None, "a listed provider");
+        assert_eq!(unlisted(&list, "vllm"), None, "any OpenAI-compatible server's row");
+        assert_eq!(unlisted(&list, "  "), None);
+        assert_eq!(unlisted(&[], "groq"), None, "the list is still being read");
+    }
+
+    #[test]
+    fn an_address_is_told_from_a_name() {
+        for address in ["https://api.acme.com/v1", "http://acme", "api.acme.com/v1", "localhost:8000", "10.0.0.4:8000/v1"] {
+            assert!(is_address(address), "{address}");
+        }
+        for name in ["Acme", "Acme Cloud", "together.ai", "AI/ML", "acme:", "see https://acme.com"] {
+            assert!(!is_address(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_address_without_a_scheme_gets_one() {
+        for (typed, address) in [
+            ("localhost:59999/v1", "http://localhost:59999/v1"),
+            ("10.0.0.4:8000/v1", "http://10.0.0.4:8000/v1"),
+            ("192.168.1.2/v1", "http://192.168.1.2/v1"),
+            ("[::1]:8000/v1", "http://[::1]:8000/v1"),
+            ("gpu-box:8000", "http://gpu-box:8000"),
+            ("api.acme.com/v1", "https://api.acme.com/v1"),
+            ("api.acme.com:8443/v1", "https://api.acme.com:8443/v1"),
+            ("http://api.acme.com/v1", "http://api.acme.com/v1"),
+        ] {
+            assert_eq!(with_scheme(typed), address);
+        }
+    }
+
+    /// The catalog in a window of its own, over the catalog's providers.
+    fn catalog_window() -> (Entity<ProviderDialog>, gpui_test::VisualTestContext) {
+        let cx = gpui_test::TestAppContext::single();
+        let mut dialog = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            cx.set_global(Providers::of(catalog()));
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| ProviderDialog::new(Dialog::Catalog, window, cx));
+                dialog = Some(view.clone());
+                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+            })
+            .expect("the test platform opens windows")
+        });
+        let mut cx = gpui_test::VisualTestContext::from_window(window.into(), &cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        (dialog.expect("the window was built"), cx)
+    }
+
+    fn press_enter(cx: &mut gpui_test::VisualTestContext) {
+        let keystroke = Keystroke::parse("enter").unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn an_unlisted_provider_is_one_tab_from_the_search() {
+        let (dialog, mut cx) = catalog_window();
+        press_enter(&mut cx);
+        assert_eq!(cx.update(|_, cx| dialog.read(cx).step.clone()), Dialog::Catalog, "Enter with no search stays");
+        cx.simulate_keystrokes("tab");
+        press_enter(&mut cx);
+        cx.update(|window, cx| {
+            let dialog = dialog.read(cx);
+            assert_eq!(dialog.step, Dialog::Compatible);
+            assert_eq!(dialog.name.read(cx).value().as_ref(), "");
+            assert!(dialog.name.read(cx).focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_fills_in_the_form() {
+        let (dialog, mut cx) = catalog_window();
+        cx.simulate_input("Acme Cloud");
+        press_enter(&mut cx);
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                assert_eq!(dialog.step, Dialog::Compatible);
+                assert_eq!(dialog.name.read(cx).value().as_ref(), "Acme Cloud");
+                assert!(dialog.url.read(cx).focus_handle(cx).is_focused(window), "the link is what is left to give");
+                // Typed for Acme, then another server is searched for.
+                dialog.server_key.update(cx, |field, cx| field.set_value("acme-key", window, cx));
+                dialog.enter(Dialog::Catalog, window, cx);
+                dialog.search.update(cx, |field, cx| field.set_value("localhost:1/v1", window, cx));
+                dialog.add_unlisted(window, cx);
+                assert_eq!(dialog.url.read(cx).value().as_ref(), "http://localhost:1/v1", "an address goes in as one");
+                assert_eq!(dialog.name.read(cx).value().as_ref(), "");
+                assert_eq!(dialog.server_key.read(cx).value().as_ref(), "", "Acme's key stays with Acme");
+                assert!(dialog.name.read(cx).focus_handle(cx).is_focused(window));
+                assert_eq!(dialog.probe, Probe::Checking);
+                // Back to the search and on again: the same server, so the
+                // form is as it was left.
+                dialog.name.update(cx, |field, cx| field.set_value("Lab", window, cx));
+                dialog.server_key.update(cx, |field, cx| field.set_value("lab-key", window, cx));
+                dialog.enter(Dialog::Catalog, window, cx);
+                dialog.add_unlisted(window, cx);
+                assert_eq!(dialog.name.read(cx).value().as_ref(), "Lab");
+                assert_eq!(dialog.server_key.read(cx).value().as_ref(), "lab-key");
+                dialog.enter(Dialog::Catalog, window, cx);
+                dialog.search.update(cx, |field, cx| field.set_value("api.acme.test/v1", window, cx));
+                dialog.add_unlisted(window, cx);
+                assert_eq!(dialog.url.read(cx).value().as_ref(), "https://api.acme.test/v1");
+                assert_eq!(dialog.server_key.read(cx).value().as_ref(), "");
+                // The timer would reach for the network.
+                dialog.probe_task = None;
+            });
+        });
+    }
+
+    #[test]
+    fn an_added_server_leaves_the_form_empty() {
+        let (dialog, mut cx) = catalog_window();
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.enter(Dialog::Compatible, window, cx);
+                for field in [&dialog.name, &dialog.url, &dialog.server_key] {
+                    field.update(cx, |field, cx| field.set_value("lab", window, cx));
+                }
+                dialog.server_added = true;
+                dialog.enter(Dialog::Catalog, window, cx);
+                dialog.enter(Dialog::Compatible, window, cx);
+                for field in [&dialog.name, &dialog.url, &dialog.server_key] {
+                    assert_eq!(field.read(cx).value().as_ref(), "");
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn enter_leaves_a_search_that_finds_a_provider() {
+        let (dialog, mut cx) = catalog_window();
+        cx.simulate_input("groq");
+        press_enter(&mut cx);
+        assert_eq!(cx.update(|_, cx| dialog.read(cx).step.clone()), Dialog::Catalog);
     }
 
     #[test]

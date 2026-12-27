@@ -131,6 +131,14 @@ pub struct Providers {
 
 impl Global for Providers {}
 
+#[cfg(test)]
+impl Providers {
+    /// `list` as already read, so a test never reads the real one.
+    pub fn of(list: Vec<Provider>) -> Self {
+        Self { list, read: true, ..Default::default() }
+    }
+}
+
 struct Loaded {
     list: Vec<Provider>,
     auth: Arc<AuthStore>,
