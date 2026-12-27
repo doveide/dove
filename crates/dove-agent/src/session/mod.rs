@@ -13,7 +13,7 @@ pub(crate) mod testing;
 pub mod title;
 
 pub use compaction::{
-    COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, FileAccess, SummaryRequest, assemble_summary, carry_cost,
+    COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, FileAccess, SummaryRequest, UserRequest, assemble_summary, carry_cost,
     compaction_trigger, condensed_tokens, estimate_tokens, needs_compaction, pays_to_compact, plan_compaction, summary_max_tokens,
     summary_requests,
 };
