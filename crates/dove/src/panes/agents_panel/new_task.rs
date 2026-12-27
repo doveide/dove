@@ -142,7 +142,7 @@ impl NewTask {
     }
 
     /// The flow chip's menu: pick a flow for this task, switch the default
-    /// team (for this project or all projects), or open Edit flows.
+    /// flow (for this project or all projects), or open Edit flows.
     fn open_flow_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         let pick: super::flow_pick::OnPick = std::rc::Rc::new(move |flow, _, cx| {
@@ -164,7 +164,10 @@ impl NewTask {
         let mut items = super::flow_pick::flow_items(picked_id.as_deref(), None, Some(project), pick, cx);
         items.extend(super::flow_pick::default_team_items(picked_id.as_deref(), root, Some(on_default_changed), cx));
         let anchor = self.composer.read(cx).flow_anchor();
-        let menu = cx.new(|cx| Menu::new(items, point(anchor.left(), anchor.top() - px(4.)), Anchor::BottomLeft, window, cx).width(290.));
+        let menu = cx.new(|cx| {
+            Menu::new(items, point(anchor.left(), anchor.top() - px(4.)), Anchor::BottomLeft, window, cx)
+                .width(crate::pages::flows::default_team::MENU_W)
+        });
         let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
             if let MenuEvent::Dismissed = event {
                 this.menu = None;

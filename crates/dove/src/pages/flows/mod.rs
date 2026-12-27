@@ -260,7 +260,7 @@ impl FlowsPage {
         }));
     }
 
-    /// How `at` relates to the project and global default team.
+    /// How `at` relates to the project and global default flow.
     fn default_state(&self, at: &FlowRef) -> default_team::DefaultState {
         match self.loaded.as_ref() {
             Some(loaded) => default_team::status_of(&at.index_id(), &loaded.index, loaded.project_key.as_deref()),
@@ -336,24 +336,10 @@ impl FlowsPage {
         focus.focus(window, cx);
     }
 
-    /// This project's (or every project's) new tasks use the flow at `at`.
-    fn use_for_new_tasks(&mut self, at: &FlowRef, every_project: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let id = at.index_id();
-        let root = self.root(cx);
-        let ok = if every_project {
-            default_team::set_global_default(&id, root.as_deref(), window, cx)
-        } else {
-            default_team::set_project_default(root.as_deref(), &id, window, cx)
-        };
-        if ok {
-            self.reload(cx);
-        }
-    }
-
-    /// Clear this project's override so new tasks follow the all-projects default.
-    fn follow_global_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.root(cx) else { return };
-        if default_team::clear_project_override(&root, window, cx) {
+    /// The flow at `at` is this project's default (all projects', with none
+    /// open).
+    fn use_as_default(&mut self, at: &FlowRef, window: &mut Window, cx: &mut Context<Self>) {
+        if default_team::set_project_default(self.root(cx).as_deref(), &at.index_id(), window, cx) {
             self.reload(cx);
         }
     }
@@ -511,8 +497,8 @@ impl FlowsPage {
         .detach();
     }
 
-    fn open_menu(&mut self, items: Vec<MenuItem>, position: Point<Pixels>, anchor: Anchor, window: &mut Window, cx: &mut Context<Self>) {
-        let menu = cx.new(|cx| Menu::new(items, position, anchor, window, cx).width(270.));
+    fn open_menu(&mut self, items: Vec<MenuItem>, width: f32, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = cx.new(|cx| Menu::new(items, position, Anchor::TopRight, window, cx).width(width));
         let subscription = cx.subscribe(&menu, |this, _, event: &MenuEvent, cx| {
             if matches!(event, MenuEvent::Dismissed) {
                 this.menu = None;
@@ -528,7 +514,6 @@ impl FlowsPage {
     /// A card's ⋯ menu.
     fn entry_menu(&mut self, entry: Entry, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let page = cx.entity().downgrade();
-        let state = self.default_state(&entry.at);
         let refusal = if entry.at == FlowRef::Builtin {
             None
         } else if entry.conflicted {
@@ -557,34 +542,11 @@ impl FlowsPage {
             );
         }
         if entry.flow.is_some() {
-            let mut use_here = MenuItem::new("Use for new tasks").check_icon(state.used_here);
-            if let Some(reason) = refusal.clone() {
-                use_here = use_here.detail(reason).disabled(true);
-            } else {
-                use_here = use_here.detail(if self.root(cx).is_some() { "in this project" } else { "" }).on_select(call(
-                    &page,
-                    &entry,
-                    |page, entry, window, cx| page.use_for_new_tasks(&entry.at, false, window, cx),
-                ));
-            }
-            items.push(use_here);
-            if state.project_override {
-                let global_name = default_team::global_default_name(self.root(cx).as_deref(), cx);
-                let page_reset = page.clone();
-                items.push(MenuItem::new("Follow all-projects default").detail(global_name).on_select(move |window, cx| {
-                    let _ = page_reset.update(cx, |page, cx| page.follow_global_default(window, cx));
-                }));
-            }
-            if entry.at.for_every_project() {
-                let mut use_everywhere = MenuItem::new("Use in every project").check_icon(state.global_default);
-                if let Some(reason) = refusal {
-                    use_everywhere = use_everywhere.detail(reason).disabled(true);
-                } else {
-                    use_everywhere = use_everywhere
-                        .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, true, window, cx)));
-                }
-                items.push(use_everywhere);
-            }
+            let changed = page.clone();
+            let on_changed: default_team::OnChanged = std::rc::Rc::new(move |_, cx| {
+                let _ = changed.update(cx, |page, cx| page.reload(cx));
+            });
+            items.extend(default_team::default_menu_items(&entry.at, refusal, self.root(cx), Some(on_changed), cx));
             items.push(MenuItem::separator());
             items.push(MenuItem::new("Duplicate").icon(IconName::Copy).on_select(call(&page, &entry, Self::duplicate)));
         }
@@ -616,7 +578,7 @@ impl FlowsPage {
             items.push(MenuItem::separator());
             items.push(MenuItem::new("Delete").icon(IconName::Trash).danger().on_select(call(&page, &entry, Self::delete)));
         }
-        self.open_menu(items, position, Anchor::TopRight, window, cx);
+        self.open_menu(items, default_team::MENU_W, position, window, cx);
     }
 
     fn new_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -637,7 +599,7 @@ impl FlowsPage {
             MenuItem::separator(),
             MenuItem::new("Import…").icon(IconName::ArrowDown).on_select(move |window, cx| add::open(None, window, cx)),
         ];
-        self.open_menu(items, position, Anchor::TopRight, window, cx);
+        self.open_menu(items, 270., position, window, cx);
     }
 
     // Drawing.
@@ -889,10 +851,15 @@ impl FlowsPage {
                                     .child(summary),
                             ),
                     )
+                    // Over the end of the name, beside ⋯: in the row it would
+                    // take the name's room on every card.
                     .when(can_set_default, |this| {
-                        this.child(
+                        this.relative().child(
                             div()
                                 .id(("flow-card-use-default", ix))
+                                .absolute()
+                                .top(px(0.))
+                                .right(px(28.))
                                 .invisible()
                                 .group_hover(card_group.clone(), |style| style.visible())
                                 .flex()
@@ -906,12 +873,14 @@ impl FlowsPage {
                                 .bg(t.raised_bg)
                                 .text_size(px(11.))
                                 .text_color(t.text_secondary)
-                                .hover(|style| style.bg(t.surface_hover).text_color(t.text))
-                                .child("Use as default")
+                                // Opaque: the name is under it.
+                                .hover(|style| style.bg(t.raised_bg.blend(t.surface_hover)).text_color(t.text))
+                                .whitespace_nowrap()
+                                .child(default_team::use_as_default(self.root(cx).is_some()))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
-                                    this.use_for_new_tasks(&set_default_at, false, window, cx);
+                                    this.use_as_default(&set_default_at, window, cx);
                                 })),
                         )
                     })
