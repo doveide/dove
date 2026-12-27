@@ -3,9 +3,10 @@
 # and dove.pdb once the setup made from them has passed the smoke test. A tag vX.Y.Z (matching the
 # workspace version) on such a commit publishes it: the tag's run waits for main's run of that
 # commit, signs the macOS app and the Windows setup made from its artifacts, smoke-tests the signed
-# setup and publishes, with no build of its own (#185). Pull requests that change the packaging
-# build and smoke-test the Linux x86-64 and the Windows packages; they publish nothing. Secrets and
-# the signing setup: tools/release/README.md.
+# setup, attests every package and publishes, with no build of its own (#185). Without the signing
+# secrets it publishes unsigned packages, and says so in the run and the release's notes (#826).
+# Pull requests that change the packaging build and smoke-test the Linux x86-64 and the Windows
+# packages; they publish nothing. Secrets and the signing setup: tools/release/README.md.
 name: Release
 
 on:
@@ -66,6 +67,9 @@ jobs:
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
 
+      - name: Test the release notes
+        run: tools/release/release-notes-test.sh
+
   # ── Builds: main and pull requests ──────────────────────────────────────────────────────────
 
   macos:
@@ -101,6 +105,10 @@ jobs:
       # Packed and signed ad-hoc like a tag's, so a change that breaks packing fails here.
       - name: Build and bundle
         run: tools/release/bundle-mac.sh
+
+      # So a check that no longer works fails here, not at a tag.
+      - name: Check that they count as unsigned
+        run: test "$(tools/release/macos/signed-state.sh)" = unsigned
 
       # A tar, because an artifact drops dove's executable bit. -h: cargo leaves dove.dSYM as a
       # link into its build folder, and the tag needs the folder, not the link.
@@ -215,6 +223,12 @@ jobs:
       - name: Pack the setup and the zips
         run: tools/release/bundle-windows.ps1 -Binary target/release/dove.exe
 
+      # As in the macOS job.
+      - name: Check that they count as unsigned
+        run: |
+          $state = tools/release/windows/signed-state.ps1
+          if ($state -ne 'unsigned') { throw "Unsigned packages count as $state" }
+
       - name: Smoke-test them - install, upgrade, uninstall
         # It takes about a minute. Every wait in it has its own limit; this one is for
         # the machine: a stuck step ends with its log instead of holding the job.
@@ -294,12 +308,14 @@ jobs:
           echo "run=$run" >>"$GITHUB_OUTPUT"
 
   sign-macos:
-    name: macOS arm64, signed
+    name: macOS arm64, packed for release
     needs: [version, main-run]
     runs-on: macos-15
     permissions:
       contents: read
       actions: read
+    outputs:
+      state: ${{ steps.signed.outputs.state }}
     env:
       MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
       MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -377,6 +393,13 @@ jobs:
       - name: Bundle and sign
         run: tools/release/bundle-mac.sh --binary target/release/dove
 
+      # Read from the packages, not from which secrets are set.
+      - name: Check whether they are signed
+        id: signed
+        run: |
+          state="$(tools/release/macos/signed-state.sh)"
+          echo "state=$state" | tee -a "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
@@ -386,13 +409,15 @@ jobs:
           if-no-files-found: error
 
   sign-windows:
-    name: Windows x64, signed
+    name: Windows x64, packed for release
     needs: [version, main-run]
     runs-on: windows-2022
     timeout-minutes: 30
     permissions:
       contents: read
       actions: read
+    outputs:
+      state: ${{ steps.signed.outputs.state }}
     env:
       # Signs only with the secrets set. The secrets themselves go to the two steps that need them.
       SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' }}
@@ -432,6 +457,13 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ env.SIGNING == 'true' && secrets.AZURE_CLIENT_SECRET || '' }}
         run: tools/release/bundle-windows.ps1 -Binary target/release/dove.exe
 
+      # As in the macOS job.
+      - name: Check whether they are signed
+        id: signed
+        run: |
+          $state = tools/release/windows/signed-state.ps1
+          "state=$state" | Tee-Object -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Smoke-test them - install, upgrade, uninstall
         # It takes about a minute. Every wait in it has its own limit; this one is for
         # the machine: a stuck step ends with its log instead of holding the job.
@@ -454,8 +486,13 @@ jobs:
     permissions:
       contents: write
       actions: read
+      # For the attestations: a token that names this run, and storing them.
+      id-token: write
+      attestations: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      MACOS: ${{ needs.sign-macos.outputs.state }}
+      WINDOWS: ${{ needs.sign-windows.outputs.state }}
     steps:
       - uses: actions/checkout@v4
 
@@ -468,12 +505,37 @@ jobs:
           merge-multiple: true
           path: release-assets
 
-      # The signed macOS and Windows packages of this run.
+      # The macOS and Windows packages of this run, signed if the secrets are set.
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           merge-multiple: true
           path: release-assets
+
+      - name: Write the checksums
+        working-directory: release-assets
+        run: sha256sum dove-* >SHA256SUMS
+
+      # GitHub's list of changes, then how to open and check the downloads. Fetched here rather than
+      # with gh release create --generate-notes, which can only put it last. Through a file, because
+      # a failed gh in a pipe wouldn't stop the step.
+      - name: Write the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" --jq '.body // empty' >"$RUNNER_TEMP/changes.md"
+          tools/release/release-notes.sh notes "$VERSION" "$MACOS" "$WINDOWS" \
+            <"$RUNNER_TEMP/changes.md" >"$RUNNER_TEMP/notes.md"
+
+      # `gh attestation verify` checks a download against this run (tools/release/README.md).
+      # Pinned to a commit, because it runs with this job's tokens.
+      - name: Attest that this run published these files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/dove-*
+            release-assets/SHA256SUMS
 
       - name: Publish the GitHub Release
         env:
@@ -482,10 +544,14 @@ jobs:
         run: |
           prerelease=()
           if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
-          sha256sum dove-* >SHA256SUMS
           gh release create "$GITHUB_REF_NAME" "${prerelease[@]}" \
-            --title "dove $VERSION" --generate-notes --verify-tag \
+            --title "dove $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag \
             dove-* SHA256SUMS
+
+      - name: Say what was published unsigned
+        run: |
+          tools/release/release-notes.sh warnings "$VERSION" "$MACOS" "$WINDOWS"
+          tools/release/release-notes.sh summary "$VERSION" "$MACOS" "$WINDOWS" >>"$GITHUB_STEP_SUMMARY"
 
   # The tap keeps its own cask: every ten minutes its update-cask.yml writes the latest stable
   # release's version and checksum to Casks/dove.rb. This repository's token can't push there,
