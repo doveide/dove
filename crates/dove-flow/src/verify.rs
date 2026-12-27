@@ -1476,6 +1476,7 @@ fn exclusive_port_pair(node: &Node) -> Option<(&'static str, &'static str)> {
         NodeKind::RunCommand { .. } | NodeKind::Commit { .. } | NodeKind::OpenPullRequest { .. } | NodeKind::McpTool { .. } => {
             Some(("then", "failed"))
         }
+        NodeKind::WaitForAll { .. } => Some(("then", "conflict")),
         _ => None,
     }
 }

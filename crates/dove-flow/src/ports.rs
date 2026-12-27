@@ -139,6 +139,7 @@ pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
         NodeKind::WaitForAll { inputs } => {
             let mut ports: Vec<Port> = (0..*inputs).map(|index| input(&lane(index), Data)).collect();
             ports.push(output("then", Exec));
+            ports.push(optional(output("conflict", Exec)));
             ports.push(output("all", Data));
             ports
         }

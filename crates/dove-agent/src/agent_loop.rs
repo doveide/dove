@@ -1888,7 +1888,7 @@ impl Agent {
             self.add_user_input(input.clone());
         }
         files.extend(input.attachments.iter().map(|attachment| attachment.path.to_string_lossy().replace('\\', "/")));
-        let payload = Payload { from: None, text, data, files, ok: None };
+        let payload = Payload { from: None, text, data, files, ok: None, ..Payload::default() };
         let run = FlowRun::new(compiled, trigger, payload, self.run_cx());
         // The run dove's closing cut off, read before this one is saved.
         let cut = resumed.as_ref().and_then(|_| self.cut_run());

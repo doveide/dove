@@ -265,7 +265,7 @@ fn every_kind_has_the_designed_ports() {
         vec![("done", In), ("findings", In), ("notes", In)],
         vec![("check", In), ("value", In), ("yes", Out), ("no", Out)],
         vec![("start", In), ("task", In), ("a", Out), ("b", Out), ("c", Out)],
-        vec![("a", In), ("b", In), ("then", Out), ("all", Out)],
+        vec![("a", In), ("b", In), ("then", Out), ("conflict", Out), ("all", Out)],
         vec![("start", In), ("again", In), ("value", In), ("body", Out), ("done", Out), ("gaveUp", Out)],
         vec![("ask", In), ("context", In), ("approved", Out), ("declined", Out)],
         vec![("run", In), ("input", In), ("then", Out), ("failed", Out), ("output", Out)],
@@ -330,7 +330,7 @@ fn the_full_connect_matrix() {
             }
         }
     }
-    assert_eq!(checked, 2542, "every out × in pair of every kind");
+    assert_eq!(checked, 2583, "every out × in pair of every kind");
 
     // One-wire inputs refuse a second wire; multi inputs, task and exec inputs take more.
     let mut wired = graph.clone();
@@ -390,4 +390,139 @@ fn only_a_flow_with_a_newer_node_is_written_as_newer() {
     let team = research.swarms.values_mut().next().unwrap();
     team.graph.nodes.push(Node::new(NodeId::new("pr"), [0., 0.], NodeKind::OpenPullRequest { title: String::new(), draft: false }));
     assert_eq!(version_of(&research), 2);
+}
+
+#[test]
+fn wait_for_all_conflict_port_is_optional_and_backwards_compatible() {
+    let wait_ports = ports::ports(&NodeKind::WaitForAll { inputs: 2 }, &BTreeMap::new());
+    let conflict = wait_ports.iter().find(|port| port.id.as_str() == "conflict").expect("WaitForAll has conflict port");
+    assert_eq!(conflict.dir, ports::PortDir::Out);
+    assert_eq!(conflict.ty, ports::PortType::Exec);
+    assert!(conflict.optional, "conflict output must be optional for backwards compatibility");
+
+    // Existing fixture using WaitForAll without `conflict` wired validates cleanly with zero errors/W01.
+    let research = parse(RESEARCH).unwrap();
+    let problems = validate(&research);
+    assert!(
+        problems.iter().all(|problem| problem.severity != Severity::Error && problem.code != "W01"),
+        "existing WaitForAll flow must remain valid without conflict port wired: {problems:#?}"
+    );
+
+    // Wiring `WaitForAll.conflict -> resolver.start` validates cleanly as `RunsNext`.
+    let raw = serde_json::json!({
+        "format": "dove-flow",
+        "version": 1,
+        "id": "0193c2e4-0000-7000-8000-000000000897",
+        "name": "Conflict route",
+        "limits": { "budget": 5.0, "maxAgents": 4, "maxDepth": 2 },
+        "talk": "wired",
+        "graph": {
+            "nodes": [
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+                { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "limits": { "ownWorktree": true } },
+                { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "limits": { "ownWorktree": true } },
+                { "id": "w", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+                { "id": "res", "at": [0, 0], "kind": "agent", "role": "Resolver" },
+                { "id": "ok", "at": [0, 0], "kind": "agent", "role": "Finalizer" },
+                { "id": "r", "at": [0, 0], "kind": "reportToYou", "chat": true, "destinations": [], "when": "always" }
+            ],
+            "wires": [
+                { "id": "w1", "kind": "runsNext", "from": { "node": "p", "port": "then" }, "to": { "node": "par", "port": "start" } },
+                { "id": "w2", "kind": "handsWorkTo", "from": { "node": "p", "port": "task" }, "to": { "node": "par", "port": "task" } },
+                { "id": "w3", "kind": "handsWorkTo", "from": { "node": "par", "port": "a" }, "to": { "node": "a", "port": "task" } },
+                { "id": "w4", "kind": "handsWorkTo", "from": { "node": "par", "port": "b" }, "to": { "node": "b", "port": "task" } },
+                { "id": "w5", "kind": "results", "from": { "node": "a", "port": "result" }, "to": { "node": "w", "port": "a" } },
+                { "id": "w6", "kind": "results", "from": { "node": "b", "port": "result" }, "to": { "node": "w", "port": "b" } },
+                { "id": "w7", "kind": "runsNext", "from": { "node": "w", "port": "then" }, "to": { "node": "ok", "port": "start" } },
+                { "id": "w8", "kind": "results", "from": { "node": "w", "port": "all" }, "to": { "node": "ok", "port": "inputs" } },
+                { "id": "w9", "kind": "runsNext", "from": { "node": "w", "port": "conflict" }, "to": { "node": "res", "port": "start" } },
+                { "id": "w10", "kind": "results", "from": { "node": "w", "port": "all" }, "to": { "node": "res", "port": "inputs" } },
+                { "id": "w11", "kind": "runsNext", "from": { "node": "ok", "port": "then" }, "to": { "node": "r", "port": "report" } },
+                { "id": "w12", "kind": "runsNext", "from": { "node": "res", "port": "then" }, "to": { "node": "r", "port": "report" } }
+            ]
+        }
+    });
+    let flow = parse(&raw.to_string()).unwrap();
+    let problems = validate(&flow);
+    assert!(problems.is_empty(), "WaitForAll.conflict flow should validate with zero errors/warnings: {problems:#?}");
+}
+
+#[test]
+fn wait_for_all_then_and_conflict_are_mutually_exclusive_for_reconvergence_and_v06() {
+    // 1. Reconverging `WaitForAll.then` and `WaitForAll.conflict` on a downstream
+    //    `RunsNext` target (`post.start`) must not emit a false `W08` warning.
+    let mut flow = parse(
+        &serde_json::json!({
+            "format": "dove-flow",
+            "version": 1,
+            "id": "0193c2e4-0000-7000-8000-000000000898",
+            "name": "Exclusive conflict reconverge",
+            "limits": { "budget": 5.0, "maxAgents": 4, "maxDepth": 2 },
+            "talk": "wired",
+            "graph": {
+                "nodes": [
+                    { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                    { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+                    { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "limits": { "ownWorktree": true } },
+                    { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "limits": { "ownWorktree": true } },
+                    { "id": "w", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+                    { "id": "ok", "at": [0, 0], "kind": "agent", "role": "Finalizer" },
+                    { "id": "res", "at": [0, 0], "kind": "agent", "role": "Resolver" },
+                    { "id": "post", "at": [0, 0], "kind": "agent", "role": "Auditor" },
+                    { "id": "r", "at": [0, 0], "kind": "reportToYou", "chat": true, "destinations": [], "when": "always" }
+                ],
+                "wires": [
+                    { "id": "w1", "kind": "runsNext", "from": { "node": "p", "port": "then" }, "to": { "node": "par", "port": "start" } },
+                    { "id": "w2", "kind": "handsWorkTo", "from": { "node": "p", "port": "task" }, "to": { "node": "par", "port": "task" } },
+                    { "id": "w3", "kind": "handsWorkTo", "from": { "node": "par", "port": "a" }, "to": { "node": "a", "port": "task" } },
+                    { "id": "w4", "kind": "handsWorkTo", "from": { "node": "par", "port": "b" }, "to": { "node": "b", "port": "task" } },
+                    { "id": "w5", "kind": "results", "from": { "node": "a", "port": "result" }, "to": { "node": "w", "port": "a" } },
+                    { "id": "w6", "kind": "results", "from": { "node": "b", "port": "result" }, "to": { "node": "w", "port": "b" } },
+                    { "id": "w7", "kind": "runsNext", "from": { "node": "w", "port": "then" }, "to": { "node": "ok", "port": "start" } },
+                    { "id": "w7d", "kind": "results", "from": { "node": "w", "port": "all" }, "to": { "node": "ok", "port": "inputs" } },
+                    { "id": "w8", "kind": "runsNext", "from": { "node": "w", "port": "conflict" }, "to": { "node": "res", "port": "start" } },
+                    { "id": "w8d", "kind": "results", "from": { "node": "w", "port": "all" }, "to": { "node": "res", "port": "inputs" } },
+                    { "id": "w9", "kind": "runsNext", "from": { "node": "ok", "port": "then" }, "to": { "node": "post", "port": "start" } },
+                    { "id": "w10", "kind": "runsNext", "from": { "node": "res", "port": "then" }, "to": { "node": "post", "port": "start" } },
+                    { "id": "w10d", "kind": "results", "from": { "node": "w", "port": "all" }, "to": { "node": "post", "port": "inputs" } },
+                    { "id": "w11", "kind": "runsNext", "from": { "node": "post", "port": "then" }, "to": { "node": "r", "port": "report" } }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let problems = validate(&flow);
+    assert!(problems.is_empty(), "mutually exclusive WaitForAll.then/conflict reconverging must have zero problems: {problems:#?}");
+
+    // 2. Feeding both `WaitForAll.then` and `WaitForAll.conflict` into a downstream
+    //    `WaitForAll` (`w2`) is a provable deadlock and must trigger blocking V06.
+    flow.graph.nodes.retain(|n| n.id.as_str() != "post");
+    flow.graph.nodes.push(Node::new(NodeId::new("w2"), [0.0, 0.0], NodeKind::WaitForAll { inputs: 2 }));
+    flow.graph.wires.retain(|w| !matches!(w.id.as_str(), "w9" | "w10" | "w10d" | "w11"));
+    flow.graph.wires.push(Wire::new(
+        WireId::new("w9"),
+        WireKind::Results,
+        PortRef { node: NodeId::new("ok"), port: PortId::new("result") },
+        PortRef { node: NodeId::new("w2"), port: PortId::new("a") },
+    ));
+    flow.graph.wires.push(Wire::new(
+        WireId::new("w10"),
+        WireKind::Results,
+        PortRef { node: NodeId::new("res"), port: PortId::new("result") },
+        PortRef { node: NodeId::new("w2"), port: PortId::new("b") },
+    ));
+    flow.graph.wires.push(Wire::new(
+        WireId::new("w11"),
+        WireKind::RunsNext,
+        PortRef { node: NodeId::new("w2"), port: PortId::new("then") },
+        PortRef { node: NodeId::new("r"), port: PortId::new("report") },
+    ));
+    let report = crate::verify::verify_flow(&flow, crate::verify::VerifyPolicy::default());
+    assert!(
+        report.has_blocking_violations(&flow),
+        "WaitForAll.then and WaitForAll.conflict feeding downstream WaitForAll must trigger V06: {:?}",
+        report.violations
+    );
 }

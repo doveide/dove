@@ -757,3 +757,200 @@ fn snapshot_for_localization_captures_file_deletions() {
     assert!(matches!(&merged, Merged::Clean { files, .. } if files == &["a.txt"]), "{merged:?}");
     assert!(!s.project().join("a.txt").exists());
 }
+
+#[test]
+fn ordered_merge_group_merges_strictly_in_canonical_lane_order_regardless_of_completion_order() {
+    // Reversed and shuffled delay schedules (ms) for lanes 0, 1, 2.
+    let schedules = [[150u64, 60, 0], [120, 0, 60], [0, 120, 60]];
+    for delays in schedules {
+        let s = Scratch::repo();
+        let w0 = Isolation::create(&s.project(), &s.worktrees(), "Worker0").unwrap();
+        let w1 = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+        let w2 = Isolation::create(&s.project(), &s.worktrees(), "Worker2").unwrap();
+
+        // All three lanes edit line 2 of `a.txt` with conflicting content;
+        // lanes 0 and 2 also create disjoint files.
+        edit(&w0, "a.txt", "one\nFROM_LANE_0\nthree\nfour\nfive\nsix\nseven\n");
+        edit(&w0, "lane0.txt", "zero\n");
+        edit(&w1, "a.txt", "one\nFROM_LANE_1\nthree\nfour\nfive\nsix\nseven\n");
+        edit(&w2, "a.txt", "one\nFROM_LANE_2\nthree\nfour\nfive\nsix\nseven\n");
+        edit(&w2, "lane2.txt", "two\n");
+
+        let (group, tickets) = OrderedMergeGroup::new(3);
+        let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let mut iter = tickets.into_iter();
+        let jobs = [
+            (0usize, "Worker0", w0, iter.next().unwrap(), delays[0]),
+            (1usize, "Worker1", w1, iter.next().unwrap(), delays[1]),
+            (2usize, "Worker2", w2, iter.next().unwrap(), delays[2]),
+        ];
+
+        let results: Vec<(usize, Merged, LaneMergeOutcome)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .map(|(lane, name, iso, ticket, delay_ms)| {
+                    let order = order.clone();
+                    scope.spawn(move || {
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        let (merged, outcome) = ticket.finish(name, iso, MergeMode::Patch, true);
+                        order.lock().unwrap().push(lane);
+                        (lane, merged, outcome)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        // Repo state MUST always have lane 0's edits, never lane 1's or lane 2's.
+        assert_eq!(s.read("a.txt"), "one\nFROM_LANE_0\nthree\nfour\nfive\nsix\nseven\n", "delays={delays:?}");
+        assert_eq!(s.read("lane0.txt"), "zero\n", "delays={delays:?}");
+        assert!(!s.project().join("lane2.txt").exists(), "conflicting lane 2 patch must leave tree untouched (delays={delays:?})");
+
+        // Lane 0 always merges cleanly; lanes 1 and 2 deterministically take conflicts.
+        assert!(
+            matches!(&results[0].1, Merged::Clean { files, .. } if files == &["a.txt", "lane0.txt"]),
+            "delays={delays:?}: {:?}",
+            results[0]
+        );
+        assert!(
+            matches!(&results[1].1, Merged::Conflict { files, markers: false, .. } if files == &["a.txt"]),
+            "delays={delays:?}: {:?}",
+            results[1]
+        );
+        assert!(
+            matches!(&results[2].1, Merged::Conflict { files, markers: false, .. } if files == &["a.txt"]),
+            "delays={delays:?}: {:?}",
+            results[2]
+        );
+
+        // Patch files deterministically hold lane 1's and lane 2's changes.
+        assert!(fs::read_to_string(s.worktrees().join("Worker1.patch")).unwrap().contains("+FROM_LANE_1"));
+        assert!(fs::read_to_string(s.worktrees().join("Worker2.patch")).unwrap().contains("+FROM_LANE_2"));
+
+        // Canonical outcomes vector is always strictly ordered 0 -> 1 -> 2.
+        let outcomes = group.outcomes();
+        assert_eq!(outcomes.len(), 3, "delays={delays:?}");
+        assert_eq!((outcomes[0].lane_index, outcomes[0].worker.as_str()), (0, "Worker0"));
+        assert_eq!((outcomes[1].lane_index, outcomes[1].worker.as_str()), (1, "Worker1"));
+        assert_eq!((outcomes[2].lane_index, outcomes[2].worker.as_str()), (2, "Worker2"));
+        assert!(matches!(outcomes[0].status, LaneMergeStatus::Clean { .. }));
+        assert!(matches!(outcomes[1].status, LaneMergeStatus::Conflict { .. }));
+        assert!(matches!(outcomes[2].status, LaneMergeStatus::Conflict { .. }));
+    }
+}
+
+#[test]
+fn ordered_merge_group_raii_drop_guard_unblocks_later_lanes_on_panic_or_early_abort() {
+    // Part A: Lane 0 panics before reaching merge while lanes 1 and 2 are waiting.
+    let s = Scratch::repo();
+    let w1 = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    let w2 = Isolation::create(&s.project(), &s.worktrees(), "Worker2").unwrap();
+    edit(&w1, "b.txt", "LANE_1_OK\n");
+    edit(&w2, "c.txt", "LANE_2_OK\n");
+
+    let (group, tickets) = OrderedMergeGroup::new(3);
+    let mut iter = tickets.into_iter();
+    let t0 = iter.next().unwrap();
+    let t1 = iter.next().unwrap();
+    let t2 = iter.next().unwrap();
+
+    let (m1, m2) = std::thread::scope(|scope| {
+        let h0 = scope.spawn(move || {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _held = t0;
+                std::thread::sleep(Duration::from_millis(40));
+                panic!("simulated lane 0 crash before merge");
+            }));
+            assert!(panicked.is_err());
+        });
+        let h1 = scope.spawn(move || t1.finish("Worker1", w1, MergeMode::Patch, true));
+        let h2 = scope.spawn(move || t2.finish("Worker2", w2, MergeMode::Patch, true));
+        h0.join().unwrap();
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+
+    assert!(matches!(m1.0, Merged::Clean { .. }), "{:?}", m1.0);
+    assert!(matches!(m2.0, Merged::Clean { .. }), "{:?}", m2.0);
+    assert_eq!(s.read("b.txt"), "LANE_1_OK\n");
+    assert_eq!(s.read("c.txt"), "LANE_2_OK\n");
+
+    let outcomes = group.outcomes();
+    assert_eq!(outcomes.len(), 3);
+    assert!(matches!(&outcomes[0].status, LaneMergeStatus::Skipped { .. }), "{:?}", outcomes[0]);
+    assert!(matches!(&outcomes[1].status, LaneMergeStatus::Clean { .. }), "{:?}", outcomes[1]);
+    assert!(matches!(&outcomes[2].status, LaneMergeStatus::Clean { .. }), "{:?}", outcomes[2]);
+
+    // Part B: Lane 1 drops early before lane 0 finishes; once lane 0 merges, lane 2 proceeds immediately.
+    let s2 = Scratch::repo();
+    let w0 = Isolation::create(&s2.project(), &s2.worktrees(), "Worker0").unwrap();
+    let w2 = Isolation::create(&s2.project(), &s2.worktrees(), "Worker2").unwrap();
+    edit(&w0, "b.txt", "L0\n");
+    edit(&w2, "c.txt", "L2\n");
+    let (group2, tickets2) = OrderedMergeGroup::new(3);
+    let mut iter2 = tickets2.into_iter();
+    let t0 = iter2.next().unwrap();
+    let t1 = iter2.next().unwrap();
+    let t2 = iter2.next().unwrap();
+
+    std::thread::scope(|scope| {
+        let h0 = scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            t0.finish("Worker0", w0, MergeMode::Patch, true)
+        });
+        let h1 = scope.spawn(move || {
+            // Early abort/failure before lane 0 completes.
+            t1.skip("Worker1", "aborted");
+        });
+        let h2 = scope.spawn(move || t2.finish("Worker2", w2, MergeMode::Patch, true));
+        assert!(matches!(h0.join().unwrap().0, Merged::Clean { .. }));
+        h1.join().unwrap();
+        assert!(matches!(h2.join().unwrap().0, Merged::Clean { .. }));
+    });
+    assert_eq!(s2.read("b.txt"), "L0\n");
+    assert_eq!(s2.read("c.txt"), "L2\n");
+    let outcomes2 = group2.outcomes();
+    assert!(matches!(&outcomes2[0].status, LaneMergeStatus::Clean { .. }));
+    assert!(matches!(&outcomes2[1].status, LaneMergeStatus::Skipped { reason } if reason == "aborted"));
+    assert!(matches!(&outcomes2[2].status, LaneMergeStatus::Clean { .. }));
+}
+
+#[test]
+fn ordered_merge_group_rechecks_abort_after_wait_turn_and_skips_merge() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let s = Scratch::repo();
+    let w0 = Isolation::create(&s.project(), &s.worktrees(), "Worker0").unwrap();
+    let w1 = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    edit(&w0, "b.txt", "LANE_0\n");
+    edit(&w1, "aborted_lane1.txt", "SHOULD_NOT_MERGE\n");
+
+    let aborted = Arc::new(AtomicBool::new(false));
+    let (group, tickets) = OrderedMergeGroup::new(2);
+    let mut iter = tickets.into_iter();
+    let t0 = iter.next().unwrap();
+    let t1 = iter.next().unwrap();
+
+    let (m0, m1) = std::thread::scope(|scope| {
+        let aborted0 = aborted.clone();
+        let h0 = scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            // Simulate user cancellation while lane 1 is blocked in `wait_turn(1)`.
+            aborted0.store(true, Ordering::SeqCst);
+            t0.finish_with_snapshot("Worker0", w0, MergeMode::Patch, true, false, || false)
+        });
+        let aborted1 = aborted.clone();
+        let h1 =
+            scope.spawn(move || t1.finish_with_snapshot("Worker1", w1, MergeMode::Patch, true, true, || aborted1.load(Ordering::SeqCst)));
+        (h0.join().unwrap(), h1.join().unwrap())
+    });
+
+    assert!(matches!(m0.0, Merged::Clean { .. }), "{:?}", m0.0);
+    assert!(matches!(m1.0, Merged::Unmerged { .. }), "aborted lane 1 must not merge: {:?}", m1.0);
+    assert!(m1.2.is_none(), "aborted lane 1 must not capture localization snapshot");
+    assert_eq!(s.read("b.txt"), "LANE_0\n");
+    assert!(!s.project().join("aborted_lane1.txt").exists(), "aborted lane 1 file must not land in main tree");
+    let outcomes = group.outcomes();
+    assert!(matches!(&outcomes[1].status, LaneMergeStatus::Unmerged { .. }), "{:?}", outcomes);
+}
