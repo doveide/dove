@@ -1,7 +1,7 @@
 //! What doves say to each other: JSON frames, each behind its length as a
 //! big-endian u32.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use anyhow::{Result, bail};
 use iroh::endpoint::{ReadExactError, RecvStream};
@@ -73,6 +73,171 @@ pub(crate) fn encode(frame: &Frame) -> Option<Bytes> {
 
 pub(crate) fn encode_payload(from: Option<&PeerId>, to: Option<&PeerId>, payload: &Value) -> Option<Bytes> {
     encode_with(&PayloadRef { from, to, payload })
+}
+
+/// Encode a `Frame::Payload` directly from already-serialized JSON bytes for
+/// `payload`, avoiding a `serde_json::Value` DOM round-trip on bulk paths.
+pub(crate) fn encode_raw_payload(from: Option<&PeerId>, to: Option<&PeerId>, raw_payload: &[u8]) -> Option<Bytes> {
+    let mut out = Vec::with_capacity(4 + 64 + raw_payload.len());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(br#"{"t":"payload","from":"#);
+    if let Err(err) = serde_json::to_writer(&mut out, &from) {
+        log::warn!("Live Share: couldn't encode a frame: {err}");
+        return None;
+    }
+    out.extend_from_slice(br#","to":"#);
+    if let Err(err) = serde_json::to_writer(&mut out, &to) {
+        log::warn!("Live Share: couldn't encode a frame: {err}");
+        return None;
+    }
+    out.extend_from_slice(br#","payload":"#);
+    out.extend_from_slice(raw_payload);
+    out.push(b'}');
+    let len = out.len() - 4;
+    if len > BULK_CAP {
+        log::warn!("Live Share: dropped a {len}-byte payload (the limit is {BULK_CAP})");
+        return None;
+    }
+    out[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    Some(out.into())
+}
+
+/// Scan a top-level JSON `Frame::Payload` object without building a
+/// `serde_json::Value` DOM for its `"payload"` field. Returns `Ok(None)` for
+/// valid non-payload frame tags, `Ok(Some((to, payload_range)))` for a payload
+/// frame, or `Err` on malformed JSON.
+pub(crate) fn split_payload_frame(body: &[u8]) -> Result<Option<(Option<PeerId>, Range<usize>)>> {
+    let mut pos = skip_ws(body, 0);
+    if body.get(pos) != Some(&b'{') {
+        bail!("frame is not a JSON object");
+    }
+    pos = skip_ws(body, pos + 1);
+    let mut is_payload = false;
+    let mut saw_tag = false;
+    let mut to: Option<PeerId> = None;
+    let mut payload_range: Option<Range<usize>> = None;
+
+    if body.get(pos) == Some(&b'}') {
+        bail!("empty frame object");
+    }
+    loop {
+        let key_range = scan_string(body, pos)?;
+        let key: String = serde_json::from_slice(&body[key_range.clone()])?;
+        pos = skip_ws(body, key_range.end);
+        if body.get(pos) != Some(&b':') {
+            bail!("expected ':' after object key");
+        }
+        pos = skip_ws(body, pos + 1);
+        let val_range = scan_value(body, pos)?;
+        match key.as_str() {
+            "t" => {
+                let tag: String = serde_json::from_slice(&body[val_range.clone()])?;
+                saw_tag = true;
+                is_payload = tag == "payload";
+            }
+            "to" => {
+                to = serde_json::from_slice::<Option<PeerId>>(&body[val_range.clone()])?;
+            }
+            "payload" => {
+                payload_range = Some(val_range.clone());
+            }
+            _ => {
+                let _: serde::de::IgnoredAny = serde_json::from_slice(&body[val_range.clone()])?;
+            }
+        }
+        pos = skip_ws(body, val_range.end);
+        match body.get(pos) {
+            Some(b',') => pos = skip_ws(body, pos + 1),
+            Some(b'}') => {
+                pos = skip_ws(body, pos + 1);
+                break;
+            }
+            _ => bail!("expected ',' or '}}' in frame object"),
+        }
+    }
+    if pos != body.len() {
+        bail!("trailing bytes after frame JSON");
+    }
+    if !saw_tag {
+        bail!("missing frame tag");
+    }
+    if !is_payload {
+        return Ok(None);
+    }
+    let Some(range) = payload_range else {
+        bail!("payload frame missing payload field");
+    };
+    Ok(Some((to, range)))
+}
+
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        pos += 1;
+    }
+    pos
+}
+
+fn scan_string(bytes: &[u8], start: usize) -> Result<Range<usize>> {
+    if bytes.get(start) != Some(&b'"') {
+        bail!("expected JSON string");
+    }
+    let mut pos = start + 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'"' => return Ok(start..pos + 1),
+            b'\\' => {
+                pos += 2;
+                if pos > bytes.len() {
+                    bail!("unterminated JSON string escape");
+                }
+            }
+            0..=0x1f => bail!("unescaped control byte in JSON string"),
+            _ => pos += 1,
+        }
+    }
+    bail!("unterminated JSON string")
+}
+
+fn scan_value(bytes: &[u8], start: usize) -> Result<Range<usize>> {
+    match bytes.get(start) {
+        Some(b'"') => scan_string(bytes, start),
+        Some(b'{' | b'[') => {
+            let mut pos = start;
+            let mut depth = 0usize;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'"' => {
+                        let range = scan_string(bytes, pos)?;
+                        pos = range.end;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1).ok_or_else(|| anyhow::anyhow!("unbalanced closing bracket"))?;
+                        pos += 1;
+                        if depth == 0 {
+                            return Ok(start..pos);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                pos += 1;
+            }
+            bail!("unterminated JSON container")
+        }
+        Some(_) => {
+            let mut pos = start;
+            while pos < bytes.len() && !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
+                pos += 1;
+            }
+            if pos == start {
+                bail!("empty JSON value");
+            }
+            Ok(start..pos)
+        }
+        None => bail!("unexpected end of JSON"),
+    }
 }
 
 fn encode_with(value: &impl Serialize) -> Option<Bytes> {
@@ -167,6 +332,11 @@ pub mod fuzz {
         if let Frame::Payload { from, to, payload } = &frame {
             let sent = encode_payload(from.as_ref(), to.as_ref(), payload).expect("a payload that encoded once encodes");
             assert_eq!(*sent, *bytes, "a payload by reference encodes like the frame");
+            let (split_to, range) = split_payload_frame(&bytes[4..]).expect("encoded payload splits").expect("is payload");
+            assert_eq!(split_to.as_ref(), to.as_ref());
+            let raw_sent =
+                encode_raw_payload(from.as_ref(), to.as_ref(), &bytes[4 + range.start..4 + range.end]).expect("raw payload encodes");
+            assert_eq!(*raw_sent, *bytes, "raw payload encodes identically to Value payload");
         }
     }
 }
@@ -187,6 +357,29 @@ mod tests {
             let forwarded = encode_payload(None, None, &payload).unwrap();
             let Frame::Payload { payload, .. } = serde_json::from_slice(&forwarded[4..]).unwrap() else { panic!("not a payload") };
             assert_eq!(payload[0].as_f64(), Some(expected), "{sent} forwarded as");
+            // Zero-DOM raw forwarding preserves floats bit-for-bit as well.
+            let (_, range) = split_payload_frame(body.as_bytes()).unwrap().unwrap();
+            let raw_fwd = encode_raw_payload(None, None, &body.as_bytes()[range]).unwrap();
+            let Frame::Payload { payload, .. } = serde_json::from_slice(&raw_fwd[4..]).unwrap() else { panic!("not a payload") };
+            assert_eq!(payload[0].as_f64(), Some(expected), "{sent} raw-forwarded as");
         }
+    }
+
+    #[test]
+    fn split_payload_frame_extracts_target_and_rejects_malformed_json() {
+        let to = PeerId::from("abcd1234");
+        let body = r#"{"payload":{"nested":[1,"a\"b}","true"]},"to":"abcd1234","t":"payload","from":null}"#;
+        let (parsed_to, range) = split_payload_frame(body.as_bytes()).unwrap().unwrap();
+        assert_eq!(parsed_to, Some(to.clone()));
+        assert_eq!(&body[range.clone()], r#"{"nested":[1,"a\"b}","true"]}"#);
+        let raw = encode_raw_payload(Some(&PeerId::from("sender1")), parsed_to.as_ref(), &body.as_bytes()[range]).unwrap();
+        let decoded: Frame = serde_json::from_slice(&raw[4..]).unwrap();
+        assert!(matches!(decoded, Frame::Payload { from: Some(f), to: Some(t), .. } if f == PeerId::from("sender1") && t == to));
+
+        // Non-payload frame returns Ok(None).
+        assert!(split_payload_frame(br#"{"t":"ping","nonce":7}"#).unwrap().is_none());
+        // Malformed frames return Err.
+        assert!(split_payload_frame(br#"{"t":"payload""#).is_err());
+        assert!(split_payload_frame(br#"{"t":"payload","payload":{"unterminated":1}"#).is_err());
     }
 }

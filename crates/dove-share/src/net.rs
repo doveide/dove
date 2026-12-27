@@ -109,6 +109,16 @@ pub(crate) enum Net {
         wire: u64,
         frame: Frame,
     },
+    /// Host bulk payload pre-scanned off the actor loop: `forwarded` is built
+    /// directly from raw payload bytes without rebuilding a `Value` DOM, and
+    /// `host_value` is parsed only when the host itself is a recipient.
+    BulkPayload {
+        peer: PeerId,
+        wire: u64,
+        to: Option<PeerId>,
+        forwarded: Option<Bytes>,
+        host_value: Option<serde_json::Value>,
+    },
     /// The connection is gone.
     Gone {
         peer: PeerId,
@@ -238,6 +248,60 @@ impl Wire {
             return false;
         };
         self.bulk_out.send((bytes, held)).is_ok()
+    }
+
+    /// Takes a guest's bulk streams on the host, avoiding `serde_json::Value`
+    /// DOM rebuilds when forwarding payloads to other guests, and raises the
+    /// ordered control-stream frame cap for the admitted peer.
+    pub(crate) fn accept_bulk_host(&mut self, peer: PeerId, host_id: PeerId, net: &mpsc::UnboundedSender<Net>) {
+        self.allow_large_frames();
+        let (conn, wire, net) = (self.conn.clone(), self.id, net.clone());
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BULK));
+        self.tasks.push(tokio::spawn(async move {
+            loop {
+                let Ok(permit) = slots.clone().acquire_owned().await else {
+                    break;
+                };
+                let Ok(mut stream) = conn.accept_uni().await else {
+                    break;
+                };
+                let (peer, host_id, net) = (peer.clone(), host_id.clone(), net.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match tokio::time::timeout(BULK_READ_TIMEOUT, frame::read_raw(&mut stream, BULK_CAP)).await {
+                        Ok(Ok(Some(body))) => match frame::split_payload_frame(&body) {
+                            Ok(Some((to, range))) => {
+                                let raw = &body[range];
+                                let for_host = to.is_none() || to.as_ref() == Some(&host_id);
+                                let for_guests = to.is_none() || (to.as_ref() != Some(&host_id) && to.as_ref() != Some(&peer));
+                                let host_value = if for_host {
+                                    match serde_json::from_slice::<serde_json::Value>(raw) {
+                                        Ok(value) => Some(value),
+                                        Err(err) => {
+                                            log::debug!("Live Share: invalid bulk payload from {peer}: {err:#}");
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    if let Err(err) = serde_json::from_slice::<serde::de::IgnoredAny>(raw) {
+                                        log::debug!("Live Share: invalid bulk payload from {peer}: {err:#}");
+                                        return;
+                                    }
+                                    None
+                                };
+                                let forwarded = if for_guests { frame::encode_raw_payload(Some(&peer), to.as_ref(), raw) } else { None };
+                                let _ = net.send(Net::BulkPayload { peer, wire, to, forwarded, host_value });
+                            }
+                            Ok(None) => {}
+                            Err(err) => log::debug!("Live Share: a bulk payload from {peer} broke off: {err:#}"),
+                        },
+                        Ok(Ok(None)) => {}
+                        Ok(Err(err)) => log::debug!("Live Share: a bulk payload from {peer} broke off: {err:#}"),
+                        Err(_) => log::debug!("Live Share: a bulk payload from {peer} timed out"),
+                    }
+                });
+            }
+        }));
     }
 
     /// Takes the peer's bulk streams from now on, bounded by a concurrency cap,

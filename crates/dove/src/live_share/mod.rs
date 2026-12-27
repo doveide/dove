@@ -61,6 +61,9 @@ const CHECK_DEBOUNCE: Duration = Duration::from_secs(1);
 const AGENTS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the team is looked at for changes to redraw and recheck.
 const TICK: Duration = Duration::from_secs(1);
+/// Calm fallback interval for re-collecting local `WorkState` on periodic
+/// `ProjectEvent::Tick` when no git/file/agent change event fired.
+const WORK_FALLBACK_POLL: Duration = Duration::from_secs(15);
 
 /// What the host's teammate does with the link, and what happens then.
 const TEAMMATE_STEPS: &str = "Send the link to your teammate. They open their own clone of this repository in dove, run Join Live Share \
@@ -116,6 +119,12 @@ pub(crate) struct Live {
     work_seq: Arc<AtomicU64>,
     collecting: bool,
     collect_again: bool,
+    /// Last collected & broadcast `WorkState` digest and pre-encoded JSON bytes,
+    /// reused on peer joins/resends and used to skip redundant re-encoding.
+    sent_work: Option<(u64, Arc<[u8]>)>,
+    /// When local work was last collected (throttles idle `ProjectEvent::Tick`
+    /// fallback scans).
+    last_collected: Option<Instant>,
     /// Why this dove's work can't be collected.
     work_error: Option<SharedString>,
     /// Files whose versions would conflict with a teammate's, as of the
@@ -574,10 +583,11 @@ impl LiveShare {
     }
 
     fn project_event(&mut self, event: &ProjectEvent, cx: &mut Context<Self>) {
-        if matches!(event, ProjectEvent::GitChanged | ProjectEvent::Tick)
-            && let State::On(live) = &mut self.state
-        {
-            live.collect(cx);
+        let State::On(live) = &mut self.state else { return };
+        match event {
+            ProjectEvent::GitChanged | ProjectEvent::FilesChanged => live.collect(cx),
+            ProjectEvent::Tick if live.last_collected.is_none_or(|at| at.elapsed() >= WORK_FALLBACK_POLL) => live.collect(cx),
+            _ => {}
         }
     }
 
@@ -590,13 +600,21 @@ impl LiveShare {
         }
     }
 
-    fn collected(&mut self, generation: u64, result: anyhow::Result<()>, cx: &mut Context<Self>) {
+    fn collected(&mut self, generation: u64, result: anyhow::Result<Option<(u64, Arc<[u8]>)>>, cx: &mut Context<Self>) {
         let State::On(live) = &mut self.state else { return };
         if live.generation != generation {
             return;
         }
         live.collecting = false;
-        let error = result.err().map(|err| SharedString::from(format!("{err:#}")));
+        live.last_collected = Some(Instant::now());
+        let error = match result {
+            Ok(Some(sent)) => {
+                live.sent_work = Some(sent);
+                None
+            }
+            Ok(None) => None,
+            Err(err) => Some(SharedString::from(format!("{err:#}"))),
+        };
         if error.is_some() && error != live.work_error {
             log::warn!("live share: can't collect the work in {}: {}", live.root.display(), error.as_deref().unwrap_or_default());
         }
@@ -662,12 +680,35 @@ impl LiveShare {
 
 /// Feed `session`'s events to the service, decoding payloads on the
 /// background executor, and tick once a second, until the session ends.
+/// Bulk `work` payloads decode on an independent ordered channel so small
+/// `mail`, `agents`, and `ping`/`pong` messages never head-of-line block
+/// behind a multi-megabyte `WorkState` JSON parse.
 fn listen(session: &Session, generation: u64, cx: &mut Context<LiveShare>) {
     let events = session.events();
+    let (work_tx, work_rx) = smol::channel::unbounded::<(PeerId, serde_json::Value)>();
+    cx.spawn(async move |this, cx| {
+        while let Ok((from, payload)) = work_rx.recv().await {
+            match cx.background_spawn(async move { serde_json::from_value::<TeamPayload>(payload) }).await {
+                Ok(payload) => {
+                    if this.update(cx, |this, cx| this.on_event(generation, Incoming::Payload(from, payload), cx)).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    log::warn!("live share: a work payload from {from} isn't one this dove reads: {err}");
+                }
+            }
+        }
+    })
+    .detach();
     cx.spawn(async move |this, cx| {
         while let Ok(event) = events.recv().await {
             let incoming = match event {
                 ShareEvent::Payload { from, payload } => {
+                    if payload.get("t").and_then(serde_json::Value::as_str) == Some("work") {
+                        let _ = work_tx.try_send((from, payload));
+                        continue;
+                    }
                     match cx.background_spawn(async move { serde_json::from_value::<TeamPayload>(payload) }).await {
                         Ok(payload) => Incoming::Payload(from, payload),
                         Err(err) => {
@@ -682,6 +723,7 @@ fn listen(session: &Session, generation: u64, cx: &mut Context<LiveShare>) {
                 return;
             }
         }
+        drop(work_tx);
         let _ = this.update(cx, |this, cx| this.on_event(generation, Incoming::Closed, cx));
     })
     .detach();
@@ -726,6 +768,8 @@ impl Live {
             )),
             collecting: false,
             collect_again: false,
+            sent_work: None,
+            last_collected: None,
             work_error: None,
             conflicts: Vec::new(),
             refreshing: false,
@@ -743,6 +787,7 @@ impl Live {
     /// Share the repository: its team, and teammates' agents on the bus.
     fn open_team(&mut self) {
         let team = registry().open(&self.root);
+        team.set_me(self.session.me().id.as_str());
         self.bridge = Some(Arc::new(Bridge::start(team.clone(), Arc::new(ShareLink(self.session.clone())))));
         self.team = Some(team);
     }
@@ -948,15 +993,25 @@ impl Live {
     }
 
     /// Send this dove's last collected work to `to` (everyone: `None`),
-    /// who may not have it.
+    /// reusing the cached JSON bytes when unchanged so peer joins never
+    /// re-encode megabytes of `WorkState`.
     fn resend_work(&self, to: Option<PeerId>, cx: &mut Context<LiveShare>) {
+        if let Some((_, raw)) = &self.sent_work {
+            self.session.send_bulk_raw(to.as_ref(), raw.clone());
+            return;
+        }
         let Some(mine) = self.team.as_ref().and_then(|team| team.mine()) else { return };
         let session = self.session.clone();
-        cx.background_spawn(async move { session.send_bulk(to.as_ref(), work::work_value(&mine)) }).detach();
+        cx.background_spawn(async move {
+            if let Some(raw) = work::work_json(&mine) {
+                session.send_bulk_raw(to.as_ref(), raw);
+            }
+        })
+        .detach();
     }
 
-    /// Collect this dove's work on the background executor; when it changed,
-    /// it's the team's and goes to everyone.
+    /// Collect this dove's work on the background executor; when its digest
+    /// changed, encode once to raw JSON bytes, update the team, and broadcast.
     fn collect(&mut self, cx: &mut Context<LiveShare>) {
         let Some(team) = self.team.clone() else { return };
         if self.collecting {
@@ -965,17 +1020,21 @@ impl Live {
         }
         self.collecting = true;
         self.collect_again = false;
+        let last_digest = self.sent_work.as_ref().map(|(digest, _)| *digest);
         let (root, session, generation, work_seq) = (self.root.clone(), self.session.clone(), self.generation, self.work_seq.clone());
         let task = cx.background_spawn(async move {
             let mut state = work::collect(&root)?;
-            if team.mine().is_some_and(|mine| work::same_work(&mine, &state)) {
-                return Ok(());
+            let digest = work::work_digest(&state);
+            if last_digest == Some(digest) && team.mine().is_some_and(|mine| work::same_work(&mine, &state)) {
+                return Ok(None);
             }
             state.seq = work_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let value = work::work_value(&state);
+            let raw = work::work_json(&state);
             team.set_mine(state);
-            session.send_bulk(None, value);
-            anyhow::Ok(())
+            if let Some(raw) = &raw {
+                session.send_bulk_raw(None, raw.clone());
+            }
+            anyhow::Ok(raw.map(|raw| (digest, raw)))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;

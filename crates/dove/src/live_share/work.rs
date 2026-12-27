@@ -2,7 +2,10 @@
 //! work state ([`workstate::collect`]) turned into the wire's [`WorkState`].
 
 use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
     path::Path,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,6 +15,7 @@ use dove_agent::team::wire::{
 };
 use dove_git::workstate::{self, Blob, Caps, ChangedFile, FileKind, WorkFiles};
 use serde::Serialize;
+#[cfg(test)]
 use serde_json::Value;
 
 /// As much as one [`WorkState`] may carry.
@@ -82,15 +86,54 @@ pub(crate) fn same_work(a: &WorkState, b: &WorkState) -> bool {
         && a.files == b.files
 }
 
+/// Fast content digest of `state` (excluding `at_ms`), using each file's
+/// precomputed xxh64 hashes instead of rescanning megabytes of text.
+pub(crate) fn work_digest(state: &WorkState) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    state.repo.remotes.hash(&mut hasher);
+    state.repo.root.hash(&mut hasher);
+    state.branch.hash(&mut hasher);
+    state.head.hash(&mut hasher);
+    state.default_ref.hash(&mut hasher);
+    state.base.hash(&mut hasher);
+    state.ahead.hash(&mut hasher);
+    state.behind.hash(&mut hasher);
+    state.truncated.hash(&mut hasher);
+    state.files.len().hash(&mut hasher);
+    for file in &state.files {
+        file.path.hash(&mut hasher);
+        file.old_path.hash(&mut hasher);
+        std::mem::discriminant(&file.kind).hash(&mut hasher);
+        file.base.as_ref().map(|f| (f.hash, f.text.is_some())).hash(&mut hasher);
+        file.current.as_ref().map(|f| (f.hash, f.text.is_some())).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The wire's `TeamPayload::Work`, borrowing `state`.
+#[derive(Serialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum Payload<'a> {
+    Work(&'a WorkState),
+}
+
+/// `TeamPayload::Work(state)` serialized directly to JSON bytes, avoiding an
+/// intermediate `serde_json::Value` DOM allocation and cheap to share across
+/// broadcasts and resends via `Arc<[u8]>`.
+pub(crate) fn work_json(state: &WorkState) -> Option<Arc<[u8]>> {
+    match serde_json::to_vec(&Payload::Work(state)) {
+        Ok(bytes) => Some(bytes.into()),
+        Err(err) => {
+            log::warn!("live share: can't encode work state: {err}");
+            None
+        }
+    }
+}
+
 /// `TeamPayload::Work(state)` as JSON, without copying the state into a
 /// payload first.
+#[cfg(test)]
 pub(crate) fn work_value(state: &WorkState) -> Value {
-    /// The wire's `TeamPayload`, borrowing.
-    #[derive(Serialize)]
-    #[serde(tag = "t", rename_all = "snake_case")]
-    enum Payload<'a> {
-        Work(&'a WorkState),
-    }
     serde_json::to_value(Payload::Work(state)).unwrap_or(Value::Null)
 }
 
@@ -224,13 +267,24 @@ mod tests {
     }
 
     #[test]
-    fn work_value_is_the_wires_work_payload() {
+    fn work_value_and_work_json_match_the_wires_work_payload() {
         let state = work_state(
             files(vec![ChangedFile { path: "a".into(), old_path: None, kind: FileKind::Added, base: None, current: Some(blob(b"1\n")) }]),
             9,
         );
         let payload: TeamPayload = serde_json::from_value(work_value(&state)).unwrap();
         assert_eq!(payload, TeamPayload::Work(state.clone()));
-        assert_eq!(work_value(&state), serde_json::to_value(TeamPayload::Work(state)).unwrap());
+        assert_eq!(work_value(&state), serde_json::to_value(TeamPayload::Work(state.clone())).unwrap());
+        let raw = work_json(&state).unwrap();
+        let decoded: TeamPayload = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, TeamPayload::Work(state.clone()));
+
+        // Digest ignores `at_ms` and changes on content/metadata changes.
+        let mut later = state.clone();
+        later.at_ms = 999;
+        assert_eq!(work_digest(&state), work_digest(&later));
+        let mut edited = later;
+        edited.files[0].current = Some(FileText::new(b"2\n"));
+        assert_ne!(work_digest(&state), work_digest(&edited));
     }
 }

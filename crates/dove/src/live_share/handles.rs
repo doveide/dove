@@ -2,6 +2,8 @@
 //! dove in a session works them out from the same people, so they match on
 //! every side.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 /// The handle `name` gives on its own: its first word, lowercased, keeping
 /// ASCII letters, digits and `-`.
 fn base(name: &str) -> String {
@@ -12,22 +14,69 @@ fn base(name: &str) -> String {
 }
 
 /// The handle of each of `people` (`(id, name)`, everyone in the session,
-/// this dove too), in their order. People whose names give the same handle
-/// each get `-` and the first four characters of their id.
+/// this dove too), in their order.
+///
+/// Handles are guaranteed globally unique across `people` and invariant under
+/// reordering: any colliding peers append `-` and an increasing lowercase
+/// prefix of their peer id (starting at 4 characters and extending until every
+/// handle in the session is unique, including against adversarial names like
+/// `"alice-ab12"` or peers sharing a 4-character id prefix).
 pub(crate) fn assign(people: &[(&str, &str)]) -> Vec<String> {
     let bases: Vec<String> = people.iter().map(|(_, name)| base(name)).collect();
-    bases
-        .iter()
-        .zip(people)
-        .map(|(handle, (id, _))| {
-            if bases.iter().filter(|other| *other == handle).count() > 1 {
-                let short: String = id.chars().take(4).collect::<String>().to_ascii_lowercase();
-                format!("{handle}-{short}")
-            } else {
-                handle.clone()
+    let ids: Vec<String> =
+        people.iter().map(|(id, _)| id.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()).collect();
+    let mut suffix_lens = vec![0usize; people.len()];
+    let mut handles = bases.clone();
+
+    loop {
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(handles.len());
+        for handle in &handles {
+            *counts.entry(handle.as_str()).or_default() += 1;
+        }
+        let mut collided = Vec::new();
+        for (ix, handle) in handles.iter().enumerate() {
+            if counts[handle.as_str()] > 1 {
+                collided.push(ix);
             }
-        })
-        .collect()
+        }
+        if collided.is_empty() {
+            return handles;
+        }
+        let mut progressed = false;
+        for &ix in &collided {
+            let max_len = ids[ix].len();
+            let next_len = if suffix_lens[ix] == 0 { 4.min(max_len) } else { (suffix_lens[ix] + 1).min(max_len) };
+            if next_len > suffix_lens[ix] {
+                suffix_lens[ix] = next_len;
+                handles[ix] = format!("{}-{}", bases[ix], &ids[ix][..next_len]);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            // Every colliding entry has exhausted its id characters; break ties
+            // deterministically and order-independently by `(id, name)`.
+            let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for &ix in &collided {
+                groups.entry(handles[ix].clone()).or_default().push(ix);
+            }
+            let mut used: HashSet<String> = handles.iter().cloned().collect();
+            for (handle, mut members) in groups {
+                members.sort_by(|&a, &b| (people[a].0, people[a].1).cmp(&(people[b].0, people[b].1)));
+                for ix in members.into_iter().skip(1) {
+                    let mut n = 2usize;
+                    let candidate = loop {
+                        let candidate = format!("{handle}-{n}");
+                        if used.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                        n += 1;
+                    };
+                    handles[ix] = candidate;
+                }
+            }
+            return handles;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -71,5 +120,41 @@ mod tests {
     fn a_clash_resolves_when_one_leaves() {
         assert_eq!(assign(&[("a1a1", "Alice"), ("a2a2", "Alice")]), ["alice-a1a1", "alice-a2a2"]);
         assert_eq!(assign(&[("a1a1", "Alice")]), ["alice"]);
+    }
+
+    #[test]
+    fn adversarial_peer_name_matching_disambiguated_handle_stays_unique() {
+        let people = [("ab12ffff", "Alice"), ("cd34eeee", "Alice"), ("99990000", "alice-ab12")];
+        let handles = assign(&people);
+        let unique: HashSet<&String> = handles.iter().collect();
+        assert_eq!(unique.len(), 3, "expected 3 unique handles, got {handles:?}");
+        assert_eq!(handles, ["alice-ab12f", "alice-cd34", "alice-ab12-9999"]);
+
+        // Order-independent across permutations.
+        let reversed = [people[2], people[1], people[0]];
+        let rev_handles = assign(&reversed);
+        assert_eq!(rev_handles, ["alice-ab12-9999", "alice-cd34", "alice-ab12f"]);
+    }
+
+    #[test]
+    fn peers_sharing_four_hex_prefix_extend_until_unique() {
+        let people = [("ab120001", "Alice"), ("ab120002", "Alice")];
+        let handles = assign(&people);
+        assert_eq!(handles, ["alice-ab120001", "alice-ab120002"]);
+
+        // Also unique when a third peer adversarially claims an intermediate prefix.
+        let chain = [("ab120001", "Alice"), ("ab129999", "Alice"), ("11112222", "alice-ab120")];
+        let handles = assign(&chain);
+        let unique: HashSet<&String> = handles.iter().collect();
+        assert_eq!(unique.len(), 3, "expected 3 unique handles, got {handles:?}");
+        assert_eq!(handles, ["alice-ab1200", "alice-ab129", "alice-ab120-1111"]);
+    }
+
+    #[test]
+    fn exhausted_or_empty_ids_still_produce_unique_handles() {
+        let people = [("", "Alice"), ("", "Alice"), ("1234", "alice-2")];
+        let handles = assign(&people);
+        let unique: HashSet<&String> = handles.iter().collect();
+        assert_eq!(unique.len(), 3, "expected 3 unique handles, got {handles:?}");
     }
 }
