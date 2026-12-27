@@ -95,6 +95,10 @@ pub struct AppState {
     /// The Dove build (`version+commit`) last launched, for "What's new" notices.
     #[serde(deserialize_with = "super::lenient", skip_serializing_if = "Option::is_none")]
     pub last_seen_build: Option<String>,
+    /// Whether the flow canvas's hint on how to move and zoom was dismissed,
+    /// or the canvas moved by hand.
+    #[serde(deserialize_with = "super::lenient")]
+    pub flow_canvas_hint_done: bool,
     /// Desktop dock monitor placement geometry.
     #[serde(deserialize_with = "super::lenient", skip_serializing_if = "DockPlacementState::is_empty")]
     pub desktop_dock: DockPlacementState,

@@ -430,7 +430,12 @@ impl FlowEditor {
             self.set_mode(Mode::Runs, window, cx);
         }
         window.dispatch_action(Box::new(crate::actions::ShowAgentsView), cx);
-        focus.focus(window, cx);
+        // After the action, which runs deferred: switching to the view focuses
+        // its page, and the canvas's keys (Space) would do nothing until a click.
+        // On the Runs tab this canvas isn't drawn.
+        if self.mode == Mode::Edit {
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+        }
         cx.notify();
     }
 
