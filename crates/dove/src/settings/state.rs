@@ -89,6 +89,9 @@ pub struct AppState {
     /// Width of the Agents board's open task column (`None` until dragged).
     #[serde(deserialize_with = "super::lenient", skip_serializing_if = "Option::is_none")]
     pub agents_task_width: Option<f32>,
+    /// Width of the flow editor's left panel (`None` until dragged).
+    #[serde(deserialize_with = "super::lenient", skip_serializing_if = "Option::is_none")]
+    pub flow_left_width: Option<f32>,
     /// Floating browser live view position and size (`None` until moved/resized).
     #[serde(deserialize_with = "super::lenient", skip_serializing_if = "Option::is_none")]
     pub browser_view: Option<crate::browser_live::Place>,
