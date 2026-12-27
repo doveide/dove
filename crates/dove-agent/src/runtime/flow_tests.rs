@@ -2120,3 +2120,89 @@ fn switching_default_team_globally_and_per_project_updates_new_sessions() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nested_flow_tasks_yield_seats_in_blocking_task_and_wait_agents() {
+    let dir = scratch();
+    // Orchestrator -> Sub (copies 2) -> Leaf (copies 2), with max_agents = 2.
+    let nodes = vec![
+        agent("lead", "teamLead", "Orchestrator", "Plans the work.", &["terminal"], 1, None),
+        agent("sub", "agent", "Sub", "Delegates to a leaf.", &[], 2, None),
+        agent("leaf", "agent", "Leaf", "Does leaf work.", &[], 2, None),
+    ];
+    let wires =
+        vec![wire("w1", "handsWorkTo", ("lead", "hands"), ("sub", "task")), wire("w2", "handsWorkTo", ("sub", "hands"), ("leaf", "task"))];
+    let path = flow_file(&dir, "NestedSeats", nodes, wires, json!({ "maxAgents": 2, "maxDepth": 3 }));
+
+    // Force both depth-1 Sub agents to hold both global seats simultaneously
+    // before either spawns its depth-2 Leaf child, and force both depth-2
+    // Leaves to hold both global seats simultaneously before either finishes
+    // so both Sub1 (blocking task) and Sub2 (wait_agents) must yield their
+    // seats concurrently and Leaf2 finishes while Sub2 is inside wait_agents.
+    let both_subs_active = Arc::new(std::sync::Barrier::new(2));
+    let both_leaves_active = Arc::new(std::sync::Barrier::new(2));
+    let script = move |ctx: &Context| {
+        let done = results(ctx);
+        match me(ctx).as_str() {
+            "Flock" if done.is_empty() => tool(
+                "task",
+                json!({
+                    "context": "",
+                    "blocking": true,
+                    "tasks": [
+                        { "agent": "sub", "task": "branch 1", "name": "Sub1" },
+                        { "agent": "sub", "task": "branch 2", "name": "Sub2" }
+                    ]
+                }),
+            ),
+            "Flock" => say("all nested tasks done"),
+            // Sub1 uses blocking `task(blocking: true)` (Spawner::run_batch).
+            "Sub1" if done.is_empty() => {
+                both_subs_active.wait();
+                tool(
+                    "task",
+                    json!({
+                        "context": "",
+                        "blocking": true,
+                        "tasks": [{ "agent": "leaf", "task": "leaf 1", "name": "Leaf1" }]
+                    }),
+                )
+            }
+            "Sub1" => tool("yield", json!({ "result": format!("sub1 got: {}", done[0].1) })),
+            // Sub2 uses background `task` + `wait_agents` (FlockTool::wait_agents).
+            "Sub2" if done.is_empty() => {
+                both_subs_active.wait();
+                tool(
+                    "task",
+                    json!({
+                        "context": "",
+                        "blocking": false,
+                        "tasks": [{ "agent": "leaf", "task": "leaf 2", "name": "Leaf2" }]
+                    }),
+                )
+            }
+            "Sub2" if !done.iter().any(|(name, text, _)| name == "wait_agents" && text.contains("leaf2-ok")) => {
+                tool("wait_agents", json!({ "names": ["Leaf2"], "timeout_seconds": 30 }))
+            }
+            "Sub2" => tool("yield", json!({ "result": "sub2 got leaf2-ok" })),
+            "Leaf1" => {
+                both_leaves_active.wait();
+                tool("yield", json!({ "result": "leaf1-ok" }))
+            }
+            "Leaf2" => {
+                both_leaves_active.wait();
+                tool("yield", json!({ "result": "leaf2-ok" }))
+            }
+            other => panic!("unexpected agent: {other}"),
+        }
+    };
+
+    let started = Instant::now();
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, script);
+    h.until_idle();
+    h.prompt("run nested");
+    h.until_settled();
+    assert!(started.elapsed() < Duration::from_secs(15), "nested flow stalled for {:?}", started.elapsed());
+    let report = &results(&h.last_of("Flock"))[0].1;
+    assert!(report.contains("leaf1-ok") && report.contains("sub2 got leaf2-ok"), "{report}");
+}

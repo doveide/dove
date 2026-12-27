@@ -14,7 +14,10 @@ use dove_llm::{Json, ToolSpec};
 use serde_json::json;
 
 use super::{Tier, Tool, ToolCx, ToolOutput, ToolTier, task::fit_report, util};
-use crate::subagent::bus::{AgentsWaited, Asked, BRIEF, Member, Sent, Stored, parse_message_ref};
+use crate::{
+    flow::SeatHandle,
+    subagent::bus::{AgentsWaited, Asked, BRIEF, Member, Sent, Stored, parse_message_ref},
+};
 
 /// `inbox`'s longest wait.
 pub(crate) const MAX_INBOX_WAIT_SECS: u64 = 60;
@@ -53,9 +56,10 @@ pub(crate) fn wait_agents_spec() -> ToolSpec {
     spec_for(Kind::WaitAgents)
 }
 
-/// The coordination tools for `member`.
-pub(crate) fn flock_tools(member: &Arc<Member>) -> Vec<Arc<dyn Tool>> {
-    let tool = |kind| Arc::new(FlockTool { kind, member: member.clone() }) as Arc<dyn Tool>;
+/// The coordination tools for `member` (with its flow `seat`, if any, so
+/// blocking waits release the seat while parked).
+pub(crate) fn flock_tools(member: &Arc<Member>, seat: Option<SeatHandle>) -> Vec<Arc<dyn Tool>> {
+    let tool = |kind| Arc::new(FlockTool { kind, member: member.clone(), seat: seat.clone() }) as Arc<dyn Tool>;
     [
         Kind::Message,
         Kind::Inbox,
@@ -96,6 +100,7 @@ enum Kind {
 struct FlockTool {
     kind: Kind,
     member: Arc<Member>,
+    seat: Option<SeatHandle>,
 }
 
 const MESSAGE: &str = "Send a message to other agents of this Flock run. Use it when someone else's work depends on \
@@ -358,6 +363,7 @@ impl FlockTool {
                 .join("\n\n"));
         }
         let wait = util::num_arg(args, "wait_seconds").map_or(0, |n| n.max(0.0) as u64).min(MAX_INBOX_WAIT_SECS);
+        let _yielded = (wait > 0).then(|| self.seat.as_ref().map(|seat| seat.yield_seat(cx.abort))).flatten();
         let rows = self.member.inbox(unread_only, limit, Duration::from_secs(wait), cx.abort)?;
         if rows.is_empty() {
             return Ok(match (unread_only, wait) {
@@ -376,6 +382,7 @@ impl FlockTool {
             .map(|list| list.iter().filter_map(Json::as_str).map(str::to_owned).collect())
             .unwrap_or_default();
         let timeout = util::num_arg(args, "timeout_seconds").map_or(AGENTS_WAIT_SECS, |n| n.max(1.0) as u64).min(MAX_AGENTS_WAIT_SECS);
+        let _yielded = self.seat.as_ref().map(|seat| seat.yield_seat(cx.abort));
         let waited = self.member.wait_agents(&names, Duration::from_secs(timeout), cx.abort)?;
         Ok(render_waited(&waited, timeout, cx))
     }
@@ -390,6 +397,7 @@ impl FlockTool {
         let to = util::str_arg(args, "to").unwrap_or_default();
         let question = util::str_arg(args, "question").unwrap_or_default();
         let timeout = util::num_arg(args, "timeout_seconds").map_or(ASK_WAIT_SECS, |n| n.max(1.0) as u64).min(MAX_ASK_WAIT_SECS);
+        let _yielded = self.seat.as_ref().map(|seat| seat.yield_seat(cx.abort));
         match self.member.ask(to, question, Duration::from_secs(timeout), cx.abort)? {
             Asked::Answered { question, answer } => {
                 Ok(format!("@{} answered question #{question} (answer #{}):\n{}", answer.from, answer.id, answer.body))
@@ -591,7 +599,7 @@ mod tests {
         let hub = Hub::new();
         let root = hub.join_root(None, None, Arc::new(|_| {}));
         let worker = root.join_child("Worker1", "worker", "fake/m1", None);
-        let tools = flock_tools(&worker);
+        let tools = flock_tools(&worker, None);
         let names: Vec<String> = tools.iter().map(|tool| tool.spec().name).collect();
         assert_eq!(
             names,
@@ -611,7 +619,7 @@ mod tests {
                 "task_release"
             ]
         );
-        let lead_tools = flock_tools(&root);
+        let lead_tools = flock_tools(&root, None);
         let call = |tools: &[Arc<dyn Tool>], name: &str, args: Json| {
             let tool = tools.iter().find(|tool| tool.spec().name == name).unwrap();
             let output = h.run(&**tool, args);

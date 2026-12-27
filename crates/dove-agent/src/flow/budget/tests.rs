@@ -313,3 +313,143 @@ fn a_stop_by_you_is_never_a_budget_stop() {
     let Admit::Stop(why) = budget.try_reserve(0.1) else { panic!("stopped at its budget") };
     assert_eq!(why, "Stopped: the run spent its $1 budget.");
 }
+
+#[test]
+fn nested_tasks_yield_seats_and_never_exceed_max_agents() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let defs =
+        crate::subagent::discover_agents(&std::env::temp_dir().join("dove-gates-nested"), &std::env::temp_dir().join("dove-gates-nested"));
+    let mut compiled = super::super::compile::builtin(&defs, crate::roles::Routing::Inherit);
+    compiled.agents.get_mut("worker").unwrap().copies = 2;
+    compiled.agents.get_mut("runner").unwrap().copies = 2;
+    compiled.limits.max_agents = 2;
+    let gates = Arc::new(Gates::new(&compiled));
+    let sub_node: NodePath = "worker".into();
+    let leaf_node: NodePath = "runner".into();
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let bump = |active: &AtomicUsize, peak: &AtomicUsize| {
+        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        now
+    };
+
+    // Both depth-1 tasks acquire both global seats simultaneously before yielding.
+    let both_seated = Arc::new(Barrier::new(2));
+    let started = Instant::now();
+    let parents: Vec<_> = (0..2)
+        .map(|_| {
+            let gates = gates.clone();
+            let sub_node = sub_node.clone();
+            let leaf_node = leaf_node.clone();
+            let active = active.clone();
+            let peak = peak.clone();
+            let both_seated = both_seated.clone();
+            thread::spawn(move || {
+                let abort = AbortSignal::default();
+                let seat = gates.admit(&sub_node, &abort).expect("depth-1 admitted");
+                let cur = bump(&active, &peak);
+                assert!(cur <= 2, "exceeded max_agents before yield: {cur}");
+                both_seated.wait();
+                assert_eq!(gates.running(&sub_node), (2, 2));
+                both_seated.wait();
+
+                // Yield parent's seat while blocked waiting on a depth-2 child.
+                active.fetch_sub(1, Ordering::SeqCst);
+                let yielded = seat.yield_seat(&abort);
+                let child = {
+                    let gates = gates.clone();
+                    let leaf_node = leaf_node.clone();
+                    let active = active.clone();
+                    let peak = peak.clone();
+                    let abort = abort.clone();
+                    thread::spawn(move || {
+                        let leaf_seat = gates.admit(&leaf_node, &abort).expect("depth-2 admitted");
+                        let cur = bump(&active, &peak);
+                        assert!(cur <= 2, "exceeded max_agents during child: {cur}");
+                        assert!(gates.running(&leaf_node).1 <= 2);
+                        thread::sleep(Duration::from_millis(25));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        drop(leaf_seat);
+                    })
+                };
+                child.join().unwrap();
+                drop(yielded);
+
+                // Parent resumed with its seat re-acquired.
+                let cur = bump(&active, &peak);
+                assert!(cur <= 2, "exceeded max_agents after unpark: {cur}");
+                assert!(gates.running(&sub_node).1 <= 2);
+                active.fetch_sub(1, Ordering::SeqCst);
+                drop(seat);
+            })
+        })
+        .collect();
+
+    for parent in parents {
+        parent.join().unwrap();
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "nested seat test stalled for {:?}", started.elapsed());
+    assert!(peak.load(Ordering::SeqCst) <= 2, "peak active exceeded max_agents: {}", peak.load(Ordering::SeqCst));
+    assert_eq!(gates.running(&sub_node), (0, 0));
+    assert_eq!(gates.running(&leaf_node), (0, 0));
+}
+
+#[test]
+fn self_delegation_nested_yields_abort_and_panic_are_safe() {
+    let defs =
+        crate::subagent::discover_agents(&std::env::temp_dir().join("dove-gates-edge"), &std::env::temp_dir().join("dove-gates-edge"));
+    let mut compiled = super::super::compile::builtin(&defs, crate::roles::Routing::Inherit);
+    compiled.agents.get_mut("worker").unwrap().copies = 1;
+    compiled.limits.max_agents = 1;
+    let gates = Arc::new(Gates::new(&compiled));
+    let worker: NodePath = "worker".into();
+    let abort = AbortSignal::default();
+
+    // 1. Self-delegation with copies=1, max_agents=1: yielding frees both counts.
+    let parent = gates.admit(&worker, &abort).unwrap();
+    assert_eq!(gates.running(&worker), (1, 1));
+    {
+        let _y1 = parent.yield_seat(&abort);
+        // Nested concurrent yield on the same admission does not underflow.
+        let _y2 = parent.handle().yield_seat(&abort);
+        assert_eq!(gates.running(&worker), (0, 0));
+        let child = gates.admit(&worker, &abort).unwrap();
+        assert_eq!(gates.running(&worker), (1, 1));
+        drop(child);
+        assert_eq!(gates.running(&worker), (0, 0));
+        drop(_y2);
+        // Still parked because `_y1` is alive.
+        assert_eq!(gates.running(&worker), (0, 0));
+    }
+    assert_eq!(gates.running(&worker), (1, 1));
+
+    // 2. Panic while yielded: RAII guard unparks safely on unwind.
+    let handle = parent.handle();
+    let unwind_abort = abort.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = handle.yield_seat(&unwind_abort);
+        panic!("simulated tool crash");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(gates.running(&worker), (1, 1));
+
+    // 3. Aborted unpark leaves seat unheld and Admission::drop does not underflow.
+    let yield_abort = AbortSignal::default();
+    let guard = parent.yield_seat(&yield_abort);
+    assert_eq!(gates.running(&worker), (0, 0));
+    let other = gates.admit(&worker, &abort).unwrap();
+    assert_eq!(gates.running(&worker), (1, 1));
+    yield_abort.abort();
+    drop(guard); // returns immediately without blocking on `other`
+    assert_eq!(gates.running(&worker), (1, 1));
+    drop(parent); // must not decrement `other`'s seat!
+    assert_eq!(gates.running(&worker), (1, 1));
+    drop(other);
+    assert_eq!(gates.running(&worker), (0, 0));
+}
