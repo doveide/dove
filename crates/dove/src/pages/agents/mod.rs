@@ -45,6 +45,7 @@ use crate::{
 pub use history::Past;
 pub use notice::{needs_you_notice, open_past, open_task};
 
+pub(super) use board::summary;
 use board::{Ask, Day, Dir};
 
 pub const PANEL_NAME: &str = "dove.page.agents";
@@ -150,6 +151,16 @@ struct OpenTask {
     _subscription: Subscription,
 }
 
+/// The live graph open for a task, in the page's place.
+struct OpenGraph {
+    session: Entity<AgentSession>,
+    view: Entity<crate::flow_runs::graph_view::AgentGraphView>,
+    /// Opened from a card on Flows, where its back button returns; else
+    /// from the board.
+    from_flows: bool,
+    _subscription: Subscription,
+}
+
 pub struct AgentsPage {
     deps: PaneDeps,
     focus_handle: FocusHandle,
@@ -198,10 +209,10 @@ pub struct AgentsPage {
     renaming: Option<(EntityId, Entity<InputState>, Subscription)>,
     /// The Flows page the header's Tasks | Flows switch shows instead of
     /// the board (made the first time it shows).
-    flows: Option<Entity<crate::pages::flows::FlowsPage>>,
+    flows: Option<(Entity<crate::pages::flows::FlowsPage>, Subscription)>,
     /// The Auto-Organized Live Agent Graph open for a task (replaces the
-    /// board inside the Agents tab, with `‹ Board` returning).
-    graph: Option<(Entity<AgentSession>, Entity<crate::flow_runs::graph_view::AgentGraphView>, Subscription)>,
+    /// board inside the Agents tab, with `‹ Board` or `‹ Flows` returning).
+    graph: Option<OpenGraph>,
     /// The task the composer carries into the next one it starts, and
     /// whether that one branches off it (else it follows it up).
     carry: Option<(SharedString, bool)>,
@@ -543,8 +554,8 @@ impl AgentsPage {
         if self.open.as_ref().is_some_and(|open| !live.contains(&open.session.entity_id())) {
             self.open = None;
         }
-        if self.graph.as_ref().is_some_and(|(s, _, _)| !live.contains(&s.entity_id())) {
-            self.graph = None;
+        if self.graph.as_ref().is_some_and(|graph| !live.contains(&graph.session.entity_id())) {
+            self.close_graph(cx);
         }
         changed
     }
@@ -656,22 +667,33 @@ impl AgentsPage {
     /// Open the Auto-Organized Live Agent Graph for `session` inside the
     /// Agents tab (`‹ Board` returns to the board; `Chat` opens its chat).
     pub(super) fn open_graph(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_graph_from(false, session, window, cx);
+    }
+
+    /// [`Self::open_graph`], from a card on Flows when `from_flows`: `‹ Flows`
+    /// then returns there.
+    fn open_graph_from(&mut self, from_flows: bool, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
         self.hovered = None;
         self.selected = Some(session.entity_id());
-        if let Some((current, _, _)) = &self.graph
-            && *current == session
-        {
+        if from_flows {
+            crate::pages::flows::show_in(self.deps.project.read(cx).root().to_path_buf(), false, cx);
+        }
+        if self.graph.as_ref().is_some_and(|graph| graph.session == session && graph.from_flows == from_flows) {
             return;
         }
         let deps = self.deps.clone();
         let target = session.clone();
-        let view = cx.new(|cx| crate::flow_runs::graph_view::AgentGraphView::new(session.clone(), "Board", Some(deps), window, cx));
-        let sub =
+        let back = if from_flows { "Flows" } else { "Board" };
+        let view = cx.new(|cx| crate::flow_runs::graph_view::AgentGraphView::new(session.clone(), back, Some(deps), window, cx));
+        let subscription =
             cx.subscribe_in(&view, window, move |this, _, event: &crate::flow_runs::graph_view::AgentGraphEvent, window, cx| match event {
                 crate::flow_runs::graph_view::AgentGraphEvent::Back => {
-                    this.graph = None;
-                    this.focus_handle.focus(window, cx);
+                    this.close_graph(cx);
+                    match this.flows.as_ref().filter(|_| from_flows) {
+                        Some((flows, _)) => flows.focus_handle(cx).focus(window, cx),
+                        None => this.focus_handle.focus(window, cx),
+                    }
                     cx.notify();
                 }
                 crate::flow_runs::graph_view::AgentGraphEvent::OpenChat => {
@@ -679,8 +701,15 @@ impl AgentsPage {
                     this.open_task(target.clone(), window, cx);
                 }
             });
-        self.graph = Some((session, view, sub));
+        self.graph = Some(OpenGraph { session, view, from_flows, _subscription: subscription });
         cx.notify();
+    }
+
+    /// Back from the graph to where it was opened: the board, or Flows.
+    fn close_graph(&mut self, cx: &mut Context<Self>) {
+        if self.graph.take().is_some_and(|graph| graph.from_flows) {
+            crate::pages::flows::show_in(self.deps.project.read(cx).root().to_path_buf(), true, cx);
+        }
     }
 
     fn close_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1690,12 +1719,21 @@ impl Render for AgentsPage {
             self.remember_task_width();
         }
         if crate::pages::flows::shown(self.deps.project.read(cx).root(), cx) {
+            // Flows came back another way (Manage flows): its graph is left,
+            // so Tasks shows the board.
+            self.graph.take_if(|graph| graph.from_flows);
             let deps = self.deps.clone();
-            let flows = self.flows.get_or_insert_with(|| cx.new(|cx| crate::pages::flows::FlowsPage::new(deps, window, cx))).clone();
-            return div().size_full().child(flows).into_any_element();
+            let (flows, _) = self.flows.get_or_insert_with(|| {
+                let flows = cx.new(|cx| crate::pages::flows::FlowsPage::new(deps, window, cx));
+                let subscription = cx.subscribe_in(&flows, window, |this, _, event: &crate::pages::flows::OpenGraph, window, cx| {
+                    this.open_graph_from(true, event.0.clone(), window, cx);
+                });
+                (flows, subscription)
+            });
+            return div().size_full().child(flows.clone()).into_any_element();
         }
-        if let Some((_, graph, _)) = &self.graph {
-            return div().size_full().child(graph.clone()).into_any_element();
+        if let Some(graph) = &self.graph {
+            return div().size_full().child(graph.view.clone()).into_any_element();
         }
         // Open task, from the notice in another view.
         if let Some(session) = cx.try_global::<notice::OpenRequest>().and_then(|request| request.0.clone()) {
@@ -2071,6 +2109,128 @@ mod tests {
                 assert!(!page.board_tabs(window));
             })
             .expect("the window is open");
+    }
+
+    /// #833: a card on Flows says when tasks run its flow; one click opens
+    /// the task's live graph (a list picks among several), and going back
+    /// from it, or its task closing, returns to Flows.
+    #[test]
+    fn a_flows_card_opens_its_running_tasks_graph_and_back_returns_to_flows() {
+        use crate::{
+            agents::tests::{feed, install_store_with, session_in},
+            flow_runs::{
+                graph_view::AgentGraphEvent,
+                tests::{ended, loaded, started},
+            },
+            pages::flows::{self, data},
+        };
+        use dove_agents::{Event, Status};
+
+        const ROOT: &str = "/work/flow-card-graph-demo";
+        const PILL: &str = "flow-card-running-flock";
+        let cx = gpui_test::TestAppContext::single();
+        let (handle, page, first, second) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            let first = cx.new(|_| session_in(ROOT));
+            let second = cx.new(|_| session_in(ROOT));
+            let elsewhere = cx.new(|_| session_in("/work/another"));
+            install_store_with(vec![first.clone(), second.clone(), elsewhere.clone()], cx);
+            feed(&elsewhere, vec![loaded("flock"), Event::Status(Status::Working), started("r0")], cx);
+            let project = cx.new(|cx| crate::project::Project::new(PathBuf::from(ROOT), cx));
+            cx.set_global(PaneDeps { project: project.clone(), workspace: WeakEntity::new_invalid() });
+            flows::show(true, cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
+                ..WindowOptions::default()
+            };
+            let mut page = None;
+            let handle = cx
+                .open_window(options, |window, cx| {
+                    let view = cx.new(|cx| AgentsPage::new(PaneDeps { project, workspace: WeakEntity::new_invalid() }, window, cx));
+                    page = Some(view.clone());
+                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+                })
+                .expect("the test platform opens windows");
+            (handle, page.expect("window built AgentsPage"), first, second)
+        });
+        let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+        let draw = |vcx: &mut gpui_test::VisualTestContext| {
+            for _ in 0..2 {
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        let graph_of = |vcx: &mut gpui_test::VisualTestContext| {
+            vcx.update(|_, cx| page.read(cx).graph.as_ref().map(|graph| graph.session.entity_id()))
+        };
+        let on_flows = |vcx: &mut gpui_test::VisualTestContext| vcx.update(|_, cx| flows::shown(std::path::Path::new(ROOT), cx));
+        let list = |vcx: &mut gpui_test::VisualTestContext, conflicted: bool| {
+            vcx.update(|_, cx| {
+                let flows = page.read(cx).flows.as_ref().expect("Flows shows").0.clone();
+                let flow = dove_flow::default_flow(&dove_flow::default::bundled(), false);
+                let entry = data::Entry {
+                    at: data::FlowRef::Builtin,
+                    name: "Default team".into(),
+                    flow: Some(Arc::new(flow)),
+                    error: None,
+                    conflicted,
+                    runs: 3,
+                    average: None,
+                };
+                flows.update(cx, |flows, cx| flows.list(vec![entry], cx));
+            });
+            draw(vcx);
+        };
+        draw(&mut vcx);
+        list(&mut vcx, false);
+        assert!(vcx.debug_bounds(PILL).is_none(), "nothing runs here: the card is as before (another project's task isn't its)");
+
+        // One task: a click opens its graph, and back returns to Flows.
+        vcx.update(|_, cx| feed(&first, vec![loaded("flock"), Event::Status(Status::Working), started("r1")], cx));
+        draw(&mut vcx);
+        vcx.simulate_resize(size(px(1080.), px(900.)));
+        draw(&mut vcx);
+        let narrow = vcx.debug_bounds(PILL).expect("the card says a task runs it");
+        list(&mut vcx, true);
+        assert_eq!(vcx.debug_bounds(PILL), Some(narrow), "a merge to solve makes room for the pill on a narrow card");
+        list(&mut vcx, false);
+        vcx.simulate_resize(size(px(1440.), px(900.)));
+        draw(&mut vcx);
+        let pill = vcx.debug_bounds(PILL).expect("the card says a task runs it");
+        vcx.simulate_click(pill.center(), Modifiers::default());
+        draw(&mut vcx);
+        assert_eq!(graph_of(&mut vcx), Some(first.entity_id()), "one click opens the task's graph");
+        assert!(!on_flows(&mut vcx));
+        vcx.update(|_, cx| {
+            let view = page.read(cx).graph.as_ref().expect("the graph is open").view.clone();
+            view.update(cx, |_, cx| cx.emit(AgentGraphEvent::Back));
+        });
+        draw(&mut vcx);
+        assert_eq!(graph_of(&mut vcx), None);
+        assert!(on_flows(&mut vcx), "back returns to Flows");
+
+        // Two: a list names them, and the one picked opens.
+        vcx.update(|_, cx| feed(&second, vec![loaded("flock"), Event::Status(Status::Working), started("r2")], cx));
+        draw(&mut vcx);
+        let pill = vcx.debug_bounds(PILL).expect("the card says two run it");
+        vcx.simulate_click(pill.center(), Modifiers::default());
+        draw(&mut vcx);
+        assert_eq!(graph_of(&mut vcx), None, "it asks which one");
+        vcx.simulate_keystrokes("down down enter");
+        draw(&mut vcx);
+        assert_eq!(graph_of(&mut vcx), Some(second.entity_id()));
+
+        // Its task closes: back on Flows, where one is left, until it ends.
+        vcx.update(|_, cx| AgentStore::global(cx).update(cx, |store, cx| store.close(&second, cx)));
+        draw(&mut vcx);
+        assert_eq!(graph_of(&mut vcx), None);
+        assert!(on_flows(&mut vcx), "not the board, where it wasn't opened from");
+        assert!(vcx.debug_bounds(PILL).is_some());
+        vcx.update(|_, cx| feed(&first, vec![ended("r1"), Event::Status(Status::Done)], cx));
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds(PILL).is_none(), "finished: the card is as before");
     }
 
     #[test]

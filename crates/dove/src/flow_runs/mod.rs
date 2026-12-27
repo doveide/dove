@@ -20,7 +20,7 @@ pub mod trouble;
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -35,7 +35,8 @@ use gpui_kit::*;
 pub use runs_view::{RunsView, open_live_run, open_run};
 
 use crate::{
-    agents::{AgentSession, AgentStore},
+    agents::{AgentSession, AgentStore, RunView, is_running},
+    tasks,
     theme::Tokens,
 };
 
@@ -60,14 +61,37 @@ pub fn agent_dir() -> Option<PathBuf> {
 pub fn live_runs(cx: &App) -> HashMap<String, Entity<AgentSession>> {
     let mut live = HashMap::new();
     for session in AgentStore::read_global(cx).sessions() {
-        if let Some(run) = session.read(cx).flow().and_then(|flow| flow.run.as_ref())
-            && run.finished.is_none()
-            && !run.replayed
-        {
+        if let Some((_, run)) = live_run(session.read(cx)) {
             live.insert(run.id.to_string(), session.clone());
         }
     }
     live
+}
+
+/// The run `session` goes on with now, and the id of its flow.
+fn live_run(session: &AgentSession) -> Option<(&Arc<str>, &RunView)> {
+    let flow = session.flow()?;
+    flow.run.as_ref().filter(|run| run.live()).map(|run| (&flow.id, run))
+}
+
+/// A run of flow `id` going on in this dove: the editor's Watch live.
+pub fn live_run_of(id: &str, cx: &App) -> Option<String> {
+    AgentStore::read_global(cx).sessions().iter().find_map(|session| {
+        let (flow, run) = live_run(session.read(cx))?;
+        (**flow == *id).then(|| run.id.to_string())
+    })
+}
+
+/// The id of the flow `session` counts as a running task of, on the Flows
+/// page of the project at `root` (none: every project's): it goes on with a
+/// run, at work or waiting on you, in the project or one of its task
+/// worktrees. A `/btw` side thread is no task, and a session that failed or
+/// closed runs nothing, whatever its run last said.
+pub fn running_flow<'a>(session: &'a AgentSession, root: Option<&Path>) -> Option<&'a Arc<str>> {
+    let (flow, _) = live_run(session)?;
+    let at_it = is_running(session.status()) || session.approval().is_some();
+    let ours = || root.is_none_or(|root| tasks::in_project(root)(session.cwd()));
+    (at_it && !session.is_unpromoted_side_thread() && ours()).then_some(flow)
 }
 
 /// The open session whose chat is `id` (a run's task).
@@ -225,4 +249,76 @@ pub fn open_flow(id: FlowId, ran: Option<dove_flow::Flow>, window: &mut Window, 
 /// Show a task on the Agents board, open in its right column.
 pub fn open_task(session: Entity<AgentSession>, window: &mut Window, cx: &mut App) {
     crate::pages::agents::open_task(session, window, cx);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::prelude::rust_2024::test;
+
+    use dove_agents::{ChosenBy, Event, FlowEvent, RunOutcome, SideThread, Status};
+
+    use super::*;
+    use crate::agents::tests::{apply, session_in};
+
+    pub(crate) fn loaded(flow: &str) -> Event {
+        Event::Flow(FlowEvent::Loaded { flow: flow.into(), name: flow.into(), rev: 1, chosen_by: ChosenBy::Project, file: "".into() })
+    }
+
+    pub(crate) fn started(run: &str) -> Event {
+        Event::Flow(FlowEvent::RunStarted { run: run.into(), trigger: "n1".into(), at: 0, budget_usd: None })
+    }
+
+    pub(crate) fn ended(run: &str) -> Event {
+        Event::Flow(FlowEvent::RunFinished { run: run.into(), outcome: RunOutcome::Success, cost_usd: 0., duration_ms: 1, files: None })
+    }
+
+    #[test]
+    fn a_task_counts_for_its_flow_from_its_runs_start_to_its_end() {
+        let root = Path::new("/work/demo");
+        for flow in [dove_flow::BUILTIN_ID, "port-a-file"] {
+            let mut task = session_in("/work/demo/crates");
+            let of = |task: &AgentSession| running_flow(task, Some(root)).map(ToString::to_string);
+            apply(&mut task, vec![loaded(flow)]);
+            assert_eq!(of(&task), None, "nothing asked of it yet");
+            apply(&mut task, vec![Event::Status(Status::Working), started("r1")]);
+            assert_eq!(of(&task).as_deref(), Some(flow), "at work");
+            apply(&mut task, vec![Event::Status(Status::NeedsYou)]);
+            assert_eq!(of(&task).as_deref(), Some(flow), "waiting on you");
+            apply(&mut task, vec![ended("r1"), Event::Status(Status::Done)]);
+            assert_eq!(of(&task), None, "finished");
+        }
+    }
+
+    #[test]
+    fn a_task_counts_only_in_its_own_project() {
+        let root = Path::new("/work/demo");
+        let running = |cwd: &str| {
+            let mut task = session_in(cwd);
+            apply(&mut task, vec![loaded("f"), Event::Status(Status::Working), started("r1")]);
+            task
+        };
+        let elsewhere = running("/work/other");
+        assert!(running_flow(&elsewhere, Some(root)).is_none());
+        assert!(running_flow(&elsewhere, None).is_some(), "with no project open every task is listed");
+        let tree = crate::shell::branches::task_trees(root).join("fix-tests");
+        assert!(running_flow(&running(&tree.to_string_lossy()), Some(root)).is_some(), "a task on a branch of its own");
+    }
+
+    #[test]
+    fn what_failed_was_replayed_or_is_a_side_thread_runs_no_flow() {
+        let mut failed = session_in("/work/demo");
+        apply(&mut failed, vec![loaded("f"), Event::Status(Status::Working), started("r1")]);
+        apply(&mut failed, vec![Event::Exited { code: Some(1), error: None }]);
+        assert!(running_flow(&failed, None).is_none(), "its backend is gone");
+
+        let mut resumed = session_in("/work/demo");
+        let node = FlowEvent::Node { run: "r1".into(), node: "n2".into(), state: dove_agents::NodeState::Running, detail: None };
+        apply(&mut resumed, vec![loaded("f"), Event::Flow(node), Event::Status(Status::Working)]);
+        assert!(running_flow(&resumed, None).is_none(), "its last run, drawn again");
+
+        let mut side = session_in("/work/demo");
+        let thread = SideThread { root_session_id: Some("root".into()), forked_items: 0, forked_messages: 0, promoted: false };
+        apply(&mut side, vec![Event::SideThread(thread), loaded("f"), Event::Status(Status::Working), started("r1")]);
+        assert!(running_flow(&side, None).is_none());
+    }
 }
