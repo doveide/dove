@@ -1211,7 +1211,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     with *Open the page again*, a paste field and Cancel; a device login shows its code big with
     Copy and *Open page*; logins of their own ask first (GitHub Enterprise domain, Snowflake
     account URL); logins with an account risk (Google Antigravity's suspensions) display their
-    warning banner first.
+    warning banner first. While no model was chosen for chats and new tasks, adding a provider or
+    an OpenAI-compatible server goes on to picking one of its models for them (or *Skip*); a model
+    already chosen stays as it is.
     When an external Agent Client Protocol (ACP) CLI such as Google Antigravity CLI (`agy`) is
     installed (on `PATH`, `/Applications/Gemini.app/Contents/Helpers/agy`, or `DOVE_AGY_PATH`),
     Dove also lists it under **CLI Agents** in the model picker (and offers it for explicit opt-in

@@ -1770,6 +1770,19 @@ pub fn model_choices(cx: &App) -> Vec<ModelChoice> {
     cx.try_global::<Models>().map(|models| models.choices.clone()).unwrap_or_default()
 }
 
+/// Whether the models are being read again.
+pub fn models_loading(cx: &App) -> bool {
+    cx.try_global::<Models>().is_some_and(|models| models.loading.is_some())
+}
+
+/// Give `choices` as the models read, for a test.
+#[cfg(test)]
+pub fn set_model_choices(choices: Vec<ModelChoice>, cx: &mut App) {
+    let models = cx.default_global::<Models>();
+    models.choices = choices;
+    models.loaded = true;
+}
+
 /// The model new tasks run on unless picked: the lead role's.
 pub fn default_model(cx: &App) -> Option<Arc<str>> {
     cx.try_global::<Models>().and_then(|models| models.default.clone())

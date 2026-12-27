@@ -2,7 +2,8 @@
 //! catalog (categories, a search over names and what they offer, which ones
 //! are connected or have a key found), connecting one (its key in the
 //! environment, the key saved before, signing in, or a pasted key checked as
-//! you type), its models with which ones show in pickers and stars (Manage
+//! you type), picking the model chats and new tasks run on while none was
+//! chosen, its models with which ones show in pickers and stars (Manage
 //! opens the same, a gateway's as a searchable list by maker), any
 //! OpenAI-compatible server, and a provider's own monthly budget.
 
@@ -21,6 +22,7 @@ use super::{
     budget,
     login::{self, Bridge, LoginEvent, LoginView, PanelButtons, Step},
     models,
+    picker::{ModelPicker, ModelPickerEvent},
     provider_roster::{flows, roster::Method},
     providers::{self, Check, KeyField, Provider, Providers, tile},
     ui,
@@ -36,6 +38,9 @@ use crate::{
 pub enum Dialog {
     Catalog,
     Connect(Arc<str>),
+    /// Pick one of the models of the provider just added for chats and new
+    /// tasks (see [`asks_for_model`]).
+    Choose(Arc<str>),
     Models(Arc<str>),
     Compatible,
     Budget(Arc<str>),
@@ -81,17 +86,50 @@ fn opened(cx: &App) -> Option<&Open> {
 /// the middle of a frame leaves the element focused before it reported to
 /// accessibility as well, and GPUI aborts on two focused nodes in a frame.
 pub fn open(step: Dialog, window: &mut Window, cx: &mut App) {
+    open_from(step, false, window, cx);
+}
+
+/// [`open`] from the first launch's Connect step: the step after it picks
+/// the models, so adding a provider there doesn't ask for one.
+pub fn open_in_first_run(step: Dialog, window: &mut Window, cx: &mut App) {
+    open_from(step, true, window, cx);
+}
+
+fn open_from(step: Dialog, first_run: bool, window: &mut Window, cx: &mut App) {
     let here = window.window_handle();
-    match opened(cx).filter(|open| open.window == here).map(|open| open.view.clone()) {
-        Some(view) => view.update(cx, |view, cx| view.show(step, window, cx)),
+    let view = match opened(cx).filter(|open| open.window == here).map(|open| open.view.clone()) {
+        Some(view) => {
+            view.update(cx, |view, cx| view.show(step, window, cx));
+            view
+        }
         None => {
             close(cx);
             let restore = window.focused(cx);
             let view = cx.new(|cx| ProviderDialog::new(step, window, cx));
-            cx.set_global(OpenDialog(Some(Open { window: here, view, restore })));
+            cx.set_global(OpenDialog(Some(Open { window: here, view: view.clone(), restore })));
+            view
         }
-    }
+    };
+    view.update(cx, |view, _| view.first_run = first_run);
     cx.refresh_windows();
+}
+
+/// Whether adding `provider` goes on to picking the model chats and new
+/// tasks run on: while none was `chosen` (the `lead` role of the settings).
+/// The model dove falls back to by itself isn't a choice: it comes from what
+/// is connected, and another provider can change it. A web search key
+/// (Tavily, Kagi) brings no models, and the first launch asks in a step of
+/// its own.
+fn asks_for_model(provider: &str, chosen: Option<&str>, first_run: bool) -> bool {
+    let searches_only = dove_llm::catalog::spec::providers().get(provider).is_some_and(|spec| spec.api.as_deref() == Some("web-search"));
+    !first_run && !searches_only && chosen.is_none_or(|model| model.trim().is_empty())
+}
+
+/// The provider `id`'s models are listed under: its own, or the one whose
+/// credential it signs in to (Z.AI's coding plan: `zai`). `None` while it
+/// has none.
+fn lists_as(id: &Arc<str>, credential: Option<Arc<str>>, models: &[(ModelChoice, bool)]) -> Option<Arc<str>> {
+    std::iter::once(id.clone()).chain(credential).find(|provider| models.iter().any(|(choice, _)| choice.provider == *provider))
 }
 
 /// Close the dialog. Safe from inside it: the login is cancelled and focus
@@ -386,6 +424,8 @@ enum Probe {
 pub struct ProviderDialog {
     step: Dialog,
     from_catalog: bool,
+    /// Opened from the first launch.
+    first_run: bool,
     category: Category,
     search: Entity<InputState>,
     way: Option<Way>,
@@ -410,6 +450,8 @@ pub struct ProviderDialog {
     /// Models step first shows.
     used: Option<(Arc<str>, Vec<String>)>,
     used_task: Option<Task<()>>,
+    /// The Choose step's models, once the provider has some.
+    picker: Option<(Entity<ModelPicker>, Subscription)>,
     /// The dialog's own focus, for steps with no field to focus: Esc always
     /// reaches the dialog.
     focus_handle: FocusHandle,
@@ -461,6 +503,7 @@ impl ProviderDialog {
         let mut this = Self {
             step: Dialog::Catalog,
             from_catalog: false,
+            first_run: false,
             category: Category::Popular,
             search,
             way: None,
@@ -480,6 +523,7 @@ impl ProviderDialog {
             budget,
             used: None,
             used_task: None,
+            picker: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -525,6 +569,55 @@ impl ProviderDialog {
         self.only_shown = false;
         self.probe = Probe::None;
         self.probe_task = None;
+        self.picker = None;
+    }
+
+    /// `provider` was added: go on to picking the model chats and new tasks
+    /// run on while none was chosen ([`asks_for_model`]), else show its
+    /// models.
+    fn added(&mut self, provider: Arc<str>, cx: &mut Context<Self>) {
+        let chosen = models::read_configured();
+        if !asks_for_model(&provider, chosen.get("lead").map(String::as_str), self.first_run) {
+            self.reset(Dialog::Models(provider));
+            return;
+        }
+        self.reset(Dialog::Choose(provider));
+        // The field typed in is gone: Esc must reach the dialog until the
+        // picker's search takes the focus.
+        let focus = self.focus_handle.clone();
+        cx.defer(move |cx| {
+            if let Some(window) = opened(cx).map(|open| open.window) {
+                let _ = window.update(cx, |_, window, cx| focus.focus(window, cx));
+            }
+        });
+    }
+
+    /// Make the Choose step's picker once `provider` has models, after the
+    /// frame: its search takes the focus.
+    fn prepare_choice(&mut self, provider: &Arc<str>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return;
+        }
+        let credential = providers::provider(provider, cx).map(|info| info.credential());
+        let Some(listed) = lists_as(provider, credential, &models::picker_models(cx)) else { return };
+        let step = self.step.clone();
+        cx.defer_in(window, move |this, window, cx| {
+            if this.picker.is_some() || this.step != step {
+                return;
+            }
+            let picker = cx.new(|cx| ModelPicker::of_provider(listed, window, cx));
+            let events = cx.subscribe_in(&picker, window, |this, _, event: &ModelPickerEvent, window, cx| match event {
+                ModelPickerEvent::Picked(model) => {
+                    models::set_roles(&["lead"], Some(model.clone()), cx);
+                    close(cx);
+                }
+                ModelPickerEvent::Dismissed => this.escape(window, cx),
+                // Not offered on one provider's models.
+                ModelPickerEvent::Effort(_) | ModelPickerEvent::AddProvider | ModelPickerEvent::Connect(_) => {}
+            });
+            this.picker = Some((picker, events));
+            cx.notify();
+        });
     }
 
     /// Once per provider shown in the Models step: its search's placeholder
@@ -595,6 +688,7 @@ impl ProviderDialog {
                     self.key = Some(KeyField::new(field));
                 }
             }
+            Dialog::Choose(_) => {}
             Dialog::Models(_) => self.model_search.update(cx, |field, cx| {
                 field.set_value("", window, cx);
             }),
@@ -661,7 +755,7 @@ impl ProviderDialog {
             Way::Env | Way::Saved | Way::Machine => {
                 providers::connect(&id, cx);
                 providers::changed(cx);
-                self.reset(Dialog::Models(id));
+                self.added(id, cx);
                 cx.notify();
             }
             Way::Paste => {
@@ -685,7 +779,7 @@ impl ProviderDialog {
                         let _ = this.update(cx, |this, cx| {
                             this.busy = false;
                             match result {
-                                Ok(()) => this.reset(Dialog::Models(connected.clone())),
+                                Ok(()) => this.added(connected.clone(), cx),
                                 Err(error) => this.error = Some(format!("The key wasn't saved: {error}").into()),
                             }
                             cx.notify();
@@ -748,7 +842,7 @@ impl ProviderDialog {
                         providers::connect(provider, cx);
                         providers::changed(cx);
                         providers::refresh_catalog(cx);
-                        self.reset(Dialog::Models(provider.clone()));
+                        self.added(provider.clone(), cx);
                     }
                     Err(error) => self.error = Some(format!("Signing in failed: {error}").into()),
                 }
@@ -807,7 +901,7 @@ impl ProviderDialog {
     }
 
     /// Add the OpenAI-compatible server to `models.yml` (and its key to the
-    /// keychain), then show its models.
+    /// keychain), then go on to its models.
     fn add_server(&mut self, cx: &mut Context<Self>) {
         // The name as written ("Lab GPU box") becomes the provider's id in
         // models.yml ("lab-gpu-box"), which takes no spaces.
@@ -842,7 +936,7 @@ impl ProviderDialog {
                     match result {
                         Ok(()) => {
                             this.from_catalog = true;
-                            this.reset(Dialog::Models(id.clone()));
+                            this.added(id.clone(), cx);
                         }
                         Err(error) => this.error = Some(format!("The server wasn't added: {error}").into()),
                     }
@@ -1241,52 +1335,50 @@ impl ProviderDialog {
             )
     }
 
-    /// A provider's head in its own steps: its tile, name and what it
-    /// offers, and where its keys come from.
+    /// A provider's head in its own steps: its title, and where its keys
+    /// come from.
     fn provider_head(info: &Provider, t: &Tokens) -> Div {
+        let site = info.key_help().and_then(|help| help.url.clone());
+        Self::provider_title(info, t).when_some(site, |this, site| {
+            let label = format!("Get a key at {}", providers::host_of(&site).trim_start_matches("platform."));
+            this.child(
+                div()
+                    .id("key-site")
+                    .pl(px(12.))
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .text_color(t.blue)
+                    .cursor_pointer()
+                    .hover(|this| this.underline())
+                    .on_click(move |_, _, cx| cx.open_url(&site))
+                    .child(label),
+            )
+        })
+    }
+
+    /// A provider's tile, name and what it offers.
+    fn provider_title(info: &Provider, t: &Tokens) -> Div {
         // A server you added yourself (models.yml, not the catalog) has no
         // price dove knows: its line only counts its models.
         let line = match price_label(info) {
             Some(price) => format!("{} · {price}", description(info)),
             None => description(info),
         };
-        let site = info.key_help().and_then(|help| help.url.clone());
-        div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .w_full()
-            .child(tile(info.id(), 40., t))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(info.entry.name.clone()),
-                    )
-                    .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(line)),
-            )
-            .when_some(site, |this, site| {
-                let label = format!("Get a key at {}", providers::host_of(&site).trim_start_matches("platform."));
-                this.child(
+        div().flex().items_center().gap(px(12.)).w_full().child(tile(info.id(), 40., t)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
                     div()
-                        .id("key-site")
-                        .pl(px(12.))
-                        .text_size(px(12.))
-                        .line_height(px(15.))
-                        .text_color(t.blue)
-                        .cursor_pointer()
-                        .hover(|this| this.underline())
-                        .on_click(move |_, _, cx| cx.open_url(&site))
-                        .child(label),
+                        .text_size(px(15.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child(info.entry.name.clone()),
                 )
-            })
+                .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(line)),
+        )
     }
 
     fn render_connect(&self, id: &Arc<str>, window: &mut Window, t: &Tokens, cx: &mut Context<Self>) -> Div {
@@ -1531,6 +1623,56 @@ impl ProviderDialog {
                                 .when(!ready, |this| this.opacity(0.5))
                                 .on_click(cx.listener(|this, _, window, cx| this.connect(Some(window), cx))),
                         ),
+                ),
+        )
+    }
+
+    fn render_choose(&self, id: &Arc<str>, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let info = providers::provider(id, cx);
+        let looking = providers::refreshing(cx) || tasks::models_loading(cx);
+        let line = |text: String| div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_muted).child(text);
+        let choice = match &self.picker {
+            Some((picker, _)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .w_full()
+                .child(line("Pick the model for chats and new tasks. You can change it any time in Settings › AI and models.".into()))
+                .child(picker.clone()),
+            None if looking => line("Looking for its models…".into()),
+            None => line(match &info {
+                Some(info) if info.local => format!("No models found yet. Start {}, then look again.", info.entry.name),
+                _ => {
+                    let name = info.as_ref().map_or(id.as_ref(), |info| info.entry.name.as_ref());
+                    format!("No models found for {name} yet. Look again, or pick a model later in Settings › AI and models.")
+                }
+            }),
+        };
+        div().flex().flex_col().w_full().child(self.head("Pick a model".into(), self.from_catalog, t, cx)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .w_full()
+                .pt(px(18.))
+                .px(px(22.))
+                .pb(px(16.))
+                .children(info.as_ref().map(|info| Self::provider_title(info, t)))
+                .child(choice)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .w_full()
+                        .when(self.picker.is_none() && !looking, |this| {
+                            this.child(ui::small_button("look-again", None, "Look again", t).on_click(cx.listener(|_, _, _, cx| {
+                                providers::refresh_catalog(cx);
+                                cx.notify();
+                            })))
+                        })
+                        .child(div().flex_1())
+                        .child(ui::small_button("choose-skip", None, "Skip", t).on_click(|_, _, cx| close(cx))),
                 ),
         )
     }
@@ -2070,6 +2212,10 @@ impl Render for ProviderDialog {
         let body = match self.step.clone() {
             Dialog::Catalog => self.render_catalog(&t, cx),
             Dialog::Connect(id) => self.render_connect(&id, window, &t, cx),
+            Dialog::Choose(id) => {
+                self.prepare_choice(&id, window, cx);
+                self.render_choose(&id, &t, cx)
+            }
             Dialog::Models(id) => {
                 self.prepare_models(&id, window, cx);
                 self.render_models(&id, &t, cx)
@@ -2143,6 +2289,136 @@ mod tests {
         };
         assert_eq!(maker_of(&choice("openrouter/google/gemini-3-flash")).as_deref(), Some("google"));
         assert_eq!(maker_of(&choice("groq/llama-3.3-70b")), None);
+    }
+
+    #[test]
+    fn adding_a_provider_asks_for_a_model_only_while_none_was_chosen() {
+        assert!(asks_for_model("openai", None, false));
+        assert!(asks_for_model("openai", Some(" "), false), "an empty setting is no choice");
+        assert!(!asks_for_model("openai", Some("openai/gpt-5"), false));
+        assert!(!asks_for_model("openai", Some("acp/antigravity"), false), "a CLI agent is a choice too");
+        assert!(!asks_for_model("openai", None, true), "the first launch picks models in its next step");
+    }
+
+    #[test]
+    fn a_web_search_key_asks_for_no_model() {
+        for id in ["tavily", "kagi", "exa", "parallel"] {
+            assert!(!asks_for_model(id, None, false), "{id} has no models to pick");
+        }
+        // Their models are only known once they answer, or come from
+        // models.yml.
+        for id in ["ollama", "vllm", "litellm", "my-server"] {
+            assert!(asks_for_model(id, None, false), "{id}");
+        }
+    }
+
+    fn listed(provider: &str, model: &str) -> ModelChoice {
+        ModelChoice {
+            id: format!("{provider}/{model}").into(),
+            name: model.to_string().into(),
+            provider: provider.into(),
+            note: SharedString::default(),
+            group: provider.to_string().into(),
+            price: None,
+            context: 128_000,
+            images: false,
+            efforts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_sign_in_that_shares_a_credential_finds_its_models_there() {
+        let models = [(listed("zai", "glm"), true), (listed("lab", "qwen"), false)];
+        let find = |id: &str, credential: &str| lists_as(&id.into(), Some(credential.into()), &models);
+        assert_eq!(find("zai-coding-plan", "zai").as_deref(), Some("zai"));
+        assert_eq!(find("lab", "lab").as_deref(), Some("lab"));
+        assert_eq!(find("empty", "empty"), None);
+    }
+
+    /// A window with nothing but the dialog in it.
+    struct Host;
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(overlay(window, cx))
+        }
+    }
+
+    /// Runs in a child process with a `DOVE_HOME` of its own: it reads and
+    /// writes the settings.
+    #[test]
+    fn the_model_picked_after_adding_a_provider_becomes_the_default() {
+        const CHILD: &str = "DOVE_PROVIDER_DIALOG_TEST_CHILD";
+        const NAME: &str = "ai::dialog::tests::the_model_picked_after_adding_a_provider_becomes_the_default";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("dove-provider-dialog-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env(dove_home::OVERRIDE, &home)
+                // Keys stay in a file under `home`, never the OS keyring.
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        }
+        let app = gpui_test::TestAppContext::single();
+        let window = app.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            crate::agents::AgentStore::init(cx);
+            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Host)).expect("the test platform opens windows")
+        });
+        let mut cx = gpui_test::VisualTestContext::from_window(window.into(), &app);
+        // Adds `lab` in a dialog opened as `open` does; the step it goes on to.
+        let add = |cx: &mut gpui_test::VisualTestContext, open: fn(Dialog, &mut Window, &mut App)| {
+            cx.update(|window, cx| {
+                close(cx);
+                open(Dialog::Compatible, window, cx);
+                let view = opened(cx).expect("the dialog is open").view.clone();
+                view.update(cx, |view, cx| view.added("lab".into(), cx));
+                view.read(cx).step.clone()
+            })
+        };
+        let lead = || models::read_configured().get("lead").cloned();
+        let choose = Dialog::Choose("lab".into());
+
+        assert_eq!(add(&mut cx, open_in_first_run), Dialog::Models("lab".into()), "the first launch asks in its next step");
+
+        // No models yet: nothing to pick, and Esc still leaves.
+        assert_eq!(add(&mut cx, open), choose);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| opened(cx).unwrap().view.read(cx).picker.is_none()));
+        // The step looks for models until a refresh of the catalog ends.
+        cx.update(|_, cx| {
+            cx.default_global::<Providers>().catalog = Some(Arc::new(dove_llm::Catalog::from_models(Vec::new())));
+            providers::refresh_catalog(cx);
+            assert!(providers::refreshing(cx));
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| providers::refreshing(cx)));
+        cx.simulate_keystrokes("escape");
+        assert!(cx.update(|_, cx| opened(cx).is_none()), "the step can be left");
+        assert_eq!(lead(), None, "and leaves no model chosen");
+
+        // Its models come first in the list, and the keys pick one.
+        assert_eq!(add(&mut cx, open), choose);
+        cx.update(|_, cx| {
+            tasks::set_model_choices(vec![listed("openai", "gpt"), listed("lab", "llama"), listed("lab", "qwen")], cx);
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| opened(cx).is_none()), "picking closes the dialog");
+        assert_eq!(lead().as_deref(), Some("lab/qwen"));
+
+        assert_eq!(add(&mut cx, open), Dialog::Models("lab".into()), "a chosen default isn't asked for again");
+        assert_eq!(lead().as_deref(), Some("lab/qwen"));
     }
 
     #[test]

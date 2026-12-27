@@ -749,7 +749,7 @@ impl FirstRun {
                     )
                     .child(
                         ui::outline_btn("connect-by-hand", "Add by hand", None, t)
-                            .on_click(|_, window, cx| dialog::open(Dialog::Compatible, window, cx)),
+                            .on_click(|_, window, cx| dialog::open_in_first_run(Dialog::Compatible, window, cx)),
                     ),
             )
     }
@@ -969,7 +969,7 @@ impl FirstRun {
                 .child(
                     div().flex().child(
                         ui::blue_btn("connect-sign-in", cta, None, &t)
-                            .on_click(move |_, window, cx| dialog::open(Dialog::connect(open.clone()), window, cx)),
+                            .on_click(move |_, window, cx| dialog::open_in_first_run(Dialog::connect(open.clone()), window, cx)),
                     ),
                 )
                 .into_any_element();
@@ -983,7 +983,7 @@ impl FirstRun {
                     .gap(px(10.))
                     .child(
                         ui::blue_btn("connect-sign-in", "Sign in…", None, &t)
-                            .on_click(move |_, window, cx| dialog::open(Dialog::connect(open.clone()), window, cx)),
+                            .on_click(move |_, window, cx| dialog::open_in_first_run(Dialog::connect(open.clone()), window, cx)),
                     )
                     .child(
                         div()
@@ -1136,7 +1136,7 @@ impl FirstRun {
                                     .hover(|this| this.opacity(0.8))
                                     .text_size(px(12.))
                                     .text_color(t.blue)
-                                    .on_click(move |_, window, cx| dialog::open(Dialog::connect(login.clone()), window, cx))
+                                    .on_click(move |_, window, cx| dialog::open_in_first_run(Dialog::connect(login.clone()), window, cx))
                                     .child("Sign in with it instead"),
                             ),
                     )

@@ -124,6 +124,8 @@ pub struct Providers {
     pub catalog: Option<Arc<Catalog>>,
     pub agent_dir: Option<PathBuf>,
     read: bool,
+    /// Catalog refreshes under way (see [`refresh_catalog`]).
+    refreshing: usize,
     _loading: Option<Task<()>>,
 }
 
@@ -222,14 +224,21 @@ pub fn changed(cx: &mut App) {
 /// models) and reload the pickers once it finishes.
 pub fn refresh_catalog(cx: &mut App) {
     let Some(catalog) = cx.try_global::<Providers>().and_then(|providers| providers.catalog.clone()) else { return };
+    cx.global_mut::<Providers>().refreshing += 1;
     run(
         move || {
             catalog.rescan();
             Ok(())
         },
-        |_, _| {},
+        |_, cx| cx.global_mut::<Providers>().refreshing -= 1,
         cx,
     );
+}
+
+/// Whether a [`refresh_catalog`] is under way: a provider without models may
+/// still get some.
+pub fn refreshing(cx: &App) -> bool {
+    cx.try_global::<Providers>().is_some_and(|providers| providers.refreshing > 0)
 }
 
 /// Whether saving an API key should immediately trigger live catalog discovery.
