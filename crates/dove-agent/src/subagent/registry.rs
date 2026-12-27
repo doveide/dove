@@ -35,7 +35,7 @@ use dove_llm::{AbortSignal, Effort, Json, Model, Usage};
 use super::{
     AgentDef, DEFAULT_AGENT, Started, SubagentSpawner, TaskResult, TaskSpec,
     bus::{End, Member, Revive, SavedAgent},
-    isolation::{Isolation, MergeMode, Merged, PathMap},
+    isolation::{Isolation, LaneMergeOutcome, LaneMergeStatus, LaneMergeTicket, MergeMode, Merged, PathMap},
     policy,
     watch::Watch,
 };
@@ -378,6 +378,30 @@ struct Job {
     answers: Option<i64>,
     /// Started directly by the flow (`run_node`), not delegated via `task`.
     flow_copy: bool,
+    /// Optional canonical lane-order merge ticket from a `Parallel` fan-out.
+    merge_ticket: Mutex<Option<LaneMergeTicket>>,
+}
+
+/// Held concurrency seat (flow gate or batch slot), dropped once the agent
+/// finishes its turns and continuation so waiting on an ordered merge barrier
+/// can never starve earlier lanes of a concurrency seat.
+struct SeatGuard {
+    _flow: Option<crate::flow::Admission>,
+    _call: Option<Slot>,
+}
+
+impl SeatGuard {
+    fn flow(seat: Option<crate::flow::Admission>) -> Self {
+        Self { _flow: seat, _call: None }
+    }
+
+    fn call(slot: Option<Slot>) -> Self {
+        Self { _flow: None, _call: slot }
+    }
+
+    fn flow_seat(&self) -> Option<crate::flow::SeatHandle> {
+        self._flow.as_ref().map(Admission::handle)
+    }
 }
 
 /// What the session saved of an agent that `resume` brings back.
@@ -836,7 +860,7 @@ impl Spawner {
                     }
                     _ => None,
                 };
-                Job { id, spec, plan, seat, revival, answers: None, flow_copy: false }
+                Job { id, spec, plan, seat, revival, answers: None, flow_copy: false, merge_ticket: Mutex::new(None) }
             })
             .collect()
     }
@@ -961,15 +985,18 @@ impl Spawner {
     fn run_seated(&self, job: &Job, context: &str, slots: &Arc<Slots>, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
         match (&self.run, &job.plan) {
             (Some(run), Ok(plan)) => match run.admit(&plan.node, job.flow_copy, abort) {
-                Ok(seat) => {
-                    let flow_seat = seat.as_ref().map(Admission::handle);
-                    self.run_one(job, context, shared_tree, abort, quiet, flow_seat)
+                Ok(seat) => self.run_one(job, context, shared_tree, abort, quiet, SeatGuard::flow(seat)),
+                Err(why) => {
+                    // Release any ordered-merge lane slot immediately so later lanes never block.
+                    if let Some(ticket) = job.merge_ticket.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                        ticket.skip(job.id.to_string(), format!("refused: {why}"));
+                    }
+                    self.refused(job, plan, why, quiet)
                 }
-                Err(why) => self.refused(job, plan, why, quiet),
             },
             _ => {
-                let _slot = slots.take(abort);
-                self.run_one(job, context, shared_tree, abort, quiet, None)
+                let slot = slots.take(abort);
+                self.run_one(job, context, shared_tree, abort, quiet, SeatGuard::call(slot))
             }
         }
     }
@@ -1007,6 +1034,19 @@ impl Spawner {
     /// continuation run, finished. For the agents the flow itself starts
     /// (the conductor's, a continuation's sibling).
     pub fn run_node(&self, node: &NodePath, task: String, context: &str, abort: &AbortSignal) -> TaskResult {
+        self.run_node_with_merge(node, task, context, abort, None)
+    }
+
+    /// [`Self::run_node`] with an optional [`LaneMergeTicket`] coordinating
+    /// canonical lane-ordered worktree merges across a `Parallel` fan-out.
+    pub fn run_node_with_merge(
+        &self,
+        node: &NodePath,
+        task: String,
+        context: &str,
+        abort: &AbortSignal,
+        merge_ticket: Option<LaneMergeTicket>,
+    ) -> TaskResult {
         let spec = TaskSpec {
             task,
             // A "run again from a step" may pick this step's model, this run only.
@@ -1014,8 +1054,9 @@ impl Spawner {
             ..TaskSpec::default()
         };
         let mut jobs = self.prepare_with(vec![spec], Some(node));
-        for job in &mut jobs {
+        if let Some(job) = jobs.first_mut() {
             job.flow_copy = true;
+            *job.merge_ticket.lock().unwrap_or_else(PoisonError::into_inner) = merge_ticket;
         }
         self.run_jobs(&jobs, context, &Arc::default(), 0, abort, true).pop().expect("one job ran")
     }
@@ -1065,16 +1106,12 @@ impl Spawner {
     /// (`quiet`: already read, for a blocking batch). In a flow run, the
     /// copy's continuation (tests, retries, a sibling) runs before its
     /// parent reads the result.
-    fn run_one(
-        &self,
-        job: &Job,
-        context: &str,
-        shared_tree: bool,
-        abort: &AbortSignal,
-        quiet: bool,
-        flow_seat: Option<SeatHandle>,
-    ) -> TaskResult {
-        let Job { id, spec, plan, seat, revival, answers, flow_copy } = job;
+    fn run_one(&self, job: &Job, context: &str, shared_tree: bool, abort: &AbortSignal, quiet: bool, seat_guard: SeatGuard) -> TaskResult {
+        let Job { id, spec, plan, seat, revival, answers, flow_copy, merge_ticket } = job;
+        // Take ownership of the lane merge ticket on the stack so any early
+        // return, abort, error, or panic drops it and unblocks later lanes.
+        let mut merge_ticket = merge_ticket.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let flow_seat = seat_guard.flow_seat();
         let started = Instant::now();
         let agent_name = spec.agent.as_deref().unwrap_or(DEFAULT_AGENT).to_owned();
         let plan = match plan {
@@ -1199,6 +1236,9 @@ impl Spawner {
         };
         if isolation.is_some() {
             self.registry.update(id, |subagent| subagent.isolated = true);
+        } else if let Some(ticket) = merge_ticket.take() {
+            // Non-isolated lanes never need to block subsequent isolated lanes.
+            ticket.skip(id.to_string(), "not isolated");
         }
         let paths = isolation.as_ref().map(Isolation::map);
         // How its change goes back, fixed when it starts: with `review` its
@@ -1469,21 +1509,43 @@ impl Spawner {
             subagent.status = status;
             subagent.activity = None;
         });
+        // Release the flow/batch concurrency seat before blocking on any
+        // canonical ordered-merge barrier so earlier lanes can never starve.
+        drop(seat_guard);
         // Its parent stopped it or the session ended ([`ChildSetup::parent_abort`]).
-        let aborted = abort.is_aborted() || self.background_abort.is_aborted();
+        let mut aborted = abort.is_aborted() || self.background_abort.is_aborted();
         let mut merge_gate = crate::flow::MergeGate::Clean;
         let mut merge_failed_reason: Option<String> = None;
+        let mut merge_outcome: Option<LaneMergeOutcome> = None;
         if let Some(isolation) = isolation {
             // dove closing under it (nobody told it to stop): its copy stays
             // as it is, for it to go on in.
             let cut = aborted && !stopped_by_user && seat.as_ref().is_some_and(|seat| !seat.told_to_stop());
             let report = if cut {
                 merge_gate = crate::flow::MergeGate::Blocked("worker was cut off before merging".to_owned());
+                if let Some(ticket) = merge_ticket.take() {
+                    ticket.skip(id.to_string(), "interrupted");
+                }
                 isolation.left()
             } else {
                 let finished = result.exit_code == 0 && !aborted;
-                let loc_snapshot = if finished && self.run.is_some() { isolation.snapshot_for_localization() } else { None };
-                let merged = isolation.finish(merge, finished);
+                let capture_snapshot = finished && self.run.is_some();
+                let (merged, outcome, loc_snapshot) = match merge_ticket.take() {
+                    Some(ticket) => ticket.finish_with_snapshot(id.to_string(), isolation, merge, finished, capture_snapshot, || {
+                        abort.is_aborted() || self.background_abort.is_aborted()
+                    }),
+                    None => {
+                        let snapshot = if capture_snapshot { isolation.snapshot_for_localization() } else { None };
+                        let merged = isolation.finish(merge, finished);
+                        let outcome =
+                            LaneMergeOutcome { lane_index: 0, worker: id.to_string(), status: LaneMergeStatus::from_merged(&merged) };
+                        (merged, outcome, snapshot)
+                    }
+                };
+                // Re-check abort signals after blocking in `OrderedMergeGroup::wait_turn`
+                // so a run cancelled while queued never spawns deferred downstream nodes.
+                aborted = aborted || abort.is_aborted() || self.background_abort.is_aborted();
+                merge_outcome = Some(outcome);
                 if let (Some(run), Some((base, worker_files))) = (self.run.as_ref(), loc_snapshot)
                     && matches!(merged, Merged::Clean { .. })
                 {
@@ -1541,7 +1603,10 @@ impl Spawner {
         if let Some(run) = &self.run {
             let state = if let Some(reason) = merge_failed_reason.as_deref() {
                 NodeState::Failed(reason.into())
-            } else if has_deferred && let crate::flow::MergeGate::Blocked(reason) = &merge_gate {
+            } else if !aborted
+                && has_deferred
+                && let crate::flow::MergeGate::Blocked(reason) = &merge_gate
+            {
                 NodeState::Failed(reason.as_str().into())
             } else if result.exit_code == 0 {
                 NodeState::Done
@@ -1554,7 +1619,7 @@ impl Spawner {
             && !aborted
             && !stopped_by_user
         {
-            deferred.finish(merge_gate);
+            deferred.finish(merge_gate, merge_outcome);
         }
         if !has_deferred
             && *flow_copy

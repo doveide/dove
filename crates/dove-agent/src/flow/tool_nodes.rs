@@ -97,7 +97,14 @@ pub(super) fn run(
     } else {
         run.set_node(path, NodeState::Failed(detail.as_str().into()), None);
     }
-    let output = Payload { from: Some(path.clone()), text: tail(&text, OUTPUT_CHARS).to_owned(), data, files: Vec::new(), ok: Some(ok) };
+    let output = Payload {
+        from: Some(path.clone()),
+        text: tail(&text, OUTPUT_CHARS).to_owned(),
+        data,
+        files: Vec::new(),
+        ok: Some(ok),
+        ..Payload::default()
+    };
     let checks = matches!(kind, NodeKind::RunTests { .. } | NodeKind::Build { .. });
     let passed = || Payload { text: if ok { "yes" } else { "no" }.to_owned(), data: Some(Json::Bool(ok)), ..output.clone() };
     if checks && !run.hops(path, "then").is_empty() {

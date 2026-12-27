@@ -3403,3 +3403,567 @@ fn parallel_shared_worktree_disjoint_owns_runs_and_enforces_subagent_boundaries_
     assert!(billing_blocked.load(Ordering::SeqCst) >= 1, "Billing subagent must have seen ownership refusal");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 4 parallel lanes feeding `WaitForAll` with shuffled/reversed completion
+/// delays (and shuffled wire declaration order in FlowIR) must always produce
+/// byte-for-bit identical joined payloads for downstream agents and Branch checks.
+#[test]
+fn wait_for_all_join_assembly_is_byte_identical_under_shuffled_completion_orders() {
+    let schedules: [[u64; 4]; 4] = [
+        [120, 80, 40, 0], // strictly reversed
+        [0, 120, 40, 80], // shuffled 1
+        [80, 0, 120, 40], // shuffled 2
+        [0, 40, 80, 120], // forward
+    ];
+
+    // Wires into `WaitForAll` are intentionally declared out of order (d, b, a, c)
+    // to verify canonical port order (`a`, `b`, `c`, `d`) governs assembly.
+    let flow = small_flow(
+        "Deterministic WaitForAll join",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 4 },
+            { "id": "l0", "at": [0, 0], "kind": "agent", "role": "LaneZero", "model": "anthropic/claude-opus-5-5", "purpose": "Lane 0." },
+            { "id": "l1", "at": [0, 0], "kind": "agent", "role": "LaneOne", "model": "anthropic/claude-opus-5-5", "purpose": "Lane 1." },
+            { "id": "l2", "at": [0, 0], "kind": "agent", "role": "LaneTwo", "model": "anthropic/claude-opus-5-5", "purpose": "Lane 2." },
+            { "id": "l3", "at": [0, 0], "kind": "agent", "role": "LaneThree", "model": "anthropic/claude-opus-5-5", "purpose": "Lane 3." },
+            { "id": "join", "at": [0, 0], "kind": "waitForAll", "inputs": 4 },
+            { "id": "chk", "at": [0, 0], "kind": "branch", "condition": { "type": "field", "path": "0.lane", "equals": 0 } },
+            { "id": "synth", "at": [0, 0], "kind": "agent", "role": "Synthesizer", "model": "anthropic/claude-opus-5-5", "purpose": "Combines all lanes." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w3", "handsWorkTo", ("par", "a"), ("l0", "task")),
+            wire("w4", "handsWorkTo", ("par", "b"), ("l1", "task")),
+            wire("w5", "handsWorkTo", ("par", "c"), ("l2", "task")),
+            wire("w6", "handsWorkTo", ("par", "d"), ("l3", "task")),
+            // Deliberately out-of-order wire declarations into WaitForAll: d, b, a, c.
+            wire("w7d", "results", ("l3", "result"), ("join", "d")),
+            wire("w7b", "results", ("l1", "result"), ("join", "b")),
+            wire("w7a", "results", ("l0", "result"), ("join", "a")),
+            wire("w7c", "results", ("l2", "result"), ("join", "c")),
+            wire("w8", "runsNext", ("join", "then"), ("chk", "check")),
+            wire("w9", "results", ("join", "all"), ("chk", "value")),
+            wire("w10", "runsNext", ("chk", "yes"), ("synth", "start")),
+            wire("w11", "results", ("join", "all"), ("synth", "inputs")),
+            wire("w12", "runsNext", ("synth", "then"), ("r", "report")),
+            wire("w13", "results", ("synth", "result"), ("r", "results")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let mut synth_prompts = Vec::new();
+    for delays in schedules {
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_s = captured.clone();
+        let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            let name = me(ctx).to_ascii_lowercase();
+            if name.starts_with("lanezero") {
+                std::thread::sleep(Duration::from_millis(delays[0]));
+                return tool("yield", json!({ "result": { "lane": 0, "tag": "ALPHA" } }));
+            }
+            if name.starts_with("laneone") {
+                std::thread::sleep(Duration::from_millis(delays[1]));
+                return tool("yield", json!({ "result": { "lane": 1, "tag": "BETA" } }));
+            }
+            if name.starts_with("lanetwo") {
+                std::thread::sleep(Duration::from_millis(delays[2]));
+                return tool("yield", json!({ "result": { "lane": 2, "tag": "GAMMA" } }));
+            }
+            if name.starts_with("lanethree") {
+                std::thread::sleep(Duration::from_millis(delays[3]));
+                return tool("yield", json!({ "result": { "lane": 3, "tag": "DELTA" } }));
+            }
+            if name.starts_with("synthesizer") {
+                let prompt = user_texts(ctx).first().cloned().unwrap_or_default();
+                *captured_s.lock().unwrap() = prompt;
+                return tool("yield", json!({ "result": "SYNTH_OK" }));
+            }
+            panic!("unexpected agent: {name}");
+        };
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.mcp = false;
+        let mut h = Harness::start(setup);
+        h.prompt("Combine all 4 lanes.");
+        assert_eq!(h.until_finished(1), RunOutcome::Success, "delays={delays:?}: {:#?}", h.flow());
+        let prompt = captured.lock().unwrap().clone();
+        assert!(!prompt.is_empty(), "Synthesizer must have run (delays={delays:?})");
+        // Verify canonical order in joined text.
+        let p0 = prompt.find("## LaneZero").expect("LaneZero heading");
+        let p1 = prompt.find("## LaneOne").expect("LaneOne heading");
+        let p2 = prompt.find("## LaneTwo").expect("LaneTwo heading");
+        let p3 = prompt.find("## LaneThree").expect("LaneThree heading");
+        assert!(p0 < p1 && p1 < p2 && p2 < p3, "lanes must be in canonical order (delays={delays:?}):\n{prompt}");
+        synth_prompts.push(prompt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Every single completion schedule must yield byte-for-bit identical joined input.
+    for (idx, prompt) in synth_prompts.iter().enumerate().skip(1) {
+        assert_eq!(prompt, &synth_prompts[0], "schedule {idx} produced different joined payload than schedule 0");
+    }
+}
+
+/// Isolated `Parallel(ownWorktree: true)` lanes feeding `WaitForAll` merge
+/// strictly in canonical lane order `0 -> 1` even when lane 1 finishes 150ms
+/// BEFORE lane 0, deterministically attributing the conflict to lane 1 and
+/// routing the structured conflict JSON to `WaitForAll.conflict` while skipping
+/// the happy-path `Commit` on `WaitForAll.then`.
+#[test]
+fn parallel_isolated_merges_and_conflict_port_routing_are_deterministic() {
+    let flow = small_flow(
+        "Deterministic conflict port",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 0." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 1." },
+            { "id": "join", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+            { "id": "commit", "at": [0, 0], "kind": "commit", "message": { "type": "template", "text": "merged" }, "push": false },
+            { "id": "resolver", "at": [0, 0], "kind": "agent", "role": "Resolver", "model": "anthropic/claude-opus-5-5", "purpose": "Resolves merge conflicts." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w4", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w5", "results", ("a", "result"), ("join", "a")),
+            wire("w6", "results", ("b", "result"), ("join", "b")),
+            wire("w7", "runsNext", ("join", "then"), ("commit", "run")),
+            wire("w8", "runsNext", ("commit", "then"), ("r", "report")),
+            wire("w9", "runsNext", ("join", "conflict"), ("resolver", "start")),
+            wire("w10", "results", ("join", "all"), ("resolver", "inputs")),
+            wire("w11", "runsNext", ("resolver", "then"), ("r", "report")),
+            wire("w12", "results", ("resolver", "result"), ("r", "results")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    // Trial 0: lane 1 finishes 150ms BEFORE lane 0.
+    // Trial 1: lane 0 finishes 150ms BEFORE lane 1.
+    let mut normalized_jsons: Vec<Json> = Vec::new();
+    for [delay_a, delay_b] in [[150u64, 0], [0, 150]] {
+        let resolver_prompt = Arc::new(Mutex::new(String::new()));
+        let resolver_prompt_s = resolver_prompt.clone();
+        let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            let name = me(ctx).to_ascii_lowercase();
+            if name.starts_with("workera") {
+                if results(ctx).is_empty() {
+                    if delay_a > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_a));
+                    }
+                    return tool("write", json!({ "path": "README.md", "content": "LANE_A_EDIT\n", "overwrite": true }));
+                }
+                return tool("yield", json!({ "result": "WROTE_LANE_A" }));
+            }
+            if name.starts_with("workerb") {
+                if results(ctx).is_empty() {
+                    if delay_b > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_b));
+                    }
+                    return tool("write", json!({ "path": "README.md", "content": "LANE_B_EDIT\n", "overwrite": true }));
+                }
+                return tool("yield", json!({ "result": "WROTE_LANE_B" }));
+            }
+            if name.starts_with("resolver") {
+                *resolver_prompt_s.lock().unwrap() = user_texts(ctx).first().cloned().unwrap_or_default();
+                return tool("yield", json!({ "result": "RESOLVED_CONFLICT" }));
+            }
+            panic!("unexpected agent: {name}");
+        };
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+        setup.mcp = false;
+        let mut h = Harness::start(setup);
+        h.prompt("Edit README in parallel.");
+        assert_eq!(h.until_finished(1), RunOutcome::Success, "delays=[{delay_a},{delay_b}]: {:#?}", h.flow());
+
+        // Lane 0 (WorkerA) ALWAYS lands cleanly in README.md regardless of completion timing.
+        let readme = std::fs::read_to_string(h.dir.join("project/README.md")).unwrap().replace("\r\n", "\n");
+        assert_eq!(readme, "LANE_A_EDIT\n", "lane 0 must always win cleanly (delays=[{delay_a},{delay_b}])");
+
+        // Happy-path Commit on `WaitForAll.then` MUST NOT have run.
+        let commit_skipped = skipped(&h, "commit").expect("Commit must be skipped on conflict");
+        assert!(commit_skipped.contains("took another path"), "commit_skipped={commit_skipped}");
+
+        // Resolver MUST have run with the canonical structured conflict payload.
+        let prompt = resolver_prompt.lock().unwrap().clone();
+        assert!(prompt.contains("# Merge conflict"), "resolver missed conflict header: {prompt}");
+        let json_start = prompt.find("```json\n").expect("json fence start") + "```json\n".len();
+        let json_end = prompt[json_start..].find("\n```").expect("json fence end") + json_start;
+        let mut parsed: Json = serde_json::from_str(&prompt[json_start..json_end]).expect("valid conflict json");
+        assert_eq!(parsed["status"], "conflict");
+        assert_eq!(parsed["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["conflicts"][0]["lane"], 1);
+        assert_eq!(parsed["conflicts"][0]["port"], "b");
+        assert_eq!(parsed["conflicts"][0]["files"], json!(["README.md"]));
+        assert_eq!(parsed["conflicts"][0]["markers"], false);
+        assert!(parsed["conflicts"][0]["patch"].as_str().unwrap().ends_with(".patch"));
+        assert_eq!(parsed["merged"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["merged"][0]["lane"], 0);
+        assert_eq!(parsed["merged"][0]["port"], "a");
+        assert_eq!(parsed["merged"][0]["files"], json!(["README.md"]));
+
+        // Normalize temp-dir prefixes in `patch` / `copy` to assert identical conflict payloads across timings.
+        if let Some(obj) = parsed["conflicts"][0].as_object_mut() {
+            obj.insert("patch".into(), json!("<patch>"));
+            obj.insert("copy".into(), json!("<copy>"));
+        }
+        normalized_jsons.push(parsed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    assert_eq!(normalized_jsons[0], normalized_jsons[1], "conflict payloads must be identical across swapped completion delays");
+}
+
+/// When `WaitForAll` has no `conflict` port wired but feeds a downstream
+/// `Branch(Condition::Passed)`, merge conflicts set `ok = false` so `Branch.no`
+/// deterministically routes to a conflict resolver while `Branch.yes` is skipped.
+#[test]
+fn wait_for_all_conflict_routes_through_branch_condition_passed_no_port() {
+    let resolver_prompt = Arc::new(Mutex::new(String::new()));
+    let resolver_prompt_s = resolver_prompt.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workera") {
+            if results(ctx).is_empty() {
+                std::thread::sleep(Duration::from_millis(120));
+                return tool("write", json!({ "path": "README.md", "content": "LANE_0\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "A_DONE" }));
+        }
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                return tool("write", json!({ "path": "README.md", "content": "LANE_1\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "B_DONE" }));
+        }
+        if name.starts_with("resolver") {
+            *resolver_prompt_s.lock().unwrap() = user_texts(ctx).first().cloned().unwrap_or_default();
+            return tool("yield", json!({ "result": "BRANCH_RESOLVED" }));
+        }
+        panic!("unexpected agent: {name}");
+    };
+    let flow = small_flow(
+        "Conflict via Branch Passed",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 0." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 1." },
+            { "id": "join", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+            { "id": "chk", "at": [0, 0], "kind": "branch", "condition": { "type": "passed" } },
+            { "id": "unsafe_cmd", "at": [0, 0], "kind": "runCommand", "title": "Publish", "command": "echo SHOULD_NOT_RUN > published.txt" },
+            { "id": "resolver", "at": [0, 0], "kind": "agent", "role": "Resolver", "model": "anthropic/claude-opus-5-5", "purpose": "Resolves conflicts." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w4", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w5", "results", ("a", "result"), ("join", "a")),
+            wire("w6", "results", ("b", "result"), ("join", "b")),
+            wire("w7", "runsNext", ("join", "then"), ("chk", "check")),
+            wire("w8", "results", ("join", "all"), ("chk", "value")),
+            wire("w9", "runsNext", ("chk", "yes"), ("unsafe_cmd", "run")),
+            wire("w10", "runsNext", ("unsafe_cmd", "then"), ("r", "report")),
+            wire("w11", "runsNext", ("chk", "no"), ("resolver", "start")),
+            wire("w12", "results", ("join", "all"), ("resolver", "inputs")),
+            wire("w13", "runsNext", ("resolver", "then"), ("r", "report")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Merge or resolve.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Unsafe publish node on `Branch.yes` must be skipped and never run.
+    assert!(!h.dir.join("project/published.txt").exists(), "unsafe node on yes branch must not run");
+    assert!(skipped(&h, "unsafe_cmd").is_some(), "unsafe_cmd should be skipped");
+
+    // Resolver on `Branch.no` ran and received the canonical structured conflict payload.
+    let prompt = resolver_prompt.lock().unwrap().clone();
+    assert!(prompt.contains("# Merge conflict") && prompt.contains("\"status\": \"conflict\""), "prompt={prompt}");
+    assert!(prompt.contains("\"lane\": 1") && prompt.contains("README.md"), "prompt={prompt}");
+    assert_eq!(std::fs::read_to_string(h.dir.join("project/README.md")).unwrap().replace("\r\n", "\n"), "LANE_0\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// When a `WaitForAll` join hits an isolated merge conflict with NO conflict
+/// handler (`conflict` port or `Branch(Condition::Passed)`), unsafe downstream
+/// mutating/publish nodes (`Commit` / `RunCommand`) are cleanly halted instead
+/// of executing on conflicted state.
+#[test]
+fn wait_for_all_unhandled_conflict_halts_unsafe_downstream_nodes() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workera") {
+            if results(ctx).is_empty() {
+                std::thread::sleep(Duration::from_millis(100));
+                return tool("write", json!({ "path": "README.md", "content": "FIRST\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "FIRST_DONE" }));
+        }
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                return tool("write", json!({ "path": "README.md", "content": "SECOND\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "SECOND_DONE" }));
+        }
+        panic!("unexpected agent: {name}");
+    };
+    let flow = small_flow(
+        "Unhandled conflict halts",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 0." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 1." },
+            { "id": "join", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+            { "id": "pub", "at": [0, 0], "kind": "runCommand", "title": "Publish", "command": "echo BAD > published.txt" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w4", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w5", "results", ("a", "result"), ("join", "a")),
+            wire("w6", "results", ("b", "result"), ("join", "b")),
+            wire("w7", "runsNext", ("join", "then"), ("pub", "run")),
+            wire("w8", "runsNext", ("pub", "then"), ("r", "report")),
+            wire("w9", "results", ("join", "all"), ("r", "results")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Edit README without conflict handler.");
+    let outcome = h.until_finished(1);
+    assert!(
+        matches!(&outcome, RunOutcome::Failure(reason) if reason.contains("Merge conflict") && reason.contains("lane 1") && reason.contains("README.md")),
+        "expected deterministic failure outcome, got {outcome:?}; events: {:#?}",
+        h.flow()
+    );
+    assert!(!h.dir.join("project/published.txt").exists(), "unsafe downstream node must be halted on unhandled conflict");
+    let pub_skipped = skipped(&h, "pub").expect("Publish node should be skipped");
+    assert!(pub_skipped.contains("Wait for all failed"), "pub_skipped={pub_skipped}");
+    assert_eq!(std::fs::read_to_string(h.dir.join("project/README.md")).unwrap().replace("\r\n", "\n"), "FIRST\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Ordered merge coordination must never deadlock even when `maxAgents == 1`
+/// (so lane 1 may grab the single concurrency seat before lane 0 starts).
+#[test]
+fn parallel_isolated_ordered_merge_never_deadlocks_under_max_agents_one() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workera") {
+            if results(ctx).is_empty() {
+                return tool("write", json!({ "path": "a.txt", "content": "A_OK\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "A_OK" }));
+        }
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                return tool("write", json!({ "path": "b.txt", "content": "B_OK\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "B_OK" }));
+        }
+        panic!("unexpected agent: {name}");
+    };
+    let mut flow = small_flow(
+        "Ordered merge maxAgents 1",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 0." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal", "editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 1." },
+            { "id": "join", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w4", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w5", "results", ("a", "result"), ("join", "a")),
+            wire("w6", "results", ("b", "result"), ("join", "b")),
+            wire("w7", "runsNext", ("join", "then"), ("r", "report")),
+            wire("w8", "results", ("join", "all"), ("r", "results")),
+        ]),
+    );
+    flow.limits.max_agents = 1;
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Create a.txt and b.txt with max_agents=1.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    assert_eq!(std::fs::read_to_string(h.dir.join("project/a.txt")).unwrap().replace("\r\n", "\n"), "A_OK\n");
+    assert_eq!(std::fs::read_to_string(h.dir.join("project/b.txt")).unwrap().replace("\r\n", "\n"), "B_OK\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// When `Parallel` sends `HandsWorkTo` to an isolated lane whose `start` pin
+/// is wired (and never activated because its branch isn't taken), `fire_parallel`
+/// must NOT allocate an orphaned `LaneMergeTicket` that deadlocks subsequent lanes.
+#[test]
+fn parallel_start_wired_untaken_isolated_lane_does_not_deadlock_sibling_lane() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                return tool("write", json!({ "path": "b_done.txt", "content": "B_OK\n" }));
+            }
+            return tool("yield", json!({ "result": "B_OK" }));
+        }
+        panic!("untaken start-wired lane must not run: {name}");
+    };
+    let flow = small_flow(
+        "Untaken start-wired lane no deadlock",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "gate", "at": [0, 0], "kind": "branch", "condition": { "type": "contains", "text": "NEVER_TRUE" } },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 0 (gated)." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 1 (immediate)." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            // `gate` gates `a.start` on `yes` (untaken), while `par.a` hands work to `a.task`.
+            wire("w1g", "runsNext", ("p", "then"), ("gate", "check")),
+            wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w3y", "runsNext", ("gate", "yes"), ("a", "start")),
+            // Lane 1 activates `b` immediately.
+            wire("w4", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w5", "runsNext", ("b", "then"), ("r", "report")),
+            wire("w6", "results", ("b", "result"), ("r", "results")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Run only lane B.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    assert_eq!(std::fs::read_to_string(h.dir.join("project/b_done.txt")).unwrap().replace("\r\n", "\n"), "B_OK\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn branch_condition_passed_with_clean_value_wire_cannot_bypass_merge_conflict() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workera") {
+            if results(ctx).is_empty() {
+                std::thread::sleep(Duration::from_millis(80));
+                return tool("write", json!({ "path": "README.md", "content": "LANE_0\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "CLEAN_A" }));
+        }
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                return tool("write", json!({ "path": "README.md", "content": "LANE_1\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "B_DONE" }));
+        }
+        if name.starts_with("resolver") {
+            return tool("yield", json!({ "result": "CONFLICT_HANDLED" }));
+        }
+        panic!("unexpected agent: {name}");
+    };
+    let flow = small_flow(
+        "Conflict guard with wired clean value",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 0." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 1." },
+            { "id": "chk", "at": [0, 0], "kind": "branch", "condition": { "type": "passed" } },
+            { "id": "unsafe_cmd", "at": [0, 0], "kind": "runCommand", "title": "Publish", "command": "echo BAD > bypassed.txt" },
+            { "id": "resolver", "at": [0, 0], "kind": "agent", "role": "Resolver", "model": "anthropic/claude-opus-5-5", "purpose": "Resolves conflicts." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w4", "handsWorkTo", ("par", "b"), ("b", "task")),
+            // Clean lane 0 result wired into `chk.value`, while both lanes join on `chk.check`.
+            wire("w5", "results", ("a", "result"), ("chk", "value")),
+            wire("w6", "runsNext", ("a", "then"), ("chk", "check")),
+            wire("w7", "runsNext", ("b", "then"), ("chk", "check")),
+            wire("w8", "runsNext", ("chk", "yes"), ("unsafe_cmd", "run")),
+            wire("w9", "runsNext", ("unsafe_cmd", "then"), ("r", "report")),
+            wire("w10", "runsNext", ("chk", "no"), ("resolver", "start")),
+            wire("w10i", "results", ("a", "result"), ("resolver", "inputs")),
+            wire("w11", "runsNext", ("resolver", "then"), ("r", "report")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Edit README in parallel.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    assert!(!h.dir.join("project/bypassed.txt").exists(), "Branch(Passed).yes must NOT run on merge conflict");
+    assert!(skipped(&h, "unsafe_cmd").is_some(), "unsafe_cmd must be skipped");
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "resolver")),
+        "resolver on Branch.no must run: {:#?}",
+        h.flow()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

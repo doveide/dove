@@ -324,7 +324,12 @@ pub(super) fn ask(run: &FlowRun, approval: Approval, abort: &AbortSignal) -> Opt
 }
 
 /// What a Branch or Loop until checks: its `value` input, else the token.
+/// A deterministic merge-conflict token always takes precedence over any stale
+/// clean `value` wire so a conflict guard can never be bypassed.
 fn value_of(run: &FlowRun, path: &NodePath, token: &Payload) -> Payload {
+    if token.conflict {
+        return token.clone();
+    }
     run.latest(path, "value").unwrap_or_else(|| token.clone())
 }
 

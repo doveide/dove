@@ -12,7 +12,7 @@
 //! same copy. The run settles when nothing runs and no entry turn is open.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -33,6 +33,7 @@ use crate::{
     runtime::Shared,
     subagent::{
         TaskResult,
+        isolation::{LaneMergeOutcome, LaneMergeStatus, LaneMergeTicket, OrderedMergeGroup},
         registry::{Desk, Spawner},
     },
     tools::yield_,
@@ -51,6 +52,10 @@ pub(crate) struct Payload {
     /// How the node it comes from ended (a tool passed, an agent finished):
     /// what a Branch on `passed` reads.
     pub ok: Option<bool>,
+    /// Canonical isolated-worktree merge outcome for this lane, if it ran isolated.
+    pub merge: Option<LaneMergeOutcome>,
+    /// True when this payload carries a deterministic merge conflict summary.
+    pub conflict: bool,
 }
 
 impl Payload {
@@ -59,13 +64,40 @@ impl Payload {
     }
 
     fn from_result(node: &NodePath, result: &TaskResult) -> Self {
+        let mut files = result.files.clone();
+        files.sort();
+        files.dedup();
         Self {
             from: Some(node.clone()),
             text: result.output.clone(),
             data: result.structured_output.clone(),
-            files: result.files.clone(),
+            files,
             ok: Some(result.exit_code == 0),
+            merge: None,
+            conflict: false,
         }
+    }
+
+    fn with_merge(mut self, merge: Option<LaneMergeOutcome>) -> Self {
+        if let Some(outcome) = merge {
+            match &outcome.status {
+                LaneMergeStatus::Clean { files, .. } | LaneMergeStatus::Held { files, .. } | LaneMergeStatus::Conflict { files, .. } => {
+                    for file in files {
+                        if !self.files.contains(file) {
+                            self.files.push(file.clone());
+                        }
+                    }
+                    self.files.sort();
+                    self.files.dedup();
+                }
+                _ => {}
+            }
+            if outcome.status.is_conflict_or_blocking() {
+                self.ok = Some(false);
+            }
+            self.merge = Some(outcome);
+        }
+        self
     }
 }
 
@@ -201,8 +233,9 @@ struct State {
     work: HashMap<NodePath, Payload>,
     /// Everything that reached each data input, in order.
     data: HashMap<(NodePath, String), Vec<Payload>>,
-    /// Wait for all: what arrived per input this round.
-    joins: HashMap<NodePath, BTreeMap<String, JoinSlot>>,
+    /// Wait for all: arrivals keyed strictly by canonical lane index (`0..N-1`)
+    /// matching the node's declared input port order (`a`, `b`, `c`, ...).
+    joins: HashMap<NodePath, JoinRound>,
     /// Loop until: the round each loop is in.
     rounds: HashMap<NodePath, u8>,
     /// Loop until: cumulative total executions per loop node across outer re-entries.
@@ -230,6 +263,8 @@ struct State {
     /// Parallel `RunsNext` join inputs halted because an upstream isolated worker
     /// ended in `Merged::Conflict`, `Merged::Held`, or `Merged::Failed`.
     exec_join_blocked: HashMap<(NodePath, String), String>,
+    /// Isolated lane merge outcomes arriving into each parallel `exec_join`.
+    exec_join_merges: HashMap<(NodePath, String), Vec<LaneMergeOutcome>>,
     /// Copies whose continuation ran.
     continued: HashSet<String>,
     /// Copies per node: started, finished, failed; and who runs now.
@@ -259,6 +294,13 @@ struct State {
     worker_patches: BTreeMap<String, crate::tools::graph::patch::Patch>,
 }
 
+/// One round of arrivals on a `WaitForAll` node, keyed by canonical lane index
+/// (`0..N-1`) matching its declared input ports (`a`, `b`, `c`, ...).
+#[derive(Clone, Debug, Default)]
+struct JoinRound {
+    slots: BTreeMap<usize, Payload>,
+}
+
 /// A step that had nothing to do ([`FlowRun::ends_idle`]).
 #[derive(Clone, Debug)]
 pub(super) struct IdleStep {
@@ -286,19 +328,12 @@ pub(super) struct Hop {
     pub retry: Option<u8>,
 }
 
-/// One lane's arrival at a `WaitForAll` node this round.
-#[derive(Clone, Debug)]
-enum JoinSlot {
-    Clean(Payload),
-    Blocked { from: Option<NodePath>, reason: String },
-}
-
 /// Result of checking whether a `RunsNext` hop satisfies a parallel exec join.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum JoinCheck {
     NotAJoin,
     Waiting,
-    Ready,
+    Ready(Vec<LaneMergeOutcome>),
     Blocked,
 }
 
@@ -327,8 +362,8 @@ struct Cont<'a, 'b> {
 enum DeferredAction {
     /// A `RunsNext` hop deferred until post-merge (evaluated for joins, gated on clean merge).
     RunsNext { from: NodePath, port: String, hop: Hop, payload: Payload, sync_tool: bool },
-    /// A `WireKind::Results` hop into `WaitForAll` deferred until post-merge.
-    DeliverWaitForAll { hop: Hop, payload: Payload },
+    /// A `WireKind::Results` hop deferred until post-merge (e.g. `WaitForAll`, isolated targets).
+    DeliverResult { from: NodePath, hop: Hop, payload: Payload },
     /// A `WireKind::HandsWorkTo` hop deferred until post-merge.
     GiveWork { from: NodePath, hop: Hop, payload: Payload },
     /// A pre-entered direct activation (used for non-isolated flow_run deferral).
@@ -338,9 +373,22 @@ enum DeferredAction {
 impl DeferredAction {
     fn entered_path(&self) -> &NodePath {
         match self {
-            Self::RunsNext { hop, .. } | Self::DeliverWaitForAll { hop, .. } | Self::GiveWork { hop, .. } => &hop.to,
+            Self::RunsNext { hop, .. } | Self::DeliverResult { hop, .. } | Self::GiveWork { hop, .. } => &hop.to,
             Self::Activate { node, .. } => node,
         }
+    }
+
+    fn with_merge(mut self, merge: Option<LaneMergeOutcome>) -> Self {
+        match &mut self {
+            Self::RunsNext { payload, .. }
+            | Self::DeliverResult { payload, .. }
+            | Self::GiveWork { payload, .. }
+            | Self::Activate { payload, .. } => {
+                let taken = std::mem::take(payload);
+                *payload = taken.with_merge(merge);
+            }
+        }
+        self
     }
 }
 
@@ -360,18 +408,39 @@ impl DeferredActivations {
     /// Execute deferred downstream actions after a clean merge, or halt them
     /// cleanly when `isolation.finish()` returned `Conflict`, `Held`, `Failed`,
     /// or `Unmerged`.
-    pub(crate) fn finish(mut self, gate: MergeGate) {
+    pub(crate) fn finish(mut self, gate: MergeGate, merge: Option<LaneMergeOutcome>) {
         let items = std::mem::take(&mut self.items);
+        // Deliver results (including `WaitForAll` arrivals) before running
+        // execution hops so downstream nodes see finalized post-merge data.
+        let (results, rest): (Vec<_>, Vec<_>) =
+            items.into_iter().partition(|action| matches!(action, DeferredAction::DeliverResult { .. }));
         match gate {
             MergeGate::Clean => {
-                for action in items {
-                    self.run.run_deferred_clean(action);
+                for action in results.into_iter().chain(rest) {
+                    self.run.run_deferred_clean(action.with_merge(merge.clone()));
                 }
             }
             MergeGate::Blocked(reason) => {
+                let has_wait_for_all_or_exec = !rest.is_empty()
+                    || results.iter().any(|action| match action {
+                        DeferredAction::DeliverResult { hop, .. } => {
+                            self.run.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::WaitForAll { .. }))
+                        }
+                        _ => false,
+                    });
+                let effective_merge = match merge {
+                    Some(outcome) if outcome.status.is_conflict_or_blocking() => Some(outcome),
+                    Some(mut outcome) => {
+                        outcome.status = LaneMergeStatus::Failed(reason.clone());
+                        Some(outcome)
+                    }
+                    None => {
+                        Some(LaneMergeOutcome { lane_index: 0, worker: String::new(), status: LaneMergeStatus::Failed(reason.clone()) })
+                    }
+                };
                 let mut failed_sources: HashSet<NodePath> = HashSet::new();
-                for action in items {
-                    self.run.halt_deferred_blocked(action, &reason, &mut failed_sources);
+                for action in results.into_iter().chain(rest) {
+                    self.run.halt_deferred_blocked(action, &reason, &effective_merge, has_wait_for_all_or_exec, &mut failed_sources);
                 }
             }
         }
@@ -543,7 +612,7 @@ impl FlowRun {
                 && let (Some(to), Some(port)) = (dove_flow::runs::wire_to(flow, wire), dove_flow::runs::wire_port(flow, wire))
             {
                 let from = dove_flow::runs::wire_from(flow, wire).map(NodePath::from);
-                let payload = Payload { from, text: text.clone(), data: None, files: files.clone(), ok: Some(true) };
+                let payload = Payload { from, text: text.clone(), data: None, files: files.clone(), ok: Some(true), ..Payload::default() };
                 self.lock().data.entry((NodePath::from(to), port)).or_default().push(payload);
             }
         }
@@ -589,7 +658,16 @@ impl FlowRun {
     pub fn entry_wait(&self) -> EntryWait {
         let state = self.lock();
         match (&state.entry, state.finished) {
-            (Some(_), _) if state.entry_busy => EntryWait::Arrived(self.inputs_block(&state, self.compiled.entry.as_ref())),
+            (Some(entry_payload), _) if state.entry_busy => {
+                let mut inputs = self.inputs_block(&state, self.compiled.entry.as_ref());
+                if entry_payload.conflict && !inputs.contains("# Merge conflict") && !entry_payload.text.trim().is_empty() {
+                    if !inputs.is_empty() {
+                        inputs.push_str("\n\n");
+                    }
+                    inputs.push_str(&format!("# Conflict context\n\n{}", entry_payload.text.trim()));
+                }
+                EntryWait::Arrived(inputs)
+            }
             (_, true) => EntryWait::Ended,
             _ => EntryWait::Pending,
         }
@@ -665,12 +743,37 @@ impl FlowRun {
                 None => latest.push(payload),
             }
         }
+        // Assemble multi-wire inputs strictly in declared FlowIR wire order
+        // rather than wall-clock completion order.
+        latest.sort_by_key(|payload| self.result_wire_order(node, "inputs", payload.from.as_ref()));
         let mut out = String::from("# Inputs\n");
         for payload in latest {
             let from = payload.from.as_ref().map_or_else(|| "input".to_owned(), |from| self.input_name(from));
             out.push_str(&format!("\n## {from}\n{}\n", payload.text.trim()));
         }
         out
+    }
+
+    /// Declared wire index in `graph.wires` for a `Results` wire from `from`
+    /// into `(to, port)`, or `usize::MAX` if no matching wire is present.
+    fn result_wire_order(&self, to: &NodePath, port: &str, from: Option<&NodePath>) -> usize {
+        let Some(from) = from else { return usize::MAX };
+        let (prefix, to_id) = split(to);
+        let (from_prefix, from_id) = split(from);
+        if prefix != from_prefix {
+            return usize::MAX;
+        }
+        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return usize::MAX };
+        graph
+            .wires
+            .iter()
+            .position(|wire| {
+                wire.kind == WireKind::Results
+                    && wire.from.node.as_str() == from_id
+                    && wire.to.node.as_str() == to_id
+                    && wire.to.port.as_str() == port
+            })
+            .unwrap_or(usize::MAX)
     }
 
     /// An input's heading: the source's output name and the source
@@ -769,7 +872,12 @@ impl FlowRun {
             result.output.push_str(&format!("\n\n# {} ({})\n{}", sibling.agent, sibling.id, sibling.output.trim()));
             add_usage(&mut result.usage, &sibling.usage);
         }
-        (result, DeferredActivations { run: self.arc(), items: deferred })
+        let deferred = DeferredActivations { run: self.arc(), items: deferred };
+        if result.exit_code != 0 {
+            drop(deferred);
+            return (result, empty());
+        }
+        (result, deferred)
     }
 
     /// A copy of `node` had nothing to do: the steps after it would have
@@ -843,22 +951,40 @@ impl FlowRun {
     /// The copy reads as done first: what its result starts runs after it,
     /// on a thread of its own, and may finish before this continuation
     /// does (a retry through a back-edge shows it running again).
-    fn cont_deliver(&self, cont: &mut Cont, hop: &Hop, payload: &Payload) {
+    fn cont_deliver(&self, cont: &mut Cont, from: &NodePath, hop: &Hop, payload: &Payload) {
         cont.local_data.entry((hop.to.clone(), hop.port.clone())).or_default().push(payload.clone());
-        if cont.copy.isolated && self.node(&hop.to).is_some_and(|node| matches!(node.kind, NodeKind::WaitForAll { .. })) {
-            // Defer WaitForAll delivery until this isolated copy's worktree finishes
-            // merging so the join sees the real merge outcome and post-merge repo state.
-            self.enter(&hop.to);
-            cont.deferred.push(DeferredAction::DeliverWaitForAll { hop: hop.clone(), payload: payload.clone() });
+        let is_wait_for_all = self.node(&hop.to).is_some_and(|node| matches!(node.kind, NodeKind::WaitForAll { .. }));
+        if (cont.flow_run && self.should_defer_result(hop, cont.copy.isolated)) || (cont.copy.isolated && is_wait_for_all) {
+            // Defer WaitForAll / post-merge result delivery until this copy's
+            // worktree finishes merging so downstream joins see the real merge outcome.
+            self.defer_deliver(&mut cont.deferred, from.clone(), hop.clone(), payload.clone());
             return;
         }
         self.deliver(hop, payload);
     }
 
+    /// Whether delivering a `Results` wire `hop` from a flow-run copy must wait
+    /// until the copy's continuation and isolated worktree merge have finished.
+    fn should_defer_result(&self, hop: &Hop, isolated: bool) -> bool {
+        let Some(target) = self.node(&hop.to) else { return false };
+        if matches!(target.kind, NodeKind::WaitForAll { .. }) {
+            return true;
+        }
+        if !isolated {
+            return false;
+        }
+        if matches!(target.kind, NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } | NodeKind::ReportToYou(_)) {
+            return true;
+        }
+        let (prefix, id) = split(&hop.to);
+        graph_at(&self.compiled.flow, prefix)
+            .is_some_and(|graph| dove_flow::validate::exec_join_count(graph, &dove_flow::NodeId::new(id)) >= 2)
+    }
+
     fn cont_after(&self, cont: &mut Cont, node: &NodePath, payload: &Payload) {
         self.settle_step(node);
         for hop in self.hops(node, "result") {
-            self.cont_deliver(cont, &hop, payload);
+            self.cont_deliver(cont, node, &hop, payload);
         }
         self.cont_fire(cont, node, "then", payload);
     }
@@ -907,32 +1033,6 @@ impl FlowRun {
         false
     }
 
-    /// Whether `hop` participates in a multi-arm parallel `RunsNext` join
-    /// (read-only check without mutating arrival counts).
-    fn is_exec_join(&self, hop: &Hop) -> bool {
-        let (prefix, id) = split(&hop.to);
-        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return false };
-        let (_, wire_local) = split(&hop.wire);
-        let state = self.lock();
-        let reached_local: HashSet<dove_flow::NodeId> = state
-            .reached
-            .iter()
-            .filter_map(|path| {
-                let (p, local) = split(path);
-                (p == prefix).then(|| dove_flow::NodeId::new(local))
-            })
-            .collect();
-        let reached_refs: HashSet<&dove_flow::NodeId> = reached_local.iter().collect();
-        let arms = dove_flow::validate::exec_join_arms_for_reached(
-            graph,
-            &dove_flow::NodeId::new(id),
-            &hop.port,
-            &dove_flow::WireId::new(wire_local),
-            Some(&reached_refs),
-        );
-        arms.len() >= 2
-    }
-
     /// [`Self::fire`] inside a continuation: worktree-local retry checks and
     /// delegated siblings run here; for isolated copies, repo-level tool nodes
     /// (`Commit`, `OpenPullRequest`, `RunCommand`, `RunTests`, `Build`, …),
@@ -941,7 +1041,7 @@ impl FlowRun {
     fn cont_fire(&self, cont: &mut Cont, from: &NodePath, port: &str, payload: &Payload) {
         for hop in self.ordered(self.hops(from, port)) {
             match hop.kind {
-                WireKind::Results => self.cont_deliver(cont, &hop, payload),
+                WireKind::Results => self.cont_deliver(cont, from, &hop, payload),
                 WireKind::HandsWorkTo => {
                     if cont.copy.isolated {
                         self.enter(&hop.to);
@@ -996,21 +1096,32 @@ impl FlowRun {
                     self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     match &node.kind {
                         NodeKind::Agent(_) | NodeKind::TeamLead(_) if !cont.flow_run && Some(&hop.to) != self.compiled.entry.as_ref() => {
-                            if !self.all_arrived(&hop) {
+                            if !self.all_arrived(&hop, payload) {
                                 continue;
                             }
                             self.run_delegated_sibling(cont, &hop, payload);
                         }
                         NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => {
-                            self.next_with(&hop, payload, Some((from, &mut cont.deferred)))
+                            self.next_with(&hop, payload, Some((from, &mut cont.deferred)), None)
                         }
-                        _ => match self.check_join_status(&hop) {
+                        _ => match self.check_join_status(&hop, payload) {
                             JoinCheck::Waiting | JoinCheck::Blocked => continue,
-                            JoinCheck::Ready if cont.flow_run => {
-                                self.defer_activate(&mut cont.deferred, from.clone(), hop.to.clone(), hop.port.clone(), payload.clone());
+                            JoinCheck::Ready(merges) if cont.flow_run => {
+                                if let Some(routed) = self.route_exec_join_conflicts(&hop.to, &merges, payload) {
+                                    self.defer_activate(&mut cont.deferred, from.clone(), hop.to.clone(), hop.port.clone(), routed);
+                                }
                             }
-                            JoinCheck::NotAJoin | JoinCheck::Ready => {
+                            JoinCheck::NotAJoin => {
                                 let fires = self.exec(&hop.to, &hop.port, payload, cont.copy.cwd, cont.copy.abort);
+                                for (out, payload) in fires {
+                                    self.cont_fire(cont, &hop.to, &out, &payload);
+                                }
+                            }
+                            JoinCheck::Ready(merges) => {
+                                let Some(routed) = self.route_exec_join_conflicts(&hop.to, &merges, payload) else {
+                                    continue;
+                                };
+                                let fires = self.exec(&hop.to, &hop.port, &routed, cont.copy.cwd, cont.copy.abort);
                                 for (out, payload) in fires {
                                     self.cont_fire(cont, &hop.to, &out, &payload);
                                 }
@@ -1077,32 +1188,105 @@ impl FlowRun {
     /// `from`'s output `port` fires with `payload`: results first, then
     /// work, then runs-next (each on a thread of its own).
     pub(super) fn fire(&self, from: &NodePath, port: &str, payload: &Payload) {
-        for hop in self.ordered(self.hops(from, port)) {
+        let hops = self.ordered(self.hops(from, port));
+        // When a single port fans out directly into >= 2 isolated agents via
+        // `RunsNext` (e.g. `OnPrompt.then -> e1, e2`), coordinate their merges
+        // strictly in declared wire order `0..k-1`.
+        let activates_isolated_exec = |hop: &Hop| {
+            hop.kind == WireKind::RunsNext
+                && hop.retry.is_none()
+                && self.is_isolated_agent(&hop.to)
+                && Some(&hop.to) != self.compiled.entry.as_ref()
+        };
+        let isolated_exec_count = hops.iter().filter(|hop| activates_isolated_exec(hop)).count();
+        let mut exec_tickets: VecDeque<LaneMergeTicket> =
+            if isolated_exec_count >= 2 { OrderedMergeGroup::new(isolated_exec_count).1.into() } else { VecDeque::new() };
+        for hop in hops {
             match hop.kind {
                 WireKind::Results => self.deliver(&hop, payload),
                 WireKind::HandsWorkTo => self.give_work(&hop, payload),
                 WireKind::RunsNext => {
                     self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
-                    self.next(&hop, payload);
+                    let ticket = if activates_isolated_exec(&hop) { exec_tickets.pop_front() } else { None };
+                    self.next_with(&hop, payload, None, ticket);
                 }
                 WireKind::CanTalk => {}
             }
         }
     }
 
-    /// A runs-next token reaches `hop.to`.
-    fn next(&self, hop: &Hop, payload: &Payload) {
-        self.next_with(hop, payload, None);
+    /// Fan out a `Parallel { lanes }` node in canonical lane order `0..lanes-1`,
+    /// attaching an [`OrderedMergeGroup`] only for isolated-agent hops that
+    /// `fire_parallel` activates immediately so every allocated ticket is
+    /// linearly owned by an active execution thread and can never deadlock.
+    fn fire_parallel(&self, path: &NodePath, lanes: u8, work: &Payload) {
+        let count = usize::from(lanes);
+        let lane_hops: Vec<(usize, Vec<Hop>)> =
+            (0..count).map(|idx| (idx, self.ordered(self.hops(path, &dove_flow::ports::lane(idx as u8))))).collect();
+        let activates_isolated_immediately = |hop: &Hop| -> bool {
+            if Some(&hop.to) == self.compiled.entry.as_ref() || !self.is_isolated_agent(&hop.to) {
+                return false;
+            }
+            match hop.kind {
+                WireKind::HandsWorkTo => !self.wired_in(&hop.to, "start"),
+                WireKind::RunsNext => hop.retry.is_none(),
+                WireKind::Results | WireKind::CanTalk => false,
+            }
+        };
+        let mut isolated_lanes: Vec<usize> = Vec::new();
+        for (idx, hops) in &lane_hops {
+            for hop in hops {
+                if activates_isolated_immediately(hop) {
+                    isolated_lanes.push(*idx);
+                }
+            }
+        }
+        let mut tickets: VecDeque<LaneMergeTicket> =
+            if !isolated_lanes.is_empty() { OrderedMergeGroup::with_lane_indices(&isolated_lanes).1.into() } else { VecDeque::new() };
+        for (idx, hops) in lane_hops {
+            let port = dove_flow::ports::lane(idx as u8);
+            for hop in hops {
+                match hop.kind {
+                    WireKind::Results => self.deliver(&hop, work),
+                    WireKind::HandsWorkTo => {
+                        let ticket = if activates_isolated_immediately(&hop) { tickets.pop_front() } else { None };
+                        self.give_work_with_ticket(&hop, work, ticket);
+                    }
+                    WireKind::RunsNext => {
+                        self.pulse(&hop, Pulse::Token, self.token_label(path, &port, work), work);
+                        let ticket = if activates_isolated_immediately(&hop) { tickets.pop_front() } else { None };
+                        self.next_with(&hop, work, None, ticket);
+                    }
+                    WireKind::CanTalk => {}
+                }
+            }
+        }
     }
 
-    fn next_with(&self, hop: &Hop, payload: &Payload, deferred: Option<(&NodePath, &mut Vec<DeferredAction>)>) {
+    fn is_isolated_agent(&self, path: &NodePath) -> bool {
+        self.compiled.agent(path).is_some_and(|agent| agent.def.isolated)
+    }
+
+    /// A runs-next token reaches `hop.to`.
+    fn next(&self, hop: &Hop, payload: &Payload) {
+        self.next_with(hop, payload, None, None);
+    }
+
+    fn next_with(
+        &self,
+        hop: &Hop,
+        payload: &Payload,
+        deferred: Option<(&NodePath, &mut Vec<DeferredAction>)>,
+        ticket: Option<LaneMergeTicket>,
+    ) {
         if Some(&hop.to) == self.compiled.entry.as_ref() {
             if hop.retry.is_some() && self.lock().entry.is_some() {
                 self.entry_retry(hop, payload);
                 return;
             }
             let work = self.lock().work.get(&hop.to).cloned();
-            self.entry_arrive(&hop.to, work.unwrap_or_else(|| payload.clone()));
+            let arrived = if payload.conflict { payload.clone() } else { work.unwrap_or_else(|| payload.clone()) };
+            self.entry_arrive(&hop.to, arrived);
             return;
         }
         if hop.retry.is_some() {
@@ -1131,17 +1315,57 @@ impl FlowRun {
             let retry = Payload { text: retry_instruction(&from, payload), ..payload.clone() };
             match deferred {
                 Some((src, deferred)) => self.defer_activate(deferred, src.clone(), hop.to.clone(), "retry".to_owned(), retry),
-                None => self.activate(hop.to.clone(), "retry".to_owned(), retry),
+                None => self.activate_with_ticket(hop.to.clone(), "retry".to_owned(), retry, ticket),
             }
             return;
         }
-        if !self.all_arrived(hop) {
-            return;
-        }
+        let payload = match self.check_join_status(hop, payload) {
+            JoinCheck::Waiting | JoinCheck::Blocked => return,
+            JoinCheck::NotAJoin => payload.clone(),
+            JoinCheck::Ready(merges) => {
+                let Some(routed) = self.route_exec_join_conflicts(&hop.to, &merges, payload) else {
+                    return;
+                };
+                if self.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::Branch { .. })) {
+                    self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(routed.clone());
+                }
+                routed
+            }
+        };
         match deferred {
-            Some((src, deferred)) => self.defer_activate(deferred, src.clone(), hop.to.clone(), hop.port.clone(), payload.clone()),
-            None => self.activate(hop.to.clone(), hop.port.clone(), payload.clone()),
+            Some((src, deferred)) => self.defer_activate(deferred, src.clone(), hop.to.clone(), hop.port.clone(), payload),
+            None => self.activate_with_ticket(hop.to.clone(), hop.port.clone(), payload, ticket),
         }
+    }
+
+    /// Whether `hop` is a non-retry `RunsNext` wire entering a parallel join
+    /// with at least two reached arms.
+    fn is_exec_join(&self, hop: &Hop) -> bool {
+        if hop.retry.is_some() {
+            return false;
+        }
+        let (prefix, id) = split(&hop.to);
+        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return false };
+        let (_, wire_local) = split(&hop.wire);
+        let state = self.lock();
+        let reached_local: HashSet<dove_flow::NodeId> = state
+            .reached
+            .iter()
+            .filter_map(|path| {
+                let (p, local) = split(path);
+                (p == prefix).then(|| dove_flow::NodeId::new(local))
+            })
+            .collect();
+        let reached_refs: HashSet<&dove_flow::NodeId> = reached_local.iter().collect();
+        dove_flow::validate::exec_join_arms_for_reached(
+            graph,
+            &dove_flow::NodeId::new(id),
+            &hop.port,
+            &dove_flow::WireId::new(wire_local),
+            Some(&reached_refs),
+        )
+        .len()
+            >= 2
     }
 
     /// Whether a back-edge goes on (fires its check's `yes`) once its limit is reached.
@@ -1155,14 +1379,14 @@ impl FlowRun {
     /// A node with several parallel `RunsNext` wires (no loops back) into one
     /// input runs once all parallel arms fired: "waits for both" / "waits for
     /// all N". Each arm that arrives is counted until the round completes.
-    fn all_arrived(&self, hop: &Hop) -> bool {
-        matches!(self.check_join_status(hop), JoinCheck::NotAJoin | JoinCheck::Ready)
+    fn all_arrived(&self, hop: &Hop, payload: &Payload) -> bool {
+        matches!(self.check_join_status(hop, payload), JoinCheck::NotAJoin | JoinCheck::Ready(_))
     }
 
     /// Check whether `hop` is part of a parallel execution join and whether all
     /// required arms have arrived cleanly (or whether another arm was blocked by
     /// a merge conflict/hold/failure).
-    fn check_join_status(&self, hop: &Hop) -> JoinCheck {
+    fn check_join_status(&self, hop: &Hop, payload: &Payload) -> JoinCheck {
         let (prefix, id) = split(&hop.to);
         let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return JoinCheck::NotAJoin };
         let (_, wire_local) = split(&hop.wire);
@@ -1192,6 +1416,9 @@ impl FlowRun {
         }
         let arm_wires: Vec<Vec<String>> =
             arms.into_iter().map(|arm| arm.into_iter().map(|wire| format!("{prefix}{}", wire.id)).collect()).collect();
+        if let Some(merge) = &payload.merge {
+            state.exec_join_merges.entry(key.clone()).or_default().push(merge.clone());
+        }
         let arrived = state.exec_joins.entry(key.clone()).or_default();
         *arrived.entry(hop.wire.clone()).or_insert(0) += 1;
         let satisfied = arm_wires.iter().filter(|arm| arm.iter().any(|wire| arrived.get(wire.as_str()).copied().unwrap_or(0) > 0)).count();
@@ -1214,7 +1441,9 @@ impl FlowRun {
             if arrived.is_empty() {
                 state.exec_joins.remove(&key);
             }
-            JoinCheck::Ready
+            let mut merges = state.exec_join_merges.remove(&key).unwrap_or_default();
+            merges.sort_by_key(|outcome| outcome.lane_index);
+            JoinCheck::Ready(merges)
         } else {
             drop(state);
             self.set_node(&hop.to, NodeState::Waiting, Some(format!("{satisfied} of {} arrived", arm_wires.len())));
@@ -1238,6 +1467,43 @@ impl FlowRun {
         };
         if was_waiting {
             self.set_node(&hop.to, NodeState::Skipped, Some(format!("Halted: {msg}")));
+        }
+    }
+
+    /// Whether `target` is a conflict-handling node (`Branch(Passed)`,
+    /// `Branch(Field("status"))`, or `ReportToYou`).
+    fn is_conflict_handler(&self, target: &NodePath) -> bool {
+        self.node(target).is_some_and(|node| match &node.kind {
+            NodeKind::Branch { condition: dove_flow::Condition::Passed } => true,
+            NodeKind::Branch { condition: dove_flow::Condition::Field { path, .. } } => path == "status",
+            NodeKind::ReportToYou(_) => true,
+            _ => false,
+        })
+    }
+
+    /// Guard a completed parallel `exec_join` when any isolated arm conflicted:
+    /// route structured conflict payload into a `Branch(Condition::Passed)` (or
+    /// `Field("status")`), or halt unsafe mutating/publish nodes cleanly.
+    fn route_exec_join_conflicts(&self, target: &NodePath, merges: &[LaneMergeOutcome], fallback: &Payload) -> Option<Payload> {
+        if !merges.iter().any(|outcome| outcome.status.is_conflict_or_blocking()) {
+            return Some(fallback.clone());
+        }
+        let (conflict_payload, reason) = self.conflict_payload_from_merges(target, merges, fallback);
+        let kind = self.node(target).map(|node| &node.kind);
+        match kind {
+            Some(NodeKind::Branch { condition: dove_flow::Condition::Passed }) => {
+                if self.hops(target, "no").is_empty() {
+                    self.fail(format!("{}: {reason}", self.title(target)));
+                }
+                Some(conflict_payload)
+            }
+            Some(NodeKind::Branch { condition: dove_flow::Condition::Field { path, .. } }) if path == "status" => Some(conflict_payload),
+            Some(NodeKind::ReportToYou(_)) => Some(conflict_payload),
+            _ => {
+                self.set_node(target, NodeState::Failed(reason.as_str().into()), None);
+                self.fail(format!("{}: {reason}", self.title(target)));
+                None
+            }
         }
     }
 
@@ -1340,6 +1606,10 @@ impl FlowRun {
     /// Work reaches `hop.to`'s `task`: kept, and it starts the node when its
     /// `start` isn't wired.
     fn give_work(&self, hop: &Hop, payload: &Payload) {
+        self.give_work_with_ticket(hop, payload, None);
+    }
+
+    fn give_work_with_ticket(&self, hop: &Hop, payload: &Payload, ticket: Option<LaneMergeTicket>) {
         self.pulse(hop, Pulse::Token, "task".to_owned(), payload);
         self.lock().work.insert(hop.to.clone(), payload.clone());
         let Some(node) = self.node(&hop.to) else { return };
@@ -1350,7 +1620,7 @@ impl FlowRun {
         if Some(&hop.to) == self.compiled.entry.as_ref() {
             self.entry_arrive(&hop.to, payload.clone());
         } else {
-            self.activate(hop.to.clone(), "task".to_owned(), payload.clone());
+            self.activate_with_ticket(hop.to.clone(), "task".to_owned(), payload.clone(), ticket);
         }
     }
 
@@ -1364,92 +1634,95 @@ impl FlowRun {
         }
     }
 
-    /// Wait for all: one more input arrived cleanly this round.
+    /// Wait for all: one more input arrived this round, stored strictly by its
+    /// canonical lane index (`0..N-1` matching declared port order `a`, `b`, ...).
     fn join(&self, node: &NodePath, port: &str, payload: &Payload) {
-        self.record_join_slot(node, port, JoinSlot::Clean(payload.clone()));
-    }
-
-    /// Wait for all: an upstream isolated worker failed to merge cleanly
-    /// (`Conflict`, `Held`, `Failed`, or `Unmerged`), so this round must not
-    /// fire downstream command/commit/test nodes.
-    fn join_blocked(&self, hop: &Hop, from: Option<NodePath>, reason: &str) {
-        self.record_join_slot(&hop.to, &hop.port, JoinSlot::Blocked { from, reason: reason.to_owned() });
-    }
-
-    fn record_join_slot(&self, node: &NodePath, port: &str, slot: JoinSlot) {
         let wired = self.wired_lanes(node);
+        let Some(slot_idx) = wired.iter().position(|lane| lane == port) else {
+            return;
+        };
         let complete = {
             let mut state = self.lock();
             state.reached.insert(node.clone());
             let round = state.joins.entry(node.clone()).or_default();
-            round.insert(port.to_owned(), slot);
-            let arrived = wired.iter().filter(|lane| round.contains_key(*lane)).count();
+            round.slots.insert(slot_idx, payload.clone());
+            let arrived = (0..wired.len()).filter(|idx| round.slots.contains_key(idx)).count();
             if arrived >= wired.len() {
-                let all = std::mem::take(round);
-                Ok(wired.iter().filter_map(|lane| all.get(lane).cloned()).collect::<Vec<_>>())
+                let mut taken = std::mem::take(round);
+                let all: Vec<Payload> = (0..wired.len()).filter_map(|idx| taken.slots.remove(&idx)).collect();
+                Ok(all)
             } else {
                 Err(arrived)
             }
         };
         match complete {
-            Ok(slots) => {
-                let blocked: Vec<String> = slots
-                    .iter()
-                    .filter_map(|slot| match slot {
-                        JoinSlot::Blocked { from, reason } => Some(match from {
-                            Some(from) => format!("{}: {reason}", self.title(from)),
-                            None => reason.clone(),
-                        }),
-                        JoinSlot::Clean(_) => None,
-                    })
-                    .collect();
-                if !blocked.is_empty() {
-                    let summary = blocked.join("; ");
-                    let pass_branches: Vec<Hop> = self
-                        .ordered(self.hops(node, "then"))
-                        .into_iter()
-                        .filter(|hop| {
-                            hop.kind == WireKind::RunsNext
-                                && self
-                                    .node(&hop.to)
-                                    .is_some_and(|n| matches!(n.kind, NodeKind::Branch { condition: dove_flow::Condition::Passed }))
-                        })
-                        .collect();
-                    let total_runs_next = self.hops(node, "then").iter().filter(|h| h.kind == WireKind::RunsNext).count();
-                    let all_then_handled = !pass_branches.is_empty() && pass_branches.len() == total_runs_next;
-                    self.set_node(node, NodeState::Failed(summary.as_str().into()), None);
-                    if !all_then_handled {
-                        self.fail(format!("{}: {summary}", self.title(node)));
-                    }
-                    if !pass_branches.is_empty() {
-                        let failed_payload =
-                            Payload { from: Some(node.clone()), text: summary, data: None, files: Vec::new(), ok: Some(false) };
-                        for hop in pass_branches {
-                            self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(failed_payload.clone());
-                            self.pulse(&hop, Pulse::Token, self.token_label(node, "then", &failed_payload), &failed_payload);
-                            self.next(&hop, &failed_payload);
-                        }
-                    }
-                    return;
-                }
-                let all: Vec<Payload> = slots
-                    .into_iter()
-                    .filter_map(|slot| match slot {
-                        JoinSlot::Clean(payload) => Some(payload),
-                        JoinSlot::Blocked { .. } => None,
-                    })
-                    .collect();
-                let joined = self.joined(node, &all);
-                self.set_node(node, NodeState::Done, Some(format!("{} of {} arrived", all.len(), wired.len())));
-                self.fire(node, "all", &joined);
-                self.fire(node, "then", &joined);
-            }
+            Ok(all) => self.finish_wait_for_all(node, &wired, &all),
             Err(arrived) => self.set_node(node, NodeState::Waiting, Some(format!("{arrived} of {} arrived", wired.len()))),
         }
     }
 
-    /// Results joined in input order: their texts under their sources, their
-    /// data as an array.
+    /// Assemble the canonical `WaitForAll` output once all `0..N-1` lanes have
+    /// arrived, routing isolated merge conflicts deterministically when present.
+    fn finish_wait_for_all(&self, node: &NodePath, wired: &[String], all: &[Payload]) {
+        let has_merge_conflict = all.iter().any(|payload| payload.merge.as_ref().is_some_and(|m| m.status.is_conflict_or_blocking()));
+        if !has_merge_conflict {
+            let joined = self.joined(node, all);
+            self.set_node(node, NodeState::Done, Some(format!("{} of {} arrived", all.len(), wired.len())));
+            self.fire(node, "all", &joined);
+            self.fire(node, "then", &joined);
+            return;
+        }
+        let (conflict_payload, reason) = self.conflict_payload_for_join(node, wired, all);
+        // 1. Explicit `WaitForAll.conflict` port wired: route conflict payload
+        //    there and do NOT fire the happy-path `then` port.
+        if !self.hops(node, "conflict").is_empty() {
+            self.set_node(node, NodeState::Done, Some(format!("{} of {} arrived · conflict", all.len(), wired.len())));
+            self.fire(node, "all", &conflict_payload);
+            self.fire(node, "conflict", &conflict_payload);
+            return;
+        }
+        // 2. Downstream `Branch(Condition::Passed)` (or `Field("status")`) wired
+        //    on `then`: pass `ok = Some(false)` so `Branch.no` handles it cleanly.
+        let then_hops = self.ordered(self.hops(node, "then"));
+        let is_conflict_branch = |hop: &Hop| -> bool {
+            hop.kind == WireKind::RunsNext
+                && self.is_conflict_handler(&hop.to)
+                && !self.node(&hop.to).is_some_and(|t| matches!(t.kind, NodeKind::ReportToYou(_)))
+        };
+        if then_hops.iter().any(is_conflict_branch) {
+            let has_branch_handler =
+                then_hops.iter().filter(|hop| is_conflict_branch(hop)).any(|hop| match self.node(&hop.to).map(|target| &target.kind) {
+                    Some(NodeKind::Branch { condition: dove_flow::Condition::Passed }) => !self.hops(&hop.to, "no").is_empty(),
+                    Some(NodeKind::Branch { .. }) => !self.hops(&hop.to, "yes").is_empty() || !self.hops(&hop.to, "no").is_empty(),
+                    _ => false,
+                });
+            self.set_node(node, NodeState::Done, Some(format!("{} of {} arrived · conflict", all.len(), wired.len())));
+            self.fire(node, "all", &conflict_payload);
+            for hop in then_hops {
+                if is_conflict_branch(&hop) || self.node(&hop.to).is_some_and(|target| matches!(target.kind, NodeKind::ReportToYou(_))) {
+                    self.pulse(&hop, Pulse::Token, self.token_label(node, "then", &conflict_payload), &conflict_payload);
+                    self.next(&hop, &conflict_payload);
+                }
+            }
+            if !has_branch_handler {
+                self.fail(format!("{}: {reason}", self.title(node)));
+            }
+            return;
+        }
+        // 3. No conflict handler wired: halt unsafe downstream mutating/publish
+        //    nodes cleanly instead of running them on conflicted repository state.
+        self.set_node(node, NodeState::Failed(reason.as_str().into()), None);
+        self.fail(format!("{}: {reason}", self.title(node)));
+        for hop in self.hops(node, "all") {
+            if self.node(&hop.to).is_some_and(|target| matches!(target.kind, NodeKind::ReportToYou(_))) {
+                self.deliver(&hop, &conflict_payload);
+            }
+        }
+    }
+
+    /// Results joined strictly in canonical lane order `0..N-1`: their texts
+    /// under their sources, their structured data as an array, and deduplicated
+    /// files in canonical lane order.
     fn joined(&self, node: &NodePath, all: &[Payload]) -> Payload {
         let mut text = String::new();
         for payload in all {
@@ -1461,16 +1734,65 @@ impl FlowRun {
             from: Some(node.clone()),
             text: text.trim_end().to_owned(),
             data: Some(Json::Array(data)),
-            files: all.iter().flat_map(|payload| payload.files.clone()).collect(),
+            files: canonical_files(all),
             ok: Some(all.iter().all(|payload| payload.ok != Some(false))),
+            merge: None,
+            conflict: false,
         }
+    }
+
+    /// Build a deterministic structured conflict payload in canonical lane order
+    /// `0..N-1` for a `WaitForAll` join whose isolated lanes hit a conflict/held/failed merge.
+    fn conflict_payload_for_join(&self, node: &NodePath, wired: &[String], all: &[Payload]) -> (Payload, String) {
+        let joined = self.joined(node, all);
+        let mut entries: Vec<(usize, String, LaneMergeOutcome)> = Vec::new();
+        for (slot_idx, (port, payload)) in wired.iter().zip(all.iter()).enumerate() {
+            if let Some(outcome) = &payload.merge {
+                entries.push((slot_idx, port.clone(), outcome.clone()));
+            }
+        }
+        entries.sort_by_key(|(slot_idx, _, outcome)| (outcome.lane_index, *slot_idx));
+        let results_json = match joined.data {
+            Some(Json::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        let (data, summary, reason) = build_conflict_json_and_summary(&entries, Some(&results_json));
+        let text = if joined.text.is_empty() { summary } else { format!("{summary}\n\n{}", joined.text) };
+        let payload =
+            Payload { from: Some(node.clone()), text, data: Some(data), files: joined.files, ok: Some(false), merge: None, conflict: true };
+        (payload, reason)
+    }
+
+    fn conflict_payload_from_merges(&self, node: &NodePath, merges: &[LaneMergeOutcome], fallback: &Payload) -> (Payload, String) {
+        let mut entries: Vec<(usize, String, LaneMergeOutcome)> = merges
+            .iter()
+            .enumerate()
+            .map(|(i, outcome)| (i, dove_flow::ports::lane(outcome.lane_index.min(25) as u8), outcome.clone()))
+            .collect();
+        entries.sort_by_key(|(i, _, outcome)| (outcome.lane_index, *i));
+        let (data, summary, reason) = build_conflict_json_and_summary(&entries, None);
+        let text = if fallback.text.trim().is_empty() { summary } else { format!("{summary}\n\n{}", fallback.text.trim()) };
+        let payload = Payload {
+            from: Some(node.clone()),
+            text,
+            data: Some(data),
+            files: fallback.files.clone(),
+            ok: Some(false),
+            merge: None,
+            conflict: true,
+        };
+        (payload, reason)
     }
 
     /// Run `node` from its input `port` on a thread of its own; its outputs
     /// fire when it ends.
     fn activate(&self, node: NodePath, port: String, payload: Payload) {
+        self.activate_with_ticket(node, port, payload, None);
+    }
+
+    fn activate_with_ticket(&self, node: NodePath, port: String, payload: Payload, ticket: Option<LaneMergeTicket>) {
         self.enter(&node);
-        self.spawn_entered(node, port, payload);
+        self.spawn_entered_with_ticket(node, port, payload, ticket);
     }
 
     fn defer_activate(&self, deferred: &mut Vec<DeferredAction>, from: NodePath, node: NodePath, port: String, payload: Payload) {
@@ -1478,10 +1800,22 @@ impl FlowRun {
         deferred.push(DeferredAction::Activate { from, node, port, payload });
     }
 
+    fn defer_deliver(&self, deferred: &mut Vec<DeferredAction>, from: NodePath, hop: Hop, payload: Payload) {
+        if let Some(existing) = deferred.iter_mut().find_map(|action| match action {
+            DeferredAction::DeliverResult { hop: old, payload: old_payload, .. } if old.wire == hop.wire => Some(old_payload),
+            _ => None,
+        }) {
+            *existing = payload;
+            return;
+        }
+        self.enter(&hop.to);
+        deferred.push(DeferredAction::DeliverResult { from, hop, payload });
+    }
+
     /// Execute one deferred post-merge action after a clean merge.
     fn run_deferred_clean(&self, action: DeferredAction) {
         match action {
-            DeferredAction::DeliverWaitForAll { hop, payload } => {
+            DeferredAction::DeliverResult { hop, payload, .. } => {
                 self.deliver(&hop, &payload);
                 self.leave(&hop.to);
             }
@@ -1490,7 +1824,7 @@ impl FlowRun {
                 self.leave(&hop.to);
             }
             DeferredAction::Activate { node, port, payload, .. } => {
-                self.spawn_entered(node, port, payload);
+                self.spawn_entered_with_ticket(node, port, payload, None);
             }
             DeferredAction::RunsNext { from, port, hop, payload, sync_tool } => {
                 let is_entry = Some(&hop.to) == self.compiled.entry.as_ref();
@@ -1500,7 +1834,7 @@ impl FlowRun {
                     self.leave(&hop.to);
                     return;
                 }
-                match self.check_join_status(&hop) {
+                match self.check_join_status(&hop, &payload) {
                     JoinCheck::Blocked => {
                         self.leave(&hop.to);
                     }
@@ -1508,46 +1842,95 @@ impl FlowRun {
                         self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &payload), &payload);
                         self.leave(&hop.to);
                     }
-                    JoinCheck::NotAJoin | JoinCheck::Ready => {
-                        self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &payload), &payload);
-                        if sync_tool {
-                            let cwd = self.cx.cwd.clone();
-                            let ran = catch_unwind(AssertUnwindSafe(|| {
-                                for (out, payload) in self.exec(&hop.to, &hop.port, &payload, &cwd, &self.abort) {
-                                    self.fire(&hop.to, &out, &payload);
-                                }
-                            }));
-                            if ran.is_err() {
-                                self.set_node(&hop.to, NodeState::Failed("crashed".into()), None);
-                                self.fail(format!("{} crashed", self.title(&hop.to)));
-                            }
+                    JoinCheck::NotAJoin => {
+                        self.run_deferred_runs_next(&from, &port, hop, payload, sync_tool);
+                    }
+                    JoinCheck::Ready(merges) => {
+                        let Some(routed) = self.route_exec_join_conflicts(&hop.to, &merges, &payload) else {
                             self.leave(&hop.to);
-                        } else {
-                            self.spawn_entered(hop.to, hop.port, payload);
+                            return;
+                        };
+                        if self.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::Branch { .. })) {
+                            self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(routed.clone());
                         }
+                        self.run_deferred_runs_next(&from, &port, hop, routed, sync_tool);
                     }
                 }
             }
         }
     }
 
+    fn run_deferred_runs_next(&self, from: &NodePath, port: &str, hop: Hop, payload: Payload, sync_tool: bool) {
+        self.pulse(&hop, Pulse::Token, self.token_label(from, port, &payload), &payload);
+        if sync_tool {
+            let cwd = self.cx.cwd.clone();
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                for (out, payload) in self.exec(&hop.to, &hop.port, &payload, &cwd, &self.abort) {
+                    self.fire(&hop.to, &out, &payload);
+                }
+            }));
+            if ran.is_err() {
+                self.set_node(&hop.to, NodeState::Failed("crashed".into()), None);
+                self.fail(format!("{} crashed", self.title(&hop.to)));
+            }
+            self.leave(&hop.to);
+        } else {
+            self.spawn_entered_with_ticket(hop.to, hop.port, payload, None);
+        }
+    }
+
     /// Halt one deferred post-merge action because the upstream isolated worker
     /// did not merge cleanly (`Conflict`, `Held`, `Failed`, or `Unmerged`).
-    fn halt_deferred_blocked(&self, action: DeferredAction, reason: &str, failed_sources: &mut HashSet<NodePath>) {
+    fn halt_deferred_blocked(
+        &self,
+        action: DeferredAction,
+        reason: &str,
+        effective_merge: &Option<LaneMergeOutcome>,
+        has_wait_for_all_or_exec: bool,
+        failed_sources: &mut HashSet<NodePath>,
+    ) {
         match action {
-            DeferredAction::DeliverWaitForAll { hop, payload } => {
-                self.join_blocked(&hop, payload.from, reason);
+            DeferredAction::DeliverResult { from, hop, payload } => {
+                let payload = payload.with_merge(effective_merge.clone());
+                self.deliver(&hop, &payload);
+                if !has_wait_for_all_or_exec && failed_sources.insert(from.clone()) {
+                    self.fail(format!("{}: {reason}", self.title(&from)));
+                }
                 self.leave(&hop.to);
             }
-            DeferredAction::RunsNext { from, port, hop, .. } => {
-                let is_pass_branch = !self.is_exec_join(&hop)
-                    && self.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::Branch { condition: dove_flow::Condition::Passed }));
-                if is_pass_branch {
-                    let failed_payload =
-                        Payload { from: Some(from.clone()), text: reason.to_owned(), data: None, files: Vec::new(), ok: Some(false) };
-                    self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(failed_payload.clone());
-                    self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &failed_payload), &failed_payload);
-                    self.spawn_entered(hop.to, hop.port, failed_payload);
+            DeferredAction::RunsNext { from, port, hop, payload, .. } => {
+                let payload_with_merge = payload.with_merge(effective_merge.clone());
+                if self.is_conflict_handler(&hop.to) {
+                    if !self.is_exec_join(&hop) {
+                        let merges: Vec<LaneMergeOutcome> = effective_merge.iter().cloned().collect();
+                        let (conflict_payload, _) = self.conflict_payload_from_merges(&hop.to, &merges, &payload_with_merge);
+                        if self.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::Branch { .. })) {
+                            self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(conflict_payload.clone());
+                        }
+                        self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &conflict_payload), &conflict_payload);
+                        self.spawn_entered_with_ticket(hop.to, hop.port, conflict_payload, None);
+                        return;
+                    }
+                    match self.check_join_status(&hop, &payload_with_merge) {
+                        JoinCheck::Waiting => {
+                            self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &payload_with_merge), &payload_with_merge);
+                            self.leave(&hop.to);
+                        }
+                        JoinCheck::Ready(merges) => {
+                            if let Some(routed) = self.route_exec_join_conflicts(&hop.to, &merges, &payload_with_merge) {
+                                if self.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::Branch { .. })) {
+                                    self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(routed.clone());
+                                }
+                                self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &routed), &routed);
+                                self.spawn_entered_with_ticket(hop.to, hop.port, routed, None);
+                            } else {
+                                self.leave(&hop.to);
+                            }
+                        }
+                        JoinCheck::NotAJoin | JoinCheck::Blocked => {
+                            self.leave(&hop.to);
+                        }
+                    }
                     return;
                 }
                 self.block_exec_join(&hop, &from, reason);
@@ -1571,13 +1954,13 @@ impl FlowRun {
         }
     }
 
-    fn spawn_entered(&self, node: NodePath, port: String, payload: Payload) {
+    fn spawn_entered_with_ticket(&self, node: NodePath, port: String, payload: Payload, ticket: Option<LaneMergeTicket>) {
         let run = self.arc();
         let at = node.clone();
         let spawned = thread::Builder::new().name("dove-flow-node".into()).spawn(move || {
             let cwd = run.cx.cwd.clone();
             let ran = catch_unwind(AssertUnwindSafe(|| {
-                for (out, payload) in run.exec(&node, &port, &payload, &cwd, &run.abort) {
+                for (out, payload) in run.exec_with_ticket(&node, &port, &payload, &cwd, &run.abort, ticket) {
                     run.fire(&node, &out, &payload);
                 }
             }));
@@ -1596,6 +1979,18 @@ impl FlowRun {
     /// Run one node from its input `port` (in `cwd`), returning the outputs
     /// that fire.
     pub(super) fn exec(&self, path: &NodePath, port: &str, payload: &Payload, cwd: &Path, abort: &AbortSignal) -> Vec<(String, Payload)> {
+        self.exec_with_ticket(path, port, payload, cwd, abort, None)
+    }
+
+    fn exec_with_ticket(
+        &self,
+        path: &NodePath,
+        port: &str,
+        payload: &Payload,
+        cwd: &Path,
+        abort: &AbortSignal,
+        ticket: Option<LaneMergeTicket>,
+    ) -> Vec<(String, Payload)> {
         let Some(node) = self.node(path) else { return Vec::new() };
         self.lock().reached.insert(path.clone());
         if node.off {
@@ -1616,7 +2011,7 @@ impl FlowRun {
                 if Some(path) == self.compiled.entry.as_ref() {
                     self.entry_arrive(path, payload.clone());
                 } else {
-                    self.run_agent(path, port, payload);
+                    self.run_agent(path, port, payload, ticket);
                 }
                 Vec::new()
             }
@@ -1635,7 +2030,8 @@ impl FlowRun {
                 let work = self.lock().work.get(path).cloned().unwrap_or_else(|| payload.clone());
                 self.set_node(path, NodeState::Done, None);
                 let work = Payload { from: Some(path.clone()), ..work };
-                (0..*lanes).map(|lane| (dove_flow::ports::lane(lane), work.clone())).collect()
+                self.fire_parallel(path, *lanes, &work);
+                Vec::new()
             }
             NodeKind::Branch { condition } => control::branch(self, path, condition, payload, abort),
             NodeKind::LoopUntil { condition, max_rounds } => control::loop_until(self, path, port, condition, *max_rounds, payload, abort),
@@ -1665,7 +2061,7 @@ impl FlowRun {
 
     /// An agent node the flow runs (not one a parent delegates to): one copy
     /// through the run's spawner, its continuation included.
-    fn run_agent(&self, path: &NodePath, port: &str, payload: &Payload) {
+    fn run_agent(&self, path: &NodePath, port: &str, payload: &Payload, ticket: Option<LaneMergeTicket>) {
         let Some(spawner) = self.spawner.get() else {
             self.fail(format!("{}: the run has no spawner", self.title(path)));
             return;
@@ -1675,7 +2071,7 @@ impl FlowRun {
             task = format!("{task}\n\n{}", payload.text);
         }
         self.lock().flow_started.insert(path.clone());
-        let result = spawner.run_node(path, task, "", &self.abort);
+        let result = spawner.run_node_with_merge(path, task, "", &self.abort, ticket);
         let continued = self.lock().continued.remove(&result.id);
         if continued || self.lock().sent_back.remove(path) {
             return;
@@ -1715,6 +2111,11 @@ impl FlowRun {
             }
         });
         let inputs = self.inputs_block_with(&state, Some(path), local_data);
+        let inputs_has_conflict =
+            state.data.get(&(path.clone(), "inputs".to_owned())).is_some_and(|list| list.iter().any(|item| item.conflict))
+                || local_data
+                    .and_then(|map| map.get(&(path.clone(), "inputs".to_owned())))
+                    .is_some_and(|list| list.iter().any(|item| item.conflict));
         let sees = self.node(path).and_then(|node| node.kind.agent()).is_some_and(|agent| agent.sees_conversation);
         let work = if sees && !self.cx.conversation.trim().is_empty() {
             format!("# The conversation so far\n\n{}\n\n# Your task\n\n{work}", self.cx.conversation.trim())
@@ -1729,7 +2130,14 @@ impl FlowRun {
             },
             _ => work,
         };
-        if inputs.is_empty() { work } else { format!("{work}\n\n{inputs}") }
+        let mut out = if inputs.is_empty() { work } else { format!("{work}\n\n{inputs}") };
+        // If triggered via a conflict route (`WaitForAll.conflict` or `Branch.no`)
+        // without `WaitForAll.all` already wired into `inputs`, include the
+        // structured conflict context directly so conflict resolvers always see it.
+        if payload.conflict && !inputs_has_conflict && !payload.text.trim().is_empty() {
+            out.push_str(&format!("\n\n# Conflict context\n\n{}", payload.text.trim()));
+        }
+        out
     }
 
     /// The team `path` is in: its team node's path and definition.
@@ -1800,7 +2208,7 @@ impl FlowRun {
         for (output, names) in outputs {
             self.set_node(&output, NodeState::Done, None);
             for name in names {
-                let arrived = self.lock().data.get(&(output.clone(), name.clone())).cloned().unwrap_or_default();
+                let arrived = self.arrived(&output, &name);
                 let mut joined = self.joined(path, &arrived);
                 joined.from = Some(path.clone());
                 self.fire(path, &name, &joined);
@@ -2003,6 +2411,14 @@ impl FlowRun {
             wire.kind == WireKind::RunsNext
                 && reached(wire.from.node.as_str())
                 && graph.node(&wire.from.node).is_some_and(|node| {
+                    if matches!(node.kind, NodeKind::WaitForAll { .. }) {
+                        return !failed(wire.from.node.as_str())
+                            && graph.wires.iter().any(|other| {
+                                other.from.node == wire.from.node
+                                    && other.kind == WireKind::RunsNext
+                                    && other.from.port.as_str() == "conflict"
+                            });
+                    }
                     let is_branch = matches!(
                         node.kind,
                         NodeKind::Branch { .. }
@@ -2237,9 +2653,11 @@ impl FlowRun {
         self.lock().entry_answer.clone()
     }
 
-    /// Everything that reached `node`'s data input `port`.
+    /// Everything that reached `node`'s data input `port`, in declared FlowIR wire order.
     pub(super) fn arrived(&self, node: &NodePath, port: &str) -> Vec<Payload> {
-        self.lock().data.get(&(node.clone(), port.to_owned())).cloned().unwrap_or_default()
+        let mut out = self.lock().data.get(&(node.clone(), port.to_owned())).cloned().unwrap_or_default();
+        out.sort_by_key(|payload| self.result_wire_order(node, port, payload.from.as_ref()));
+        out
     }
 
     /// The latest payload at `node`'s data input `port`.
@@ -2929,6 +3347,137 @@ pub(super) fn first_line(text: &str, fallback: &str) -> String {
 
 /// How much of a line [`first_line`] keeps.
 const FIRST_LINE_CHARS: usize = 200;
+
+/// Deduplicate files across canonical lanes `0..N-1` without reordering lanes.
+fn canonical_files(all: &[Payload]) -> Vec<String> {
+    let mut out = Vec::new();
+    for payload in all {
+        let mut lane_files = payload.files.clone();
+        lane_files.sort();
+        lane_files.dedup();
+        for file in lane_files {
+            if !out.contains(&file) {
+                out.push(file);
+            }
+        }
+    }
+    out
+}
+
+/// Build the deterministic structured conflict JSON, human/LLM-readable
+/// markdown summary, and concise single-line failure reason in canonical lane order.
+fn build_conflict_json_and_summary(entries: &[(usize, String, LaneMergeOutcome)], results: Option<&[Json]>) -> (Json, String, String) {
+    let mut conflicts = Vec::new();
+    let mut merged = Vec::new();
+    let mut conflict_lines = Vec::new();
+    let mut merged_lines = Vec::new();
+    let mut reason_parts = Vec::new();
+
+    for (_, port, outcome) in entries {
+        let lane = outcome.lane_index;
+        let worker = &outcome.worker;
+        match &outcome.status {
+            LaneMergeStatus::Conflict { files, patch, copy, markers, .. } => {
+                let patch_str = patch.to_string_lossy().into_owned();
+                let copy_str = copy.to_string_lossy().into_owned();
+                conflicts.push(serde_json::json!({
+                    "lane": lane,
+                    "port": port,
+                    "worker": worker,
+                    "kind": "conflict",
+                    "files": files,
+                    "patch": patch_str,
+                    "copy": copy_str,
+                    "markers": markers,
+                }));
+                let file_list = if files.is_empty() { "(unknown)".to_owned() } else { files.join(", ") };
+                conflict_lines
+                    .push(format!("- Lane {lane} ({port} · {worker}): conflict in {file_list} (patch: {patch_str}, markers: {markers})"));
+                reason_parts.push(format!("lane {lane} ({worker}): {file_list}"));
+            }
+            LaneMergeStatus::Held { files, patch, .. } => {
+                let patch_str = patch.to_string_lossy().into_owned();
+                conflicts.push(serde_json::json!({
+                    "lane": lane,
+                    "port": port,
+                    "worker": worker,
+                    "kind": "held",
+                    "files": files,
+                    "patch": patch_str,
+                    "markers": false,
+                }));
+                let file_list = if files.is_empty() { "(none)".to_owned() } else { files.join(", ") };
+                conflict_lines.push(format!("- Lane {lane} ({port} · {worker}): held for review in {file_list} (patch: {patch_str})"));
+                reason_parts.push(format!("lane {lane} ({worker}) held: {file_list}"));
+            }
+            LaneMergeStatus::Failed(error) => {
+                conflicts.push(serde_json::json!({
+                    "lane": lane,
+                    "port": port,
+                    "worker": worker,
+                    "kind": "failed",
+                    "files": [],
+                    "patch": Json::Null,
+                    "markers": false,
+                    "error": error,
+                }));
+                conflict_lines.push(format!("- Lane {lane} ({port} · {worker}): merge failed ({error})"));
+                reason_parts.push(format!("lane {lane} ({worker}) failed: {error}"));
+            }
+            LaneMergeStatus::Clean { files, .. } => {
+                merged.push(serde_json::json!({
+                    "lane": lane,
+                    "port": port,
+                    "worker": worker,
+                    "kind": "clean",
+                    "files": files,
+                }));
+                let file_list = if files.is_empty() { "(none)".to_owned() } else { files.join(", ") };
+                merged_lines.push(format!("- Lane {lane} ({port} · {worker}): merged cleanly ({file_list})"));
+            }
+            LaneMergeStatus::Nothing => {
+                merged.push(serde_json::json!({
+                    "lane": lane,
+                    "port": port,
+                    "worker": worker,
+                    "kind": "nothing",
+                    "files": [],
+                }));
+                merged_lines.push(format!("- Lane {lane} ({port} · {worker}): no file changes"));
+            }
+            LaneMergeStatus::Unmerged { .. } | LaneMergeStatus::Skipped { .. } => {}
+        }
+    }
+
+    let mut data_map = serde_json::Map::new();
+    data_map.insert("status".to_owned(), Json::String("conflict".to_owned()));
+    data_map.insert("conflicts".to_owned(), Json::Array(conflicts));
+    data_map.insert("merged".to_owned(), Json::Array(merged));
+    if let Some(results) = results {
+        data_map.insert("results".to_owned(), Json::Array(results.to_vec()));
+    }
+    let data = Json::Object(data_map);
+    let json_pretty = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+
+    let mut summary = String::from("# Merge conflict\n\n");
+    summary.push_str(&format!(
+        "{} {} did not merge cleanly (merged in canonical lane order):\n{}\n",
+        conflict_lines.len(),
+        if conflict_lines.len() == 1 { "lane" } else { "lanes" },
+        conflict_lines.join("\n")
+    ));
+    if !merged_lines.is_empty() {
+        summary.push_str(&format!("\nMerged cleanly:\n{}\n", merged_lines.join("\n")));
+    }
+    summary.push_str(&format!("\n```json\n{json_pretty}\n```"));
+
+    let reason = if reason_parts.is_empty() {
+        "Merge conflict across isolated parallel lanes".to_owned()
+    } else {
+        format!("Merge conflict in {}", reason_parts.join("; "))
+    };
+    (data, summary, reason)
+}
 
 fn add_usage(total: &mut dove_llm::Usage, more: &dove_llm::Usage) {
     total.input += more.input;

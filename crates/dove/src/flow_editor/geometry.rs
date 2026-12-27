@@ -531,7 +531,7 @@ pub fn wire_look(graph: &Graph, swarms: &BTreeMap<SwarmId, Swarm>, wire: &Wire) 
         WireKind::RunsNext => match (from.map(|node| &node.kind), wire.from.port.as_str()) {
             (Some(NodeKind::Branch { .. } | NodeKind::RunTests { .. } | NodeKind::Build { .. }), "yes") => WireLook::Yes,
             (Some(NodeKind::Branch { .. } | NodeKind::RunTests { .. } | NodeKind::Build { .. }), "no") => WireLook::No,
-            (_, "failed" | "declined" | "gaveUp") => WireLook::No,
+            (_, "failed" | "declined" | "gaveUp" | "conflict") => WireLook::No,
             _ => WireLook::Then,
         },
         _ => WireLook::Data(source_pin(from, swarms, &wire.from.port)),

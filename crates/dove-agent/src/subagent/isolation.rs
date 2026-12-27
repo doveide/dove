@@ -36,7 +36,7 @@ use std::{
     io::Write,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -295,6 +295,214 @@ impl Merged {
                 patch.display()
             ),
             Merged::Failed(error) => format!("Isolated: merging its changes failed: {error}"),
+        }
+    }
+}
+
+/// Canonical merge status for one isolated lane inside an [`OrderedMergeGroup`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LaneMergeStatus {
+    /// Worker made no file changes.
+    Nothing,
+    /// Worker changes merged cleanly into `root`.
+    Clean { root: PathBuf, files: Vec<String> },
+    /// Worker changes conflicted with earlier lanes or the lead's tree.
+    Conflict { root: PathBuf, files: Vec<String>, patch: PathBuf, copy: PathBuf, markers: bool },
+    /// Worker changes are held for review (`merge: "review"`).
+    Held { root: PathBuf, files: Vec<String>, patch: PathBuf },
+    /// Worker did not finish; changes (if any) were saved as a patch.
+    Unmerged { patch: Option<PathBuf> },
+    /// Merge failed with an error.
+    Failed(String),
+    /// Lane exited, aborted, failed, or panicked before reaching the merge point.
+    Skipped { reason: String },
+}
+
+impl LaneMergeStatus {
+    pub(crate) fn from_merged(merged: &Merged) -> Self {
+        let sorted = |files: &[String]| {
+            let mut out = files.to_vec();
+            out.sort();
+            out.dedup();
+            out
+        };
+        match merged {
+            Merged::Nothing => Self::Nothing,
+            Merged::Clean { root, files } => Self::Clean { root: root.clone(), files: sorted(files) },
+            Merged::Conflict { root, files, patch, copy, markers } => {
+                Self::Conflict { root: root.clone(), files: sorted(files), patch: patch.clone(), copy: copy.clone(), markers: *markers }
+            }
+            Merged::Held { root, files, patch } => Self::Held { root: root.clone(), files: sorted(files), patch: patch.clone() },
+            Merged::Unmerged { patch } => Self::Unmerged { patch: patch.clone() },
+            Merged::Failed(error) => Self::Failed(error.clone()),
+        }
+    }
+
+    /// True when this lane did not merge cleanly into the main repository tree
+    /// and therefore blocks unsafe downstream mutating/publish steps unless handled.
+    pub(crate) fn is_conflict_or_blocking(&self) -> bool {
+        matches!(self, Self::Conflict { .. } | Self::Held { .. } | Self::Failed(_) | Self::Unmerged { .. })
+    }
+}
+
+/// Final merge outcome recorded for one lane in canonical lane order `0..N-1`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LaneMergeOutcome {
+    pub lane_index: usize,
+    pub worker: String,
+    pub status: LaneMergeStatus,
+}
+
+/// Coordinates isolated worktree merges for a parallel fan-out so lanes always
+/// execute [`Isolation::finish`] in canonical lane order `0, 1, ..., N-1`
+/// regardless of wall-clock completion order.
+pub(crate) struct OrderedMergeGroup {
+    slots: usize,
+    inner: Mutex<MergeGroupState>,
+    changed: Condvar,
+}
+
+struct MergeGroupState {
+    next_slot: usize,
+    outcomes: Vec<Option<LaneMergeOutcome>>,
+}
+
+/// Linear RAII handle for one lane of an [`OrderedMergeGroup`].
+///
+/// Dropping a ticket without calling [`Self::finish`] or
+/// [`Self::finish_with_snapshot`] immediately marks its slot as skipped and
+/// wakes subsequent lanes, ensuring panics, aborts, or early failures can
+/// never deadlock the ordered merge barrier.
+pub(crate) struct LaneMergeTicket {
+    group: Arc<OrderedMergeGroup>,
+    slot: usize,
+    lane_index: usize,
+    settled: bool,
+}
+
+impl OrderedMergeGroup {
+    /// Create a coordinator for `lanes` sequential slots (`0..lanes`) whose
+    /// canonical lane indices match `0..lanes`.
+    pub(crate) fn new(lanes: usize) -> (Arc<Self>, Vec<LaneMergeTicket>) {
+        let indices: Vec<usize> = (0..lanes).collect();
+        Self::with_lane_indices(&indices)
+    }
+
+    /// Create a coordinator whose barrier slots `0..lane_indices.len()` map to
+    /// the given canonical `Parallel` lane indices.
+    pub(crate) fn with_lane_indices(lane_indices: &[usize]) -> (Arc<Self>, Vec<LaneMergeTicket>) {
+        let slots = lane_indices.len();
+        let group = Arc::new(Self {
+            slots,
+            inner: Mutex::new(MergeGroupState { next_slot: 0, outcomes: vec![None; slots] }),
+            changed: Condvar::new(),
+        });
+        let tickets = lane_indices
+            .iter()
+            .enumerate()
+            .map(|(slot, &lane_index)| LaneMergeTicket { group: group.clone(), slot, lane_index, settled: false })
+            .collect();
+        (group, tickets)
+    }
+
+    fn advance_locked(&self, state: &mut MergeGroupState) {
+        while state.next_slot < self.slots && state.outcomes[state.next_slot].is_some() {
+            state.next_slot += 1;
+        }
+    }
+
+    fn wait_turn(&self, slot: usize) {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.advance_locked(&mut state);
+        while state.next_slot < slot {
+            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            self.advance_locked(&mut state);
+        }
+    }
+
+    fn complete(&self, slot: usize, outcome: LaneMergeOutcome) {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot < self.slots {
+            state.outcomes[slot] = Some(outcome);
+        }
+        self.advance_locked(&mut state);
+        self.changed.notify_all();
+    }
+
+    /// Mark `slot` skipped if it has not already settled, advancing the barrier
+    /// past contiguous settled slots and waking waiting lanes.
+    pub(crate) fn skip(&self, slot: usize, lane_index: usize, worker: Option<&str>, reason: impl Into<String>) {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot < self.slots && state.outcomes[slot].is_none() {
+            state.outcomes[slot] = Some(LaneMergeOutcome {
+                lane_index,
+                worker: worker.unwrap_or("").to_owned(),
+                status: LaneMergeStatus::Skipped { reason: reason.into() },
+            });
+        }
+        self.advance_locked(&mut state);
+        self.changed.notify_all();
+    }
+
+    /// Recorded outcomes in canonical slot order `0..N-1`.
+    #[cfg(test)]
+    pub(crate) fn outcomes(&self) -> Vec<LaneMergeOutcome> {
+        let state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        state.outcomes.iter().flatten().cloned().collect()
+    }
+}
+
+impl LaneMergeTicket {
+    /// Explicitly mark this lane skipped without waiting for earlier lanes.
+    pub(crate) fn skip(mut self, worker: impl Into<String>, reason: impl Into<String>) {
+        self.settled = true;
+        self.group.skip(self.slot, self.lane_index, Some(&worker.into()), reason);
+    }
+
+    /// Wait for this lane's canonical turn `0 -> 1 -> ... -> N-1`, execute
+    /// [`Isolation::finish`], record its [`LaneMergeOutcome`], and release
+    /// subsequent lanes.
+    #[cfg(test)]
+    pub(crate) fn finish(
+        self,
+        worker: impl Into<String>,
+        isolation: Isolation,
+        mode: MergeMode,
+        finished: bool,
+    ) -> (Merged, LaneMergeOutcome) {
+        let (merged, outcome, _) = self.finish_with_snapshot(worker, isolation, mode, finished, false, || false);
+        (merged, outcome)
+    }
+
+    /// Like [`Self::finish`], optionally capturing a pre-merge localization
+    /// snapshot once this lane's turn arrives. Re-checks `is_aborted` right
+    /// after [`OrderedMergeGroup::wait_turn`] so a run cancelled while queued
+    /// behind earlier lanes never merges into the main repository.
+    pub(crate) fn finish_with_snapshot(
+        mut self,
+        worker: impl Into<String>,
+        isolation: Isolation,
+        mode: MergeMode,
+        finished: bool,
+        capture_snapshot: bool,
+        is_aborted: impl Fn() -> bool,
+    ) -> (Merged, LaneMergeOutcome, Option<(BTreeMap<String, Vec<u8>>, BTreeMap<String, Option<Vec<u8>>>)>) {
+        let worker = worker.into();
+        self.group.wait_turn(self.slot);
+        let finished = finished && !is_aborted();
+        let snapshot = if finished && capture_snapshot { isolation.snapshot_for_localization() } else { None };
+        let merged = isolation.finish(mode, finished);
+        let outcome = LaneMergeOutcome { lane_index: self.lane_index, worker, status: LaneMergeStatus::from_merged(&merged) };
+        self.group.complete(self.slot, outcome.clone());
+        self.settled = true;
+        (merged, outcome, snapshot)
+    }
+}
+
+impl Drop for LaneMergeTicket {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.group.skip(self.slot, self.lane_index, None, "lane exited before merge");
         }
     }
 }

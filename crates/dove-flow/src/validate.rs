@@ -1091,6 +1091,7 @@ fn is_exclusive_exec_port(kind: &NodeKind, port: &str) -> bool {
         NodeKind::RunCommand { .. } | NodeKind::Commit { .. } | NodeKind::OpenPullRequest { .. } | NodeKind::McpTool { .. } => {
             matches!(port, "then" | "failed")
         }
+        NodeKind::WaitForAll { .. } => matches!(port, "then" | "conflict"),
         _ => false,
     }
 }
