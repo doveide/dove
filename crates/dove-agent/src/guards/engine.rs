@@ -655,8 +655,8 @@ fn summary_of(sighting: &Sighting) -> String {
         ToolCallAsText => "tool call written as text".into(),
         UnknownTool => format!("unknown tool `{}`", sighting.detail),
         DroppedPlan => format!("plan untouched for {} steps", sighting.count),
-        TeamOverlap => match sighting.key.rsplit_once('|') {
-            Some((path, _)) => format!("conflicts with a teammate's change to {path}"),
+        TeamOverlap => match super::team::path_of_key(&sighting.key) {
+            Some(path) => format!("conflicts with a teammate's change to {path}"),
             None => "conflicts with a teammate's change".into(),
         },
     }

@@ -311,6 +311,7 @@ fn run_tool(run: &FlowRun, tool: &dyn Tool, args: Json, title: &str, item: &Item
         scratch: spawner.map(|spawner| &spawner.scratch),
         after: None,
         checks: &checks,
+        commit_check: None,
     };
     tool.run(args, &cx)
 }

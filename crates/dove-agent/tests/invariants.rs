@@ -350,6 +350,7 @@ proptest! {
             scratch: None,
             after: None,
             checks: &checks,
+            commit_check: None,
         };
         let tool = EditTool::default();
         let out = tool.run(

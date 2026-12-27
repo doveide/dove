@@ -1,75 +1,314 @@
 //! The team guard's bookkeeping (Live Share): which overlaps with a
 //! teammate's change the agent was told about, and which it has since
-//! coordinated on with the teammate's agent, by `message` or `ask_agent`.
-//! A coordinated overlap stays quiet until the teammate's version of the
-//! file changes.
+//! coordinated on with the teammate's agent via an answered `ask_agent` (or
+//! the user explicitly allowed on a pause). Clearances are scoped by
+//! `(path, peer_id, their_hash, region)` — keyed by immutable `PeerId`, never
+//! mutable handle — and stay quiet only for those exact regions until the
+//! teammate's version of the file changes.
 
-use std::{collections::HashMap, fmt::Write as _};
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    ops::Range,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use dove_agent_model::Detector;
 
 use super::behaviour::Sighting;
-use crate::team::{predict::Region, state::Overlap};
+use crate::team::{
+    predict::Region,
+    state::{Overlap, registry},
+};
 
 /// Lines of each side a correction quotes, at most.
 const QUOTED_LINES: usize = 20;
 /// Regions a correction shows, at most.
 const SHOWN_REGIONS: usize = 3;
 
-#[derive(Debug, Default)]
-pub(crate) struct Coordination {
-    /// Overlaps the agent was told about, by key: the teammate's handle and
-    /// their version of the file.
-    told: HashMap<String, (String, u64)>,
-    /// Overlaps it coordinated on, by key: the teammate's version it
-    /// coordinated about.
-    done: HashMap<String, u64>,
+/// Which part of a teammate's file version an overlap or clearance covers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RegionScope {
+    Whole,
+    /// 0-based line range in the teammate's version (`Region::theirs`).
+    Lines(Range<usize>),
 }
 
-impl Coordination {
-    /// The sighting of `overlap` for call `call` (`deleting`: the call
-    /// deletes the file); `None` when the agent already coordinated on this
-    /// version of the teammate's file.
-    pub fn sighting(&mut self, overlap: &Overlap, call: &str, deleting: bool) -> Option<Sighting> {
-        let key = format!("{}|{}", overlap.path, overlap.person.id);
-        if self.done.get(&key) == Some(&overlap.their_hash) {
-            return None;
+impl RegionScope {
+    fn tag(&self) -> String {
+        match self {
+            Self::Whole => "whole".to_owned(),
+            Self::Lines(range) => format!("{}..{}", range.start, range.end),
         }
-        self.done.remove(&key);
-        self.told.insert(key.clone(), (overlap.person.handle.clone(), overlap.their_hash));
-        Some(Sighting {
-            detector: Detector::TeamOverlap,
-            key,
-            count: 1,
-            detail: correction(overlap, deleting),
-            call: Some(call.to_owned()),
-        })
     }
 
-    /// A `message` or `ask_agent` to `to` went out: the overlaps with every
-    /// teammate it names are coordinated. A bare word names a teammate when
-    /// it is the handle of one the agent was told about (the bus delivers
-    /// `alice` to Alice's lead).
-    pub fn sent(&mut self, to: &str) {
-        let named = handles(to);
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Whole, _) => true,
+            (Self::Lines(cleared), Self::Lines(target)) => cleared.start <= target.start && target.end <= cleared.end,
+            (Self::Lines(_), Self::Whole) => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Told {
+    path: String,
+    peer_id: String,
+    /// Last observed handle, used only as a fallback when no live team
+    /// registry entry maps handles to immutable `PeerId`s.
+    handle: String,
+    their_hash: u64,
+    scopes: Vec<RegionScope>,
+}
+
+#[derive(Clone, Debug)]
+struct Cleared {
+    their_hash: u64,
+    scopes: Vec<RegionScope>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// Overlaps the agent was told about, by sighting key
+    /// (`path|peer_id|region_tag`).
+    told: HashMap<String, Told>,
+    /// Coordinated/allowed overlaps, keyed by `(path, peer_id)` (immutable
+    /// `PeerId`) with the teammate's version hash and specific cleared regions.
+    done: HashMap<(String, String), Cleared>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Coordination(Arc<Mutex<Inner>>);
+
+impl Coordination {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The sighting of `overlap` for call `call` (`deleting`: the call
+    /// deletes the file); `None` when every conflicting region of this
+    /// version of the teammate's file has already been coordinated or allowed.
+    pub fn sighting(&mut self, overlap: &Overlap, call: &str, deleting: bool) -> Option<Sighting> {
+        self.sighting_shared(overlap, call, deleting)
+    }
+
+    /// Shared-reference variant of [`Self::sighting`], used by commit-time
+    /// re-checks running on tool worker threads.
+    pub fn sighting_shared(&self, overlap: &Overlap, call: &str, deleting: bool) -> Option<Sighting> {
+        let mut inner = self.lock();
+        let file_key = (overlap.path.clone(), overlap.person.id.clone());
+        if inner.done.get(&file_key).is_some_and(|cleared| cleared.their_hash != overlap.their_hash) {
+            inner.done.remove(&file_key);
+        }
+        // Keep cached handles fresh if the teammate was renamed mid-session.
+        for told in inner.told.values_mut() {
+            if told.peer_id == overlap.person.id {
+                told.handle = overlap.person.handle.clone();
+            }
+        }
+        let cleared_scopes = inner.done.get(&file_key).map(|cleared| cleared.scopes.as_slice()).unwrap_or(&[]);
+        let (uncovered_regions, uncovered_scopes) = if overlap.regions.is_empty() {
+            if cleared_scopes.iter().any(|scope| scope.covers(&RegionScope::Whole)) {
+                return None;
+            }
+            (Vec::new(), vec![RegionScope::Whole])
+        } else {
+            let regions: Vec<Region> = overlap
+                .regions
+                .iter()
+                .filter(|region| {
+                    let target = RegionScope::Lines(region.theirs.clone());
+                    !cleared_scopes.iter().any(|scope| scope.covers(&target))
+                })
+                .cloned()
+                .collect();
+            if regions.is_empty() {
+                return None;
+            }
+            let mut scopes: Vec<RegionScope> = regions.iter().map(|region| RegionScope::Lines(region.theirs.clone())).collect();
+            scopes.sort_by_key(|scope| match scope {
+                RegionScope::Whole => (0, 0),
+                RegionScope::Lines(range) => (range.start, range.end),
+            });
+            scopes.dedup();
+            (regions, scopes)
+        };
+        let key = make_key(&overlap.path, &overlap.person.id, &uncovered_scopes);
+        inner.told.insert(
+            key.clone(),
+            Told {
+                path: overlap.path.clone(),
+                peer_id: overlap.person.id.clone(),
+                handle: overlap.person.handle.clone(),
+                their_hash: overlap.their_hash,
+                scopes: uncovered_scopes,
+            },
+        );
+        let shown = Overlap { regions: uncovered_regions, ..overlap.clone() };
+        Some(Sighting { detector: Detector::TeamOverlap, key, count: 1, detail: correction(&shown, deleting), call: Some(call.to_owned()) })
+    }
+
+    /// An answered `ask_agent` to `to` (with `question` and `answer` reply):
+    /// clears ONLY the told overlaps belonging to that teammate (resolved by
+    /// immutable `PeerId` when known) whose file path was discussed in the
+    /// question or answer.
+    pub fn coordinated(&mut self, to: &str, question: &str, answer: &str) {
+        let mut named = handles(to);
+        if let Some(responder) = answer_handle(answer)
+            && !named.iter().any(|h| h.eq_ignore_ascii_case(responder))
+        {
+            named.push(responder);
+        }
         if named.is_empty() {
             return;
         }
-        let done = &mut self.done;
-        self.told.retain(|key, (handle, hash)| {
-            if named.iter().any(|named| named.eq_ignore_ascii_case(handle)) {
-                done.insert(key.clone(), *hash);
-                return false;
+        let context = format!("{question}\n{answer}");
+        let mut inner = self.lock();
+        let Inner { told, done } = &mut *inner;
+        let mut basename_counts: HashMap<String, usize> = HashMap::new();
+        let mut seen_paths: Vec<&str> = Vec::new();
+        for entry in told.values() {
+            if !seen_paths.contains(&entry.path.as_str()) {
+                seen_paths.push(entry.path.as_str());
+                if let Some(name) = Path::new(&entry.path).file_name().and_then(|n| n.to_str()) {
+                    *basename_counts.entry(name.to_ascii_lowercase()).or_default() += 1;
+                }
             }
-            true
+        }
+        let reg = registry();
+        told.retain(|_, entry| {
+            // Look up the teammate's CURRENT live handle(s) by their immutable
+            // PeerId so mid-session handle renames still match while unrelated
+            // peers sharing an old handle do not.
+            let live_handles = reg.handles_for_peer(&entry.peer_id);
+            let matches_peer = if !live_handles.is_empty() {
+                live_handles.iter().any(|live| named.iter().any(|h| h.eq_ignore_ascii_case(live)))
+            } else {
+                named.iter().any(|h| h.eq_ignore_ascii_case(&entry.handle))
+            };
+            if !matches_peer {
+                return true;
+            }
+            let unique_basename = Path::new(&entry.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| basename_counts.get(&name.to_ascii_lowercase()).copied().unwrap_or(0) == 1);
+            if !mentions_path(&context, &entry.path, unique_basename) {
+                return true;
+            }
+            record_done(done, entry.path.clone(), entry.peer_id.clone(), entry.their_hash, entry.scopes.clone());
+            false
         });
     }
 
-    /// The user let the overlap `key` go (Continue on a pause).
+    /// The user let the overlap `key` go (Continue on a pause): clears ONLY
+    /// the specific `(path, peer_id, their_hash, region)` recorded under `key`.
     pub fn allow(&mut self, key: &str) {
-        if let Some((_, hash)) = self.told.remove(key) {
-            self.done.insert(key.to_owned(), hash);
+        let mut inner = self.lock();
+        if let Some(entry) = inner.told.remove(key) {
+            record_done(&mut inner.done, entry.path, entry.peer_id, entry.their_hash, entry.scopes);
         }
+    }
+}
+
+fn record_done(done: &mut HashMap<(String, String), Cleared>, path: String, peer_id: String, their_hash: u64, scopes: Vec<RegionScope>) {
+    let entry = done.entry((path, peer_id)).or_insert_with(|| Cleared { their_hash, scopes: Vec::new() });
+    if entry.their_hash != their_hash {
+        entry.their_hash = their_hash;
+        entry.scopes = scopes;
+        return;
+    }
+    for scope in scopes {
+        if !entry.scopes.iter().any(|existing| existing.covers(&scope)) {
+            entry.scopes.push(scope);
+        }
+    }
+}
+
+fn make_key(path: &str, peer_id: &str, scopes: &[RegionScope]) -> String {
+    let region_tag = scopes.iter().map(RegionScope::tag).collect::<Vec<_>>().join(",");
+    format!("{path}|{peer_id}|{region_tag}")
+}
+
+/// Extract the repo-relative path from a [`Detector::TeamOverlap`] sighting key
+/// (`path|peer_id|region_tag`, or legacy `path|peer_id`).
+pub(crate) fn path_of_key(key: &str) -> Option<&str> {
+    let (rest, last) = key.rsplit_once('|')?;
+    let has_region_tag = last == "whole" || last.contains("..");
+    if has_region_tag { rest.rsplit_once('|').map(|(path, _)| path) } else { Some(rest) }
+}
+
+/// Extract the teammate handle from an `ask_agent` reply header
+/// (`@<handle>/<agent> answered question #...`).
+fn answer_handle(answer: &str) -> Option<&str> {
+    let line = answer.trim_start().lines().next()?;
+    let rest = line.strip_prefix('@')?;
+    let who = rest.split_whitespace().next()?;
+    let handle = who.split('/').next().unwrap_or(who);
+    (!handle.is_empty()).then_some(handle)
+}
+
+/// Whether `text` (question + answer) references `path` by full repo-relative
+/// path, a multi-component suffix (e.g. `auth/mod.rs`), or an unambiguous bare
+/// file name token (not preceded by a path separator from another folder).
+fn mentions_path(text: &str, path: &str, unique_basename: bool) -> bool {
+    let haystack = text.replace('\\', "/").to_ascii_lowercase();
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    if contains_path_token(&haystack, &norm) {
+        return true;
+    }
+    let parts: Vec<&str> = norm.split('/').filter(|part| !part.is_empty()).collect();
+    // Multi-segment trailing suffixes (e.g. `auth/mod.rs` for `src/auth/mod.rs`).
+    for start in 1..parts.len().saturating_sub(1) {
+        let suffix = parts[start..].join("/");
+        if contains_path_token(&haystack, &suffix) {
+            return true;
+        }
+    }
+    if unique_basename && let Some(name) = parts.last() {
+        return contains_bare_filename(&haystack, name);
+    }
+    false
+}
+
+fn contains_path_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(needle).any(|(at, _)| {
+        let end = at + needle.len();
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        !before.is_some_and(is_ident_byte) && !is_path_tail_at(bytes, end)
+    })
+}
+
+fn contains_bare_filename(haystack: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(name).any(|(at, _)| {
+        let end = at + name.len();
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        // A preceding `/` means another folder path was named (e.g. `tests/a.rs` != `src/a.rs`).
+        !before.is_some_and(|b| is_ident_byte(b) || b == b'/' || b == b'.' || b == b'-') && !is_path_tail_at(bytes, end)
+    })
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_path_tail_at(bytes: &[u8], end: usize) -> bool {
+    match bytes.get(end).copied() {
+        // Allow sentence-ending `.` (e.g. `go ahead on src/api.rs.`) while still
+        // rejecting extended paths like `src/api.rs.bak`.
+        Some(b'.') => bytes.get(end + 1).copied().is_some_and(|next| is_ident_byte(next) || matches!(next, b'-' | b'/')),
+        Some(b) => is_ident_byte(b) || matches!(b, b'-' | b'/'),
+        None => false,
     }
 }
 
@@ -109,8 +348,9 @@ pub(crate) fn correction(overlap: &Overlap, deleting: bool) -> String {
         let _ = writeln!(text, " They changed this file too ({why}).");
         let _ = write!(
             text,
-            "Agree with {target} before changing this file: ask_agent what they're doing with it and say what you need, \
-             then make the change you agreed on. Once you've asked (in a step before the edit), the edit goes through."
+            "Agree with {target} before changing this file: ask_agent what they're doing with {} and say what you need, \
+             then make the change you agreed on. Once they answer (in a step before the edit), the edit goes through.",
+            overlap.path
         );
         return text;
     }
@@ -128,9 +368,10 @@ pub(crate) fn correction(overlap: &Overlap, deleting: bool) -> String {
     }
     let _ = write!(
         text,
-        "Agree with {target} before changing these lines: ask_agent what they're doing there and say what you need, \
-         then make the change you agreed on (one of you makes it, or combine both). Once you've asked (in a step before \
-         the edit), the edit goes through."
+        "Agree with {target} before changing these lines: ask_agent what they're doing in {} and say what you need, \
+         then make the change you agreed on (one of you makes it, or combine both). Once they answer (in a step before \
+         the edit), the edit goes through.",
+        overlap.path
     );
     text
 }
@@ -169,17 +410,34 @@ fn one_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::team::state::Person;
+    use serde_json::json;
 
-    fn overlap(hash: u64) -> Overlap {
+    use super::*;
+    use crate::{
+        guards::behaviour::{Behaviour, Ran},
+        team::state::Person,
+    };
+
+    fn overlap_at(path: &str, hash: u64, line: usize) -> Overlap {
         Overlap {
-            path: "src/api.rs".into(),
+            path: path.into(),
             person: Person { id: "peer-1".into(), name: "Alice".into(), handle: "alice".into() },
             agent: Some("Flock".into()),
             task: Some("add CSV import".into()),
-            regions: vec![Region { ours: 39..52, theirs: 40..41, ours_text: "mine\n".into(), theirs_text: "theirs\n".into() }],
+            regions: vec![Region {
+                ours: line..line + 1,
+                theirs: line..line + 1,
+                ours_text: "mine\n".into(),
+                theirs_text: "theirs\n".into(),
+            }],
             their_hash: hash,
+        }
+    }
+
+    fn overlap(hash: u64) -> Overlap {
+        Overlap {
+            regions: vec![Region { ours: 39..52, theirs: 40..41, ours_text: "mine\n".into(), theirs_text: "theirs\n".into() }],
+            ..overlap_at("src/api.rs", hash, 40)
         }
     }
 
@@ -195,29 +453,208 @@ mod tests {
     }
 
     #[test]
-    fn asking_the_teammate_coordinates_until_their_version_changes() {
+    fn asking_the_teammate_coordinates_that_file_and_region_until_their_version_changes() {
         let mut book = Coordination::default();
         assert!(book.sighting(&overlap(7), "call-1", false).is_some());
         // Someone else asked: still told.
-        book.sent("@bob/Flock");
-        book.sent("Worker1");
+        book.coordinated("@bob/Flock", "Can I edit src/api.rs?", "@bob/Flock answered question #1 (answer #2):\nyes");
+        book.coordinated("Worker1", "Can I edit src/api.rs?", "@Worker1 answered question #1 (answer #2):\nyes");
         assert!(book.sighting(&overlap(7), "call-2", false).is_some());
-        // Any of Alice's agents, or Alice, named among others.
-        book.sent("Worker1, @Alice/Worker2");
+        // Asking Alice without naming src/api.rs does not clear it.
+        book.coordinated("@alice/Worker2", "What port does postgres run on?", "@alice/Worker2 answered question #2 (answer #3):\n5432");
+        assert!(book.sighting(&overlap(7), "call-2b", false).is_some());
+        // Asking Alice about src/api.rs clears that told region.
+        book.coordinated("@Alice/Worker2", "Can I edit src/api.rs?", "@alice/Worker2 answered question #3 (answer #4):\ngo ahead");
         assert_eq!(book.sighting(&overlap(7), "call-3", false), None);
         // Her version changed: told again, until asked again.
         let again = book.sighting(&overlap(8), "call-4", false).expect("told again");
-        assert_eq!((again.key.as_str(), again.call.as_deref()), ("src/api.rs|peer-1", Some("call-4")));
-        book.sent("@alice");
+        assert_eq!((again.key.as_str(), again.call.as_deref()), ("src/api.rs|peer-1|40..41", Some("call-4")));
+        assert_eq!(path_of_key(&again.key), Some("src/api.rs"));
+        book.coordinated("@alice", "Taking src/api.rs", "@alice/Flock answered question #4 (answer #5):\nok");
         assert_eq!(book.sighting(&overlap(8), "call-5", false), None);
     }
 
     #[test]
-    fn the_user_letting_it_go_coordinates_it() {
+    fn fire_and_forget_message_never_clears_guarded_files() {
+        let mut behaviour = Behaviour::default();
+        let ov_auth = overlap_at("src/auth.rs", 101, 10);
+        let ov_billing = overlap_at("src/billing.rs", 202, 20);
+        assert!(behaviour.team.sighting(&ov_auth, "c1", false).is_some());
+        assert!(behaviour.team.sighting(&ov_billing, "c2", false).is_some());
+
+        let args = json!({ "to": "@alice", "body": "hi, editing src/auth.rs and src/billing.rs" });
+        behaviour.after(&[Ran {
+            id: "c3",
+            name: "message",
+            args: &args,
+            is_error: false,
+            output: "Sent #1 to @alice/Flock.",
+            diffs: Vec::new(),
+            plan: false,
+        }]);
+
+        assert!(behaviour.team.sighting(&ov_auth, "c4", false).is_some(), "src/auth.rs must remain guarded after message");
+        assert!(behaviour.team.sighting(&ov_billing, "c5", false).is_some(), "src/billing.rs must remain guarded after message");
+    }
+
+    #[test]
+    fn timed_out_ask_agent_never_clears_guard() {
+        let mut behaviour = Behaviour::default();
+        let ov_api = overlap_at("src/api.rs", 303, 10);
+        assert!(behaviour.team.sighting(&ov_api, "c1", false).is_some());
+
+        let args = json!({ "to": "@alice/Worker1", "question": "Can I edit src/api.rs?", "timeout_seconds": 1 });
+        behaviour.after(&[Ran {
+            id: "c2",
+            name: "ask_agent",
+            args: &args,
+            is_error: false,
+            output: "No answer from @alice/Worker1 within 1s (question #1). Its answer will reach you in a briefing when it comes; carry on with what you can, or ask again.",
+            diffs: Vec::new(),
+            plan: false,
+        }]);
+
+        assert!(behaviour.team.sighting(&ov_api, "c3", false).is_some(), "timed-out ask_agent must not clear guard");
+
+        // Now an actual answered reply clears src/api.rs.
+        behaviour.after(&[Ran {
+            id: "c4",
+            name: "ask_agent",
+            args: &args,
+            is_error: false,
+            output: "@alice/Worker1 answered question #2 (answer #3):\nYes, go ahead on src/api.rs.",
+            diffs: Vec::new(),
+            plan: false,
+        }]);
+        assert_eq!(behaviour.team.sighting(&ov_api, "c5", false), None);
+    }
+
+    #[test]
+    fn clearing_one_file_or_one_region_never_clears_others() {
+        let mut behaviour = Behaviour::default();
+        // Two different files for Alice.
+        let ov_auth = overlap_at("src/auth.rs", 101, 10);
+        let ov_billing = overlap_at("src/billing.rs", 202, 20);
+        assert!(behaviour.team.sighting(&ov_auth, "c1", false).is_some());
+        assert!(behaviour.team.sighting(&ov_billing, "c2", false).is_some());
+
+        let args = json!({ "to": "@alice/Flock", "question": "Can I edit src/auth.rs?" });
+        behaviour.after(&[Ran {
+            id: "c3",
+            name: "ask_agent",
+            args: &args,
+            is_error: false,
+            output: "@alice/Flock answered question #1 (answer #2):\nSure, go ahead on src/auth.rs.",
+            diffs: Vec::new(),
+            plan: false,
+        }]);
+        assert_eq!(behaviour.team.sighting(&ov_auth, "c4", false), None, "discussed file is cleared");
+        assert!(behaviour.team.sighting(&ov_billing, "c5", false).is_some(), "undiscussed file must stay guarded");
+
+        // Same file, same their_hash=999, two separate regions (line 10 vs line 250).
+        let ov_line_10 = overlap_at("src/api.rs", 999, 9);
+        let ov_line_250 = overlap_at("src/api.rs", 999, 249);
+        let s1 = behaviour.team.sighting(&ov_line_10, "c6", false).expect("line 10 guarded");
+        behaviour.team.allow(&s1.key);
+        assert_eq!(behaviour.team.sighting(&ov_line_10, "c7", false), None, "line 10 allowed");
+        assert!(behaviour.team.sighting(&ov_line_250, "c8", false).is_some(), "line 250 must still be guarded");
+    }
+
+    #[test]
+    fn mid_session_handle_rename_still_coordinates_via_immutable_peer_id() {
+        let dir = std::env::temp_dir().join(format!("dove-coord-rename-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let team = registry().open(&dir);
+        team.upsert_person(Person { id: "peer-immutable".into(), name: "Alice".into(), handle: "alice".into() });
+
         let mut book = Coordination::default();
-        let seen = book.sighting(&overlap(7), "call-1", false).expect("told");
-        book.allow(&seen.key);
-        assert_eq!(book.sighting(&overlap(7), "call-2", false), None);
+        let old_ov = Overlap {
+            path: "src/api.rs".into(),
+            person: Person { id: "peer-immutable".into(), name: "Alice".into(), handle: "alice".into() },
+            agent: Some("Worker1".into()),
+            task: None,
+            regions: Vec::new(),
+            their_hash: 42,
+        };
+        assert!(book.sighting(&old_ov, "c1", false).is_some());
+
+        // Handle changes mid-session from "alice" to "alice-ab12".
+        team.upsert_person(Person { id: "peer-immutable".into(), name: "Alice".into(), handle: "alice-ab12".into() });
+        book.coordinated("@alice-ab12/Worker1", "Can I update src/api.rs?", "@alice-ab12/Worker1 answered question #1 (answer #2):\nYes.");
+        let new_ov =
+            Overlap { person: Person { id: "peer-immutable".into(), name: "Alice".into(), handle: "alice-ab12".into() }, ..old_ov };
+        assert_eq!(book.sighting(&new_ov, "c2", false), None);
+
+        registry().close(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_ask_agent_tool_timeout_does_not_clear_guard() {
+        use crate::{
+            subagent::bus::{Hub, Presence},
+            team::{
+                bridge::{Bridge, Link},
+                wire::{AgentInfo, TeamPayload},
+            },
+            tools::{message::flock_tools, testing::Harness},
+        };
+
+        struct SilentLink;
+        impl Link for SilentLink {
+            fn send(&self, _: Option<&str>, _: TeamPayload) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("dove-ask-timeout-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let team = registry().open(&dir);
+        let hub = Hub::new();
+        let bob = hub.join_root(None, None, Arc::new(|_| {}));
+        bob.set_presence(Presence::Working, None);
+        let bridge = Bridge::on(hub, team, Arc::new(SilentLink));
+        bridge.person_joined(&Person { id: "peer-1".into(), name: "Alice".into(), handle: "alice".into() });
+        bridge.receive(
+            "peer-1",
+            TeamPayload::Agents {
+                agents: vec![AgentInfo {
+                    name: "Worker1".into(),
+                    role: "worker".into(),
+                    lead: false,
+                    status: "working".into(),
+                    task: Some("edit api".into()),
+                    activity: None,
+                    files: vec!["src/api.rs".into()],
+                }],
+            },
+        );
+
+        let mut behaviour = Behaviour::default();
+        let ov_api = overlap_at("src/api.rs", 303, 10);
+        assert!(behaviour.team.sighting(&ov_api, "c1", false).is_some());
+
+        let h = Harness::new();
+        let tools = flock_tools(&bob, None);
+        let ask_tool = tools.iter().find(|t| t.spec().name == "ask_agent").expect("ask_agent tool");
+        let args = json!({ "to": "@alice/Worker1", "question": "Can I edit src/api.rs?", "timeout_seconds": 1 });
+        let out = h.run(ask_tool.as_ref(), args.clone());
+        let text = h.text(&out);
+        assert_eq!(out.details.exit, Some(dove_agent_model::Exit::Timeout));
+
+        behaviour.after(&[Ran {
+            id: "c2",
+            name: "ask_agent",
+            args: &args,
+            is_error: out.is_error,
+            output: &text,
+            diffs: Vec::new(),
+            plan: false,
+        }]);
+        assert!(behaviour.team.sighting(&ov_api, "c3", false).is_some(), "real timed-out ask_agent must not clear guard");
+
+        bridge.stop();
+        registry().close(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -226,14 +663,10 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_handle_names_the_teammate_told_about() {
-        let mut book = Coordination::default();
-        assert!(book.sighting(&overlap(7), "call-1", false).is_some());
-        // A bare word that is no told teammate's handle coordinates nothing.
-        book.sent("Worker1");
-        assert!(book.sighting(&overlap(7), "call-2", false).is_some());
-        // `alice` (any case) reaches Alice's lead.
-        book.sent("Alice");
-        assert_eq!(book.sighting(&overlap(7), "call-3", false), None);
+    fn mentions_path_handles_trailing_punctuation_without_matching_extensions() {
+        assert!(mentions_path("Go ahead on src/api.rs.", "src/api.rs", true));
+        assert!(mentions_path("Go ahead on api.rs.", "src/api.rs", true));
+        assert!(!mentions_path("Go ahead on src/api.rs.bak", "src/api.rs", true));
+        assert!(!mentions_path("Go ahead on tests/api.rs.", "src/api.rs", true));
     }
 }

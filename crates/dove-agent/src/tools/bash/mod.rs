@@ -14,6 +14,7 @@ pub mod classify;
 mod critical;
 mod decode;
 pub(crate) mod env;
+mod mutated;
 mod render;
 mod run;
 mod serving;
@@ -40,8 +41,11 @@ pub(crate) use checks::outcome as check_outcome;
 pub(crate) use critical::{command_start, mutated_paths, shell_script};
 pub use env::set_user_env;
 pub(crate) use env::{keys_removed, session_command};
+pub(crate) use mutated::{MutationKind, mutated_paths as mutated_targets};
 pub(crate) use shell::{PreparedCommand, ScriptFile};
 pub use shell::{Shell, ShellKind, shell};
+
+pub const NAME: &str = "bash";
 
 use self::{
     render::{FAILED, PASSED, View},

@@ -211,6 +211,16 @@ impl WriteTool {
                 cx.snapshots.remember_for(cx.agent, &key, &version, &lf_content);
                 return Err(Box::new(util::ok(format!("{display} already holds this text; nothing written · {version}"))));
             }
+            if let Some(check) = cx.commit_check {
+                let current = existing.as_deref().map_or(super::edit::PreviewContent::Absent, super::edit::PreviewContent::from_bytes);
+                let planned = super::edit::PreviewContent::from_bytes(&bytes);
+                let preview = super::edit::Preview { path: abs.clone(), current, planned };
+                if let Err(message) = check(&[preview]) {
+                    let mut output = util::err(message);
+                    output.details.error_kind = Some("team_overlap");
+                    return Err(Box::new(output));
+                }
+            }
             if let Err(error) = util::replace_file(&abs, &bytes) {
                 return Err(Box::new(util::err(format!("Writing {display} failed: {}", util::io_message(&error, &display)))));
             }
@@ -345,9 +355,11 @@ pub fn paths(args: &Json) -> Vec<&str> {
 }
 
 /// What a `write` call would leave each file it names as, without writing
-/// anything (files that aren't text now are left out). Both texts as
-/// `edit` sees them: without a BOM, with LF line endings.
+/// anything (binary files are represented as opaque hashes rather than
+/// dropped). Text files are decoded as `edit` sees them: without a BOM, with
+/// LF line endings.
 pub fn preview(args: &Json, cx: &ToolCx) -> Vec<super::edit::Preview> {
+    use super::edit::PreviewContent;
     entries(args)
         .into_iter()
         .filter_map(|entry| {
@@ -355,11 +367,12 @@ pub fn preview(args: &Json, cx: &ToolCx) -> Vec<super::edit::Preview> {
             let content = util::str_arg(entry, "content")?;
             let abs = cx.resolve(path);
             let current = match util::read_bytes(&abs) {
-                Ok(bytes) => Some(util::TextFile::decode(String::from_utf8(bytes).ok()?).text),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(bytes) => PreviewContent::from_bytes(&bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => PreviewContent::Absent,
                 Err(_) => return None,
             };
-            Some(super::edit::Preview { path: abs, current, planned: Some(util::normalize_to_lf(content).into_owned()) })
+            let planned = PreviewContent::from_bytes(content.as_bytes());
+            Some(super::edit::Preview { path: abs, current, planned })
         })
         .collect()
 }
@@ -390,7 +403,7 @@ mod tests {
         let args = json!({ "path": "bom.txt", "content": "a\nb\nc\n" });
         let previews = preview(&args, &h.cx());
         assert_eq!(previews.len(), 1);
-        assert_eq!((previews[0].current.as_deref(), previews[0].planned.as_deref()), (Some("a\nb\nc\n"), Some("a\nb\nc\n")));
+        assert_eq!((previews[0].current.as_text(), previews[0].planned.as_text()), (Some("a\nb\nc\n"), Some("a\nb\nc\n")));
 
         let team = registry().open(&h.root);
         team.upsert_person(Person { id: "peer".into(), name: "Alice".into(), handle: "alice".into() });
@@ -417,9 +430,120 @@ mod tests {
                 seq: 0,
             },
         );
-        let found = team.overlaps("bom.txt", previews[0].current.as_deref(), previews[0].planned.as_deref());
+        let found = team.overlaps_content("bom.txt", previews[0].current.as_version(), previews[0].planned.as_version());
         registry().close(&h.root);
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn binary_overwrite_delete_and_move_previews_trigger_team_overlaps() {
+        use crate::{
+            team::{
+                state::{Person, registry},
+                wire::{ChangeKind, FileChange, FileText, RepoIdentity, WorkState},
+            },
+            tools::edit,
+        };
+        let h = Harness::new();
+        let bin_v1 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd\x00\x01\x02";
+        let bin_v2 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd\x00\x99\x88";
+        h.write_bytes("logo.png", bin_v1);
+
+        let team = registry().open(&h.root);
+        team.upsert_person(Person { id: "alice".into(), name: "Alice".into(), handle: "alice".into() });
+        let repo = RepoIdentity { remotes: vec!["github.com/a/b".into()], root: Some("r1".into()) };
+        team.set_work(
+            "alice",
+            WorkState {
+                repo: repo.clone(),
+                branch: Some("main".into()),
+                head: "h1".into(),
+                default_ref: None,
+                base: None,
+                ahead: 0,
+                behind: 0,
+                files: vec![FileChange {
+                    path: "logo.png".into(),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                    base: Some(FileText::new(bin_v1)),
+                    current: Some(FileText::new(bin_v2)),
+                }],
+                truncated: false,
+                at_ms: 1000,
+                seq: 0,
+            },
+        );
+        team.set_mine(WorkState {
+            repo,
+            branch: Some("main".into()),
+            head: "h1".into(),
+            default_ref: None,
+            base: None,
+            ahead: 0,
+            behind: 0,
+            files: Vec::new(),
+            truncated: false,
+            at_ms: 1000,
+            seq: 0,
+        });
+
+        // 1. Overwrite existing binary file with `write`.
+        let write_previews = preview(&json!({ "path": "logo.png", "content": "overwritten-bytes" }), &h.cx());
+        assert_eq!(write_previews.len(), 1);
+        let write_overlaps =
+            team.overlaps_content("logo.png", write_previews[0].current.as_version(), write_previews[0].planned.as_version());
+        assert_eq!(write_overlaps.len(), 1, "binary write overwrite must overlap: {write_overlaps:?}");
+
+        // 2. Delete existing binary file with `edit`.
+        let delete_previews = edit::preview(&json!({ "kind": "file", "op": "delete", "path": "logo.png" }), &h.cx());
+        assert_eq!(delete_previews.len(), 1);
+        let delete_overlaps =
+            team.overlaps_content("logo.png", delete_previews[0].current.as_version(), delete_previews[0].planned.as_version());
+        assert_eq!(delete_overlaps.len(), 1, "binary edit delete must overlap: {delete_overlaps:?}");
+
+        // 3. Move existing binary file with `edit`.
+        let move_previews = edit::preview(&json!({ "kind": "file", "op": "move", "path": "logo.png", "to": "logo_moved.png" }), &h.cx());
+        assert_eq!(move_previews.len(), 2, "binary move previews both source and destination");
+        let move_overlaps: usize = move_previews
+            .iter()
+            .filter_map(|p| {
+                let rel = p.path.strip_prefix(&h.root).ok()?.to_string_lossy().replace('\\', "/");
+                Some(team.overlaps_content(&rel, p.current.as_version(), p.planned.as_version()).len())
+            })
+            .sum();
+        assert_eq!(move_overlaps, 1, "binary edit move must overlap on source");
+
+        registry().close(&h.root);
+    }
+
+    #[test]
+    fn commit_time_check_blocks_write_and_edit_before_mutating_disk() {
+        use crate::tools::edit::EditTool;
+
+        let h = Harness::new();
+        h.write_file("src/api.rs", "line0\nline1\nline2\n");
+        let reject = |previews: &[super::super::edit::Preview]| -> Result<(), String> {
+            assert_eq!(previews.len(), 1);
+            Err("Live Share: conflict arrived before commit".into())
+        };
+
+        let write_out =
+            h.run_with_commit_check(&WriteTool, json!({ "path": "src/api.rs", "content": "clobber\n", "overwrite": true }), &reject);
+        assert!(write_out.is_error);
+        assert_eq!(write_out.details.error_kind, Some("team_overlap"));
+        assert!(h.text(&write_out).contains("Live Share: conflict arrived before commit"));
+        assert_eq!(h.read_file("src/api.rs"), "line0\nline1\nline2\n", "disk untouched after write commit refusal");
+
+        let edit_out = h.run_with_commit_check(
+            &EditTool::default(),
+            json!({ "kind": "replace", "path": "src/api.rs", "edits": [{ "old": "line1\n", "new": "mine\n" }] }),
+            &reject,
+        );
+        assert!(edit_out.is_error);
+        assert_eq!(edit_out.details.error_kind, Some("team_overlap"));
+        assert!(h.text(&edit_out).contains("Live Share: conflict arrived before commit"));
+        assert_eq!(h.read_file("src/api.rs"), "line0\nline1\nline2\n", "disk untouched after edit commit refusal");
     }
 
     #[test]

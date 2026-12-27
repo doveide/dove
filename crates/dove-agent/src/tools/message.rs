@@ -9,7 +9,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use dove_agent_model::{BoardTask, MessageKind, TaskState};
+use dove_agent_model::{BoardTask, Exit, MessageKind, TaskState};
 use dove_llm::{Json, ToolSpec};
 use serde_json::json;
 
@@ -18,6 +18,21 @@ use crate::{
     flow::SeatHandle,
     subagent::bus::{AgentsWaited, Asked, BRIEF, Member, Sent, Stored, parse_message_ref},
 };
+
+/// Prefix of an `ask_agent` result when the remote/local agent did not answer
+/// before `timeout_seconds` elapsed.
+pub(crate) const ASK_TIMED_OUT_PREFIX: &str = "No answer from @";
+
+/// Whether an `ask_agent` tool output represents a real reply from the asked
+/// agent (as opposed to a timeout or other non-answer).
+pub(crate) fn ask_answered(output: &str) -> bool {
+    let trimmed = output.trim_start();
+    if trimmed.starts_with(ASK_TIMED_OUT_PREFIX) {
+        return false;
+    }
+    let first_line = trimmed.lines().next().unwrap_or_default();
+    first_line.starts_with('@') && first_line.contains(" answered question #")
+}
 
 /// `inbox`'s longest wait.
 pub(crate) const MAX_INBOX_WAIT_SECS: u64 = 60;
@@ -312,11 +327,23 @@ impl Tool for FlockTool {
     }
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
+        if self.kind == Kind::AskAgent {
+            return match self.ask(&args, cx) {
+                Ok((text, timed_out)) => {
+                    let mut output = util::ok(text);
+                    if timed_out {
+                        output.details.exit = Some(Exit::Timeout);
+                    }
+                    output
+                }
+                Err(error) => util::err(error),
+            };
+        }
         let result = match self.kind {
             Kind::Message => self.message(&args),
             Kind::Inbox => self.inbox(&args, cx),
             Kind::Ack => self.ack(&args),
-            Kind::AskAgent => self.ask(&args, cx),
+            Kind::AskAgent => unreachable!("handled above"),
             Kind::Answer => self.answer(&args),
             Kind::Agents => self.member.roster(),
             Kind::WaitAgents => self.wait_agents(&args, cx),
@@ -393,18 +420,21 @@ impl FlockTool {
         Ok(format!("Acknowledged #{} from @{}.", message.id, message.from))
     }
 
-    fn ask(&self, args: &Json, cx: &ToolCx) -> Result<String, String> {
+    fn ask(&self, args: &Json, cx: &ToolCx) -> Result<(String, bool), String> {
         let to = util::str_arg(args, "to").unwrap_or_default();
         let question = util::str_arg(args, "question").unwrap_or_default();
         let timeout = util::num_arg(args, "timeout_seconds").map_or(ASK_WAIT_SECS, |n| n.max(1.0) as u64).min(MAX_ASK_WAIT_SECS);
         let _yielded = self.seat.as_ref().map(|seat| seat.yield_seat(cx.abort));
         match self.member.ask(to, question, Duration::from_secs(timeout), cx.abort)? {
             Asked::Answered { question, answer } => {
-                Ok(format!("@{} answered question #{question} (answer #{}):\n{}", answer.from, answer.id, answer.body))
+                Ok((format!("@{} answered question #{question} (answer #{}):\n{}", answer.from, answer.id, answer.body), false))
             }
-            Asked::TimedOut { question, to } => Ok(format!(
-                "No answer from @{to} within {timeout}s (question #{question}). Its answer will reach you in a briefing \
-                 when it comes; carry on with what you can, or ask again."
+            Asked::TimedOut { question, to } => Ok((
+                format!(
+                    "{ASK_TIMED_OUT_PREFIX}{to} within {timeout}s (question #{question}). Its answer will reach you in a briefing \
+                     when it comes; carry on with what you can, or ask again."
+                ),
+                true,
             )),
         }
     }

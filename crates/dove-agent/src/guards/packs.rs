@@ -222,10 +222,11 @@ const DEFS: &[Def] = &[
         pack: &LIVE_SHARE,
         name: "teammate-overlap",
         title: "Teammate's change",
-        description: "An edit or write that would conflict with a teammate's change to the same file in a Live Share \
-                      session (the same or touching lines changed differently, or the file deleted on one side): it \
-                      is stopped until the agent has asked or told the teammate's agent about it, and again once their \
-                      version changes. Only fires in a shared repository.",
+        description: "An edit, write, or shell mutation that would conflict with a teammate's change to the same file \
+                      in a Live Share session (the same or touching lines changed differently, a rename, a binary \
+                      change, or the file deleted on one side): it is stopped until the agent has asked the \
+                      teammate's agent about it and received an answer, and again once their version changes. Only \
+                      fires in a shared repository.",
         detector: Detector::TeamOverlap,
         threshold: None,
         // `guards.teamAskFirst` makes it a pause (load.rs).

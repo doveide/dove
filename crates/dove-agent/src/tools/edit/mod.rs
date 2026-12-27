@@ -281,6 +281,12 @@ impl Tool for EditTool {
             }
             Err(failure) => return refused(failure),
         };
+        if let Some(check) = cx.commit_check {
+            let previews = previews_of(&staged);
+            if let Err(message) = check(&previews) {
+                return refused(outcome::Failure::new(outcome::kind::TEAM_OVERLAP, message));
+            }
+        }
         let changes: Vec<Change> = staged
             .iter()
             .map(|file| Change {
@@ -382,16 +388,82 @@ fn spans(changed: &[(u32, u32)]) -> String {
     changed.iter().map(|&(first, last)| numbered::span(first, last)).collect::<Vec<_>>().join(", ")
 }
 
+/// A file's content before or after a planned change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewContent {
+    /// The file does not exist (or the call deletes / moves it away).
+    Absent,
+    /// Binary or non-UTF-8 bytes, known by xxh64 hash.
+    Opaque(u64),
+    /// Unpreviewable mutation (such as an in-place shell command).
+    Unknown,
+    /// UTF-8 text without BOM, LF line endings.
+    Text(String),
+}
+
+impl PreviewContent {
+    /// Classify raw file bytes the same way `FileText::new` and `TextFile::decode`
+    /// do: valid UTF-8 without NUL becomes normalized LF text without BOM;
+    /// binary bytes become `Opaque(xxh64)`.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        if !bytes.contains(&0)
+            && let Ok(raw) = std::str::from_utf8(bytes)
+        {
+            return Self::Text(util::TextFile::decode(raw.to_owned()).text);
+        }
+        Self::Opaque(xxhash_rust::xxh64::xxh64(bytes, 0))
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    pub fn as_version(&self) -> crate::team::state::Version<'_> {
+        match self {
+            Self::Absent => crate::team::state::Version::Absent,
+            Self::Opaque(hash) => crate::team::state::Version::Opaque(*hash),
+            Self::Unknown => crate::team::state::Version::Unknown,
+            Self::Text(text) => crate::team::state::Version::Text(text.as_str()),
+        }
+    }
+}
+
 /// What a call would make of one file, worked out without writing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     /// The file, absolute.
     pub path: PathBuf,
-    /// Its text now; `None` when it doesn't exist (or isn't text).
-    pub current: Option<String>,
-    /// Its text after the call; `None` when the call deletes it (or moves
-    /// it away).
-    pub planned: Option<String>,
+    /// Its content now.
+    pub current: PreviewContent,
+    /// Its content after the call.
+    pub planned: PreviewContent,
+}
+
+fn previews_of(staged: &[stage::Staged]) -> Vec<Preview> {
+    let mut previews = Vec::new();
+    for file in staged {
+        let current = file.before.as_deref().map_or(PreviewContent::Absent, PreviewContent::from_bytes);
+        match &file.outcome {
+            Outcome::Write { bytes, .. } => {
+                previews.push(Preview { path: file.abs.clone(), current, planned: PreviewContent::from_bytes(bytes) });
+            }
+            Outcome::Delete => {
+                previews.push(Preview { path: file.abs.clone(), current, planned: PreviewContent::Absent });
+            }
+            Outcome::Move { abs, bytes, .. } => {
+                previews.push(Preview { path: file.abs.clone(), current, planned: PreviewContent::Absent });
+                previews.push(Preview { path: abs.clone(), current: PreviewContent::Absent, planned: PreviewContent::from_bytes(bytes) });
+            }
+        }
+    }
+    previews
 }
 
 /// What an `edit` call would leave each file it changes as, without
@@ -400,20 +472,7 @@ pub fn preview(args: &Json, cx: &ToolCx) -> Vec<Preview> {
     let Ok(mut entries) = args::parse(args) else { return Vec::new() };
     args::drop_no_ops(&mut entries);
     let Ok(staged) = stage::stage(cx, &entries) else { return Vec::new() };
-    let mut previews = Vec::new();
-    for file in staged {
-        match file.outcome {
-            Outcome::Write { text, .. } => previews.push(Preview { path: file.abs, current: file.old_text, planned: Some(text) }),
-            Outcome::Delete => previews.push(Preview { path: file.abs, current: file.old_text, planned: None }),
-            Outcome::Move { abs, text, .. } => {
-                previews.push(Preview { path: file.abs, current: file.old_text, planned: None });
-                if text.is_some() {
-                    previews.push(Preview { path: abs, current: None, planned: text });
-                }
-            }
-        }
-    }
-    previews
+    previews_of(&staged)
 }
 
 /// The changed spans of `old` → `new` in the new numbering, for language
