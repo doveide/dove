@@ -14,8 +14,8 @@ use std::{
 };
 
 use super::{
-    predict::{Region, conflicts},
-    wire::{AgentInfo, FileChange, FileText, WorkState},
+    predict::{ConflictSpan, Region, conflicts_detailed},
+    wire::{AgentInfo, ChangeKind, FileChange, FileText, WorkState},
 };
 use crate::tools::util::canonical_key;
 
@@ -170,40 +170,61 @@ impl Team {
     /// same repository who changed the file, the conflicts this change adds
     /// to those already there.
     pub fn overlaps(&self, path: &str, current: Option<&str>, planned: Option<&str>) -> Vec<Overlap> {
+        self.overlaps_content(path, Version::text(current), Version::text(planned))
+    }
+
+    /// [`Self::overlaps`] over arbitrary file versions, including binary
+    /// (`Version::Opaque`) and unpreviewable shell mutations
+    /// (`Version::Unknown`).
+    pub fn overlaps_content(&self, path: &str, current: Version<'_>, planned: Version<'_>) -> Vec<Overlap> {
         let (mine, people) = self.snapshot();
-        let my_base = match mine.as_deref().and_then(|work| work.file(path)) {
+        let my_file = mine.as_deref().and_then(|work| work.file(path));
+        let my_base = match my_file {
             Some(file) => Version::of(file.base.as_ref()),
-            None => Version::text(current),
+            None => current,
         };
-        let (before, after) = (Version::text(current), Version::text(planned));
+        let (before, after) = (current, planned);
         people
             .iter()
             .filter(|teammate| same_repo(mine.as_deref(), teammate.work.as_deref()))
-            .filter_map(|teammate| {
-                let file = teammate.work.as_deref()?.file(path)?;
-                let theirs = (Version::of(file.base.as_ref()), Version::of(file.current.as_ref()));
-                let regions = match state(my_base, after, theirs) {
-                    State::Clear => return None,
-                    State::Whole => match state(my_base, before, theirs) {
-                        State::Whole => return None,
-                        _ => Vec::new(),
-                    },
-                    State::Lines(regions) => {
-                        // Their side doesn't move: its lines tell a region
-                        // already there from a new one.
-                        let known: Vec<Range<usize>> = match state(my_base, before, theirs) {
+            .flat_map(|teammate| {
+                let files: Vec<&FileChange> = teammate
+                    .work
+                    .as_deref()
+                    .map(|work| work.files.iter().filter(|file| file.path == path || file.old_path.as_deref() == Some(path)).collect())
+                    .unwrap_or_default();
+                files.into_iter().filter_map(move |file| {
+                    let theirs = (Version::of(file.base.as_ref()), Version::of(file.current.as_ref()));
+                    let rename = Rename {
+                        mine: my_file.is_some_and(is_rename),
+                        theirs: is_rename(file),
+                        same: my_file.is_some_and(|mine_file| same_rename(mine_file, file)),
+                    };
+                    let regions = match state(my_base, after, theirs, rename) {
+                        State::Clear => return None,
+                        State::Whole => match state(my_base, before, theirs, rename) {
                             State::Whole => return None,
-                            State::Lines(known) => known.into_iter().map(|region| region.theirs).collect(),
-                            State::Clear => Vec::new(),
-                        };
-                        let new: Vec<Region> = regions.into_iter().filter(|region| !known.contains(&region.theirs)).collect();
-                        if new.is_empty() {
-                            return None;
+                            _ => Vec::new(),
+                        },
+                        State::Lines(regions) => {
+                            let known = match state(my_base, before, theirs, rename) {
+                                State::Whole => return None,
+                                State::Lines(known) => known,
+                                State::Clear => Vec::new(),
+                            };
+                            let new: Vec<Region> = regions
+                                .into_iter()
+                                .filter(|candidate| !known_conflict(candidate, &known))
+                                .map(|candidate| candidate.region)
+                                .collect();
+                            if new.is_empty() {
+                                return None;
+                            }
+                            new
                         }
-                        new
-                    }
-                };
-                Some(overlap(path, teammate, file, regions))
+                    };
+                    Some(overlap(path, teammate, file, regions))
+                })
             })
             .collect()
     }
@@ -217,16 +238,17 @@ impl Team {
         for teammate in people.iter().filter(|teammate| same_repo(Some(&mine), teammate.work.as_deref())) {
             let Some(work) = teammate.work.as_deref() else { continue };
             for file in &mine.files {
-                let Some(theirs) = work.file(&file.path).or_else(|| file.old_path.as_deref().and_then(|old| work.file(old))) else {
-                    continue;
-                };
-                let mine = (Version::of(file.base.as_ref()), Version::of(file.current.as_ref()));
-                let regions = match state(mine.0, mine.1, (Version::of(theirs.base.as_ref()), Version::of(theirs.current.as_ref()))) {
-                    State::Clear => continue,
-                    State::Whole => Vec::new(),
-                    State::Lines(regions) => regions,
-                };
-                found.push(overlap(&file.path, teammate, theirs, regions));
+                for theirs in work.files.iter().filter(|theirs| same_identity(file, theirs)) {
+                    let mine_versions = (Version::of(file.base.as_ref()), Version::of(file.current.as_ref()));
+                    let their_versions = (Version::of(theirs.base.as_ref()), Version::of(theirs.current.as_ref()));
+                    let rename = Rename { mine: is_rename(file), theirs: is_rename(theirs), same: same_rename(file, theirs) };
+                    let regions = match state(mine_versions.0, mine_versions.1, their_versions, rename) {
+                        State::Clear => continue,
+                        State::Whole => Vec::new(),
+                        State::Lines(regions) => regions.into_iter().map(|span| span.region).collect(),
+                    };
+                    found.push(overlap(&file.path, teammate, theirs, regions));
+                }
             }
         }
         found
@@ -248,11 +270,15 @@ fn same_repo(mine: Option<&WorkState>, theirs: Option<&WorkState>) -> bool {
 }
 
 /// A version of a file as far as it can be compared.
-#[derive(Clone, Copy, Debug)]
-enum Version<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version<'a> {
     Absent,
     /// Binary or too large: known by its hash only.
     Opaque(u64),
+    /// An unpreviewable mutation (such as an in-place shell command):
+    /// always differs from the base and conflicts whole-file when the
+    /// teammate changed the file.
+    Unknown,
     Text(&'a str),
 }
 
@@ -265,7 +291,7 @@ impl<'a> Version<'a> {
         }
     }
 
-    fn text(text: Option<&'a str>) -> Self {
+    pub fn text(text: Option<&'a str>) -> Self {
         text.map_or(Version::Absent, Version::Text)
     }
 
@@ -280,6 +306,7 @@ impl<'a> Version<'a> {
     fn differs(self, other: Version<'_>) -> bool {
         let hash = |text: &str| xxhash_rust::xxh64::xxh64(text.as_bytes(), 0);
         match (self, other) {
+            (Version::Unknown, _) | (_, Version::Unknown) => true,
             (Version::Absent, Version::Absent) => false,
             (Version::Text(a), Version::Text(b)) => {
                 a != b && ((!a.contains('\r') && !b.contains('\r')) || a.replace("\r\n", "\n") != b.replace("\r\n", "\n"))
@@ -291,18 +318,86 @@ impl<'a> Version<'a> {
     }
 }
 
+/// Rename metadata for a pair of changes to the same logical file.
+#[derive(Clone, Copy, Debug, Default)]
+struct Rename {
+    mine: bool,
+    theirs: bool,
+    /// Both sides performed the exact same rename (`old_path` → `path`).
+    same: bool,
+}
+
+fn is_rename(file: &FileChange) -> bool {
+    file.kind == ChangeKind::Renamed || file.old_path.as_deref().is_some_and(|old| old != file.path)
+}
+
+fn same_rename(a: &FileChange, b: &FileChange) -> bool {
+    is_rename(a) && is_rename(b) && a.path == b.path && a.old_path == b.old_path
+}
+
+fn same_identity(a: &FileChange, b: &FileChange) -> bool {
+    a.path == b.path
+        || a.old_path.as_deref() == Some(b.path.as_str())
+        || b.old_path.as_deref() == Some(a.path.as_str())
+        || (a.old_path.is_some() && a.old_path == b.old_path)
+}
+
+/// Whether `candidate` was already completely present in `known` (same or
+/// narrower `theirs` range and every locally modified `my_base` span already
+/// covered by `known`, so expanding a local edit into more of the teammate's
+/// hunk is never suppressed).
+fn known_conflict(candidate: &ConflictSpan, known: &[ConflictSpan]) -> bool {
+    known.iter().any(|prev| {
+        prev.region.theirs.start <= candidate.region.theirs.start
+            && candidate.region.theirs.end <= prev.region.theirs.end
+            && candidate.ours_base.iter().all(|span| covered(span, &prev.ours_base))
+    })
+}
+
+/// Whether every line (or insertion point) in `span` is covered by the
+/// sorted, disjoint ranges in `known`.
+fn covered(span: &Range<usize>, known: &[Range<usize>]) -> bool {
+    if span.is_empty() {
+        return known.iter().any(|prev| prev.start <= span.start && span.start <= prev.end);
+    }
+    let mut cursor = span.start;
+    for prev in known {
+        if prev.end <= cursor {
+            continue;
+        }
+        if prev.start > cursor {
+            return false;
+        }
+        cursor = cursor.max(prev.end);
+        if cursor >= span.end {
+            return true;
+        }
+    }
+    cursor >= span.end
+}
+
 /// How my version of a file stands against a teammate's.
 enum State {
     Clear,
-    /// One side deleted it and the other changed it, or it can't be
-    /// compared line by line and both changed it.
+    /// One side deleted or renamed it divergently while the other changed it,
+    /// or it can't be compared line by line and both changed it.
     Whole,
-    Lines(Vec<Region>),
+    Lines(Vec<ConflictSpan>),
 }
 
 /// My version `mine` (from `my_base`) against theirs (`(base, current)`).
-fn state(my_base: Version, mine: Version, (their_base, theirs): (Version, Version)) -> State {
-    if !my_base.differs(mine) || !their_base.differs(theirs) {
+fn state(my_base: Version, mine: Version, (their_base, theirs): (Version, Version), rename: Rename) -> State {
+    let my_text_changed = my_base.differs(mine);
+    let their_text_changed = their_base.differs(theirs);
+    let my_changed = my_text_changed || rename.mine;
+    let their_changed = their_text_changed || rename.theirs;
+    if !my_changed || !their_changed {
+        return State::Clear;
+    }
+    if (rename.mine || rename.theirs) && !rename.same {
+        return State::Whole;
+    }
+    if rename.same && (!my_text_changed || !their_text_changed) {
         return State::Clear;
     }
     match (mine, theirs) {
@@ -310,10 +405,10 @@ fn state(my_base: Version, mine: Version, (their_base, theirs): (Version, Versio
         (Version::Absent, _) | (_, Version::Absent) => return State::Whole,
         _ => {}
     }
-    if [my_base, mine, their_base, theirs].iter().any(|version| matches!(version, Version::Opaque(_))) {
+    if [my_base, mine, their_base, theirs].iter().any(|version| matches!(version, Version::Opaque(_) | Version::Unknown)) {
         return State::Whole;
     }
-    let regions = conflicts(my_base.lines(), mine.lines(), their_base.lines(), theirs.lines());
+    let regions = conflicts_detailed(my_base.lines(), mine.lines(), their_base.lines(), theirs.lines());
     if regions.is_empty() { State::Clear } else { State::Lines(regions) }
 }
 
@@ -391,6 +486,21 @@ impl Registry {
             let parts: Vec<_> = rest.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
             (!parts.is_empty()).then(|| (team.clone(), parts.join("/")))
         })
+    }
+
+    /// Current handles of `peer_id` (immutable [`Person::id`]) across all
+    /// shared repositories.
+    pub fn handles_for_peer(&self, peer_id: &str) -> Vec<String> {
+        let teams = self.teams().clone();
+        let mut out = Vec::new();
+        for team in teams {
+            if let Some(teammate) = team.teammates().into_iter().find(|t| t.person.id == peer_id)
+                && !out.iter().any(|h: &String| h.eq_ignore_ascii_case(&teammate.person.handle))
+            {
+                out.push(teammate.person.handle);
+            }
+        }
+        out
     }
 
     /// Call `listener` with a shared repository's root whenever an agent
@@ -634,5 +744,183 @@ mod tests {
         legacy_team.set_work("p2", legacy_old);
         assert_eq!(legacy_team.version(), legacy_version);
         assert_eq!(legacy_team.teammates()[0].work.as_deref().map(|w| w.head.as_str()), Some("legacy-new"));
+    }
+
+    #[test]
+    fn pure_git_mv_reports_overlap_and_conflict() {
+        let orig = lines(20);
+        let edited = set(&orig, 5, "mine_5");
+        let pure_mv = FileChange {
+            path: "new.rs".into(),
+            old_path: Some("old.rs".into()),
+            kind: ChangeKind::Renamed,
+            base: Some(version(&orig)),
+            current: Some(version(&orig)),
+        };
+        let team = team_with("alice", work("github.com/a/b", vec![pure_mv.clone()]));
+        team.set_mine(work("github.com/a/b", vec![change("old.rs", Some(&orig), Some(&edited))]));
+
+        let overlaps = team.overlaps("old.rs", Some(&orig), Some(&edited));
+        assert_eq!(overlaps.len(), 1, "pure git mv must overlap local edit: {overlaps:?}");
+        assert!(overlaps[0].regions.is_empty());
+
+        let conflicts = team.conflicts();
+        assert_eq!(conflicts.len(), 1, "pure git mv must show in conflicts: {conflicts:?}");
+        assert!(conflicts[0].regions.is_empty());
+
+        // No-op edit (identical content) still produces no overlap.
+        assert!(team.overlaps("old.rs", Some(&orig), Some(&orig)).is_empty());
+
+        // Symmetric: I did pure git mv old.rs -> new.rs, teammate modified old.rs.
+        let team = team_with("alice", work("github.com/a/b", vec![change("old.rs", Some(&orig), Some(&edited))]));
+        team.set_mine(work("github.com/a/b", vec![pure_mv.clone()]));
+        assert_eq!(team.conflicts().len(), 1);
+
+        // Divergent pure renames (old.rs -> new.rs vs old.rs -> other.rs) conflict.
+        let other_mv = FileChange { path: "other.rs".into(), ..pure_mv.clone() };
+        let team = team_with("alice", work("github.com/a/b", vec![pure_mv.clone()]));
+        team.set_mine(work("github.com/a/b", vec![other_mv]));
+        assert_eq!(team.conflicts().len(), 1);
+
+        // Identical pure renames on both sides (old.rs -> new.rs) do NOT conflict.
+        let team = team_with("alice", work("github.com/a/b", vec![pure_mv.clone()]));
+        team.set_mine(work("github.com/a/b", vec![pure_mv]));
+        assert!(team.conflicts().is_empty());
+
+        // Real `git mv old.rs new.rs` collected through `dove_git::workstate::collect`.
+        let dir = std::env::temp_dir().join(format!("dove-pure-git-mv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git").current_dir(&dir).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "core.autocrlf", "false"]);
+        std::fs::write(dir.join("old.rs"), &orig).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["mv", "old.rs", "new.rs"]);
+
+        let caps = dove_git::workstate::Caps { max_files: 200, max_file_bytes: 1024 * 1024, max_total_bytes: 16 * 1024 * 1024 };
+        let collected = dove_git::workstate::collect(&dir, &caps).expect("collect");
+        let work_alice = WorkState {
+            repo: RepoIdentity { remotes: Vec::new(), root: collected.root_commit },
+            branch: collected.branch,
+            head: collected.head,
+            default_ref: collected.default_ref,
+            base: collected.base,
+            ahead: collected.ahead,
+            behind: collected.behind,
+            files: collected
+                .files
+                .into_iter()
+                .map(|f| FileChange {
+                    path: f.path,
+                    old_path: f.old_path,
+                    kind: match f.kind {
+                        dove_git::workstate::FileKind::Added => ChangeKind::Added,
+                        dove_git::workstate::FileKind::Modified => ChangeKind::Modified,
+                        dove_git::workstate::FileKind::Deleted => ChangeKind::Deleted,
+                        dove_git::workstate::FileKind::Renamed => ChangeKind::Renamed,
+                    },
+                    base: f.base.map(|b| FileText::with_hash(b.hash, b.bytes.as_deref())),
+                    current: f.current.map(|b| FileText::with_hash(b.hash, b.bytes.as_deref())),
+                })
+                .collect(),
+            truncated: collected.truncated,
+            at_ms: 1000,
+            seq: 0,
+        };
+        let renamed = work_alice.file("old.rs").expect("rename tracked via old_path");
+        assert_eq!(renamed.kind, ChangeKind::Renamed);
+        assert_eq!(renamed.base, renamed.current);
+
+        let team = team_with("alice", work_alice.clone());
+        team.set_mine(WorkState { files: vec![change("old.rs", Some(&orig), Some(&edited))], ..work_alice });
+        assert_eq!(team.overlaps("old.rs", Some(&orig), Some(&edited)).len(), 1);
+        assert_eq!(team.conflicts().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hunk_expansion_inside_teammates_block_is_not_suppressed() {
+        let base = lines(30);
+        // Teammate edited lines 10..20.
+        let theirs: String = base
+            .lines()
+            .enumerate()
+            .map(|(i, l)| format!("{}\n", if (10..20).contains(&i) { format!("alice_{i}") } else { l.into() }))
+            .collect();
+        // I already edited line 10.
+        let current = set(&base, 10, "mine_10");
+        // Now I expand into lines 12..18 (brand-new clobbers inside Alice's 10..20 hunk).
+        let planned: String = base
+            .lines()
+            .enumerate()
+            .map(|(i, l)| {
+                let next = if i == 10 {
+                    "mine_10".to_owned()
+                } else if (12..18).contains(&i) {
+                    format!("mine_clobber_{i}")
+                } else {
+                    l.to_owned()
+                };
+                format!("{next}\n")
+            })
+            .collect();
+
+        let team = team_with("alice", work("github.com/a/b", vec![change("src/api.rs", Some(&base), Some(&theirs))]));
+        team.set_mine(work("github.com/a/b", vec![change("src/api.rs", Some(&base), Some(&current))]));
+
+        // Expanding into lines 12..18 must be reported.
+        let found = team.overlaps("src/api.rs", Some(&current), Some(&planned));
+        assert_eq!(found.len(), 1, "hunk expansion into 12..18 must not be suppressed: {found:?}");
+        assert_eq!(found[0].regions.len(), 1);
+        assert_eq!(found[0].regions[0].theirs, 10..20);
+
+        // Adjacent expansion (10..11 -> 10..12) must also be reported.
+        let adjacent = set(&current, 11, "mine_11");
+        assert_eq!(team.overlaps("src/api.rs", Some(&current), Some(&adjacent)).len(), 1);
+
+        // Editing only the same already-conflicting line 10 stays suppressed.
+        let same_line = set(&current, 10, "mine_10_v2");
+        assert!(team.overlaps("src/api.rs", Some(&current), Some(&same_line)).is_empty());
+
+        // Editing an unrelated line (line 2) while line 10 already conflicts stays suppressed.
+        let unrelated = set(&current, 2, "mine_2");
+        assert!(team.overlaps("src/api.rs", Some(&current), Some(&unrelated)).is_empty());
+    }
+
+    #[test]
+    fn opaque_and_unknown_versions_trigger_whole_file_overlaps() {
+        let bin_v1 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd\x00\x01\x02";
+        let bin_v2 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd\x00\x99\x88";
+        let h1 = FileText::new(bin_v1).hash;
+        let team = team_with(
+            "alice",
+            work(
+                "github.com/a/b",
+                vec![FileChange {
+                    path: "logo.png".into(),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                    base: Some(FileText::new(bin_v1)),
+                    current: Some(FileText::new(bin_v2)),
+                }],
+            ),
+        );
+        team.set_mine(work("github.com/a/b", Vec::new()));
+
+        // Overwrite binary with text.
+        assert_eq!(team.overlaps_content("logo.png", Version::Opaque(h1), Version::Text("overwritten")).len(), 1);
+        // Delete binary.
+        assert_eq!(team.overlaps_content("logo.png", Version::Opaque(h1), Version::Absent).len(), 1);
+        // Unknown bash mutation.
+        assert_eq!(team.overlaps_content("logo.png", Version::Opaque(h1), Version::Unknown).len(), 1);
+        // Unchanged binary produces no overlap.
+        assert!(team.overlaps_content("logo.png", Version::Opaque(h1), Version::Opaque(h1)).is_empty());
     }
 }

@@ -251,7 +251,7 @@ fn collect_mutated_node(node: Node, source: &str, depth: usize, cwd: &mut CwdTra
     }
 }
 
-fn parse(source: &str) -> Option<Tree> {
+pub(super) fn parse(source: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_bash::LANGUAGE.into()).ok()?;
     parser.parse(source, None)
@@ -259,7 +259,7 @@ fn parse(source: &str) -> Option<Tree> {
 
 /// The shell value of a word: quotes removed, escapes and expansions left
 /// as written.
-fn value(node: Node, source: &str) -> String {
+pub(super) fn value(node: Node, source: &str) -> String {
     let text = node.utf8_text(source.as_bytes()).unwrap_or_default();
     let inner = |open: &str, close: &str| text.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)).unwrap_or(text).to_owned();
     match node.kind() {
@@ -276,7 +276,7 @@ fn value(node: Node, source: &str) -> String {
 }
 
 /// A program name as compared: lowercase, without directory or `.exe`.
-fn program(name: &str) -> String {
+pub(super) fn program(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
     base.strip_suffix(".exe").map(str::to_owned).unwrap_or(base)
 }
@@ -957,7 +957,7 @@ fn scan_zsh_flags(is_minus: bool, flags: &str) -> Option<(bool, bool)> {
 }
 
 /// `-abc`: single-letter flags run together.
-fn is_short_cluster(arg: &str) -> bool {
+pub(super) fn is_short_cluster(arg: &str) -> bool {
     arg.strip_prefix('-')
         .is_some_and(|flags| !flags.is_empty() && !flags.starts_with('-') && flags.bytes().all(|b| b.is_ascii_alphabetic()))
 }

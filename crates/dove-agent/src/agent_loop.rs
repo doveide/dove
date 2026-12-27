@@ -4940,9 +4940,8 @@ impl Agent {
             let (target, target_args, tier) = self.judged(&*tool, &name, &args);
             match self.policy.decide_call(&target, &target_args, &tier, Some(&self.cwd)) {
                 Decision::Allow => {
-                    let exclusive = mode == Concurrency::Exclusive;
                     self.start_call(batch, at, tool, mode);
-                    if exclusive {
+                    if batch.exclusive {
                         return;
                     }
                 }
@@ -5045,6 +5044,14 @@ impl Agent {
     }
 
     fn start_call(&mut self, batch: &mut Batch, at: usize, tool: Arc<dyn Tool>, mode: Concurrency) {
+        let (call_id, call_name, call_args) = (batch.calls[at].id.clone(), batch.calls[at].name.clone(), batch.calls[at].args.clone());
+        if let Some(message) = self.team_recheck_before_run(&call_id, &call_name, &call_args) {
+            let mut output = error_output(message);
+            output.details.error_kind = Some("team_overlap");
+            self.finish_call(&mut batch.calls[at], output);
+            batch.next = at + 1;
+            return;
+        }
         let exclusive = mode == Concurrency::Exclusive;
         batch.next = at + 1;
         batch.running += 1;
@@ -5067,6 +5074,7 @@ impl Agent {
         let abort = self.shared.stops.start(self.agent_name.as_deref(), &call.item.id, &self.abort);
         let (tx, run_ctx, spawner) = (self.tx.clone(), self.run_ctx.clone(), batch.spawner.clone());
         let (id, item_id, name, batch_id) = (call.id.clone(), call.item.id.clone(), call.name.clone(), batch.id);
+        let commit_check = self.team_commit_checker(id.clone());
         let agent = self.agent_name.clone();
         let turn = Arc::new(Turn::default());
         let after = batch.turns.insert(name.clone(), turn.clone());
@@ -5101,6 +5109,7 @@ impl Agent {
                 scratch: Some(&run_ctx.scratch),
                 after: after.as_deref(),
                 checks: &run_ctx.checks,
+                commit_check: commit_check.as_deref().map(|check| check as &(dyn Fn(&[edit::Preview]) -> Result<(), String> + Sync)),
             };
             let output =
                 catch_unwind(AssertUnwindSafe(|| tool.run(args, &cx))).unwrap_or_else(|_| error_output(format!("Tool `{name}` crashed.")));

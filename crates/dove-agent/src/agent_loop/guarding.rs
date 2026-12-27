@@ -22,7 +22,7 @@ use crate::{
         judge,
     },
     session::{Entry, EntryBody},
-    tools::{ToolCx, edit, write},
+    tools::{ToolCx, bash, edit, write},
 };
 
 /// A call that ran, as the behaviour detectors read it.
@@ -294,21 +294,20 @@ impl Agent {
         }
     }
 
-    /// Live Share: the planned `edit`s and `write`s that would conflict
-    /// with a teammate's change in a shared repository, about which the
-    /// agent hasn't coordinated with them yet.
+    /// Live Share: the planned `edit`s, `write`s, and mutating `bash` commands
+    /// that would conflict with a teammate's change in a shared repository,
+    /// about which the agent hasn't coordinated with them yet.
     fn team_sightings(&mut self, calls: &[(String, String, Json)]) -> Vec<Sighting> {
         let registry = crate::team::state::registry();
-        let edits = calls.iter().any(|(_, name, _)| name == edit::NAME || name == write::NAME);
-        if !edits || !registry.sharing() || !self.guards.watches(dove_agent_model::Detector::TeamOverlap) {
+        let mutates = calls.iter().any(|(_, name, _)| name == edit::NAME || name == write::NAME || name == bash::NAME);
+        if !mutates || !registry.sharing() || !self.guards.watches(dove_agent_model::Detector::TeamOverlap) {
             return Vec::new();
         }
         let run_ctx = self.run_ctx.clone();
         let (progress, card) = (|_: &str| {}, |_: dove_agent_model::ToolCard| {});
         let mut seen = Vec::new();
         for (id, name, args) in calls {
-            let writes = name == write::NAME;
-            if !writes && name != edit::NAME {
+            if name != write::NAME && name != edit::NAME && name != bash::NAME {
                 continue;
             }
             // An isolated agent edits its copy: previewed there, checked as
@@ -334,17 +333,62 @@ impl Agent {
                 scratch: Some(&run_ctx.scratch),
                 after: None,
                 checks: &run_ctx.checks,
+                commit_check: None,
             };
-            let previews = if writes { write::preview(&args, &cx) } else { edit::preview(&args, &cx) };
+            let previews = match name.as_str() {
+                write::NAME => write::preview(&args, &cx),
+                edit::NAME => edit::preview(&args, &cx),
+                bash::NAME => bash_team_previews(&args, &cx, run_ctx.paths.as_deref()),
+                _ => Vec::new(),
+            };
             for preview in previews {
                 let path = run_ctx.paths.as_ref().map_or_else(|| preview.path.clone(), |paths| paths.to_main(&preview.path));
                 let Some((team, rel)) = registry.for_path(&path) else { continue };
-                for overlap in team.overlaps(&rel, preview.current.as_deref(), preview.planned.as_deref()) {
-                    seen.extend(self.guards.behaviour.team.sighting(&overlap, id, preview.planned.is_none()));
+                for overlap in team.overlaps_content(&rel, preview.current.as_version(), preview.planned.as_version()) {
+                    seen.extend(self.guards.behaviour.team.sighting(&overlap, id, preview.planned.is_absent()));
                 }
             }
         }
         seen
+    }
+
+    /// Re-check Live Share overlaps immediately before starting a tool call
+    /// (after any approval prompt or batch queue wait) to shrink the TOCTOU
+    /// window between streaming and execution.
+    pub(super) fn team_recheck_before_run(&mut self, id: &str, name: &str, args: &Json) -> Option<String> {
+        if !self.guards.is_on() || !self.guards.watches(dove_agent_model::Detector::TeamOverlap) {
+            return None;
+        }
+        let (target, target_args) = self.effective_call(name, args);
+        let seen = self.team_sightings(&[(id.to_owned(), target, target_args)]);
+        (!seen.is_empty()).then(|| seen.into_iter().map(|sighting| sighting.detail).collect::<Vec<_>>().join("\n\n"))
+    }
+
+    /// Commit-time re-check passed into `ToolCx` so `edit` and `write` verify
+    /// `Team::overlaps_content` immediately before mutating disk.
+    pub(super) fn team_commit_checker(&self, call_id: String) -> Option<Arc<dyn Fn(&[edit::Preview]) -> Result<(), String> + Send + Sync>> {
+        if !self.guards.is_on() || !self.guards.watches(dove_agent_model::Detector::TeamOverlap) {
+            return None;
+        }
+        let coord = self.guards.behaviour.team.clone();
+        let paths = self.run_ctx.paths.clone();
+        Some(Arc::new(move |previews: &[edit::Preview]| {
+            let registry = crate::team::state::registry();
+            if !registry.sharing() {
+                return Ok(());
+            }
+            let mut details = Vec::new();
+            for preview in previews {
+                let path = paths.as_ref().map_or_else(|| preview.path.clone(), |paths| paths.to_main(&preview.path));
+                let Some((team, rel)) = registry.for_path(&path) else { continue };
+                for overlap in team.overlaps_content(&rel, preview.current.as_version(), preview.planned.as_version()) {
+                    if let Some(sighting) = coord.sighting_shared(&overlap, &call_id, preview.planned.is_absent()) {
+                        details.push(sighting.detail);
+                    }
+                }
+            }
+            if details.is_empty() { Ok(()) } else { Err(details.join("\n\n")) }
+        }))
     }
 
     /// A dropped step: its cost counted, its shown calls marked as never
@@ -655,4 +699,72 @@ enum Answered {
 /// The guards of an agent before it is set up.
 pub(super) fn no_guards(agent_dir: std::path::PathBuf) -> Guards {
     Guards::off(agent_dir)
+}
+
+/// Synthesize whole-file [`edit::Preview`]s for paths mutated by a `bash`
+/// call (including directories and globs expanded against teammate-touched
+/// files in shared repositories).
+fn bash_team_previews(args: &Json, cx: &ToolCx, paths: Option<&crate::subagent::isolation::PathMap>) -> Vec<edit::Preview> {
+    use crate::tools::{
+        bash::{MutationKind, mutated_targets},
+        edit::{Preview, PreviewContent},
+        util,
+    };
+    let registry = crate::team::state::registry();
+    let mut previews = Vec::new();
+    let read_current = |abs: &std::path::Path| match util::read_bytes(abs) {
+        Ok(bytes) => PreviewContent::from_bytes(&bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PreviewContent::Absent,
+        Err(_) => PreviewContent::Absent,
+    };
+    for mutated in mutated_targets(args, cx) {
+        let planned = match mutated.kind {
+            MutationKind::Delete => PreviewContent::Absent,
+            MutationKind::Write => PreviewContent::Unknown,
+        };
+        let main_path = paths.map_or_else(|| mutated.path.clone(), |paths| paths.to_main(&mutated.path));
+        let raw_text = main_path.to_string_lossy();
+        let has_glob = raw_text.contains('*') || raw_text.contains('?') || raw_text.contains('[');
+        if has_glob || mutated.path.is_dir() {
+            let Some((team, rel_pattern)) =
+                registry.for_path(&main_path).or_else(|| registry.team(&main_path).map(|team| (team, String::new())))
+            else {
+                continue;
+            };
+            let matcher = has_glob.then(|| globset::Glob::new(&rel_pattern).ok().map(|g| g.compile_matcher())).flatten();
+            let prefix = format!("{}/", rel_pattern.trim_end_matches('/'));
+            let mut matched = Vec::new();
+            for teammate in team.teammates() {
+                let Some(work) = teammate.work else { continue };
+                for file in &work.files {
+                    for candidate in std::iter::once(file.path.as_str()).chain(file.old_path.as_deref()) {
+                        let hits = if let Some(matcher) = &matcher {
+                            matcher.is_match(candidate)
+                        } else {
+                            rel_pattern.is_empty() || candidate == rel_pattern || candidate.starts_with(&prefix)
+                        };
+                        if hits && !matched.iter().any(|seen: &String| seen == candidate) {
+                            matched.push(candidate.to_owned());
+                        }
+                    }
+                }
+            }
+            for rel in matched {
+                let target_main = team.root().join(&rel);
+                let target_local = match paths {
+                    Some(paths) => target_main.strip_prefix(&paths.main).map_or_else(|_| target_main.clone(), |r| paths.copy.join(r)),
+                    None => target_main,
+                };
+                previews.push(Preview { current: read_current(&target_local), planned: planned.clone(), path: target_local });
+            }
+        } else {
+            let current = match util::read_bytes(&mutated.path) {
+                Ok(bytes) => PreviewContent::from_bytes(&bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => PreviewContent::Absent,
+                Err(_) => continue,
+            };
+            previews.push(Preview { path: mutated.path, current, planned });
+        }
+    }
+    previews
 }

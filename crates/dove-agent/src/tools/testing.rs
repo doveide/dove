@@ -106,7 +106,20 @@ impl Harness {
             scratch: None,
             after: None,
             checks: &self.checks,
+            commit_check: None,
         }
+    }
+
+    pub fn run_with_commit_check(
+        &self,
+        tool: &dyn Tool,
+        args: Json,
+        commit_check: &(dyn Fn(&[super::edit::Preview]) -> Result<(), String> + Sync),
+    ) -> ToolOutput {
+        let progress = |chunk: &str| self.progress.lock().unwrap().push_str(chunk);
+        let card = |card: ToolCard| self.cards.lock().unwrap().push(card);
+        let cx = ToolCx { commit_check: Some(commit_check), ..self.cx_with(None, None, &progress, &card) };
+        tool.run(args, &cx)
     }
 
     pub fn run(&self, tool: &dyn Tool, args: Json) -> ToolOutput {

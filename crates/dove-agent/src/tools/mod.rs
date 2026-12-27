@@ -213,6 +213,9 @@ pub struct ToolCx<'a> {
     /// The agent's check runs (`bash`'s tests and builds), to tell a run
     /// again on files nothing changed since.
     pub checks: &'a bash::CheckRuns,
+    /// Optional commit-time re-check called immediately before an edit or
+    /// write mutates disk (used by Live Share to shrink the TOCTOU window).
+    pub commit_check: Option<&'a (dyn Fn(&[edit::Preview]) -> Result<(), String> + Sync)>,
 }
 
 impl ToolCx<'_> {

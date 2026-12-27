@@ -363,13 +363,16 @@ impl Behaviour {
         let mut seen = Vec::new();
         let mut progress = false;
         for call in ran {
-            // Mail to a teammate's agent coordinates what the team guard
-            // told about them.
+            // Only an answered `ask_agent` to a teammate's agent coordinates
+            // the told overlaps for the files discussed; fire-and-forget
+            // `message` and timed-out `ask_agent` calls do not clear the guard.
             if !call.is_error
-                && matches!(call.name, "message" | "ask_agent")
+                && call.name == "ask_agent"
+                && crate::tools::message::ask_answered(call.output)
                 && let Some(to) = call.args.get("to").and_then(Json::as_str)
             {
-                self.team.sent(to);
+                let question = call.args.get("question").and_then(Json::as_str).unwrap_or_default();
+                self.team.coordinated(to, question, call.output);
             }
             if call.plan {
                 self.plan_age = Some(0);
