@@ -43,6 +43,7 @@ pub(crate) fn work_state(files: WorkFiles, at_ms: u64) -> WorkState {
         files: files.files.into_iter().map(file_change).collect(),
         truncated: files.truncated,
         at_ms,
+        seq: 0,
     }
 }
 
@@ -211,7 +212,8 @@ mod tests {
     fn the_same_work_whenever_it_was_collected() {
         let change = || ChangedFile { path: "a".into(), old_path: None, kind: FileKind::Added, base: None, current: Some(blob(b"1\n")) };
         let first = work_state(files(vec![change()]), 1);
-        let later = work_state(files(vec![change()]), 2);
+        let mut later = work_state(files(vec![change()]), 2);
+        later.seq = 7;
         assert!(same_work(&first, &later));
         let mut edited = later.clone();
         edited.files[0].current = Some(FileText::new(b"2\n"));

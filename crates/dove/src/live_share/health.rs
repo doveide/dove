@@ -231,6 +231,7 @@ mod tests {
                 .collect(),
             truncated: false,
             at_ms: 0,
+            seq: 0,
         }
     }
 

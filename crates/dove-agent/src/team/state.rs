@@ -124,10 +124,23 @@ impl Team {
     }
 
     pub fn set_work(&self, id: &str, work: WorkState) {
-        if let Some(teammate) = self.lock().people.get_mut(id) {
-            teammate.work = Some(Arc::new(work));
+        let updated = {
+            let mut inner = self.lock();
+            match inner.people.get_mut(id) {
+                Some(teammate) => {
+                    if teammate.work.as_deref().is_some_and(|current| work.is_older_than(current)) {
+                        false
+                    } else {
+                        teammate.work = Some(Arc::new(work));
+                        true
+                    }
+                }
+                None => false,
+            }
+        };
+        if updated {
+            self.changed();
         }
-        self.changed();
     }
 
     pub fn set_agents(&self, id: &str, agents: Vec<AgentInfo>) {
@@ -427,6 +440,7 @@ mod tests {
             files,
             truncated: false,
             at_ms: 0,
+            seq: 0,
         }
     }
 
@@ -576,5 +590,49 @@ mod tests {
         // Unknown work of mine: assumed the same repository.
         let team = team_with("p1", work("github.com/other/repo", vec![change("a.rs", Some(&base), Some(&set(&base, 1, "theirs")))]));
         assert_eq!(team.overlaps("a.rs", Some(&base), Some(&set(&base, 1, "mine"))).len(), 1);
+    }
+
+    #[test]
+    fn stale_work_state_never_overwrites_newer_snapshot() {
+        let mut newer = work("github.com/a/b", Vec::new());
+        newer.head = "newer".into();
+        newer.at_ms = 2000;
+        newer.seq = 2;
+
+        let mut older = work("github.com/a/b", Vec::new());
+        older.head = "older".into();
+        older.at_ms = 1000;
+        older.seq = 1;
+
+        let team = team_with("p1", newer.clone());
+        let version = team.version();
+
+        // Out-of-order older sequenced snapshot is discarded without bumping version.
+        team.set_work("p1", older);
+        assert_eq!(team.version(), version);
+        assert_eq!(team.teammates()[0].work.as_deref().map(|w| w.head.as_str()), Some("newer"));
+
+        // Newer seq wins even if wall clock jumped backward.
+        let mut seq3_clock_back = work("github.com/a/b", Vec::new());
+        seq3_clock_back.head = "seq3".into();
+        seq3_clock_back.at_ms = 1500;
+        seq3_clock_back.seq = 3;
+        team.set_work("p1", seq3_clock_back);
+        assert_eq!(team.version(), version + 1);
+        assert_eq!(team.teammates()[0].work.as_deref().map(|w| w.head.as_str()), Some("seq3"));
+
+        // Legacy unsequenced snapshots (seq == 0) fall back to at_ms.
+        let mut legacy_new = work("github.com/a/b", Vec::new());
+        legacy_new.head = "legacy-new".into();
+        legacy_new.at_ms = 5000;
+        let mut legacy_old = work("github.com/a/b", Vec::new());
+        legacy_old.head = "legacy-old".into();
+        legacy_old.at_ms = 4000;
+
+        let legacy_team = team_with("p2", legacy_new);
+        let legacy_version = legacy_team.version();
+        legacy_team.set_work("p2", legacy_old);
+        assert_eq!(legacy_team.version(), legacy_version);
+        assert_eq!(legacy_team.teammates()[0].work.as_deref().map(|w| w.head.as_str()), Some("legacy-new"));
     }
 }
