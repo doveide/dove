@@ -2820,6 +2820,111 @@ fn max_turns_ends_the_turn() {
     assert_eq!(h.requests().len(), 2);
 }
 
+#[test]
+fn rewind_only_guard_respects_max_turns() {
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        reply(sink, vec![text("FORBIDDEN_TOKEN every single time")], StopReason::Stop);
+    });
+    setup.overrides = Overrides { max_turns: Some(2), ..Overrides::default() };
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(".dove/guards/always-rewind.md", "---\ncondition: 'FORBIDDEN_TOKEN'\nscope: text\nladder: [rewind]\n---\nNever say that.\n")],
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    let Event::Status(Status::Failed(error)) = h.until("failed", |e| matches!(e, Event::Status(Status::Failed(_)))) else { unreachable!() };
+    assert_eq!(&*error, "Stopped after 2 turns (the max-turns limit).");
+    let turn_requests: Vec<_> = h.requests().into_iter().filter(|ctx| !is_title(ctx)).collect();
+    assert_eq!(turn_requests.len(), 2, "rewind retries must count against max_turns");
+}
+
+#[test]
+fn rewind_only_guard_stops_after_max_rewind_retries_without_max_turns() {
+    // Post-stream rewind (`astCondition` runs at end of stream) with a rewind-only ladder.
+    let edits = Arc::new(Mutex::new(Vec::new()));
+    let ran = edits.clone();
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let args = json!({ "path": "src/lib.rs", "new_string": "fn f(s: &str) -> u32 { s.parse().unwrap() }" });
+        reply(sink, vec![call("e1", "edit", args)], StopReason::ToolUse);
+    });
+    setup.tools = Some(Box::new(move || vec![Arc::new(EditTool { runs: ran.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(
+            ".dove/guards/no-unwrap-rewind-only.md",
+            "---\nastCondition: '$X.unwrap()'\nscope: tool:edit(*.rs)\nladder: [rewind]\n---\nUse `?` instead of `unwrap()`.\n",
+        )],
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "edit lib.rs".into(), attachments: Vec::new() });
+    let Event::Status(Status::Failed(error)) = h.until("failed", |e| matches!(e, Event::Status(Status::Failed(_)))) else { unreachable!() };
+    assert!(error.contains("consecutive guard rewinds"), "{error}");
+    assert!(
+        h.notices(NoticeLevel::Warning).iter().any(|notice| notice.contains("consecutive guard rewinds")),
+        "expected warning notice: {:?}",
+        h.notices(NoticeLevel::Warning)
+    );
+    let turn_requests: Vec<_> = h.requests().into_iter().filter(|ctx| !is_title(ctx)).collect();
+    assert_eq!(turn_requests.len(), 5, "initial attempt + 4 rewind retries");
+    assert!(edits.lock().unwrap().is_empty(), "rewound edit must never run");
+}
+
+#[test]
+fn stream_cut_rewind_only_guard_stops_after_max_rewind_retries() {
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let _ = sink(StreamEvent::TextDelta { index: 0, delta: "FORBIDDEN_TOKEN".into() });
+        let _ = sink(StreamEvent::Done(message(vec![text("FORBIDDEN_TOKEN")], StopReason::Stop, None)));
+    });
+    setup.overrides = Overrides::default();
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(
+            ".dove/guards/stream-rewind-only.md",
+            "---\ncondition: 'FORBIDDEN_TOKEN'\nscope: text\nladder: [rewind]\n---\nNever say that.\n",
+        )],
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    let Event::Status(Status::Failed(error)) = h.until("failed", |e| matches!(e, Event::Status(Status::Failed(_)))) else { unreachable!() };
+    assert!(error.contains("consecutive guard rewinds"), "{error}");
+    let turn_requests: Vec<_> = h.requests().into_iter().filter(|ctx| !is_title(ctx)).collect();
+    assert_eq!(turn_requests.len(), 5, "initial attempt + 4 stream-cut rewind retries");
+}
+
+#[test]
+fn single_rewind_recovery_succeeds_within_max_turns() {
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let corrected = user_texts(ctx).iter().any(|text| text.starts_with("<dove-guard guard="));
+        if corrected {
+            reply(sink, vec![text("Clean answer.")], StopReason::Stop);
+        } else {
+            reply(sink, vec![text("FORBIDDEN_TOKEN first try")], StopReason::Stop);
+        }
+    });
+    setup.overrides = Overrides { max_turns: Some(2), ..Overrides::default() };
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(".dove/guards/no-forbidden.md", "---\ncondition: 'FORBIDDEN_TOKEN'\nscope: text\nladder: [rewind]\n---\nNever say that.\n")],
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "answer".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let turn_requests: Vec<_> = h.requests().into_iter().filter(|ctx| !is_title(ctx)).collect();
+    assert_eq!(turn_requests.len(), 2, "one rewound attempt + one recovered reply within max_turns=2");
+}
+
 fn tool_json(ctx: &Context) -> Vec<String> {
     ctx.tools.iter().map(|tool| serde_json::to_string(tool).unwrap()).collect()
 }

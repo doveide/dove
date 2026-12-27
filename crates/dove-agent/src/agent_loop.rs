@@ -3036,7 +3036,7 @@ impl Agent {
             for note in std::mem::take(&mut self.mcp_notes) {
                 self.add_user(note);
             }
-            let message = match self.step() {
+            let message = match self.step(&mut turns, limit) {
                 Step::Message(message) => message,
                 Step::Aborted => return TurnEnd::Aborted,
                 Step::Failed(error) => return TurnEnd::Failed(error),
@@ -3327,8 +3327,8 @@ impl Agent {
 
     /// One assistant message: compaction when due, the request, retries,
     /// overflow compaction, credential refresh.
-    fn step(&mut self) -> Step {
-        let (mut attempt, mut overflowed, mut reauthed, mut loops, mut resumed) = (0, false, false, 0, 0);
+    fn step(&mut self, turns: &mut u32, max_turns: Option<u32>) -> Step {
+        let (mut attempt, mut overflowed, mut reauthed, mut loops, mut resumed, mut rewinds) = (0, false, false, 0, 0, 0u32);
         // Images refused as too large: 1 once made smaller, 2 once the
         // oldest were removed too.
         let mut images_fitted = 0;
@@ -3442,7 +3442,12 @@ impl Agent {
                     let guarded = self.guard_response(&model, &mut message, true, items);
                     self.settle_early();
                     match guarded {
-                        Guarded::Retry => continue,
+                        Guarded::Retry => {
+                            if let Some(step) = self.rewind_stop(turns, max_turns, &mut rewinds) {
+                                return step;
+                            }
+                            continue;
+                        }
                         // A cut stream can't go on: what it cost counts, and
                         // the step is asked again (or the turn stops).
                         Guarded::Go | Guarded::Stop => {
@@ -3450,6 +3455,9 @@ impl Agent {
                             self.fail_streamed_tools("Stopped by a guard before it ran.");
                             if matches!(guarded, Guarded::Stop) {
                                 return Step::Aborted;
+                            }
+                            if let Some(step) = self.rewind_stop(turns, max_turns, &mut rewinds) {
+                                return step;
                             }
                             continue;
                         }
@@ -3472,6 +3480,9 @@ impl Agent {
                     Guarded::Go => {}
                     Guarded::Retry => {
                         self.settle_early();
+                        if let Some(step) = self.rewind_stop(turns, max_turns, &mut rewinds) {
+                            return step;
+                        }
                         continue;
                     }
                     Guarded::Stop => {
@@ -3640,6 +3651,26 @@ impl Agent {
             }
             return self.fail(error);
         }
+    }
+
+    /// Account for a guard-driven retry of the current step: enforce
+    /// `max_turns` across rewind attempts and cap consecutive rewinds on the
+    /// same step so a rewind-only guard cannot spin forever. Returns `Some`
+    /// with the terminal [`Step`] when retrying must stop.
+    fn rewind_stop(&mut self, turns: &mut u32, max_turns: Option<u32>, rewinds: &mut u32) -> Option<Step> {
+        if let Some(limit) = max_turns
+            && *turns >= limit
+        {
+            return Some(self.fail(format!("Stopped after {limit} turns (the max-turns limit).")));
+        }
+        if *rewinds >= MAX_REWIND_RETRIES {
+            let error = format!("Stopped after {MAX_REWIND_RETRIES} consecutive guard rewinds on the same step.");
+            self.notice(NoticeLevel::Warning, error.clone());
+            return Some(Step::Failed(error));
+        }
+        *rewinds += 1;
+        *turns += 1;
+        None
     }
 
     fn fail(&mut self, error: String) -> Step {
@@ -6184,6 +6215,9 @@ const MAX_YIELD_REMINDERS: u32 = 3;
 /// server) cut short as a loop: at most three attempts in all, this one
 /// plus two.
 const MAX_LOOP_RESAMPLES: u32 = 2;
+/// How many times in a row a guard may rewind the same step before the turn
+/// stops cleanly instead of spinning forever on a rewind-only guard.
+const MAX_REWIND_RETRIES: u32 = 4;
 
 /// The newest images a request keeps, at most, when a provider still
 /// refuses its images once they were made smaller: well under any

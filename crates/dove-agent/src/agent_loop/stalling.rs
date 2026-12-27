@@ -6,10 +6,11 @@
 //! approval's id contains `pause-`, its detail is the card's title, what
 //! failed and the card's facts.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::LazyLock};
 
 use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, NoticeLevel, parse_ask_reply};
 use dove_llm::{Content, Json, ToolResultMessage};
+use regex::Regex;
 
 use super::{
     Agent, UserInput,
@@ -55,10 +56,21 @@ pub(super) fn failure_line(text: &str) -> Option<String> {
     failure_lines(text).next().map(|line| line.chars().take(100).collect())
 }
 
+/// Line/column coordinates (`app.py:12`, `tests/api.rs:88:5`), Python/prose
+/// `line N` references, and per-call `artifact://...` URIs that shift or
+/// regenerate when the agent edits a file and reruns the same failing check.
+static ARTIFACT_URI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"artifact://[^\s\]\)\"';,]+"#).expect("artifact uri pattern"));
+static LINE_COL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r":\d+(?::\d+)?").expect("line:col pattern"));
+static LINE_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bline\s+\d+\b").expect("line N pattern"));
+
 /// What tells one failure from another: every line saying what failed, so
-/// two failures under the same `FAIL src/x.test.ts` differ.
+/// two failures under the same `FAIL src/x.test.ts` differ, with shifting
+/// line/column numbers and per-call artifact URIs normalized away.
 fn failure_key(text: &str) -> String {
-    failure_lines(text).take(20).collect::<Vec<_>>().join("\n")
+    let joined = failure_lines(text).take(20).collect::<Vec<_>>().join("\n");
+    let joined = ARTIFACT_URI.replace_all(&joined, "artifact://#");
+    let joined = LINE_COL.replace_all(&joined, ":#");
+    LINE_WORD.replace_all(&joined, "line #").into_owned()
 }
 
 /// The check a result came from: its call's tool and command.
@@ -102,6 +114,8 @@ impl Stuck {
         let failed = failed.map(|(key, line, check)| {
             if self.failure.as_ref() != Some(&key) {
                 *self = Self { failure: Some(key), line: line.clone(), ..Self::default() };
+            } else {
+                self.line = line.clone();
             }
             if check.is_some() {
                 self.check = check;
@@ -342,5 +356,40 @@ mod tests {
         stuck.observe(&edit, &[]);
         stuck.observe(&run, &jest("subtracts"));
         assert!(stuck.standing().is_none(), "a new failure counts from one");
+    }
+
+    #[test]
+    fn shifted_line_numbers_and_artifact_uris_still_count_as_the_same_failure() {
+        // Direct failure_key checks: file:line, file:line:col, Python `line N`, artifact://...
+        assert_eq!(failure_key("FAILED app.py:12 - AssertionError: wrong"), failure_key("FAILED app.py:15 - AssertionError: wrong"));
+        assert_eq!(failure_key("thread 't' panicked at tests/api.rs:88:5:\n"), failure_key("thread 't' panicked at tests/api.rs:94:12:\n"));
+        assert_eq!(
+            failure_key("Error: File \"app.py\", line 12, in compute\nAssertionError: bad"),
+            failure_key("Error: File \"app.py\", line 15, in compute\nAssertionError: bad")
+        );
+        assert_eq!(
+            failure_key("error: check failed (artifact://bash-call_a1b2c3)"),
+            failure_key("error: check failed (artifact://bash-call_f9e8d7)")
+        );
+        assert_ne!(failure_key("FAILED app.py:12 - AssertionError: wrong"), failure_key("FAILED app.py:12 - AssertionError: other"));
+
+        // End-to-end Stuck detection across edits that shift line numbers each round.
+        let mut stuck = Stuck::default();
+        let edit = vec![("e".to_owned(), edit::NAME.to_owned(), serde_json::json!({ "path": "app.py", "edits": [] }))];
+        let mut fired = None;
+        for round in 0..7u32 {
+            stuck.observe(&edit, &[]);
+            let line = 12 + round * 3;
+            let text = format!(
+                "FAILED app.py:{line} - AssertionError: expected 4, got 3 (line {line})\n\
+                 error: details in artifact://bash-call_{round:x}ab\n"
+            );
+            fired = stuck.observe(&[], &[result("bash", &text, true)]);
+            assert_eq!(stuck.standing().is_some(), round >= 2, "round {round}");
+        }
+        let (file, edits, shown_line) = fired.expect("stuck despite shifted line numbers");
+        assert_eq!(file, "app.py");
+        assert_eq!(edits, 6);
+        assert!(shown_line.contains("app.py:30"), "display line stays readable: {shown_line}");
     }
 }

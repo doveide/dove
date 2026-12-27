@@ -752,6 +752,32 @@ fn a_piped_check_reports_its_own_exit_status() {
     assert!(output.is_error && !text.contains("reached") && text.contains("exited 1 (failed)"), "{text}");
 }
 
+/// Regression for #870: a piped failing check whose outer pipe exits 0 and
+/// whose captured output lacks failure keywords (e.g. a failing command piped
+/// through `sed`/`cat` that only prints passing lines) must still mark
+/// `check_failed` from its `[check: … exited N (failed)]` footer so the causal
+/// delta reports `failed`, never `passed`.
+#[test]
+fn a_piped_failing_check_sets_failed_causal_delta_from_check_footer() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let script = harness.root.join("pytest");
+    std::fs::write(&script, "#!/bin/sh\necho '10 passed in 0.10s'\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let output = harness.run(&BashTool, json!({ "command": "PATH=\"$PWD:$PATH\" pytest -q | cat" }));
+    let text = harness.text(&output);
+    assert!(!output.is_error, "cat exited 0: {text}");
+    assert!(text.contains("[check: `PATH=\"$PWD:$PATH\" pytest -q` exited 1 (failed)]"), "{text}");
+    assert!(text.contains("[delta: tests_delta=failed (10 passed, 0 failed), unchanged=false]"), "{text}");
+    assert!(!text.contains("tests_delta=passed"), "{text}");
+}
+
 /// A test run that hangs after its count is handed over as a service,
 /// still running: it has passed nothing, so its result is no "Passed."
 /// summary and records no check outcome (which would tell the agent its

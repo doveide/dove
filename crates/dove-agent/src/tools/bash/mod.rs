@@ -449,7 +449,7 @@ impl Call {
         }
 
         let mut footers = footers(&view, &id, captured.artifact.is_some());
-        let check_failed = failed || check_footers.iter().any(|footer| footer.contains("exited with code "));
+        let check_failed = failed || check_footers.iter().any(|footer| checks::footer_failed(footer));
         if exited && let Some(delta) = checks::causal_delta(&self.line, printed(&captured), check_failed, unchanged_check) {
             footers.insert(0, delta);
         }

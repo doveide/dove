@@ -171,7 +171,343 @@ static VOLATILE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Whether `command` runs tests, a build or a checker.
 pub(crate) fn is_check(command: &str) -> bool {
-    CHECK.is_match(command)
+    match parts(command) {
+        Some(parts) => parts.iter().any(|part| runs_check(part.text)),
+        None => compound_runs_check(command),
+    }
+}
+
+/// Shell keywords that directly precede a command on the same line without a
+/// separator (`if cargo test`, `then pytest`, `while ! pytest`, `do make`).
+const COMMAND_INTRO_KEYWORDS: [&str; 8] = ["if", "elif", "then", "else", "while", "until", "do", "coproc"];
+
+/// Fallback check detector for compound commands, subshells, and command
+/// substitutions that [`parts`] declines to instrument: strips quoted literal
+/// text, `#` comments, and heredoc bodies (while preserving code inside
+/// `$(...)` and backtick substitutions as separate commands), then tests each
+/// simple command boundary with [`runs_check`].
+fn compound_runs_check(command: &str) -> bool {
+    let sanitized = strip_shell_non_code(command);
+    split_sanitized_segments(&sanitized).into_iter().any(runs_check_segment)
+}
+
+fn runs_check_segment(segment: &str) -> bool {
+    let mut rest = segment.trim_start();
+    loop {
+        let word = rest.split_whitespace().next().unwrap_or_default();
+        if COMMAND_INTRO_KEYWORDS.contains(&word) {
+            rest = rest[word.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    runs_check(rest)
+}
+
+/// Strip single/double-quoted literal contents, `#` comments, parameter
+/// expansions (`${...}`), and heredoc bodies while emitting executable code
+/// inside subshells, brace groups, `$(...)`, and backticks separated by `;`.
+fn strip_shell_non_code(command: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Code { close_paren: bool },
+        DoubleQuote,
+        Backtick,
+    }
+
+    let bytes = command.as_bytes();
+    let mut out = String::with_capacity(command.len());
+    let mut stack = vec![Mode::Code { close_paren: false }];
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new();
+    let mut at = 0;
+
+    while at < bytes.len() {
+        let mode = *stack.last().unwrap_or(&Mode::Code { close_paren: false });
+        match mode {
+            Mode::DoubleQuote => match bytes[at] {
+                b'\\' => {
+                    at += 1;
+                    if at < bytes.len() {
+                        at += command[at..].chars().next().map_or(0, char::len_utf8);
+                    }
+                }
+                b'"' => {
+                    stack.pop();
+                    at += 1;
+                }
+                b'$' if bytes.get(at + 1) == Some(&b'(') => {
+                    out.push(';');
+                    stack.push(Mode::Code { close_paren: true });
+                    at += 2;
+                }
+                b'`' => {
+                    out.push(';');
+                    stack.push(Mode::Backtick);
+                    at += 1;
+                }
+                _ => at += command[at..].chars().next().map_or(1, char::len_utf8),
+            },
+            Mode::Code { .. } | Mode::Backtick => {
+                let in_backtick = mode == Mode::Backtick;
+                let close_paren = mode == Mode::Code { close_paren: true };
+                match bytes[at] {
+                    b'`' if in_backtick => {
+                        stack.pop();
+                        out.push(';');
+                        at += 1;
+                    }
+                    b'`' => {
+                        out.push(';');
+                        stack.push(Mode::Backtick);
+                        at += 1;
+                    }
+                    b'\'' => {
+                        out.push_str("\"\"");
+                        at += 1;
+                        match command[at..].find('\'') {
+                            Some(end) => at += end + 1,
+                            None => at = bytes.len(),
+                        }
+                    }
+                    b'"' => {
+                        out.push_str("\"\"");
+                        stack.push(Mode::DoubleQuote);
+                        at += 1;
+                    }
+                    b'\\' => {
+                        at += 1;
+                        if at < bytes.len() {
+                            if bytes[at] == b'\n' {
+                                at += 1;
+                            } else {
+                                out.push('_');
+                                at += command[at..].chars().next().map_or(0, char::len_utf8);
+                            }
+                        }
+                    }
+                    b'$' if bytes.get(at + 1) == Some(&b'(') => {
+                        out.push(';');
+                        stack.push(Mode::Code { close_paren: true });
+                        at += 2;
+                    }
+                    b'$' if bytes.get(at + 1) == Some(&b'{') => {
+                        out.push_str("\"\"");
+                        at = skip_param_expansion(command, at);
+                    }
+                    b'(' => {
+                        out.push(';');
+                        stack.push(Mode::Code { close_paren: true });
+                        at += 1;
+                    }
+                    b')' => {
+                        out.push(';');
+                        if !in_backtick && close_paren {
+                            stack.pop();
+                        }
+                        at += 1;
+                    }
+                    b'{' | b'}' => {
+                        out.push(';');
+                        at += 1;
+                    }
+                    b'<' if bytes.get(at + 1) == Some(&b'<') => {
+                        if bytes.get(at + 2) == Some(&b'<') {
+                            out.push_str("<<<");
+                            at += 3;
+                        } else {
+                            let (next, heredoc) = parse_heredoc_delim(command, at + 2);
+                            if let Some(heredoc) = heredoc {
+                                pending_heredocs.push(heredoc);
+                            }
+                            out.push(' ');
+                            at = next;
+                        }
+                    }
+                    b'#' if at == 0
+                        || matches!(bytes[at - 1], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b'{' | b')' | b'}') =>
+                    {
+                        while at < bytes.len() && bytes[at] != b'\n' {
+                            at += 1;
+                        }
+                    }
+                    b'\n' => {
+                        out.push('\n');
+                        at += 1;
+                        for (delim, strip_tabs) in std::mem::take(&mut pending_heredocs) {
+                            while at < bytes.len() {
+                                let line_end = command[at..].find('\n').map_or(bytes.len(), |off| at + off);
+                                let raw = command[at..line_end].trim_end_matches('\r');
+                                let candidate = if strip_tabs { raw.trim_start_matches('\t') } else { raw };
+                                at = (line_end + 1).min(bytes.len());
+                                if candidate == delim {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let ch = command[at..].chars().next().expect("in bounds");
+                        out.push(ch);
+                        at += ch.len_utf8();
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Skip `${...}` starting at `$`, respecting nested braces and quotes.
+fn skip_param_expansion(command: &str, start: usize) -> usize {
+    let bytes = command.as_bytes();
+    let mut at = start + 2;
+    let mut depth = 1usize;
+    while at < bytes.len() && depth > 0 {
+        match bytes[at] {
+            b'\\' => {
+                at += 1;
+                if at < bytes.len() {
+                    at += command[at..].chars().next().map_or(0, char::len_utf8);
+                }
+            }
+            b'\'' => {
+                at += 1;
+                match command[at..].find('\'') {
+                    Some(end) => at += end + 1,
+                    None => return bytes.len(),
+                }
+            }
+            b'"' => {
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'"' => {
+                            at += 1;
+                            break;
+                        }
+                        b'\\' => {
+                            at += 1;
+                            if at < bytes.len() {
+                                at += command[at..].chars().next().map_or(0, char::len_utf8);
+                            }
+                        }
+                        _ => at += command[at..].chars().next().map_or(1, char::len_utf8),
+                    }
+                }
+            }
+            b'{' => {
+                depth += 1;
+                at += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                at += 1;
+            }
+            _ => at += command[at..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    at
+}
+
+/// Parse the delimiter word following `<<`, returning the index after it and
+/// `(delimiter, strip_leading_tabs)` when non-empty.
+fn parse_heredoc_delim(command: &str, mut at: usize) -> (usize, Option<(String, bool)>) {
+    let bytes = command.as_bytes();
+    let strip_tabs = bytes.get(at) == Some(&b'-');
+    if strip_tabs {
+        at += 1;
+    }
+    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t') {
+        at += 1;
+    }
+    let mut delim = String::new();
+    while at < bytes.len() {
+        match bytes[at] {
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => break,
+            b'\'' => {
+                at += 1;
+                let end = command[at..].find('\'').map_or(bytes.len(), |off| at + off);
+                delim.push_str(&command[at..end]);
+                at = (end + 1).min(bytes.len());
+            }
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    if bytes[at] == b'\\' && at + 1 < bytes.len() {
+                        at += 1;
+                    }
+                    let ch = command[at..].chars().next().expect("in bounds");
+                    delim.push(ch);
+                    at += ch.len_utf8();
+                }
+                if at < bytes.len() {
+                    at += 1;
+                }
+            }
+            b'\\' => {
+                at += 1;
+                if at < bytes.len() {
+                    let ch = command[at..].chars().next().expect("in bounds");
+                    delim.push(ch);
+                    at += ch.len_utf8();
+                }
+            }
+            _ => {
+                let ch = command[at..].chars().next().expect("in bounds");
+                delim.push(ch);
+                at += ch.len_utf8();
+            }
+        }
+    }
+    (at, (!delim.is_empty()).then_some((delim, strip_tabs)))
+}
+
+/// Split sanitized shell code into trimmed simple-command segments at command
+/// boundaries (`\n`, `;`, `|`, `||`, `|&`, `&`, `&&`), preserving redirections.
+fn split_sanitized_segments(sanitized: &str) -> Vec<&str> {
+    let bytes = sanitized.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let sep = match bytes[at] {
+            b'\n' | b';' => Some(1),
+            b'|' => {
+                if at > 0 && bytes[at - 1] == b'>' {
+                    None
+                } else if matches!(bytes.get(at + 1), Some(b'|' | b'&')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'&' => {
+                if (at > 0 && matches!(bytes[at - 1], b'>' | b'<')) || bytes.get(at + 1) == Some(&b'>') {
+                    None
+                } else if bytes.get(at + 1) == Some(&b'&') {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            _ => None,
+        };
+        if let Some(width) = sep {
+            let segment = sanitized[start..at].trim();
+            if !segment.is_empty() {
+                out.push(segment);
+            }
+            at += width;
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    let tail = sanitized[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 /// Whether `command` is one check and nothing else: no pipe, `;`, `&&`,
@@ -194,6 +530,12 @@ fn line_reports_failure(line: &str) -> bool {
         })
 }
 
+/// Whether a `[check: …]` footer line produced by [`footers`] reports a
+/// non-zero exit (a failed check).
+pub(crate) fn footer_failed(line: &str) -> bool {
+    line.starts_with(FOOTER) && line.rsplit_once('`').is_some_and(|(_, tail)| !tail.starts_with(" exited 0 (passed)]"))
+}
+
 /// What a check call showed: `Some(true)` when the checks it ran passed,
 /// `Some(false)` when one failed, `None` for a command that runs no check
 /// and for one still running, handed over as a service: nothing has
@@ -204,7 +546,7 @@ pub(crate) fn outcome(command: &str, output: &str, is_error: bool) -> Option<boo
     }
     let footers: Vec<&str> = output.lines().filter(|line| line.starts_with(FOOTER)).collect();
     if !footers.is_empty() {
-        return Some(!is_error && footers.iter().all(|line| line.contains(" exited 0 ")));
+        return Some(!is_error && !footers.iter().any(|line| footer_failed(line)));
     }
     Some(!is_error && !reports_failure(output))
 }
@@ -412,15 +754,19 @@ pub(crate) fn instrument(line: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// Whether a simple command's program is a check (after variable
-/// assignments and `time`, `!`, `env`, `uv run`, `poetry run`), not just a
-/// line that names one (`echo "cargo test"`).
+/// assignments and `time`, `!`, `env`, `uv run`, `poetry run`, `pipenv run`),
+/// not just a line that names one (`echo "cargo test"`).
 fn runs_check(command: &str) -> bool {
     let mut rest = command.trim_start();
     loop {
-        let word = rest.split_whitespace().next().unwrap_or_default();
-        let skip = if ["time", "!", "env"].contains(&word) || (word.contains('=') && !word.starts_with(['=', '-'])) {
-            word.len()
-        } else if let Some(after) = ["uv run", "poetry run", "pipenv run"].iter().find_map(|runner| rest.strip_prefix(runner)) {
+        let token_len = shell_token_len(rest);
+        let token = &rest[..token_len];
+        let skip = if ["time", "!", "env"].contains(&token) || is_env_assignment(token) {
+            token_len
+        } else if let Some(after) = ["uv run", "poetry run", "pipenv run"]
+            .iter()
+            .find_map(|runner| rest.strip_prefix(runner).filter(|after| after.starts_with(char::is_whitespace)))
+        {
             rest.len() - after.len()
         } else {
             break;
@@ -428,6 +774,58 @@ fn runs_check(command: &str) -> bool {
         rest = rest[skip..].trim_start();
     }
     CHECK.find(rest).is_some_and(|found| found.start() == 0)
+}
+
+/// Byte length of the leading shell word in `s`, keeping quoted segments intact
+/// so env assignments with spaces (`FOO="a b" pytest`) skip as one token.
+fn shell_token_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b' ' | b'\t' | b'\r' | b'\n' => break,
+            b'\\' => {
+                at += 1;
+                if at < bytes.len() {
+                    at += s[at..].chars().next().map_or(0, char::len_utf8);
+                }
+            }
+            b'\'' => {
+                at += 1;
+                match s[at..].find('\'') {
+                    Some(end) => at += end + 1,
+                    None => return bytes.len(),
+                }
+            }
+            b'"' => {
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'"' => {
+                            at += 1;
+                            break;
+                        }
+                        b'\\' => {
+                            at += 1;
+                            if at < bytes.len() {
+                                at += s[at..].chars().next().map_or(0, char::len_utf8);
+                            }
+                        }
+                        _ => at += s[at..].chars().next().map_or(1, char::len_utf8),
+                    }
+                }
+            }
+            _ => at += s[at..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    at
+}
+
+/// Whether `token` is a shell environment variable assignment (`NAME=...`).
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else { return false };
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || first == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// The footer lines for the statuses recorded in `status` (one `index
@@ -780,5 +1178,70 @@ mod tests {
             Some("[delta: check_delta=passed, unchanged=false]")
         );
         assert_eq!(causal_delta("ls -la", "Cargo.toml", false, false), None);
+    }
+
+    #[test]
+    fn is_check_rejects_spoofed_strings_and_recognizes_compound_checks() {
+        for spoofed in [
+            "echo 'ready to run pytest'",
+            "echo \"cargo test $(date)\"",
+            "echo \"pytest $(date)\"",
+            "echo \"ready to run $(printf 'pytest')\"",
+            "git commit -m \"run pytest\"",
+            "git commit -m \"fix cargo test\"",
+            "git commit -m \"$(cat <<'EOF'\nfix cargo test\npytest\nEOF\n)\"",
+            "cat <<'EOF'\npytest\ncargo test\nEOF",
+            "cat <<< 'pytest'",
+            "ls # pytest",
+            "if true; then echo 'pytest'; fi",
+            "if true; then echo \"cargo test\"; fi",
+            "if true; then\n  # pytest\n  echo ok\nfi",
+            "(cd sub && echo 'cargo test')",
+            "for f in pytest jest mocha; do echo \"$f\"; done",
+            "if grep -q pytest README.md; then echo found; fi",
+            "echo 'unclosed quote pytest",
+            "echo \"cargo test `date`\"",
+            "VAR=\"cargo test\" && echo \"$VAR\"",
+            "[[ \"$x\" == \"pytest\" ]] && echo ok",
+        ] {
+            assert!(!is_check(spoofed), "should not be recognized as a check: {spoofed}");
+            assert_eq!(outcome(spoofed, "ok", false), None, "spoofed outcome: {spoofed}");
+            assert_eq!(causal_delta(spoofed, "ok", false, false), None, "spoofed delta: {spoofed}");
+        }
+
+        for real in [
+            "pytest",
+            "cd app && pytest",
+            "cargo test | tail -20",
+            "(cd sub && cargo test)",
+            "if true; then pytest; fi",
+            "if cargo test -q; then echo ok; fi",
+            "while ! pytest -q; do sleep 1; done",
+            "for d in a b; do (cd \"$d\" && pytest); done",
+            "{ cd sub && cargo clippy; }",
+            "out=$(cargo test 2>&1); echo \"$out\"",
+            "echo \"$(pytest -q)\"",
+            "FOO=\"a b\" pytest -q",
+            "uv run pytest",
+            "[[ -f Cargo.toml ]] && cargo test",
+            "case \"$1\" in a) pytest ;; esac",
+            "cat <<< 'pytest'\ncargo test",
+        ] {
+            assert!(is_check(real), "should be recognized as a check: {real}");
+        }
+    }
+
+    #[test]
+    fn footer_failed_matches_check_footer_format() {
+        assert!(!footer_failed("[check: `cargo test` exited 0 (passed)]"));
+        assert!(!footer_failed("[check: `pytest -k \"(failed)\"` exited 0 (passed)]"));
+        assert!(footer_failed("[check: `cargo test` exited 101 (failed)]"));
+        assert!(footer_failed("[check: `cargo test` exited 101 (failed) · 3 failed]"));
+        assert!(footer_failed("[check: `pytest -k \"exited 0 (passed)\"` exited 1 (failed)]"));
+        assert!(!footer_failed("[Full output: artifact://bash-1]"));
+        assert_eq!(
+            outcome("pytest -k \"exited 0 (passed)\" | tail", "[check: `pytest -k \"exited 0 (passed)\"` exited 1 (failed)]", false),
+            Some(false)
+        );
     }
 }
