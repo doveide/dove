@@ -15,7 +15,8 @@
 //! says why; let go on nothing for a search of what can take it); drag from
 //! a plugged input to lift its wire; drag from "can ask" onto an agent to
 //! let it ask that one; drag the background for a marquee (Shift adds);
-//! middle-drag or the wheel to pan, Ctrl+wheel to zoom about the pointer;
+//! middle-drag, Space and a drag, or the wheel to pan, Ctrl+wheel to zoom
+//! about the pointer (a hint says so until it's closed or used);
 //! double-click a wire for a reroute dot (drag it to bend the wire,
 //! double-click it to take it out); drag a comment's title to move it with
 //! the nodes inside, its corner to size it; right-click for the menus.
@@ -55,7 +56,9 @@ use crate::{
         FlowNudgeUpFar, FlowPaste, FlowPrevPin, FlowQuickAdd, FlowRedo, FlowSave, FlowSelectAll, FlowTidy, FlowUndo, FlowUngroup,
         FlowZoomIn, FlowZoomOut,
     },
+    kit::Control as _,
     motion,
+    settings::state,
     theme::{Tokens, tokens, with_alpha},
     viewport_math,
 };
@@ -71,6 +74,8 @@ const CARD_FADE: Duration = Duration::from_millis(120);
 /// A run's wire pulses stay this long.
 const PULSE_LIFE: Duration = Duration::from_secs(4);
 const OVERLAY_MARGIN: f32 = 14.;
+/// The "Inside Research team" banner's height.
+const TEAM_BANNER_H: f32 = 29.;
 /// A comment box's title bar and its size handle.
 const COMMENT_HEAD: f32 = 30.;
 const COMMENT_HANDLE: f32 = 14.;
@@ -210,6 +215,8 @@ enum Gesture {
     Panning {
         from: Point<Pixels>,
         pan0: Pos,
+        /// Started by the left button with Space held: over once either is let go.
+        space: bool,
     },
     /// Pressed on a card; becomes a move past the slop.
     Pressed {
@@ -257,6 +264,16 @@ enum Gesture {
         from: Point<Pixels>,
         pan0: Pos,
     },
+}
+
+/// Space held on the canvas: a drag with the left button pans.
+#[derive(Clone, Copy, Debug, Default)]
+struct SpaceHeld {
+    /// Space is bound to "Add a node", which opens once Space is let go.
+    quick_add: bool,
+    /// The canvas was scrolled or a pan started meanwhile: letting go of
+    /// Space adds nothing.
+    panned: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -395,6 +412,7 @@ pub struct FlowCanvas {
     view_touched: bool,
     fitted_world: Option<Rect>,
     gesture: Gesture,
+    space: Option<SpaceHeld>,
     hover_node: Option<NodeId>,
     hover_pin: Option<Hit>,
     hover_dot: bool,
@@ -417,6 +435,9 @@ pub struct FlowCanvas {
     /// Nodes whose Install was clicked: on again once their server is there.
     installing: BTreeSet<NodeId>,
     _subscriptions: Vec<Subscription>,
+    /// What lets go of a held Space with the focus or the window (from the
+    /// first render, which has the window).
+    _window_subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<CanvasEvent> for FlowCanvas {}
@@ -508,7 +529,15 @@ impl FlowCanvas {
 
     fn build(doc: Entity<FlowDoc>, editable: bool, cx: &mut Context<Self>) -> Self {
         let known = doc.read(cx).graph().nodes.iter().map(|node| node.id.clone()).collect();
-        let subscriptions = vec![cx.subscribe(&doc, |this: &mut Self, _, event: &DocEvent, cx| {
+        // Before the key bindings: Space may be bound ("Add a node"), and
+        // then no key listener hears it go down.
+        let weak = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key == "space" && !event.keystroke.modifiers.modified() {
+                let _ = weak.update(cx, |this, cx| this.hold_space(window, cx));
+            }
+        });
+        let on_doc = cx.subscribe(&doc, |this: &mut Self, _, event: &DocEvent, cx| {
             match event {
                 DocEvent::ScopeChanged => this.scope_changed(cx),
                 DocEvent::Changed => this.note_new_nodes(cx),
@@ -517,7 +546,7 @@ impl FlowCanvas {
                 DocEvent::Saved | DocEvent::Outside(_) => return,
             }
             cx.notify();
-        })];
+        });
         FlowCanvas {
             doc,
             editable,
@@ -530,6 +559,7 @@ impl FlowCanvas {
             view_touched: false,
             fitted_world: None,
             gesture: Gesture::Idle,
+            space: None,
             hover_node: None,
             hover_pin: None,
             hover_dot: false,
@@ -544,7 +574,8 @@ impl FlowCanvas {
             replaying: false,
             pulse_timer: None,
             installing: BTreeSet::new(),
-            _subscriptions: subscriptions,
+            _subscriptions: vec![keys, on_doc],
+            _window_subscriptions: Vec::new(),
         }
     }
 
@@ -994,6 +1025,74 @@ impl FlowCanvas {
 
     // Input.
 
+    /// Space went down (or repeats): only with the focus on the canvas
+    /// itself, so a text field or a button in focus keeps it.
+    fn hold_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.space.is_some() || !self.focus_handle.is_focused(window) {
+            return;
+        }
+        let panned = matches!(self.gesture, Gesture::Panning { .. });
+        self.space = Some(SpaceHeld { panned, ..Default::default() });
+        self.hover_node = None;
+        self.hover_pin = None;
+        self.hover_dot = false;
+        cx.notify();
+    }
+
+    /// Space let go, or no longer ours (the focus or the window went): a pan
+    /// it started ends here.
+    fn drop_space(&mut self, cx: &mut Context<Self>) -> Option<SpaceHeld> {
+        let held = self.space.take()?;
+        if matches!(self.gesture, Gesture::Panning { space: true, .. }) {
+            self.gesture = Gesture::Idle;
+        }
+        cx.notify();
+        Some(held)
+    }
+
+    fn on_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "space" {
+            return;
+        }
+        let Some(held) = self.drop_space(cx) else { return };
+        if held.quick_add && !held.panned {
+            self.quick_add_here(window, cx);
+        } else if matches!(self.gesture, Gesture::Idle) {
+            self.update_hover(window.mouse_position(), cx);
+        }
+    }
+
+    /// With Space held the left button pans, whatever is under it: caught
+    /// before a node's own buttons hear the press.
+    fn capture_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            self.drop_space(cx);
+        }
+        if self.space.is_none() || event.button != MouseButton::Left {
+            return;
+        }
+        self.start_pan(event.position, true, cx);
+        cx.stop_propagation();
+    }
+
+    fn start_pan(&mut self, from: Point<Pixels>, space: bool, cx: &mut Context<Self>) {
+        self.transition = None;
+        self.gesture = Gesture::Panning { from, pan0: self.view.pan, space };
+        if let Some(held) = &mut self.space {
+            held.panned = true;
+        }
+        self.view_touched = true;
+        cx.notify();
+    }
+
+    /// The hint on moving and zooming was closed or isn't needed any more.
+    fn hint_done(&mut self, cx: &mut Context<Self>) {
+        if !state::read(|stored| stored.flow_canvas_hint_done) {
+            state::update(|stored| stored.flow_canvas_hint_done = true);
+            cx.notify();
+        }
+    }
+
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.editable {
             self.view_touched = true;
@@ -1333,6 +1432,9 @@ impl FlowCanvas {
     }
 
     fn update_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.space.is_some() {
+            return;
+        }
         if !self.bounds.get().contains(&position) {
             if self.hover_node.is_some() || self.hover_pin.is_some() || self.hover_dot {
                 self.hover_node = None;
@@ -1358,11 +1460,12 @@ impl FlowCanvas {
         let world = self.world(position);
         match self.gesture.clone() {
             Gesture::Idle => {}
-            Gesture::Panning { from, pan0 } | Gesture::RunPress { from, pan0 } => {
+            Gesture::Panning { from, pan0, .. } | Gesture::RunPress { from, pan0 } => {
                 let dx = f32::from(position.x - from.x);
                 let dy = f32::from(position.y - from.y);
                 self.view.pan = [pan0[0] + dx, pan0[1] + dy];
                 if dx.abs().max(dy.abs()) >= DRAG_SLOP {
+                    self.hint_done(cx);
                     cx.emit(CanvasEvent::UserPanned);
                 }
                 cx.notify();
@@ -1604,12 +1707,18 @@ impl FlowCanvas {
         let delta = event.delta.pixel_delta(window.line_height());
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         self.transition = None;
+        if let Some(held) = self.space.as_mut().filter(|_| dx != 0. || dy != 0.) {
+            held.panned = true;
+        }
         if event.modifiers.secondary(cx) {
             let anchor = self.local(event.position);
             self.view = self.view.zoom_about(viewport_math::wheel_scale(self.view.zoom, dy), anchor);
         } else {
             let (dx, dy) = if event.modifiers.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
             self.view.pan = [self.view.pan[0] + dx, self.view.pan[1] + dy];
+            if dx != 0. || dy != 0. {
+                self.hint_done(cx);
+            }
         }
         cx.emit(CanvasEvent::UserPanned);
         cx.stop_propagation();
@@ -1923,6 +2032,19 @@ fn tip(at: Pos, width: f32, lines: Vec<(SharedString, Hsla, bool)>, t: &Tokens) 
 
 impl Render for FlowCanvas {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._window_subscriptions.is_empty() {
+            let focus = self.focus_handle.clone();
+            self._window_subscriptions = vec![
+                cx.on_blur(&focus, window, |this, _, cx| {
+                    this.drop_space(cx);
+                }),
+                cx.observe_window_activation(window, |this, window, cx| {
+                    if !window.is_window_active() {
+                        this.drop_space(cx);
+                    }
+                }),
+            ];
+        }
         let t = tokens(cx);
         let f = t.flow.clone();
         self.turn_on_installed(cx);
@@ -2494,9 +2616,20 @@ impl Render for FlowCanvas {
         .inset_0();
 
         // Drags keep going outside the canvas: window-level listeners while one runs.
+        let space_cursor = self.space.map(|_| match self.gesture {
+            Gesture::Panning { .. } => CursorStyle::ClosedHand,
+            _ => CursorStyle::OpenHand,
+        });
+        let canvas_bounds = self.bounds.clone();
         let drag_listeners = canvas(
             |_, _, _| {},
             move |_, _, window, _| {
+                // Over the cursors of what's on the canvas: with Space held it all pans.
+                if let Some(cursor) = space_cursor
+                    && (dragging || canvas_bounds.get().contains(&window.mouse_position()))
+                {
+                    window.set_window_cursor_style(cursor);
+                }
                 if !dragging {
                     return;
                 }
@@ -2539,7 +2672,7 @@ impl Render for FlowCanvas {
                 .absolute()
                 .left(px(OVERLAY_MARGIN))
                 .top(px(OVERLAY_MARGIN))
-                .h(px(29.))
+                .h(px(TEAM_BANNER_H))
                 .px(px(10.))
                 .gap(px(8.))
                 .rounded(px(7.))
@@ -2557,6 +2690,9 @@ impl Render for FlowCanvas {
                 .child(div().text_size(px(12.5)).text_color(t.text).child(format!("Inside {name}")))
                 .child(div().text_size(px(12.)).text_color(t.text_muted).child("· Esc to go back"))
         });
+
+        let done = state::read(|stored| stored.flow_canvas_hint_done);
+        let hint = (!done && hint_fits(self.view_size())).then(|| self.render_hint(!scope.is_empty(), &t, cx).into_any_element());
 
         // Keyboard on the canvas (174566 "The flow editor"): what the keys
         // do, where the legend sits.
@@ -2611,21 +2747,26 @@ impl Render for FlowCanvas {
             .overflow_hidden()
             .bg(f.canvas_bg)
             .cursor(cursor)
+            .capture_any_mouse_down(cx.listener(Self::capture_mouse_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window, cx);
-                    this.transition = None;
-                    this.gesture = Gesture::Panning { from: event.position, pan0: this.view.pan };
-                    this.view_touched = true;
-                    cx.notify();
+                    this.start_pan(event.position, false, cx);
                 }),
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            // macOS sends no key up for a key let go while Cmd is down.
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if event.modifiers.platform {
+                    this.drop_space(cx);
+                }
+            }))
             .on_drop(cx.listener(Self::on_drop))
             .on_action(cx.listener(|this, _: &FlowUndo, _, cx| this.doc.update(cx, |doc, cx| doc.undo(cx))))
             .on_action(cx.listener(|this, _: &FlowRedo, _, cx| this.doc.update(cx, |doc, cx| doc.redo(cx))))
@@ -2674,7 +2815,12 @@ impl Render for FlowCanvas {
                     cx.emit(CanvasEvent::Notice(why.into()));
                 }
             }))
-            .on_action(cx.listener(|this, _: &FlowEnterSwarm, _, cx| {
+            .on_action(cx.listener(|this, _: &FlowEnterSwarm, window, cx| {
+                // A button on the canvas (the hint's X) has the focus: its key.
+                if !this.focus_handle.is_focused(window) {
+                    cx.propagate();
+                    return;
+                }
                 let Some(node) = this.doc.read(cx).selection().single_node().cloned() else { return };
                 let team = this.doc.read(cx).node(&node).is_some_and(|node| matches!(node.kind, NodeKind::Swarm { .. }));
                 if team {
@@ -2684,8 +2830,17 @@ impl Render for FlowCanvas {
                 }
             }))
             .on_action(cx.listener(|this, _: &FlowQuickAdd, window, cx| {
-                if this.editable {
-                    this.quick_add_here(window, cx);
+                if !this.focus_handle.is_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                if !this.editable {
+                    return;
+                }
+                // Space may start a pan: it adds once let go.
+                match &mut this.space {
+                    Some(held) => held.quick_add = true,
+                    None => this.quick_add_here(window, cx),
                 }
             }))
             .on_action(cx.listener(|this, _: &FlowNudgeLeft, _, cx| this.nudge(-NUDGE, 0., cx)))
@@ -2710,6 +2865,7 @@ impl Render for FlowCanvas {
             .children(labels)
             .children(tips)
             .child(drag_listeners)
+            .children(hint)
             .children(team)
             .children(self.render_bottom_bar(wide, z, keys, &t, cx))
     }
@@ -2761,6 +2917,22 @@ fn pin_tip(hit: &Hit, doc: &FlowDoc, carried: &HashMap<WireId, String>) -> Optio
         }
         _ => None,
     }
+}
+
+/// How to move and zoom the canvas. A plain drag selects in the editor and
+/// moves a run's read-only canvas.
+fn hint_text(editable: bool) -> &'static str {
+    if editable {
+        concat!("Scroll, or hold Space and drag, to move · ", crate::actions::secondary_name!(), "+scroll to zoom")
+    } else {
+        concat!("Scroll or drag to move · ", crate::actions::secondary_name!(), "+scroll to zoom")
+    }
+}
+
+/// Whether the hint at the top leaves the pills at the bottom clear (a
+/// canvas not painted yet has no size).
+fn hint_fits([w, h]: [f32; 2]) -> bool {
+    h <= 1. || (w >= 240. && h >= 220.)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2828,6 +3000,50 @@ fn bottom_bar_layout(wide: f32, editable: bool, replaying: bool, keys_shown: boo
 }
 
 impl FlowCanvas {
+    /// How to move and zoom, at the top centre (under the team's banner
+    /// inside one), until closed or the canvas is moved.
+    fn render_hint(&self, in_team: bool, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = &t.flow;
+        let top = if in_team { OVERLAY_MARGIN + TEAM_BANNER_H + 8. } else { OVERLAY_MARGIN };
+        div().absolute().top(px(top)).left(px(OVERLAY_MARGIN)).right(px(OVERLAY_MARGIN)).flex().justify_center().child(
+            h_flex()
+                .id("flow-hint")
+                .min_w_0()
+                .min_h(px(30.))
+                .pl(px(10.))
+                .pr(px(5.))
+                .py(px(4.))
+                .gap(px(6.))
+                .rounded(px(8.))
+                .bg(f.legend_bg)
+                .border_1()
+                .border_color(f.legend_border)
+                .text_size(px(11.5))
+                .text_color(t.text_secondary)
+                // Scrolling over it still moves the canvas.
+                .block_mouse_except_scroll()
+                .child(div().min_w_0().child(hint_text(self.editable)))
+                .child(
+                    div()
+                        .id("flow-hint-close")
+                        .control(accesskit::Role::Button, "Dismiss", t)
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(t.surface_hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            this.hint_done(cx);
+                        }))
+                        .child(Icon::new(IconName::X).size(px(13.)).text_color(t.text_muted)),
+                ),
+        )
+    }
+
     fn render_bottom_bar(&self, wide: f32, zoom: f32, keys: Option<Stateful<Div>>, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.replaying {
             return Vec::new();
@@ -3141,7 +3357,13 @@ impl FlowCanvas {
 mod tests {
     use core::prelude::v1::test;
 
+    use gpui_kit::component::{
+        Root,
+        input::{Input, InputState},
+    };
+
     use super::*;
+    use crate::flow_editor::{FlowEditor, Mode, doc::Selection};
 
     #[test]
     fn bottom_bar_adapts_without_overlapping_pills() {
@@ -3172,5 +3394,497 @@ mod tests {
         let readonly = bottom_bar_layout(1360., false, false, false);
         assert!(!readonly.action_pill);
         assert_eq!(readonly.legend, LegendMode::Full);
+    }
+
+    #[test]
+    fn the_hint_names_this_systems_key_and_what_a_drag_does() {
+        let zoom = if cfg!(target_os = "macos") { "Cmd+scroll to zoom" } else { "Ctrl+scroll to zoom" };
+        assert!(hint_text(true).ends_with(zoom));
+        assert!(hint_text(true).contains("hold Space and drag"));
+        assert!(hint_text(false).ends_with(zoom));
+        assert!(!hint_text(false).contains("Space"), "a plain drag moves a run's canvas");
+    }
+
+    #[test]
+    fn the_hint_stays_clear_of_the_pills_on_a_small_canvas() {
+        assert!(hint_fits([1., 1.]), "not painted yet");
+        assert!(hint_fits([900., 600.]));
+        assert!(!hint_fits([900., 120.]));
+        assert!(!hint_fits([160., 600.]));
+    }
+
+    const SCRATCH_HOME: &str = "DOVE_CANVAS_TEST_HOME";
+
+    /// Run `test` in a process of its own, with a scratch dove home: moving
+    /// the canvas writes dove's app state.
+    fn in_scratch_home(name: &str, test: impl FnOnce()) {
+        if std::env::var_os(SCRATCH_HOME).is_some() {
+            return test();
+        }
+        let home = std::env::temp_dir().join(format!("dove-canvas-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("flow_editor::canvas::tests::{name}"), "--nocapture"])
+            .env(SCRATCH_HOME, &home)
+            .env(dove_home::OVERRIDE, &home)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(status.success());
+    }
+
+    /// A text field over the canvas.
+    struct Probe {
+        field: Entity<InputState>,
+        canvas: Entity<FlowCanvas>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .size_full()
+                .child(div().flex_none().h(px(40.)).child(Input::new(&self.field)))
+                .child(div().flex_1().min_h_0().child(self.canvas.clone()))
+        }
+    }
+
+    struct Bench {
+        cx: gpui_test::VisualTestContext,
+        field: Entity<InputState>,
+        canvas: Entity<FlowCanvas>,
+        /// How often the canvas asked for "Add a node".
+        adds: Rc<Cell<usize>>,
+        /// How often it asked for a node's details.
+        details: Rc<Cell<usize>>,
+    }
+
+    impl Bench {
+        fn new(editable: bool) -> Self {
+            let cx = gpui_test::TestAppContext::single();
+            let adds = Rc::new(Cell::new(0));
+            let details = Rc::new(Cell::new(0));
+            let (counted, counted_details) = (adds.clone(), details.clone());
+            let (handle, probe) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+                crate::actions::bind_keys(cx);
+                let mut probe = None;
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1400.), px(900.))))),
+                    ..Default::default()
+                };
+                let handle = cx
+                    .open_window(options, |window, cx| {
+                        let flow = dove_flow::default_flow(&dove_flow::default::bundled(), false);
+                        let doc = cx.new(|_| FlowDoc::new(flow, None));
+                        let canvas = cx.new(|cx| FlowCanvas::build(doc, editable, cx));
+                        cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| match event {
+                            CanvasEvent::QuickAdd { .. } => counted.set(counted.get() + 1),
+                            CanvasEvent::Details { .. } => counted_details.set(counted_details.get() + 1),
+                            _ => {}
+                        })
+                        .detach();
+                        let field = cx.new(|cx| InputState::new(window, cx));
+                        let view = cx.new(|_| Probe { field, canvas });
+                        probe = Some(view.clone());
+                        cx.new(|cx| Root::new(view, window, cx))
+                    })
+                    .expect("the test platform opens windows");
+                (handle, probe.expect("the window built the probe"))
+            });
+            let mut cx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+            let (field, canvas) = cx.update(|_, cx| (probe.read(cx).field.clone(), probe.read(cx).canvas.clone()));
+            let mut bench = Self { cx, field, canvas, adds, details };
+            bench.cx.update(|window, _| window.activate_window());
+            bench.focus_canvas();
+            bench
+        }
+
+        fn draw(&mut self) {
+            self.cx.run_until_parked();
+            self.cx.update(|window, cx| window.draw(cx).clear(cx));
+            self.cx.run_until_parked();
+        }
+
+        fn focus_canvas(&mut self) {
+            let canvas = self.canvas.clone();
+            self.cx.update(|window, cx| canvas.focus_handle(cx).focus(window, cx));
+            self.draw();
+        }
+
+        fn focus_field(&mut self) {
+            let field = self.field.clone();
+            self.cx.update(|window, cx| field.update(cx, |field, cx| field.focus(window, cx)));
+            self.draw();
+        }
+
+        fn key_down(&mut self, key: &'static str) {
+            let keystroke = Keystroke::parse(key).unwrap();
+            self.cx.simulate_event(KeyDownEvent { keystroke, is_held: false, prefer_character_input: false });
+            self.draw();
+        }
+
+        fn key_up(&mut self, key: &'static str) {
+            self.cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse(key).unwrap() });
+            self.draw();
+        }
+
+        fn space_down(&mut self) {
+            self.key_down("space");
+        }
+
+        fn space_up(&mut self) {
+            self.key_up("space");
+        }
+
+        fn press(&mut self, at: Point<Pixels>, button: MouseButton) {
+            self.cx.simulate_mouse_move(at, None, Modifiers::default());
+            self.cx.simulate_mouse_down(at, button, Modifiers::default());
+            self.draw();
+        }
+
+        fn drag(&mut self, to: Point<Pixels>, button: MouseButton) {
+            self.cx.simulate_mouse_move(to, Some(button), Modifiers::default());
+            self.draw();
+        }
+
+        fn release(&mut self, at: Point<Pixels>, button: MouseButton) {
+            self.cx.simulate_mouse_up(at, button, Modifiers::default());
+            self.draw();
+        }
+
+        fn read<R>(&mut self, f: impl FnOnce(&FlowCanvas, &App) -> R) -> R {
+            let canvas = self.canvas.clone();
+            self.cx.update(|_, cx| f(canvas.read(cx), cx))
+        }
+
+        fn pan(&mut self) -> Pos {
+            self.read(|canvas, _| canvas.view.pan)
+        }
+
+        /// The middle of the first card, in the window.
+        fn card(&mut self) -> Point<Pixels> {
+            self.read(|canvas, _| {
+                let (node, card) = &canvas.layout.cards[0];
+                canvas.world_to_window(geometry::node_rect(node, card).center())
+            })
+        }
+    }
+
+    fn hint_is_done() -> bool {
+        state::read(|stored| stored.flow_canvas_hint_done)
+    }
+
+    fn moved(from: Point<Pixels>, dx: f32, dy: f32) -> Point<Pixels> {
+        point(from.x + px(dx), from.y + px(dy))
+    }
+
+    fn near(pan: Pos, from: Pos, dx: f32, dy: f32) -> bool {
+        (pan[0] - from[0] - dx).abs() < 0.01 && (pan[1] - from[1] - dy).abs() < 0.01
+    }
+
+    /// A workspace whose page takes the focus when its view shows. It doesn't
+    /// draw the editor, which needs the app's agents.
+    struct Host {
+        editor: Entity<FlowEditor>,
+        page: FocusHandle,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.page)
+                .on_action(cx.listener(|this, _: &crate::actions::ShowAgentsView, window, cx| this.page.focus(window, cx)))
+        }
+    }
+
+    #[test]
+    fn a_flow_opened_from_another_view_has_the_keys() {
+        in_scratch_home("a_flow_opened_from_another_view_has_the_keys", || {
+            assert!(opened_with_the_keys(false), "Space works without a click first");
+        });
+    }
+
+    #[test]
+    fn a_flow_opened_on_its_runs_leaves_the_keys_to_the_page() {
+        in_scratch_home("a_flow_opened_on_its_runs_leaves_the_keys_to_the_page", || {
+            assert!(!opened_with_the_keys(true), "the edit canvas isn't drawn there");
+        });
+    }
+
+    /// Whether the edit canvas has the focus once a flow opened from another
+    /// view, on its Runs tab or not.
+    fn opened_with_the_keys(on_runs: bool) -> bool {
+        let mut cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let editor = cx.new(|cx| FlowEditor::new(window, cx));
+                cx.new(|cx| Host { editor, page: cx.focus_handle() })
+            })
+            .expect("the test platform opens windows")
+        });
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |host, window, cx| {
+                host.page.focus(window, cx);
+                let flow = dove_flow::default_flow(&dove_flow::default::bundled(), false);
+                if on_runs {
+                    crate::flow_runs::runs_view::open_run_with(flow.id.clone(), "run".to_owned(), false, None, window, cx);
+                }
+                host.editor.update(cx, |editor, cx| editor.open(flow, None, None, window, cx));
+            })
+            .unwrap();
+        window
+            .update(&mut cx, |host, window, cx| {
+                let editor = host.editor.read(cx);
+                assert_eq!(editor.mode == Mode::Runs, on_runs);
+                let canvas = editor.session.as_ref().expect("the flow is open").canvas.focus_handle(cx);
+                assert_eq!(host.page.is_focused(window), !canvas.is_focused(window));
+                canvas.is_focused(window)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn enter_and_space_on_the_hints_x_close_it_and_open_nothing() {
+        in_scratch_home("enter_and_space_on_the_hints_x_close_it_and_open_nothing", || {
+            let mut bench = Bench::new(true);
+            // A card is selected: on the canvas Enter opens its details.
+            let (canvas, id) = (bench.canvas.clone(), bench.read(|canvas, _| canvas.layout.cards[0].0.id.clone()));
+            bench.cx.update(|_, cx| {
+                let doc = canvas.read(cx).doc.clone();
+                doc.update(cx, |doc, cx| doc.select(Selection::node(id), cx));
+            });
+            for key in ["enter", "space"] {
+                state::update(|stored| stored.flow_canvas_hint_done = false);
+                bench.focus_field();
+                bench.cx.update(|window, cx| window.focus_next(cx));
+                bench.draw();
+                bench.key_down(key);
+                bench.key_up(key);
+                assert!(hint_is_done(), "{key}");
+                assert_eq!((bench.adds.get(), bench.details.get()), (0, 0), "{key}");
+                let canvas = bench.canvas.clone();
+                assert!(bench.cx.update(|window, cx| canvas.focus_handle(cx).is_focused(window)), "{key}");
+            }
+
+            // The canvas has the keys again, with a pin focused too.
+            bench.key_down("enter");
+            bench.key_up("enter");
+            bench.key_down("tab");
+            bench.key_up("tab");
+            assert!(bench.read(|canvas, _| canvas.focus_pin.is_some()));
+            bench.key_down("enter");
+            bench.key_up("enter");
+            assert_eq!(bench.details.get(), 2);
+            bench.space_down();
+            bench.space_up();
+            assert_eq!(bench.adds.get(), 1);
+        });
+    }
+
+    #[test]
+    fn scrolling_or_a_middle_drag_with_space_held_opens_no_search() {
+        in_scratch_home("scrolling_or_a_middle_drag_with_space_held_opens_no_search", || {
+            let mut bench = Bench::new(true);
+            let from = bench.card();
+            let pan = bench.pan();
+            bench.space_down();
+            bench.cx.simulate_event(ScrollEvent {
+                position: from,
+                delta: ScrollDelta::Pixels(point(px(0.), px(20.))),
+                ..Default::default()
+            });
+            bench.draw();
+            bench.space_up();
+            assert!(near(bench.pan(), pan, 0., 20.));
+            assert_eq!(bench.adds.get(), 0, "scrolled");
+
+            // Space goes down before the middle button, then during its drag.
+            for space_first in [true, false] {
+                let pan = bench.pan();
+                if space_first {
+                    bench.space_down();
+                }
+                bench.press(from, MouseButton::Middle);
+                if !space_first {
+                    bench.space_down();
+                }
+                bench.drag(moved(from, 30., 10.), MouseButton::Middle);
+                bench.release(moved(from, 30., 10.), MouseButton::Middle);
+                bench.space_up();
+                assert!(near(bench.pan(), pan, 30., 10.));
+                assert_eq!(bench.adds.get(), 0, "space first: {space_first}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_hold_left_behind_without_the_focus_pans_nothing() {
+        in_scratch_home("a_hold_left_behind_without_the_focus_pans_nothing", || {
+            let mut bench = Bench::new(true);
+            let from = bench.card();
+            bench.focus_field();
+            let canvas = bench.canvas.clone();
+            bench.cx.update(|_, cx| canvas.update(cx, |canvas, _| canvas.space = Some(SpaceHeld::default())));
+            bench.press(from, MouseButton::Left);
+            assert!(bench.read(|canvas, _| canvas.space.is_none() && matches!(canvas.gesture, Gesture::Pressed { .. })));
+        });
+    }
+
+    #[test]
+    fn space_and_a_drag_pans_over_a_card_without_touching_it() {
+        in_scratch_home("space_and_a_drag_pans_over_a_card_without_touching_it", || {
+            let mut bench = Bench::new(true);
+            let (from, pan) = (bench.card(), bench.pan());
+            let at = bench.read(|canvas, _| canvas.layout.cards[0].0.at);
+            assert!(!hint_is_done());
+
+            bench.space_down();
+            bench.press(from, MouseButton::Left);
+            // A key held down repeats.
+            bench.space_down();
+            bench.drag(moved(from, 60., 40.), MouseButton::Left);
+            assert!(near(bench.pan(), pan, 60., 40.));
+            bench.release(moved(from, 60., 40.), MouseButton::Left);
+            bench.space_up();
+
+            assert_eq!(bench.adds.get(), 0, "a pan opens no search");
+            assert!(hint_is_done(), "moving the canvas is what the hint is for");
+            assert_eq!(bench.read(|canvas, _| canvas.layout.cards[0].0.at), at, "the card stayed");
+            assert!(bench.read(|canvas, cx| canvas.doc.read(cx).selection().is_empty()), "nothing was selected");
+
+            // Without Space the same drag moves the card, not the canvas.
+            let (from, pan) = (bench.card(), bench.pan());
+            bench.press(from, MouseButton::Left);
+            bench.drag(moved(from, 60., 40.), MouseButton::Left);
+            bench.release(moved(from, 60., 40.), MouseButton::Left);
+            assert_eq!(bench.pan(), pan);
+            assert_ne!(bench.read(|canvas, _| canvas.layout.cards[0].0.at), at);
+        });
+    }
+
+    #[test]
+    fn a_tap_on_space_adds_a_node_and_a_text_field_keeps_its_space() {
+        in_scratch_home("a_tap_on_space_adds_a_node_and_a_text_field_keeps_its_space", || {
+            let mut bench = Bench::new(true);
+            bench.space_down();
+            assert_eq!(bench.adds.get(), 0, "it may still become a pan");
+            bench.space_up();
+            assert_eq!(bench.adds.get(), 1);
+
+            let field = bench.field.clone();
+            bench.focus_field();
+            bench.cx.simulate_keystrokes("a space b");
+            assert!(bench.read(|canvas, _| canvas.space.is_none()));
+            assert_eq!(bench.cx.update(|_, cx| field.read(cx).value()), "a b");
+            assert_eq!(bench.adds.get(), 1);
+        });
+    }
+
+    #[test]
+    fn space_let_go_or_lost_ends_the_pan() {
+        in_scratch_home("space_let_go_or_lost_ends_the_pan", || {
+            let mut bench = Bench::new(true);
+            let ways: [(&str, fn(&mut Bench)); 4] = [
+                ("let go", Bench::space_up),
+                ("focus lost", Bench::focus_field),
+                ("window inactive", |bench| {
+                    bench.cx.deactivate_window();
+                    bench.draw();
+                }),
+                ("Cmd held", |bench| {
+                    bench.cx.simulate_modifiers_change(Modifiers { platform: true, ..Default::default() });
+                    bench.cx.simulate_modifiers_change(Modifiers::default());
+                    bench.draw();
+                }),
+            ];
+            for (way, end) in ways {
+                bench.cx.update(|window, _| window.activate_window());
+                bench.focus_canvas();
+                let from = bench.card();
+                bench.space_down();
+                bench.press(from, MouseButton::Left);
+                bench.drag(moved(from, 10., 10.), MouseButton::Left);
+                assert!(bench.read(|canvas, _| matches!(canvas.gesture, Gesture::Panning { .. })), "{way}");
+                end(&mut bench);
+                assert!(bench.read(|canvas, _| canvas.space.is_none() && matches!(canvas.gesture, Gesture::Idle)), "{way}");
+                let pan = bench.pan();
+                bench.drag(moved(from, 50., 50.), MouseButton::Left);
+                assert_eq!(bench.pan(), pan, "{way}");
+                bench.release(moved(from, 50., 50.), MouseButton::Left);
+                bench.space_up();
+                assert_eq!(bench.adds.get(), 0, "{way}");
+            }
+        });
+    }
+
+    #[test]
+    fn middle_drag_and_scrolling_pan_and_zooming_alone_keeps_the_hint() {
+        in_scratch_home("middle_drag_and_scrolling_pan_and_zooming_alone_keeps_the_hint", || {
+            let mut bench = Bench::new(true);
+            let from = bench.card();
+            let scroll = |modifiers| ScrollEvent {
+                position: from,
+                delta: ScrollDelta::Pixels(point(px(0.), px(20.))),
+                modifiers,
+                ..Default::default()
+            };
+            let zoom = bench.read(|canvas, _| canvas.view.zoom);
+            bench.cx.simulate_mouse_move(from, None, Modifiers::default());
+            let secondary = bench.cx.update(|_, cx| Modifiers::secondary_key(cx));
+            bench.cx.simulate_event(scroll(secondary));
+            bench.draw();
+            assert_ne!(bench.read(|canvas, _| canvas.view.zoom), zoom);
+            assert!(!hint_is_done(), "zooming isn't moving");
+
+            let pan = bench.pan();
+            bench.cx.simulate_event(scroll(Modifiers::default()));
+            bench.draw();
+            assert!(near(bench.pan(), pan, 0., 20.));
+            assert!(hint_is_done());
+
+            let pan = bench.pan();
+            bench.press(from, MouseButton::Middle);
+            bench.drag(moved(from, 30., 10.), MouseButton::Middle);
+            bench.release(moved(from, 30., 10.), MouseButton::Middle);
+            assert!(near(bench.pan(), pan, 30., 10.));
+        });
+    }
+
+    #[test]
+    fn a_runs_canvas_pans_with_space_and_adds_nothing() {
+        in_scratch_home("a_runs_canvas_pans_with_space_and_adds_nothing", || {
+            let mut bench = Bench::new(false);
+            bench.space_down();
+            bench.space_up();
+            assert_eq!(bench.adds.get(), 0);
+
+            let (from, pan) = (bench.card(), bench.pan());
+            bench.space_down();
+            bench.press(from, MouseButton::Left);
+            bench.drag(moved(from, 60., 40.), MouseButton::Left);
+            bench.release(moved(from, 60., 40.), MouseButton::Left);
+            bench.space_up();
+            assert!(near(bench.pan(), pan, 60., 40.));
+        });
+    }
+
+    #[test]
+    fn a_closed_hint_stays_away_after_a_restart() {
+        in_scratch_home("a_closed_hint_stays_away_after_a_restart", || {
+            let mut bench = Bench::new(true);
+            let canvas = bench.canvas.clone();
+            bench.cx.update(|_, cx| canvas.update(cx, |canvas, cx| canvas.hint_done(cx)));
+            state::flush();
+            let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(state::path()).unwrap()).unwrap();
+            assert_eq!(saved["flow_canvas_hint_done"], true);
+            let next: state::AppState = serde_json::from_value(saved).unwrap();
+            assert!(next.flow_canvas_hint_done);
+        });
     }
 }
