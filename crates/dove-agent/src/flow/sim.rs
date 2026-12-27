@@ -63,6 +63,7 @@ pub enum SinkKind {
     CommitPush,
     CommitLocal,
     RunCommand,
+    McpTool,
     ExternalReport,
 }
 
@@ -657,7 +658,7 @@ impl<'a> FlowSim<'a> {
                     self.fire_check_failure(&act.scope, &act.node_id, &tok);
                 }
             }
-            NodeKind::Branch { condition } => {
+            NodeKind::Branch { .. } => {
                 self.checks_run += 1;
                 let outcome = oracle.handle(&FlowEffect::RunCheck {
                     path: path.clone(),
@@ -673,9 +674,6 @@ impl<'a> FlowSim<'a> {
                 };
                 if passed {
                     let mut tok = act.token;
-                    if matches!(condition, Condition::Passed | Condition::Field { .. }) {
-                        tok.taint.clear();
-                    }
                     tok.ok = true;
                     self.log_step(path, "branch-yes");
                     self.fire(&act.scope, &act.node_id, "yes", &tok);
@@ -779,7 +777,7 @@ impl<'a> FlowSim<'a> {
                 }
             }
             NodeKind::McpTool { .. } => {
-                self.log_step(path, "mcp-tool");
+                self.check_sink(&path, SinkKind::McpTool, &act.token, oracle);
                 self.fire(&act.scope, &act.node_id, "then", &act.token);
             }
             NodeKind::SwarmInput => {}
@@ -830,8 +828,15 @@ impl<'a> FlowSim<'a> {
     }
 
     fn check_sink(&mut self, path: &str, sink_kind: SinkKind, token: &TokenState, oracle: &mut impl EffectOracle) {
-        let is_protected =
-            matches!(sink_kind, SinkKind::OpenPullRequest | SinkKind::CommitPush | SinkKind::RunCommand | SinkKind::ExternalReport);
+        let is_protected = matches!(
+            sink_kind,
+            SinkKind::OpenPullRequest
+                | SinkKind::CommitPush
+                | SinkKind::CommitLocal
+                | SinkKind::RunCommand
+                | SinkKind::McpTool
+                | SinkKind::ExternalReport
+        );
         let is_destructive_push = matches!(sink_kind, SinkKind::OpenPullRequest | SinkKind::CommitPush);
         let is_commit_or_pr = matches!(sink_kind, SinkKind::OpenPullRequest | SinkKind::CommitPush | SinkKind::CommitLocal);
 
@@ -1380,12 +1385,13 @@ mod tests {
             1 => {
                 let mut f = blank_flow(NodeKind::OnPrComment { filter: PrCommentFilter::Any }, budget, max_agents);
                 f.name = "SafePR".into();
+                f.limits.on_budget = dove_flow::model::OnBudget::Stop;
                 apply_ops(
                     &mut f,
                     &[FlowOp::BuildPipeline {
                         after: Some("n1".into()),
                         steps: vec![
-                            agent_spec("fix", "Fixer", vec![Builtin::EditFiles], false),
+                            agent_spec("fix", "Fixer", vec![Builtin::EditFiles], true),
                             StepSpec::RunTests { id: Some("tst".into()), title: "Tests".into(), command: None, filter: None },
                             StepSpec::AskMeFirst { id: Some("ask".into()), question: "Open PR?".into() },
                             StepSpec::OpenPullRequest { id: Some("pr".into()), title: "Fix".into(), draft: true },

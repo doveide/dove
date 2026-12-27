@@ -14,7 +14,7 @@ use crate::{
     layout,
     model::{
         AfterLimit, AgentLimits, AgentNode, Ask, Builtin, CommitMessage, Condition, Effort, Flow, Graph, McpGrants, MergeMode, Node,
-        NodeId, NodeKind, PortId, PortRef, ReportNode, ReportWhen, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId, WireKind,
+        NodeId, NodeKind, OnBudget, PortId, PortRef, ReportNode, ReportWhen, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId, WireKind,
     },
     ports::{self, PortDir, PortType},
     validate::{self, Severity},
@@ -297,6 +297,8 @@ pub enum FlowOp {
         #[serde(default = "default_true")]
         report: bool,
     },
+    /// Update the flow's budget-exhaustion policy (`OnBudget::Pause` vs `OnBudget::Stop`).
+    SetBudgetPolicy { on_budget: OnBudget },
 }
 
 /// Compact specification for one squad inside [`FlowOp::AddFleet`].
@@ -1107,6 +1109,10 @@ fn apply_one(flow: &mut Flow, op: &FlowOp) -> Result<(), String> {
             if flow.limits.max_agents < needed {
                 flow.limits.max_agents = needed;
             }
+            Ok(())
+        }
+        FlowOp::SetBudgetPolicy { on_budget } => {
+            flow.limits.on_budget = *on_budget;
             Ok(())
         }
     }

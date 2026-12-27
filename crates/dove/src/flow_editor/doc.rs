@@ -1305,6 +1305,12 @@ pub fn verification_problems(flow: &Flow, report: &ProofReport) -> Vec<Problem> 
                 format!("Safety (V04): ‘{}’ edits files after tests before ‘{}’ without re-running tests.", title(mutator), title(sink)),
                 vec![target(mutator), target(sink)],
             ),
+            Violation::MutuallyExclusiveJoin { join, branch, reason, .. } => {
+                (format!("Liveness (V06): ‘{}’ deadlocks because {reason}.", title(join)), vec![target(join), target(branch)])
+            }
+            Violation::HeadlessBudgetPause { trigger, reason } => {
+                (format!("Liveness (V06): ‘{}’ ({reason}).", title(trigger)), vec![target(trigger), Target::Flow])
+            }
         };
         out.push(Problem { severity: Severity::Warning, code: violation.code(), message, at });
     }

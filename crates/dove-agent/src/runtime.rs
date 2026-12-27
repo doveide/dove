@@ -58,6 +58,9 @@ pub struct Overrides {
     /// Allow pushes and publishing without asking for this run
     /// (`flock --allow-push`).
     pub allow_publish: bool,
+    /// Bypass hard-blocking FlowIR static verification errors (V01, V03, V06)
+    /// (`flock --allow-unsafe-flow`).
+    pub allow_unsafe_flow: bool,
     /// `roles` entries, `(role, selector)`, replacing configured ones.
     pub roles: Vec<(String, String)>,
     /// `routing`.
@@ -404,6 +407,7 @@ impl Shared {
         let inputs = FlowInputs {
             agents: &self.agents,
             routing: self.settings.routing,
+            allow_unsafe_flow: self.settings.allow_unsafe_flow,
             sessions: &self.sessions,
             agent_dir: &self.agent_dir,
             catalog: &self.catalog,
@@ -726,6 +730,8 @@ pub(crate) struct Settings {
     pub disable_keep_warm: bool,
     /// Skip offline sleep-time memory consolidation.
     pub skip_memory_consolidation: bool,
+    /// Bypass hard-blocking FlowIR static verification errors (`flock --allow-unsafe-flow`).
+    pub allow_unsafe_flow: bool,
 }
 
 impl Default for Settings {
@@ -749,6 +755,7 @@ impl Default for Settings {
             read_only: false,
             disable_keep_warm: false,
             skip_memory_consolidation: false,
+            allow_unsafe_flow: false,
         }
     }
 }
@@ -887,6 +894,7 @@ impl Settings {
         self.read_only |= overrides.read_only;
         self.disable_keep_warm |= overrides.disable_keep_warm;
         self.skip_memory_consolidation |= overrides.skip_memory_consolidation;
+        self.allow_unsafe_flow |= overrides.allow_unsafe_flow;
     }
 }
 
@@ -918,6 +926,7 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
     let flows = FlowInputs {
         agents: &agents,
         routing: settings.routing,
+        allow_unsafe_flow: settings.allow_unsafe_flow,
         sessions: &deps.sessions,
         agent_dir: &deps.agent_dir,
         catalog: &deps.catalog,
@@ -969,6 +978,7 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
 struct FlowInputs<'a> {
     agents: &'a [AgentDef],
     routing: Routing,
+    allow_unsafe_flow: bool,
     sessions: &'a SessionStore,
     agent_dir: &'a Path,
     catalog: &'a Catalog,
@@ -1065,11 +1075,15 @@ impl FlowInputs<'_> {
         if flow.id.as_str() == dove_flow::BUILTIN_ID && matches!(choice, FlowChoice::Builtin) {
             return (self.builtin(chosen_by, choice), None);
         }
-        let compiled = match crate::flow::compile::compile(&flow, self.agents, self.routing) {
+        let options = crate::flow::compile::CompileOptions { allow_unsafe: self.allow_unsafe_flow };
+        let compiled = match crate::flow::compile::compile_with(&flow, self.agents, self.routing, options) {
             Ok(compiled) => compiled,
-            Err(problems) => return fallback(&flow.name, &sentence(&problems[0].message)),
+            Err(problems) => {
+                let why = problems.iter().map(|problem| sentence(&problem.message)).collect::<Vec<_>>().join(" ");
+                return fallback(&flow.name, &why);
+            }
         };
-        let problems = crate::flow::check::check(&flow, self.catalog, self.creds, self.mcp);
+        let mut problems = crate::flow::check::check(&flow, self.catalog, self.creds, self.mcp);
         // A missing sign-in fails its node when it is about to run; an
         // unknown model or MCP server can't run at all.
         if let Some(blocking) =
@@ -1077,6 +1091,8 @@ impl FlowInputs<'_> {
         {
             return fallback(&flow.name, &sentence(&blocking.message));
         }
+        let (_, verify_warnings) = crate::flow::compile::verify_problems(&flow, self.allow_unsafe_flow);
+        problems.extend(verify_warnings.into_iter().filter(|problem| problem.severity != dove_flow::Severity::Error));
         let warning = (!problems.is_empty()).then(|| {
             let messages: Vec<&str> = problems.iter().map(|problem| problem.message.as_str()).collect();
             format!("Flock flow ‘{}’: {}", flow.name, messages.join(" "))

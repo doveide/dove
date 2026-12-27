@@ -76,6 +76,9 @@ struct MeterState {
     by_you: bool,
     /// The flow says "When it's reached: stop": no question, the run stops.
     stop_at_limit: bool,
+    /// Stopped automatically because the run hit its budget with `OnBudget::Pause`
+    /// while running headless (`desk == None`), where nobody can answer a pause prompt.
+    headless_stop: bool,
     /// The question on the desk while paused.
     asking: Option<Arc<str>>,
     /// The node that charged last: the one at work when the limit was reached.
@@ -172,8 +175,12 @@ impl Budget {
             return if state.paused { BudgetState::Paused } else { BudgetState::Ok };
         }
         if spent >= limit {
-            if state.stop_at_limit {
+            if state.stop_at_limit || meter.desk.is_none() {
                 state.stopped = true;
+                if !state.stop_at_limit && meter.desk.is_none() {
+                    state.headless_stop = true;
+                }
+                meter.event(spent, limit, BudgetState::Paused);
                 drop(state);
                 meter.changed.notify_all();
                 return BudgetState::Paused;
@@ -231,6 +238,10 @@ impl Budget {
             state.wanted = estimate;
             drop(state);
             self.charge(None, 0.0);
+            let state = meter.lock();
+            if state.stopped {
+                return if state.by_you { Admit::Aborted } else { Admit::Stop(budget_stop(&state)) };
+            }
             return Admit::Wait;
         }
         let committed = spent + (state.reserved + estimate) as f64 / 1e6;
@@ -263,6 +274,15 @@ impl Budget {
         loop {
             if state.stopped {
                 return Err(if state.by_you { "Aborted.".to_owned() } else { budget_stop(&state) });
+            }
+            if state.paused && meter.desk.is_none() {
+                state.paused = false;
+                state.stopped = true;
+                state.headless_stop = !state.stop_at_limit;
+                let msg = budget_stop(&state);
+                drop(state);
+                meter.changed.notify_all();
+                return Err(msg);
             }
             if !state.paused {
                 return Ok(());
@@ -320,6 +340,7 @@ impl Budget {
         let meter = &self.0;
         let asking = {
             let mut state = meter.lock();
+            state.paused = false;
             state.stopped = true;
             state.by_you |= by_you;
             state.asking.take()
@@ -537,6 +558,8 @@ fn budget_stop(state: &MeterState) -> String {
     let limit = state.limit_usd.map(usd).unwrap_or_default();
     if state.stop_at_limit {
         format!("Stopped: the run spent its {limit} budget.")
+    } else if state.headless_stop {
+        format!("Stopped: the run spent its {limit} budget (no interactive UI available to approve pausing).")
     } else {
         format!("Stopped: the run spent its {limit} budget and you chose to stop it.")
     }

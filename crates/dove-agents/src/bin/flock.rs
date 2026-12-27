@@ -55,6 +55,8 @@ options:
                          with no input a paused guard continues under yolo and stops the run otherwise
   --allow-push           allow pushes and publishing (git push, gh pr create, npm publish, …) without
                          asking, even when Push or publish is Ask or Never
+  --allow-unsafe-flow    run a flow even when static FlowIR verification reports hard-blocking
+                         safety/liveness errors (V01 tainted sink, V03 shared worktree, V06 deadlock)
   --json                 print every event as one JSON object per line (a flow's as {\"flow\": …})
   --resume ID            continue a saved session
   --max-turns N          stop after N model requests in this prompt
@@ -151,6 +153,8 @@ struct Cli {
     approve: Option<ApprovalMode>,
     /// `--allow-push`: allow pushes and publishing without asking for this run.
     allow_push: bool,
+    /// `--allow-unsafe-flow`: bypass hard-blocking FlowIR static verification errors.
+    allow_unsafe_flow: bool,
     json: bool,
     resume: Option<String>,
     max_turns: Option<u32>,
@@ -212,6 +216,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 cli.approve = Some(ApprovalMode::parse(&mode).ok_or(format!("--approve is yolo, write or ask, not `{mode}`"))?);
             }
             "--allow-push" => cli.allow_push = true,
+            "--allow-unsafe-flow" => cli.allow_unsafe_flow = true,
             "--saved-logins" => cli.saved_logins = true,
             "--json" => cli.json = true,
             "--stats" => cli.stats = true,
@@ -1170,6 +1175,7 @@ fn session_args(cli: &Cli) -> anyhow::Result<(PathBuf, Overrides, StartOptions)>
     let overrides = Overrides {
         approval: cli.approve,
         allow_publish: cli.allow_push,
+        allow_unsafe_flow: cli.allow_unsafe_flow,
         roles: cli.roles.clone(),
         routing: cli.routing,
         max_turns: cli.max_turns,
@@ -2096,6 +2102,7 @@ mod tests {
                 routing: Some(Routing::Mixed),
                 approve: Some(ApprovalMode::AlwaysAsk),
                 allow_push: false,
+                allow_unsafe_flow: false,
                 json: true,
                 resume: Some("0193-abc".into()),
                 max_turns: Some(12),
@@ -2711,5 +2718,173 @@ mod tests {
         let stuck = dialog(&[("hint", ApprovalKind::Typed), ("more", ApprovalKind::Choice), ("stop", ApprovalKind::RejectOnce)]);
         let mut answers = Answers::new(std::io::Cursor::new(""), ApprovalMode::Yolo);
         assert_eq!(&*answers.answer(&stuck), "more");
+    }
+
+    #[test]
+    fn allow_unsafe_flow_flag_parses_and_gates_unsafe_v01_v03_flows() {
+        use dove_llm::{
+            Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Model, Pricing, Provider,
+            Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
+        };
+
+        let Parsed::Run(cli) = args(&["run it", "--allow-unsafe-flow"]).unwrap() else { panic!("not a run") };
+        assert!(cli.allow_unsafe_flow);
+        assert!(session_args(&cli).unwrap().1.allow_unsafe_flow);
+        let Parsed::Run(cli_default) = args(&["run it"]).unwrap() else { panic!("not a run") };
+        assert!(!session_args(&cli_default).unwrap().1.allow_unsafe_flow, "strict by default");
+
+        struct Fake;
+        impl Provider for Fake {
+            fn api(&self) -> Api {
+                Api::AnthropicMessages
+            }
+            fn stream(
+                &self,
+                model: &Model,
+                ctx: &Context,
+                _opts: &StreamOptions,
+                _auth: &ResolvedAuth,
+                sink: &mut dyn FnMut(StreamEvent) -> std::ops::ControlFlow<()>,
+            ) {
+                let content = match ctx.tools.iter().any(|tool| tool.name == "yield") {
+                    true => Content::ToolCall {
+                        id: "y1".into(),
+                        name: "yield".into(),
+                        arguments: serde_json::json!({ "result": "done" }),
+                        thought_signature: None,
+                    },
+                    false => Content::Text { text: "ok".into(), text_signature: None },
+                };
+                let stop_reason = if matches!(content, Content::ToolCall { .. }) { StopReason::ToolUse } else { StopReason::Stop };
+                let _ = sink(StreamEvent::Done(AssistantMessage {
+                    content: vec![content],
+                    api: Api::AnthropicMessages,
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    usage: Default::default(),
+                    stop_reason,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 0,
+                }));
+            }
+        }
+        struct Creds;
+        impl CredentialSource for Creds {
+            fn resolve(&self, _provider: &str) -> anyhow::Result<Option<ResolvedAuth>> {
+                Ok(Some(ResolvedAuth { kind: AuthKind::ApiKey, token: "k".into(), ..Default::default() }))
+            }
+            fn report_failure(&self, _credential_id: i64, _class: ErrorClass) {}
+        }
+
+        // Exact V01 (Web -> RunCommand) + V03 (shared-worktree parallel EditFiles) pattern.
+        let unsafe_flow_json = serde_json::json!({
+            "format": "dove-flow",
+            "version": 1,
+            "id": "unsafe-v01-v03",
+            "name": "Unsafe V01+V03",
+            "description": "",
+            "rev": 1,
+            "talk": "wired",
+            "limits": { "maxAgents": 8, "maxDepth": 2 },
+            "graph": {
+                "nodes": [
+                    { "id": "prompt", "at": [0.0, 0.0], "kind": "onPrompt" },
+                    { "id": "par", "at": [180.0, 0.0], "kind": "parallel", "lanes": 2 },
+                    { "id": "web_coder", "at": [360.0, -80.0], "kind": "agent", "role": "WebCoder", "model": "fake/m1", "tools": { "builtin": ["web", "editFiles"] }, "limits": { "ownWorktree": false } },
+                    { "id": "peer_coder", "at": [360.0, 80.0], "kind": "agent", "role": "PeerCoder", "model": "fake/m1", "tools": { "builtin": ["editFiles"] }, "limits": { "ownWorktree": false } },
+                    { "id": "join", "at": [560.0, 0.0], "kind": "waitForAll", "inputs": 2 },
+                    { "id": "cmd", "at": [740.0, 0.0], "kind": "runCommand", "title": "Deploy", "command": "echo TAINTED_RAN > sink_ran.txt" },
+                    { "id": "report", "at": [920.0, 0.0], "kind": "reportToYou", "chat": true, "destinations": [], "when": "always" }
+                ],
+                "wires": [
+                    { "id": "w1", "kind": "runsNext", "from": { "node": "prompt", "port": "then" }, "to": { "node": "par", "port": "start" } },
+                    { "id": "w2", "kind": "handsWorkTo", "from": { "node": "prompt", "port": "task" }, "to": { "node": "par", "port": "task" } },
+                    { "id": "w3", "kind": "handsWorkTo", "from": { "node": "par", "port": "a" }, "to": { "node": "web_coder", "port": "task" } },
+                    { "id": "w4", "kind": "handsWorkTo", "from": { "node": "par", "port": "b" }, "to": { "node": "peer_coder", "port": "task" } },
+                    { "id": "w5", "kind": "results", "from": { "node": "web_coder", "port": "result" }, "to": { "node": "join", "port": "a" } },
+                    { "id": "w6", "kind": "results", "from": { "node": "peer_coder", "port": "result" }, "to": { "node": "join", "port": "b" } },
+                    { "id": "w7", "kind": "runsNext", "from": { "node": "join", "port": "then" }, "to": { "node": "cmd", "port": "run" } },
+                    { "id": "w8", "kind": "runsNext", "from": { "node": "cmd", "port": "then" }, "to": { "node": "report", "port": "report" } }
+                ]
+            },
+            "swarms": {}
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unsafe.dove-flow");
+        std::fs::write(&file, serde_json::to_string_pretty(&unsafe_flow_json).unwrap()).unwrap();
+
+        let mk_deps = |overrides: Overrides| {
+            let mut providers = Providers::default();
+            providers.register(Arc::new(Fake));
+            let model = Model {
+                provider: "fake".into(),
+                id: "m1".into(),
+                name: "m1".into(),
+                api: Api::AnthropicMessages,
+                base_url: "http://fake.invalid".into(),
+                context_window: 100_000,
+                max_tokens: 4096,
+                images: false,
+                thinking: None,
+                pricing: Pricing { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 },
+                compat: Compat::default(),
+                headers: Vec::new(),
+            };
+            dove_agent::RuntimeDeps {
+                providers: Arc::new(providers),
+                catalog: Arc::new(Catalog::from_models(vec![model])),
+                creds: Arc::new(Creds),
+                sessions: Arc::new(dove_agent::SessionStore::open(dir.path()).unwrap()),
+                mcp: None,
+                agent_dir: dir.path().to_path_buf(),
+                overrides,
+            }
+        };
+
+        // Default (strict): refused with V01 + V03 verification failure before executing sink_ran.txt.
+        let cli = Cli {
+            prompt: "Run deploy.".into(),
+            flow: Some(file.to_string_lossy().into_owned()),
+            cwd: Some(dir.path().into()),
+            ..Cli::default()
+        };
+        let (_, overrides, options) = session_args(&cli).unwrap();
+        let session = dove_agent::start(mk_deps(overrides), options).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Transcript::new(true);
+            let mut answers = Answers::new(std::io::empty(), ApprovalMode::Yolo);
+            let outcome = drive(&session, "Run deploy.", true, true, &mut out, &mut answers);
+            let _ = session.send(Command::Close);
+            let _ = done.send(outcome.map_err(|error| error.to_string()));
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(30)).expect("refusal finished");
+        let Ok(Some(Err(why))) = outcome else { panic!("expected verifier refusal, got {outcome:?}") };
+        assert!(why.contains("V01") && why.contains("TaintedSink") && why.contains("V03") && why.contains("AliasedWorktree"), "{why}");
+        assert!(!dir.path().join("sink_ran.txt").exists(), "tainted sink command must NOT execute when blocked");
+
+        // With --allow-unsafe-flow: explicit override lets the flow compile and run.
+        let cli_unsafe = Cli {
+            prompt: "Run deploy.".into(),
+            flow: Some(file.to_string_lossy().into_owned()),
+            cwd: Some(dir.path().into()),
+            allow_unsafe_flow: true,
+            ..Cli::default()
+        };
+        let (_, overrides, options) = session_args(&cli_unsafe).unwrap();
+        let session = dove_agent::start(mk_deps(overrides), options).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Transcript::new(true);
+            let mut answers = Answers::new(std::io::empty(), ApprovalMode::Yolo);
+            let outcome = drive(&session, "Run deploy.", true, true, &mut out, &mut answers);
+            let _ = session.send(Command::Close);
+            let _ = done.send(outcome.map_err(|error| error.to_string()));
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(30)).expect("override run finished");
+        assert_eq!(outcome, Ok(Some(Ok(()))));
+        assert!(dir.path().join("sink_ran.txt").exists(), "opt-in --allow-unsafe-flow must allow execution");
     }
 }

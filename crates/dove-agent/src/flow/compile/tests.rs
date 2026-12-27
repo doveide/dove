@@ -54,10 +54,15 @@ fn the_builtin_flow_runs_the_definitions_unchanged() {
     }
 }
 
+fn build_unchecked(flow: &Flow, definitions: &[AgentDef], routing: Routing) -> Compiled {
+    let verification = ProofReport { violations: Vec::new(), tainted_nodes: BTreeMap::new(), dominators: BTreeMap::new() };
+    build(flow, definitions, routing, false, verification, false)
+}
+
 #[test]
 fn the_default_fixture_compiles_as_the_builtin_flow() {
     let defs = bundled();
-    let fixture = build(&fixture("default"), &defs, Routing::Inherit, false);
+    let fixture = build_unchecked(&fixture("default"), &defs, Routing::Inherit);
     let builtin = builtin(&defs, Routing::Inherit);
     assert_eq!(*fixture.flow, *builtin.flow);
     for (path, agent) in &builtin.agents {
@@ -68,7 +73,7 @@ fn the_default_fixture_compiles_as_the_builtin_flow() {
 
 #[test]
 fn agent_nodes_become_definitions_with_their_grants_children_and_limits() {
-    let compiled = build(&fixture("reverse-engineering"), &bundled(), Routing::Inherit, false);
+    let compiled = build_unchecked(&fixture("reverse-engineering"), &bundled(), Routing::Inherit);
     assert_eq!((compiled.mode, compiled.entry.as_deref()), (RunMode::Entry, Some("n2")));
     let orchestrator = compiled.agent("n2").unwrap();
     assert!(orchestrator.leads);
@@ -126,7 +131,7 @@ fn agent_nodes_become_definitions_with_their_grants_children_and_limits() {
 
 #[test]
 fn a_flow_that_fans_out_first_runs_in_conductor_mode_and_swarms_nest() {
-    let compiled = build(&fixture("research-build"), &bundled(), Routing::Inherit, false);
+    let compiled = build_unchecked(&fixture("research-build"), &bundled(), Routing::Inherit);
     assert_eq!((compiled.mode, compiled.entry.clone()), (RunMode::Conductor, None));
     assert!(compiled.children_of(None).is_empty());
     let research = compiled.agent("n3/s2").unwrap();
@@ -145,4 +150,119 @@ fn roles_become_task_names() {
     assert_eq!(slug("C++ Agent"), "cpp_agent");
     assert_eq!(slug("  Docs reader! "), "docs_reader");
     assert_eq!(slug("***"), "agent");
+}
+
+#[test]
+fn compile_enforces_tiered_flow_verification_with_allow_unsafe_override() {
+    use dove_flow::{Condition, FlowId, Node, PortId, PortRef, Schedule, Wire, WireId};
+
+    let defs = bundled();
+    let mk_flow = |id: &str, name: &str| Flow {
+        id: FlowId::new(id),
+        name: name.into(),
+        summary: String::new(),
+        rev: 1,
+        limits: FlowLimits::default(),
+        talk: TalkMode::Wired,
+        graph: Graph::default(),
+        swarms: BTreeMap::new(),
+        template: None,
+        guards: Vec::new(),
+        origin: None,
+    };
+    let mk_wire = |id: &str, kind: WireKind, from: (&str, &str), to: (&str, &str)| {
+        Wire::new(
+            WireId::new(id),
+            kind,
+            PortRef { node: NodeId::new(from.0), port: PortId::new(from.1) },
+            PortRef { node: NodeId::new(to.0), port: PortId::new(to.1) },
+        )
+    };
+    let mk_agent = |id: &str, role: &str, builtins: &[Builtin], own_worktree: bool| {
+        let mut a = AgentNode { role: role.into(), ..Default::default() };
+        a.tools.builtin = builtins.iter().copied().collect();
+        a.limits.own_worktree = own_worktree;
+        Node::new(NodeId::new(id), [0.0, 0.0], NodeKind::Agent(a))
+    };
+
+    // 1. V01 + V03 blocking flow fails compile() by default and succeeds with allow_unsafe=true.
+    let mut unsafe_flow = mk_flow("unsafe-v01-v03", "Unsafe V01+V03");
+    unsafe_flow.graph.nodes = vec![
+        Node::new(NodeId::new("prompt"), [0.0, 0.0], NodeKind::OnPrompt),
+        Node::new(NodeId::new("par"), [180.0, 0.0], NodeKind::Parallel { lanes: 2 }),
+        mk_agent("web_coder", "WebCoder", &[Builtin::Web, Builtin::EditFiles], false),
+        mk_agent("peer_coder", "PeerCoder", &[Builtin::EditFiles], false),
+        Node::new(NodeId::new("join"), [560.0, 0.0], NodeKind::WaitForAll { inputs: 2 }),
+        Node::new(
+            NodeId::new("cmd"),
+            [740.0, 0.0],
+            NodeKind::RunCommand { title: "Deploy".into(), command: "echo deploy".into(), timeout_secs: None },
+        ),
+    ];
+    unsafe_flow.graph.wires = vec![
+        mk_wire("w1", WireKind::RunsNext, ("prompt", "then"), ("par", "start")),
+        mk_wire("w2", WireKind::HandsWorkTo, ("prompt", "task"), ("par", "task")),
+        mk_wire("w3", WireKind::HandsWorkTo, ("par", "a"), ("web_coder", "task")),
+        mk_wire("w4", WireKind::HandsWorkTo, ("par", "b"), ("peer_coder", "task")),
+        mk_wire("w5", WireKind::Results, ("web_coder", "result"), ("join", "a")),
+        mk_wire("w6", WireKind::Results, ("peer_coder", "result"), ("join", "b")),
+        mk_wire("w7", WireKind::RunsNext, ("join", "then"), ("cmd", "run")),
+    ];
+    let Err(errs) = compile(&unsafe_flow, &defs, Routing::Inherit) else {
+        panic!("V01 + V03 flow must fail strict compile()");
+    };
+    assert!(errs.iter().any(|p| p.code == "V01" && p.severity == Severity::Error), "{errs:?}");
+    assert!(errs.iter().any(|p| p.code == "V03" && p.severity == Severity::Error), "{errs:?}");
+    let allowed = compile_with(&unsafe_flow, &defs, Routing::Inherit, CompileOptions { allow_unsafe: true })
+        .expect("allow_unsafe must bypass blocking verification errors");
+    assert!(allowed.allow_unsafe);
+    assert!(allowed.verification.has_blocking_violations(&unsafe_flow));
+
+    // 2. V06 MutuallyExclusiveJoin fails strict compile().
+    let mut deadlocked = mk_flow("v06-deadlock", "Deadlocked Join");
+    deadlocked.graph.nodes = vec![
+        Node::new(NodeId::new("prompt"), [0.0, 0.0], NodeKind::OnPrompt),
+        Node::new(NodeId::new("br"), [200.0, 0.0], NodeKind::Branch { condition: Condition::Passed }),
+        Node::new(
+            NodeId::new("yes_cmd"),
+            [350.0, -80.0],
+            NodeKind::RunCommand { title: "Yes branch".into(), command: "echo yes".into(), timeout_secs: None },
+        ),
+        Node::new(
+            NodeId::new("no_cmd"),
+            [350.0, 80.0],
+            NodeKind::RunCommand { title: "No branch".into(), command: "echo no".into(), timeout_secs: None },
+        ),
+        Node::new(NodeId::new("join"), [520.0, 0.0], NodeKind::WaitForAll { inputs: 2 }),
+    ];
+    deadlocked.graph.wires = vec![
+        mk_wire("w1", WireKind::RunsNext, ("prompt", "then"), ("br", "check")),
+        mk_wire("w2", WireKind::RunsNext, ("br", "yes"), ("yes_cmd", "run")),
+        mk_wire("w3", WireKind::RunsNext, ("br", "no"), ("no_cmd", "run")),
+        mk_wire("w4", WireKind::Results, ("yes_cmd", "output"), ("join", "a")),
+        mk_wire("w5", WireKind::Results, ("no_cmd", "output"), ("join", "b")),
+    ];
+    let Err(errs) = compile(&deadlocked, &defs, Routing::Inherit) else {
+        panic!("V06 mutually exclusive WaitForAll must fail strict compile()");
+    };
+    assert!(errs.iter().any(|p| p.code == "V06" && p.severity == Severity::Error), "{errs:?}");
+
+    // 3. Advisory-only rules (V02/V04/headless V06) do NOT block compile().
+    let mut advisory = mk_flow("advisory-only", "Advisory Only");
+    advisory.limits.budget = Some(5.0);
+    advisory.graph.nodes = vec![
+        Node::new(NodeId::new("sched"), [0.0, 0.0], NodeKind::OnSchedule { schedule: Schedule::Daily { at: "09:00".into() } }),
+        Node::new(NodeId::new("tst"), [150.0, 0.0], NodeKind::RunTests { title: "Tests".into(), command: None, filter: None }),
+        mk_agent("ed", "Editor", &[Builtin::EditFiles], true),
+        Node::new(NodeId::new("pr"), [450.0, 0.0], NodeKind::OpenPullRequest { title: "PR".into(), draft: true }),
+    ];
+    advisory.graph.wires = vec![
+        mk_wire("w1", WireKind::RunsNext, ("sched", "then"), ("tst", "check")),
+        mk_wire("w2", WireKind::RunsNext, ("tst", "yes"), ("ed", "start")),
+        mk_wire("w3", WireKind::HandsWorkTo, ("sched", "task"), ("ed", "task")),
+        mk_wire("w4", WireKind::RunsNext, ("ed", "then"), ("pr", "open")),
+    ];
+    let compiled = compile(&advisory, &defs, Routing::Inherit).expect("advisory-only V02/V04/V06(headless) must not block compile()");
+    assert!(!compiled.verification.is_safe());
+    assert!(!compiled.verification.has_blocking_violations(&advisory));
 }
