@@ -1437,6 +1437,7 @@ impl Spawner {
                 node: &plan.node,
                 agent: id,
                 cwd: &cwd,
+                isolated: isolation.is_some(),
                 abort,
                 flow_copy: *flow_copy,
                 ask_back: !*flow_copy && plan.ask_back,
@@ -1469,11 +1470,14 @@ impl Spawner {
         });
         // Its parent stopped it or the session ended ([`ChildSetup::parent_abort`]).
         let aborted = abort.is_aborted() || self.background_abort.is_aborted();
+        let mut merge_gate = crate::flow::MergeGate::Clean;
+        let mut merge_failed_reason: Option<String> = None;
         if let Some(isolation) = isolation {
             // dove closing under it (nobody told it to stop): its copy stays
             // as it is, for it to go on in.
             let cut = aborted && !stopped_by_user && seat.as_ref().is_some_and(|seat| !seat.told_to_stop());
             let report = if cut {
+                merge_gate = crate::flow::MergeGate::Blocked("worker was cut off before merging".to_owned());
                 isolation.left()
             } else {
                 let finished = result.exit_code == 0 && !aborted;
@@ -1485,14 +1489,32 @@ impl Spawner {
                     run.record_worker_patch(id, base, worker_files);
                 }
                 match &merged {
-                    Merged::Clean { files, .. } | Merged::Held { files, .. } => {
-                        for f in files {
-                            if !result.files.contains(f) {
-                                result.files.push(f.clone());
-                            }
-                        }
+                    Merged::Nothing | Merged::Clean { .. } => {}
+                    Merged::Conflict { files, markers: true, .. } => {
+                        let reason = format!("merge conflict (conflict markers written) in {}", files.join(", "));
+                        merge_failed_reason = Some(reason.clone());
+                        merge_gate = crate::flow::MergeGate::Blocked(reason);
                     }
-                    Merged::Conflict { files, .. } => {
+                    Merged::Conflict { files, markers: false, .. } => {
+                        let reason = format!("merge conflict in {}", files.join(", "));
+                        merge_failed_reason = Some(reason.clone());
+                        merge_gate = crate::flow::MergeGate::Blocked(reason);
+                    }
+                    Merged::Held { files, .. } => {
+                        let reason = format!("changes to {} are held for review and not merged", files.join(", "));
+                        merge_gate = crate::flow::MergeGate::Blocked(reason);
+                    }
+                    Merged::Failed(error) => {
+                        let reason = format!("merge failed: {error}");
+                        merge_failed_reason = Some(reason.clone());
+                        merge_gate = crate::flow::MergeGate::Blocked(reason);
+                    }
+                    Merged::Unmerged { .. } => {
+                        merge_gate = crate::flow::MergeGate::Blocked("worker changes were not merged".to_owned());
+                    }
+                }
+                match &merged {
+                    Merged::Clean { files, .. } | Merged::Held { files, .. } | Merged::Conflict { files, .. } => {
                         for f in files {
                             if !result.files.contains(f) {
                                 result.files.push(f.clone());
@@ -1514,11 +1536,32 @@ impl Spawner {
             };
             result.output = if result.output.trim().is_empty() { report } else { format!("{}\n\n{report}", result.output) };
         }
+        let has_deferred = deferred_activations.as_ref().is_some_and(|d| !d.is_empty());
+        if let Some(run) = &self.run {
+            let state = if let Some(reason) = merge_failed_reason.as_deref() {
+                NodeState::Failed(reason.into())
+            } else if has_deferred && let crate::flow::MergeGate::Blocked(reason) = &merge_gate {
+                NodeState::Failed(reason.as_str().into())
+            } else if result.exit_code == 0 {
+                NodeState::Done
+            } else {
+                NodeState::Failed(result.output.as_str().into())
+            };
+            run.copy_state(&plan.node, id, state);
+        }
         if let Some(deferred) = deferred_activations.take()
             && !aborted
             && !stopped_by_user
         {
-            deferred.spawn();
+            deferred.finish(merge_gate);
+        }
+        if !has_deferred
+            && *flow_copy
+            && !aborted
+            && !stopped_by_user
+            && let (Some(run), Some(reason)) = (&self.run, merge_failed_reason.as_deref())
+        {
+            run.fail(format!("{}: {reason}", run.title(&plan.node)));
         }
         result.duration = started.elapsed();
         // A review's findings go to the agents whose changes they are about.
@@ -1533,7 +1576,6 @@ impl Spawner {
         {
             result.output = format!("{}\n\n{note}", result.output.trim_end());
         }
-        copy_ended(&result);
         if let Some(seat) = seat {
             let end = if stopped_by_user { End::Stopped } else { outcome_end(result.exit_code, aborted) };
             if stopped_by_user {

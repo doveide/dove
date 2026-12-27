@@ -90,6 +90,7 @@ pub(super) fn loop_until(
             run.set_node(path, NodeState::Done, Some(format!("gave up after {max_total} total rounds across nested loops")));
             return out("gaveUp", token.clone());
         }
+        run.reset_worker_patches();
         run.round(path, Some(1));
         run.set_node(path, NodeState::Running, Some(format!("round 1 of {max}")));
         return out("body", token.clone());
@@ -117,6 +118,7 @@ pub(super) fn loop_until(
         run.set_node(path, NodeState::Done, Some(format!("gave up after {max_total} total rounds across nested loops")));
         return out("gaveUp", value);
     }
+    run.reset_worker_patches();
     run.round(path, Some(round + 1));
     run.set_node(path, NodeState::Running, Some(format!("round {} of {max}", round + 1)));
     out("body", token.clone())

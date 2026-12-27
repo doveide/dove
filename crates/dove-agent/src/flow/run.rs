@@ -105,6 +105,8 @@ pub(crate) struct CopyRun<'a> {
     pub agent: &'a str,
     /// Where it worked: its own worktree when isolated.
     pub cwd: &'a Path,
+    /// Whether this copy ran inside an isolated ephemeral worktree (`ownWorktree: true`).
+    pub isolated: bool,
     pub abort: &'a AbortSignal,
     /// Started directly by the flow (`run_node`), not delegated via `task`.
     pub flow_copy: bool,
@@ -115,6 +117,18 @@ pub(crate) struct CopyRun<'a> {
     /// Run the same copy again on its seat, its transcript kept, with this
     /// instruction (no continuation, merge or finish); its new result.
     pub rerun: &'a dyn Fn(&str) -> TaskResult,
+}
+
+/// Merge outcome passed from [`Spawner`] into [`DeferredActivations::finish`]
+/// after `isolation.finish()` completes (or `Clean` when not isolated).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MergeGate {
+    /// No isolation, or isolated changes merged cleanly (`Merged::Clean` / `Merged::Nothing`).
+    Clean,
+    /// Isolated worktree did not merge cleanly (`Conflict` in patch or markers mode,
+    /// `Held` for review, `Failed`, or `Unmerged`). Downstream nodes must not run on
+    /// stale or conflict-marked working trees.
+    Blocked(String),
 }
 
 /// Where the entry agent's run stands, for the agent loop.
@@ -188,7 +202,7 @@ struct State {
     /// Everything that reached each data input, in order.
     data: HashMap<(NodePath, String), Vec<Payload>>,
     /// Wait for all: what arrived per input this round.
-    joins: HashMap<NodePath, BTreeMap<String, Payload>>,
+    joins: HashMap<NodePath, BTreeMap<String, JoinSlot>>,
     /// Loop until: the round each loop is in.
     rounds: HashMap<NodePath, u8>,
     /// Loop until: cumulative total executions per loop node across outer re-entries.
@@ -213,6 +227,9 @@ struct State {
     /// A node with several parallel `RunsNext` wires into one input waits for
     /// all arms: arrival counts per wire this round, by node and input.
     exec_joins: HashMap<(NodePath, String), HashMap<Arc<str>, usize>>,
+    /// Parallel `RunsNext` join inputs halted because an upstream isolated worker
+    /// ended in `Merged::Conflict`, `Merged::Held`, or `Merged::Failed`.
+    exec_join_blocked: HashMap<(NodePath, String), String>,
     /// Copies whose continuation ran.
     continued: HashSet<String>,
     /// Copies per node: started, finished, failed; and who runs now.
@@ -269,6 +286,22 @@ pub(super) struct Hop {
     pub retry: Option<u8>,
 }
 
+/// One lane's arrival at a `WaitForAll` node this round.
+#[derive(Clone, Debug)]
+enum JoinSlot {
+    Clean(Payload),
+    Blocked { from: Option<NodePath>, reason: String },
+}
+
+/// Result of checking whether a `RunsNext` hop satisfies a parallel exec join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinCheck {
+    NotAJoin,
+    Waiting,
+    Ready,
+    Blocked,
+}
+
 /// A continuation under way on a copy's thread.
 struct Cont<'a, 'b> {
     copy: &'a CopyRun<'b>,
@@ -284,31 +317,71 @@ struct Cont<'a, 'b> {
     local_data: HashMap<(NodePath, String), Vec<Payload>>,
     /// Siblings it ran (a delegated copy's continuation reaching an agent).
     siblings: Vec<TaskResult>,
-    /// Downstream flow activations kept until the worker's isolated worktree
+    /// Downstream flow actions kept until the worker's isolated worktree
     /// finishes merging into `cwd`, while `active` stays entered across the merge.
-    deferred: Vec<(NodePath, String, Payload)>,
+    deferred: Vec<DeferredAction>,
+}
+
+/// One downstream flow action deferred until after `isolation.finish()`.
+/// Every variant holds one [`FlowRun::enter`] on [`Self::entered_path`].
+enum DeferredAction {
+    /// A `RunsNext` hop deferred until post-merge (evaluated for joins, gated on clean merge).
+    RunsNext { from: NodePath, port: String, hop: Hop, payload: Payload, sync_tool: bool },
+    /// A `WireKind::Results` hop into `WaitForAll` deferred until post-merge.
+    DeliverWaitForAll { hop: Hop, payload: Payload },
+    /// A `WireKind::HandsWorkTo` hop deferred until post-merge.
+    GiveWork { from: NodePath, hop: Hop, payload: Payload },
+    /// A pre-entered direct activation (used for non-isolated flow_run deferral).
+    Activate { from: NodePath, node: NodePath, port: String, payload: Payload },
+}
+
+impl DeferredAction {
+    fn entered_path(&self) -> &NodePath {
+        match self {
+            Self::RunsNext { hop, .. } | Self::DeliverWaitForAll { hop, .. } | Self::GiveWork { hop, .. } => &hop.to,
+            Self::Activate { node, .. } => node,
+        }
+    }
 }
 
 /// Downstream flow activations entered during [`FlowRun::continuation`] and
-/// spawned only after the copy's isolated worktree finishes merging into `cwd`.
+/// executed (or halted on merge conflict/hold/failure) only after the copy's
+/// isolated worktree finishes merging into `cwd`.
 pub(crate) struct DeferredActivations {
     run: Arc<FlowRun>,
-    items: Vec<(NodePath, String, Payload)>,
+    items: Vec<DeferredAction>,
 }
 
 impl DeferredActivations {
-    pub(crate) fn spawn(mut self) {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Execute deferred downstream actions after a clean merge, or halt them
+    /// cleanly when `isolation.finish()` returned `Conflict`, `Held`, `Failed`,
+    /// or `Unmerged`.
+    pub(crate) fn finish(mut self, gate: MergeGate) {
         let items = std::mem::take(&mut self.items);
-        for (node, port, payload) in items {
-            self.run.spawn_entered(node, port, payload);
+        match gate {
+            MergeGate::Clean => {
+                for action in items {
+                    self.run.run_deferred_clean(action);
+                }
+            }
+            MergeGate::Blocked(reason) => {
+                let mut failed_sources: HashSet<NodePath> = HashSet::new();
+                for action in items {
+                    self.run.halt_deferred_blocked(action, &reason, &mut failed_sources);
+                }
+            }
         }
     }
 }
 
 impl Drop for DeferredActivations {
     fn drop(&mut self) {
-        for (node, _, _) in self.items.drain(..) {
-            self.run.leave(&node);
+        for action in self.items.drain(..) {
+            self.run.leave(action.entered_path());
         }
     }
 }
@@ -404,6 +477,9 @@ impl FlowRun {
     /// starts the agents the flow itself runs.
     pub fn start(self: &Arc<Self>, spawner: Spawner) {
         let _ = self.spawner.set(spawner);
+        if self.base.get().is_none() {
+            self.measure_from(None);
+        }
         self.connect_reviver();
         self.begin_record();
         crate::flow::trace::emit_flow_header(&self.compiled.flow, &self.id, &self.payload.text);
@@ -486,6 +562,9 @@ impl FlowRun {
     /// results are in the agent's transcript) and don't run again.
     pub fn start_at_entry(self: &Arc<Self>, spawner: Spawner) {
         let _ = self.spawner.set(spawner);
+        if self.base.get().is_none() {
+            self.measure_from(None);
+        }
         self.connect_reviver();
         self.begin_record();
         self.event(FlowEvent::RunStarted {
@@ -766,6 +845,13 @@ impl FlowRun {
     /// does (a retry through a back-edge shows it running again).
     fn cont_deliver(&self, cont: &mut Cont, hop: &Hop, payload: &Payload) {
         cont.local_data.entry((hop.to.clone(), hop.port.clone())).or_default().push(payload.clone());
+        if cont.copy.isolated && self.node(&hop.to).is_some_and(|node| matches!(node.kind, NodeKind::WaitForAll { .. })) {
+            // Defer WaitForAll delivery until this isolated copy's worktree finishes
+            // merging so the join sees the real merge outcome and post-merge repo state.
+            self.enter(&hop.to);
+            cont.deferred.push(DeferredAction::DeliverWaitForAll { hop: hop.clone(), payload: payload.clone() });
+            return;
+        }
         self.deliver(hop, payload);
     }
 
@@ -777,60 +863,178 @@ impl FlowRun {
         self.cont_fire(cont, node, "then", payload);
     }
 
-    /// [`Self::fire`] inside a continuation: tool and control nodes run here,
-    /// a back-edge into the copy revives it.
+    /// Whether `start` can reach a retry back-edge into `copy_node` within the
+    /// same scope without crossing another agent, swarm, join, or repo-level
+    /// publish node (`Commit` / `OpenPullRequest`). Checks that can trigger
+    /// [`Self::cont_retry`] run inside the isolated copy's worktree before merge
+    /// so `copy.rerun` can revive the same copy.
+    fn can_retry_copy(&self, start: &NodePath, copy_node: &NodePath) -> bool {
+        let (copy_prefix, copy_local) = split(copy_node);
+        let (start_prefix, start_local) = split(start);
+        if copy_prefix != start_prefix {
+            return false;
+        }
+        let Some(graph) = graph_at(&self.compiled.flow, copy_prefix) else { return false };
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = vec![start_local];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let Some(node) = graph.nodes.iter().find(|n| n.id.as_str() == cur) else { continue };
+            if matches!(
+                node.kind,
+                NodeKind::Commit { .. }
+                    | NodeKind::OpenPullRequest { .. }
+                    | NodeKind::Agent(_)
+                    | NodeKind::TeamLead(_)
+                    | NodeKind::Swarm { .. }
+                    | NodeKind::WaitForAll { .. }
+                    | NodeKind::LoopUntil { .. }
+                    | NodeKind::ReportToYou(_)
+            ) {
+                continue;
+            }
+            for wire in &graph.wires {
+                if wire.kind == WireKind::RunsNext && wire.from.node.as_str() == cur {
+                    if wire.to.node.as_str() == copy_local {
+                        return true;
+                    }
+                    stack.push(wire.to.node.as_str());
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `hop` participates in a multi-arm parallel `RunsNext` join
+    /// (read-only check without mutating arrival counts).
+    fn is_exec_join(&self, hop: &Hop) -> bool {
+        let (prefix, id) = split(&hop.to);
+        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return false };
+        let (_, wire_local) = split(&hop.wire);
+        let state = self.lock();
+        let reached_local: HashSet<dove_flow::NodeId> = state
+            .reached
+            .iter()
+            .filter_map(|path| {
+                let (p, local) = split(path);
+                (p == prefix).then(|| dove_flow::NodeId::new(local))
+            })
+            .collect();
+        let reached_refs: HashSet<&dove_flow::NodeId> = reached_local.iter().collect();
+        let arms = dove_flow::validate::exec_join_arms_for_reached(
+            graph,
+            &dove_flow::NodeId::new(id),
+            &hop.port,
+            &dove_flow::WireId::new(wire_local),
+            Some(&reached_refs),
+        );
+        arms.len() >= 2
+    }
+
+    /// [`Self::fire`] inside a continuation: worktree-local retry checks and
+    /// delegated siblings run here; for isolated copies, repo-level tool nodes
+    /// (`Commit`, `OpenPullRequest`, `RunCommand`, `RunTests`, `Build`, …),
+    /// joins, and downstream nodes are deferred until after `isolation.finish()`
+    /// merges into the main repository.
     fn cont_fire(&self, cont: &mut Cont, from: &NodePath, port: &str, payload: &Payload) {
         for hop in self.ordered(self.hops(from, port)) {
             match hop.kind {
                 WireKind::Results => self.cont_deliver(cont, &hop, payload),
-                WireKind::HandsWorkTo => self.give_work(&hop, payload),
+                WireKind::HandsWorkTo => {
+                    if cont.copy.isolated {
+                        self.enter(&hop.to);
+                        cont.deferred.push(DeferredAction::GiveWork { from: from.clone(), hop: hop.clone(), payload: payload.clone() });
+                    } else {
+                        self.give_work(&hop, payload);
+                    }
+                }
                 WireKind::CanTalk => {}
                 WireKind::RunsNext => {
-                    self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     if hop.to == *cont.copy.node {
+                        self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                         self.cont_retry(cont, from, &hop, payload);
                         continue;
                     }
                     let Some(node) = self.node(&hop.to) else { continue };
+                    if cont.copy.isolated {
+                        // A single-input delegated sibling agent inspects the worker's
+                        // worktree and returns its result alongside the worker's.
+                        if matches!(node.kind, NodeKind::Agent(_) | NodeKind::TeamLead(_))
+                            && !cont.flow_run
+                            && Some(&hop.to) != self.compiled.entry.as_ref()
+                            && !self.is_exec_join(&hop)
+                        {
+                            self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
+                            self.run_delegated_sibling(cont, &hop, payload);
+                            continue;
+                        }
+                        // Worktree-local checks that can loop back to revive this exact copy
+                        // (e.g. `C++ Agent -> RunTests -> no(retry) -> C++ Agent`) must run
+                        // inside the worktree before merge; everything else — especially
+                        // Commit, OpenPullRequest, RunCommand, RunTests/Build without retry,
+                        // joins, and downstream steps — is deferred until after `isolation.finish()`.
+                        if !self.is_exec_join(&hop) && self.can_retry_copy(&hop.to, cont.copy.node) {
+                            self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
+                            let fires = self.exec(&hop.to, &hop.port, payload, cont.copy.cwd, cont.copy.abort);
+                            for (out, payload) in fires {
+                                self.cont_fire(cont, &hop.to, &out, &payload);
+                            }
+                            continue;
+                        }
+                        self.enter(&hop.to);
+                        cont.deferred.push(DeferredAction::RunsNext {
+                            from: from.clone(),
+                            port: port.to_owned(),
+                            hop: hop.clone(),
+                            payload: payload.clone(),
+                            sync_tool: is_sync_post_merge_tool(&node.kind),
+                        });
+                        continue;
+                    }
+                    self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     match &node.kind {
                         NodeKind::Agent(_) | NodeKind::TeamLead(_) if !cont.flow_run && Some(&hop.to) != self.compiled.entry.as_ref() => {
                             if !self.all_arrived(&hop) {
                                 continue;
                             }
-                            // A sibling, under the same parent (in the copy's cwd when isolated).
-                            let task = self.agent_task_with(&hop.to, payload, Some(&cont.local_data));
-                            self.lock().reached.insert(hop.to.clone());
-                            let mut spawner = cont.spawner.clone();
-                            if cont.copy.cwd != cont.spawner.cwd {
-                                spawner.policy = cont.spawner.policy.in_copy_of(&cont.spawner.cwd);
-                                spawner.cwd = cont.copy.cwd.to_path_buf();
-                            }
-                            let _yielded = cont.copy.seat.map(|seat| seat.yield_seat(cont.copy.abort));
-                            let result = spawner.run_node(&hop.to, task, "", cont.copy.abort);
-                            cont.siblings.push(result);
+                            self.run_delegated_sibling(cont, &hop, payload);
                         }
                         NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => {
-                            self.next_with(&hop, payload, Some(&mut cont.deferred))
+                            self.next_with(&hop, payload, Some((from, &mut cont.deferred)))
                         }
-                        _ => {
-                            let Some(joined) = self.check_join(&hop) else {
-                                continue;
-                            };
-                            if joined && cont.flow_run {
-                                // A parallel join combines work from multiple flow branches: defer
-                                // until this copy's worktree merges into the run's project directory.
-                                self.defer_activate(&mut cont.deferred, hop.to.clone(), hop.port.clone(), payload.clone());
-                            } else {
+                        _ => match self.check_join_status(&hop) {
+                            JoinCheck::Waiting | JoinCheck::Blocked => continue,
+                            JoinCheck::Ready if cont.flow_run => {
+                                self.defer_activate(&mut cont.deferred, from.clone(), hop.to.clone(), hop.port.clone(), payload.clone());
+                            }
+                            JoinCheck::NotAJoin | JoinCheck::Ready => {
                                 let fires = self.exec(&hop.to, &hop.port, payload, cont.copy.cwd, cont.copy.abort);
                                 for (out, payload) in fires {
                                     self.cont_fire(cont, &hop.to, &out, &payload);
                                 }
                             }
-                        }
+                        },
                     }
                 }
             }
         }
+    }
+
+    /// Run a delegated sibling agent under the same parent (in the copy's cwd
+    /// when isolated), yielding the copy's flow seat while waiting.
+    fn run_delegated_sibling(&self, cont: &mut Cont, hop: &Hop, payload: &Payload) {
+        let task = self.agent_task_with(&hop.to, payload, Some(&cont.local_data));
+        self.lock().reached.insert(hop.to.clone());
+        let mut spawner = cont.spawner.clone();
+        if cont.copy.cwd != cont.spawner.cwd {
+            spawner.policy = cont.spawner.policy.in_copy_of(&cont.spawner.cwd);
+            spawner.cwd = cont.copy.cwd.to_path_buf();
+        }
+        let _yielded = cont.copy.seat.map(|seat| seat.yield_seat(cont.copy.abort));
+        let result = spawner.run_node(&hop.to, task, "", cont.copy.abort);
+        cont.siblings.push(result);
     }
 
     /// A runs-next wire back into the copy's own `start`: revive it with the
@@ -891,7 +1095,7 @@ impl FlowRun {
         self.next_with(hop, payload, None);
     }
 
-    fn next_with(&self, hop: &Hop, payload: &Payload, deferred: Option<&mut Vec<(NodePath, String, Payload)>>) {
+    fn next_with(&self, hop: &Hop, payload: &Payload, deferred: Option<(&NodePath, &mut Vec<DeferredAction>)>) {
         if Some(&hop.to) == self.compiled.entry.as_ref() {
             if hop.retry.is_some() && self.lock().entry.is_some() {
                 self.entry_retry(hop, payload);
@@ -926,7 +1130,7 @@ impl FlowRun {
             let from = payload.from.as_ref().map_or_else(|| "a check".to_owned(), |from| self.title(from));
             let retry = Payload { text: retry_instruction(&from, payload), ..payload.clone() };
             match deferred {
-                Some(deferred) => self.defer_activate(deferred, hop.to.clone(), "retry".to_owned(), retry),
+                Some((src, deferred)) => self.defer_activate(deferred, src.clone(), hop.to.clone(), "retry".to_owned(), retry),
                 None => self.activate(hop.to.clone(), "retry".to_owned(), retry),
             }
             return;
@@ -935,7 +1139,7 @@ impl FlowRun {
             return;
         }
         match deferred {
-            Some(deferred) => self.defer_activate(deferred, hop.to.clone(), hop.port.clone(), payload.clone()),
+            Some((src, deferred)) => self.defer_activate(deferred, src.clone(), hop.to.clone(), hop.port.clone(), payload.clone()),
             None => self.activate(hop.to.clone(), hop.port.clone(), payload.clone()),
         }
     }
@@ -952,18 +1156,17 @@ impl FlowRun {
     /// input runs once all parallel arms fired: "waits for both" / "waits for
     /// all N". Each arm that arrives is counted until the round completes.
     fn all_arrived(&self, hop: &Hop) -> bool {
-        self.check_join(hop).is_some()
+        matches!(self.check_join_status(hop), JoinCheck::NotAJoin | JoinCheck::Ready)
     }
 
     /// Check whether `hop` is part of a parallel execution join and whether all
-    /// required arms have arrived:
-    /// - `None`: waiting for remaining arms.
-    /// - `Some(false)`: not a parallel join (fires immediately).
-    /// - `Some(true)`: join just completed.
-    fn check_join(&self, hop: &Hop) -> Option<bool> {
+    /// required arms have arrived cleanly (or whether another arm was blocked by
+    /// a merge conflict/hold/failure).
+    fn check_join_status(&self, hop: &Hop) -> JoinCheck {
         let (prefix, id) = split(&hop.to);
-        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return Some(false) };
+        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return JoinCheck::NotAJoin };
         let (_, wire_local) = split(&hop.wire);
+        let key = (hop.to.clone(), hop.port.clone());
         let mut state = self.lock();
         let reached_local: HashSet<dove_flow::NodeId> = state
             .reached
@@ -982,11 +1185,13 @@ impl FlowRun {
             Some(&reached_refs),
         );
         if arms.len() < 2 {
-            return Some(false);
+            return JoinCheck::NotAJoin;
+        }
+        if state.exec_join_blocked.contains_key(&key) {
+            return JoinCheck::Blocked;
         }
         let arm_wires: Vec<Vec<String>> =
             arms.into_iter().map(|arm| arm.into_iter().map(|wire| format!("{prefix}{}", wire.id)).collect()).collect();
-        let key = (hop.to.clone(), hop.port.clone());
         let arrived = state.exec_joins.entry(key.clone()).or_default();
         *arrived.entry(hop.wire.clone()).or_insert(0) += 1;
         let satisfied = arm_wires.iter().filter(|arm| arm.iter().any(|wire| arrived.get(wire.as_str()).copied().unwrap_or(0) > 0)).count();
@@ -1009,11 +1214,30 @@ impl FlowRun {
             if arrived.is_empty() {
                 state.exec_joins.remove(&key);
             }
-            Some(true)
+            JoinCheck::Ready
         } else {
             drop(state);
             self.set_node(&hop.to, NodeState::Waiting, Some(format!("{satisfied} of {} arrived", arm_wires.len())));
-            None
+            JoinCheck::Waiting
+        }
+    }
+
+    /// Mark a `RunsNext` join target as halted because an upstream isolated worker
+    /// ended in `Merged::Conflict`, `Merged::Held`, or `Merged::Failed`.
+    fn block_exec_join(&self, hop: &Hop, from: &NodePath, reason: &str) {
+        if !self.is_exec_join(hop) {
+            return;
+        }
+        let msg = format!("{}: {reason}", self.title(from));
+        let key = (hop.to.clone(), hop.port.clone());
+        let was_waiting = {
+            let mut state = self.lock();
+            state.exec_join_blocked.entry(key.clone()).or_insert_with(|| msg.clone());
+            state.exec_joins.remove(&key);
+            state.nodes.get(&hop.to) == Some(&NodeState::Waiting)
+        };
+        if was_waiting {
+            self.set_node(&hop.to, NodeState::Skipped, Some(format!("Halted: {msg}")));
         }
     }
 
@@ -1049,9 +1273,10 @@ impl FlowRun {
         (self.cx.wake)();
     }
 
-    /// Record a cleanly merged isolated worker's modified files (and first-seen base bytes)
+    /// Record a cleanly merged isolated worker's changes (`Some(bytes)` for
+    /// created/modified files, `None` for deleted files) and first-seen base bytes
     /// so a downstream `RunTests`/`Build` failure can run zero-token `p-ddmin` localization.
-    pub(crate) fn record_worker_patch(&self, worker_id: &str, base: BTreeMap<String, Vec<u8>>, files: BTreeMap<String, Vec<u8>>) {
+    pub(crate) fn record_worker_patch(&self, worker_id: &str, base: BTreeMap<String, Vec<u8>>, files: BTreeMap<String, Option<Vec<u8>>>) {
         if files.is_empty() {
             return;
         }
@@ -1064,10 +1289,19 @@ impl FlowRun {
             .insert(worker_id.to_owned(), crate::tools::graph::patch::Patch { id: worker_id.to_owned(), deps: Default::default(), files });
     }
 
+    /// Clear accumulated worker patches and base snapshots at the start of each
+    /// `LoopUntil` round so stale patches from prior rounds do not bleed into
+    /// later rounds' `p-ddmin` localization.
+    pub(super) fn reset_worker_patches(&self) {
+        let mut state = self.lock();
+        state.patch_base.clear();
+        state.worker_patches.clear();
+    }
+
     /// Run zero-token `p-ddmin` localization over merged parallel worker patches when
     /// a `RunTests` or `Build` node fails after >= 2 isolated workers merged.
-    pub(crate) fn localize_test_failure(&self, node: &NodePath, cwd: &Path, kind: &NodeKind) -> Option<String> {
-        if !super::localize::pddmin_enabled() {
+    pub(crate) fn localize_test_failure(&self, node: &NodePath, cwd: &Path, kind: &NodeKind, abort: &AbortSignal) -> Option<String> {
+        if !super::localize::pddmin_enabled() || abort.is_aborted() || self.abort.is_aborted() {
             return None;
         }
         let (base, patches) = {
@@ -1092,7 +1326,8 @@ impl FlowRun {
             }
             _ => return None,
         };
-        let res = super::localize::localize_in_temp_workspace(cwd, base, patches, &command, 12)?;
+        let res =
+            super::localize::localize_in_temp_workspace(cwd, base, patches, &command, 12, super::localize::DEFAULT_PROBE_TIMEOUT, abort)?;
         super::trace::emit_pddmin(Some(node), &res.culprits, res.probes, res.total_workers, res.elapsed_ms);
         Some(res.diagnostic_block)
     }
@@ -1129,14 +1364,25 @@ impl FlowRun {
         }
     }
 
-    /// Wait for all: one more input arrived this round.
+    /// Wait for all: one more input arrived cleanly this round.
     fn join(&self, node: &NodePath, port: &str, payload: &Payload) {
+        self.record_join_slot(node, port, JoinSlot::Clean(payload.clone()));
+    }
+
+    /// Wait for all: an upstream isolated worker failed to merge cleanly
+    /// (`Conflict`, `Held`, `Failed`, or `Unmerged`), so this round must not
+    /// fire downstream command/commit/test nodes.
+    fn join_blocked(&self, hop: &Hop, from: Option<NodePath>, reason: &str) {
+        self.record_join_slot(&hop.to, &hop.port, JoinSlot::Blocked { from, reason: reason.to_owned() });
+    }
+
+    fn record_join_slot(&self, node: &NodePath, port: &str, slot: JoinSlot) {
         let wired = self.wired_lanes(node);
         let complete = {
             let mut state = self.lock();
             state.reached.insert(node.clone());
             let round = state.joins.entry(node.clone()).or_default();
-            round.insert(port.to_owned(), payload.clone());
+            round.insert(port.to_owned(), slot);
             let arrived = wired.iter().filter(|lane| round.contains_key(*lane)).count();
             if arrived >= wired.len() {
                 let all = std::mem::take(round);
@@ -1146,7 +1392,53 @@ impl FlowRun {
             }
         };
         match complete {
-            Ok(all) => {
+            Ok(slots) => {
+                let blocked: Vec<String> = slots
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        JoinSlot::Blocked { from, reason } => Some(match from {
+                            Some(from) => format!("{}: {reason}", self.title(from)),
+                            None => reason.clone(),
+                        }),
+                        JoinSlot::Clean(_) => None,
+                    })
+                    .collect();
+                if !blocked.is_empty() {
+                    let summary = blocked.join("; ");
+                    let pass_branches: Vec<Hop> = self
+                        .ordered(self.hops(node, "then"))
+                        .into_iter()
+                        .filter(|hop| {
+                            hop.kind == WireKind::RunsNext
+                                && self
+                                    .node(&hop.to)
+                                    .is_some_and(|n| matches!(n.kind, NodeKind::Branch { condition: dove_flow::Condition::Passed }))
+                        })
+                        .collect();
+                    let total_runs_next = self.hops(node, "then").iter().filter(|h| h.kind == WireKind::RunsNext).count();
+                    let all_then_handled = !pass_branches.is_empty() && pass_branches.len() == total_runs_next;
+                    self.set_node(node, NodeState::Failed(summary.as_str().into()), None);
+                    if !all_then_handled {
+                        self.fail(format!("{}: {summary}", self.title(node)));
+                    }
+                    if !pass_branches.is_empty() {
+                        let failed_payload =
+                            Payload { from: Some(node.clone()), text: summary, data: None, files: Vec::new(), ok: Some(false) };
+                        for hop in pass_branches {
+                            self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(failed_payload.clone());
+                            self.pulse(&hop, Pulse::Token, self.token_label(node, "then", &failed_payload), &failed_payload);
+                            self.next(&hop, &failed_payload);
+                        }
+                    }
+                    return;
+                }
+                let all: Vec<Payload> = slots
+                    .into_iter()
+                    .filter_map(|slot| match slot {
+                        JoinSlot::Clean(payload) => Some(payload),
+                        JoinSlot::Blocked { .. } => None,
+                    })
+                    .collect();
                 let joined = self.joined(node, &all);
                 self.set_node(node, NodeState::Done, Some(format!("{} of {} arrived", all.len(), wired.len())));
                 self.fire(node, "all", &joined);
@@ -1181,9 +1473,102 @@ impl FlowRun {
         self.spawn_entered(node, port, payload);
     }
 
-    fn defer_activate(&self, deferred: &mut Vec<(NodePath, String, Payload)>, node: NodePath, port: String, payload: Payload) {
+    fn defer_activate(&self, deferred: &mut Vec<DeferredAction>, from: NodePath, node: NodePath, port: String, payload: Payload) {
         self.enter(&node);
-        deferred.push((node, port, payload));
+        deferred.push(DeferredAction::Activate { from, node, port, payload });
+    }
+
+    /// Execute one deferred post-merge action after a clean merge.
+    fn run_deferred_clean(&self, action: DeferredAction) {
+        match action {
+            DeferredAction::DeliverWaitForAll { hop, payload } => {
+                self.deliver(&hop, &payload);
+                self.leave(&hop.to);
+            }
+            DeferredAction::GiveWork { hop, payload, .. } => {
+                self.give_work(&hop, &payload);
+                self.leave(&hop.to);
+            }
+            DeferredAction::Activate { node, port, payload, .. } => {
+                self.spawn_entered(node, port, payload);
+            }
+            DeferredAction::RunsNext { from, port, hop, payload, sync_tool } => {
+                let is_entry = Some(&hop.to) == self.compiled.entry.as_ref();
+                if is_entry || hop.retry.is_some() {
+                    self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &payload), &payload);
+                    self.next(&hop, &payload);
+                    self.leave(&hop.to);
+                    return;
+                }
+                match self.check_join_status(&hop) {
+                    JoinCheck::Blocked => {
+                        self.leave(&hop.to);
+                    }
+                    JoinCheck::Waiting => {
+                        self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &payload), &payload);
+                        self.leave(&hop.to);
+                    }
+                    JoinCheck::NotAJoin | JoinCheck::Ready => {
+                        self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &payload), &payload);
+                        if sync_tool {
+                            let cwd = self.cx.cwd.clone();
+                            let ran = catch_unwind(AssertUnwindSafe(|| {
+                                for (out, payload) in self.exec(&hop.to, &hop.port, &payload, &cwd, &self.abort) {
+                                    self.fire(&hop.to, &out, &payload);
+                                }
+                            }));
+                            if ran.is_err() {
+                                self.set_node(&hop.to, NodeState::Failed("crashed".into()), None);
+                                self.fail(format!("{} crashed", self.title(&hop.to)));
+                            }
+                            self.leave(&hop.to);
+                        } else {
+                            self.spawn_entered(hop.to, hop.port, payload);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Halt one deferred post-merge action because the upstream isolated worker
+    /// did not merge cleanly (`Conflict`, `Held`, `Failed`, or `Unmerged`).
+    fn halt_deferred_blocked(&self, action: DeferredAction, reason: &str, failed_sources: &mut HashSet<NodePath>) {
+        match action {
+            DeferredAction::DeliverWaitForAll { hop, payload } => {
+                self.join_blocked(&hop, payload.from, reason);
+                self.leave(&hop.to);
+            }
+            DeferredAction::RunsNext { from, port, hop, .. } => {
+                let is_pass_branch = !self.is_exec_join(&hop)
+                    && self.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::Branch { condition: dove_flow::Condition::Passed }));
+                if is_pass_branch {
+                    let failed_payload =
+                        Payload { from: Some(from.clone()), text: reason.to_owned(), data: None, files: Vec::new(), ok: Some(false) };
+                    self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(failed_payload.clone());
+                    self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &failed_payload), &failed_payload);
+                    self.spawn_entered(hop.to, hop.port, failed_payload);
+                    return;
+                }
+                self.block_exec_join(&hop, &from, reason);
+                if failed_sources.insert(from.clone()) {
+                    self.fail(format!("{}: {reason}", self.title(&from)));
+                }
+                self.leave(&hop.to);
+            }
+            DeferredAction::GiveWork { from, hop, .. } => {
+                if failed_sources.insert(from.clone()) {
+                    self.fail(format!("{}: {reason}", self.title(&from)));
+                }
+                self.leave(&hop.to);
+            }
+            DeferredAction::Activate { from, node, .. } => {
+                if failed_sources.insert(from.clone()) {
+                    self.fail(format!("{}: {reason}", self.title(&from)));
+                }
+                self.leave(&node);
+            }
+        }
     }
 
     fn spawn_entered(&self, node: NodePath, port: String, payload: Payload) {
@@ -1695,6 +2080,25 @@ impl FlowRun {
         crate::subagent::policy::Measure::since(&self.cx.cwd, self.base.get().and_then(Option::as_ref))
     }
 
+    /// Paths (relative to the repository root) created, modified, or deleted by
+    /// this flow run since its baseline snapshot — never pre-existing untracked
+    /// or dirty files. Used by `Commit` and `OpenPullRequest` instead of blind
+    /// `git add -A`.
+    pub(crate) fn flow_changed_paths(&self, repo_root: &Path) -> Result<Vec<String>, String> {
+        use crate::subagent::policy::{Measure, UNTRACKED_MAX};
+        if self.base.get().is_none() {
+            self.measure_from(None);
+        }
+        match Measure::since(repo_root, self.base.get().and_then(Option::as_ref)) {
+            Measure::Change(change) => Ok(change.paths),
+            Measure::TooManyUntracked(untracked) => Err(format!(
+                "Cannot safely stage flow changes: the repository has {untracked} untracked files (over {UNTRACKED_MAX}), \
+                 too many to diff against the run baseline. Add generated directories to .gitignore."
+            )),
+            Measure::Unmeasured => Err("Cannot determine flow changes: no git repository baseline is available.".to_owned()),
+        }
+    }
+
     /// The run has changed `files` so far (`Self::measure`'s count), what
     /// its end reports and the chat keeps.
     pub(crate) fn note_changed(&self, files: usize) {
@@ -1876,7 +2280,7 @@ impl FlowRun {
     }
 
     /// An activation failed with nothing wired to take the failure.
-    pub(super) fn fail(&self, reason: String) {
+    pub(crate) fn fail(&self, reason: String) {
         log::info!("flow run {}: {reason}", self.id);
         self.lock().failures.push(reason);
     }
@@ -2430,6 +2834,21 @@ impl FlowRun {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Tool nodes executed synchronously in the main repo root right after
+/// `isolation.finish()` so blocking `task` callers and `RunMode::Entry` turns
+/// observe completed repo side-effects (e.g. a commit on `HEAD`) before returning.
+fn is_sync_post_merge_tool(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Commit { .. }
+            | NodeKind::OpenPullRequest { .. }
+            | NodeKind::RunCommand { .. }
+            | NodeKind::RunTests { .. }
+            | NodeKind::Build { .. }
+            | NodeKind::McpTool { .. }
+    )
 }
 
 /// The nodes' last states as `flow_runs.nodes` keeps them:

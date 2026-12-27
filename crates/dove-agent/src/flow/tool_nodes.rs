@@ -4,7 +4,8 @@
 //! shown as a tool item in the chat. Owned by the interpreter slice.
 
 use std::{
-    path::Path,
+    collections::HashSet,
+    path::{Path, PathBuf},
     process::Command as Process,
     sync::{Arc, Mutex, PoisonError},
     time::Instant,
@@ -86,7 +87,7 @@ pub(super) fn run(
     };
     if !ok
         && matches!(kind, NodeKind::RunTests { .. } | NodeKind::Build { .. })
-        && let Some(pddmin_diag) = run.localize_test_failure(path, cwd, kind)
+        && let Some(pddmin_diag) = run.localize_test_failure(path, cwd, kind, abort)
     {
         text = format!("{pddmin_diag}\n\n{text}");
     }
@@ -149,10 +150,71 @@ fn outcome_line(text: &str, ok: bool) -> String {
 
 /// What the pull-request node runs, as it is approved: judged as this
 /// command line, so its push asks like any other.
-const PR_COMMAND: &str = "git add -A && git switch -c <branch> && git commit && git push -u origin <branch> && gh pr create";
+const PR_COMMAND: &str = "git add -- <files> && git switch -c <branch> && git commit && git push -u origin <branch> && gh pr create";
+
+/// Max path arguments passed on one git command line (keeps well below OS ARG_MAX).
+const GIT_PATH_CHUNK: usize = 200;
+
+fn run_process(program: &Path, cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Process::new(program);
+    dove_os::spawn::quiet(&mut cmd);
+    let output = cmd.args(args).current_dir(cwd).output().map_err(|error| format!("can't run {}: {error}", program.display()))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    if output.status.success() { Ok(text) } else { Err(text.trim().to_owned()) }
+}
+
+/// Stage ONLY the paths created, modified, or deleted by `run` since its baseline
+/// snapshot (never running blind `git add -A` that would sweep unrelated
+/// pre-existing untracked or dirty files). Returns `(repo_root, staged_paths)`.
+fn stage_flow_changes(run: &FlowRun, git: &Path, cwd: &Path) -> Result<(PathBuf, Vec<String>), String> {
+    let top = PathBuf::from(run_process(git, cwd, &["rev-parse", "--show-toplevel"])?.trim());
+    let changed = run.flow_changed_paths(&top)?;
+    if changed.is_empty() {
+        return Ok((top, Vec::new()));
+    }
+    let tracked_raw = run_process(git, &top, &["ls-files", "-z"])?;
+    let tracked: HashSet<&str> = tracked_raw.split('\0').filter(|p| !p.is_empty()).collect();
+    // Skip files that were untracked at baseline and deleted during the run:
+    // git doesn't track them and passing a non-existent untracked path to
+    // `git add` fails with `did not match any files`.
+    let stage_paths: Vec<String> =
+        changed.into_iter().filter(|rel| top.join(rel).symlink_metadata().is_ok() || tracked.contains(rel.as_str())).collect();
+    for chunk in stage_paths.chunks(GIT_PATH_CHUNK) {
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+        args.extend(["--literal-pathspecs", "add", "-A", "--"]);
+        args.extend(chunk.iter().map(String::as_str));
+        run_process(git, &top, &args)?;
+    }
+    Ok((top, stage_paths))
+}
+
+fn diff_staged_stat(git: &Path, top: &Path, stage_paths: &[String]) -> Result<String, String> {
+    if stage_paths.is_empty() {
+        return Ok(String::new());
+    }
+    if stage_paths.len() <= GIT_PATH_CHUNK {
+        let mut args: Vec<&str> = Vec::with_capacity(stage_paths.len() + 5);
+        args.extend(["--literal-pathspecs", "diff", "--staged", "--stat", "--"]);
+        args.extend(stage_paths.iter().map(String::as_str));
+        run_process(git, top, &args)
+    } else {
+        run_process(git, top, &["diff", "--staged", "--stat"])
+    }
+}
+
+fn commit_staged_paths(git: &Path, top: &Path, message: &str, stage_paths: &[String]) -> Result<String, String> {
+    if !stage_paths.is_empty() && stage_paths.len() <= GIT_PATH_CHUNK {
+        let mut args: Vec<&str> = Vec::with_capacity(stage_paths.len() + 5);
+        args.extend(["--literal-pathspecs", "commit", "-m", message, "--"]);
+        args.extend(stage_paths.iter().map(String::as_str));
+        run_process(git, top, &args)
+    } else {
+        run_process(git, top, &["commit", "-m", message])
+    }
+}
 
 /// Open a pull request for what the run changed: a new branch unless on
-/// one known not to be the default, a commit of the working tree (message
+/// one known not to be the default, a commit of the flow's changes (message
 /// written by the light model), push, then `gh pr create`. The PR's URL is
 /// the output.
 fn open_pull_request(
@@ -179,18 +241,10 @@ fn open_pull_request(
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
-    let exec = |program: &Path, args: &[&str]| -> Result<String, String> {
-        let output = Process::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .map_err(|error| format!("can't run {}: {error}", program.display()))?;
-        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        if output.status.success() { Ok(text) } else { Err(text.trim().to_owned()) }
-    };
+    let exec = |program: &Path, args: &[&str]| run_process(program, cwd, args);
     let result = (|| -> Result<String, String> {
-        exec(&git, &["add", "-A"])?;
-        let staged = exec(&git, &["diff", "--staged", "--stat"])?;
+        let (top, stage_paths) = stage_flow_changes(run, &git, cwd)?;
+        let staged = diff_staged_stat(&git, &top, &stage_paths)?;
         let message = if staged.trim().is_empty() {
             None
         } else {
@@ -215,7 +269,7 @@ fn open_pull_request(
         };
         if let Some(message) = &message {
             item.progress(run, &format!("{}\n", first_line(message, "")));
-            exec(&git, &["commit", "-m", message.trim()])?;
+            commit_staged_paths(&git, &top, message.trim(), &stage_paths)?;
         }
         item.progress(run, &exec(&git, &["push", "-u", "origin", &branch])?);
         let body = tail(changes.text.trim(), 6000).to_owned();
@@ -316,9 +370,10 @@ fn run_tool(run: &FlowRun, tool: &dyn Tool, args: Json, title: &str, item: &Item
     tool.run(args, &cx)
 }
 
-/// Commit: `git add -A`, then a commit with the templated message or one
-/// the light model writes from the staged diff and the run's results;
-/// optionally a push. Approved as a command (exec tier).
+/// Commit: stage only paths created, modified, or deleted by this flow run
+/// (never sweeping pre-existing untracked files), then commit with the
+/// templated message or one the light model writes from the staged diff and the
+/// run's results; optionally push. Approved as a command (exec tier).
 fn commit(
     run: &FlowRun,
     title: &str,
@@ -329,20 +384,19 @@ fn commit(
     abort: &AbortSignal,
 ) -> (bool, String, Option<Json>) {
     let item = Item::new(run, title, ToolKind::Execute);
-    let command = if push { "git add -A && git commit && git push" } else { "git add -A && git commit" };
+    let command = if push { "git add -- <files> && git commit && git push" } else { "git add -- <files> && git commit" };
     let tier = ToolTier { tier: Tier::Exec, override_reason: None };
     if let Err(error) = approve(run, "bash", &json!({ "command": command }), &tier, title, Some(command.to_owned()), &item.call.id, abort) {
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
-    let git = |args: &[&str]| -> Result<String, String> {
-        let output = Process::new("git").args(args).current_dir(cwd).output().map_err(|error| format!("can't run git: {error}"))?;
-        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        if output.status.success() { Ok(text) } else { Err(text.trim().to_owned()) }
-    };
+    let git_bin = dove_os::paths::find_program("git").unwrap_or_else(|| PathBuf::from("git"));
     let result = (|| -> Result<String, String> {
-        git(&["add", "-A"])?;
-        let staged = git(&["diff", "--staged", "--stat"])?;
+        let (top, stage_paths) = stage_flow_changes(run, &git_bin, cwd)?;
+        if stage_paths.is_empty() {
+            return Err("Nothing to commit: the flow made no changes.".to_owned());
+        }
+        let staged = diff_staged_stat(&git_bin, &top, &stage_paths)?;
         if staged.trim().is_empty() {
             return Err("Nothing to commit: the working tree has no changes.".to_owned());
         }
@@ -352,10 +406,10 @@ fn commit(
         };
         let message = if message.trim().is_empty() { format!("{}: changes", run.compiled.flow.name) } else { message };
         item.progress(run, &format!("{}\n", first_line(&message, "")));
-        git(&["commit", "-m", message.trim()])?;
-        let head = git(&["log", "-1", "--format=%h %s"])?;
+        commit_staged_paths(&git_bin, &top, message.trim(), &stage_paths)?;
+        let head = run_process(&git_bin, &top, &["log", "-1", "--format=%h %s"])?;
         if push {
-            let pushed = git(&["push"])?;
+            let pushed = run_process(&git_bin, &top, &["push"])?;
             item.progress(run, &pushed);
         }
         Ok(head.trim().to_owned())

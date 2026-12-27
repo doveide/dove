@@ -2600,3 +2600,638 @@ fn unsafe_flow_is_blocked_by_default_and_runs_only_with_allow_unsafe_flow() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn git_output(cwd: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn configure_git_identity(cwd: &Path) {
+    git(cwd, &["config", "user.name", "Test"]);
+    git(cwd, &["config", "user.email", "test@example.invalid"]);
+}
+
+/// Issue #883 (1): `TeamLead -> Coder(ownWorktree: true, merge: "patch") -> Commit`
+/// must defer `Commit` until after `isolation.finish()` merges `feature.py` into the
+/// main repository so `feature.py` survives and the commit lands on main repo `HEAD`.
+#[test]
+fn isolated_worker_defers_commit_until_post_merge_on_main_head() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            if results(ctx).is_empty() {
+                return tool(
+                    "task",
+                    json!({
+                        "context": "Delegate feature.py to coder.",
+                        "blocking": true,
+                        "tasks": [{ "name": "Coder1", "agent": "coder", "task": "Write feature.py." }]
+                    }),
+                );
+            }
+            return answer("Done.");
+        }
+        if results(ctx).is_empty() {
+            return tool("write", json!({ "path": "feature.py", "content": "ANSWER = 42\n" }));
+        }
+        tool("yield", json!({ "result": "wrote feature.py" }))
+    };
+    let flow = small_flow(
+        "Premerge commit",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Flock", "model": "anthropic/claude-opus-5-5", "purpose": "Lead." },
+            {
+                "id": "coder",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "Coder",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles"] },
+                "limits": { "ownWorktree": true, "merge": "patch" },
+                "purpose": "Writes feature.py."
+            },
+            {
+                "id": "commit",
+                "at": [0, 0],
+                "kind": "commit",
+                "message": { "type": "template", "text": "feat: isolated coder change" },
+                "push": false
+            },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "handsWorkTo", ("lead", "hands"), ("coder", "task")),
+            wire("w4", "runsNext", ("coder", "then"), ("commit", "run")),
+            wire("w5", "runsNext", ("lead", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+    configure_git_identity(&project);
+    h.prompt("Write feature.py and commit it.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    assert_eq!(std::fs::read_to_string(project.join("feature.py")).unwrap().replace("\r\n", "\n"), "ANSWER = 42\n");
+    let log = git_output(&project, &["log", "--stat", "-n", "2"]);
+    assert!(log.contains("feat: isolated coder change"), "commit must land on main repo HEAD:\n{log}");
+    assert!(log.contains("feature.py"), "feature.py must be in the main repo commit:\n{log}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #883 (1): Non-retry repo-level tool nodes (`RunCommand`, `RunTests`, `Build`)
+/// wired after an isolated worker must run in the main repository root after merge,
+/// not inside the ephemeral worktree.
+#[test]
+fn isolated_worker_defers_non_retry_tool_node_to_main_repo() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            if results(ctx).is_empty() {
+                return tool(
+                    "task",
+                    json!({
+                        "context": "Write feature.py.",
+                        "blocking": true,
+                        "tasks": [{ "name": "Coder1", "agent": "coder", "task": "Write feature.py." }]
+                    }),
+                );
+            }
+            return answer("Done.");
+        }
+        if results(ctx).is_empty() {
+            return tool("write", json!({ "path": "feature.py", "content": "OK = True\n" }));
+        }
+        tool("yield", json!({ "result": "wrote feature.py" }))
+    };
+    let inspect_cmd = match crate::tools::bash::shell().kind {
+        crate::tools::bash::ShellKind::Bash => "pwd > ran_in.txt && cat feature.py",
+        crate::tools::bash::ShellKind::PowerShell => {
+            "[IO.File]::WriteAllText((Join-Path (Get-Location) 'ran_in.txt'), (Get-Location).Path); Get-Content feature.py"
+        }
+    };
+    let flow = small_flow(
+        "Isolated into non-retry RunCommand",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Flock", "model": "anthropic/claude-opus-5-5", "purpose": "Lead." },
+            {
+                "id": "coder",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "Coder",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles"] },
+                "limits": { "ownWorktree": true, "merge": "patch" },
+                "purpose": "Writes feature.py."
+            },
+            { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Inspect merged", "command": inspect_cmd },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "handsWorkTo", ("lead", "hands"), ("coder", "task")),
+            wire("w4", "runsNext", ("coder", "then"), ("cmd", "run")),
+            wire("w5", "runsNext", ("lead", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+    h.prompt("Write feature.py and inspect.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    let ran_in = std::fs::read_to_string(project.join("ran_in.txt")).expect("RunCommand must run in main repo");
+    assert!(!ran_in.contains("worktrees"), "RunCommand ran inside ephemeral worktree: {ran_in}");
+    assert_eq!(std::fs::read_to_string(project.join("feature.py")).unwrap().replace("\r\n", "\n"), "OK = True\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #883 (2): When parallel isolated workers conflict on `shared.py`,
+/// `WaitForAll` must halt and NEVER execute downstream `RunCommand` under BOTH
+/// `merge: "patch"` and `merge: "markers"`.
+#[test]
+fn parallel_isolated_conflict_halts_wait_for_all_downstream_in_patch_and_markers_modes() {
+    for merge_mode in ["patch", "markers"] {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_s = barrier.clone();
+        let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            let name = me(ctx).to_ascii_lowercase();
+            if results(ctx).is_empty() {
+                let content = if name.starts_with("workera") { "VAL = 'from_A'\n" } else { "VAL = 'from_B'\n" };
+                return tool("write", json!({ "path": "shared.py", "content": content, "overwrite": true }));
+            }
+            barrier_s.wait();
+            tool("yield", json!({ "result": format!("wrote {name}") }))
+        };
+        let flow = small_flow(
+            &format!("Conflict {merge_mode}"),
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+                {
+                    "id": "wa",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "WorkerA",
+                    "model": "anthropic/claude-opus-5-5",
+                    "tools": { "builtin": ["editFiles"] },
+                    "limits": { "ownWorktree": true, "merge": merge_mode },
+                    "purpose": "Edits shared.py."
+                },
+                {
+                    "id": "wb",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "WorkerB",
+                    "model": "anthropic/claude-opus-5-5",
+                    "tools": { "builtin": ["editFiles"] },
+                    "limits": { "ownWorktree": true, "merge": merge_mode },
+                    "purpose": "Edits shared.py."
+                },
+                { "id": "join", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+                {
+                    "id": "cmd",
+                    "at": [0, 0],
+                    "kind": "runCommand",
+                    "title": "Publish",
+                    "command": "echo RAN_AFTER_CONFLICT > downstream_ran.txt"
+                },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+                wire("w3", "handsWorkTo", ("par", "a"), ("wa", "task")),
+                wire("w4", "handsWorkTo", ("par", "b"), ("wb", "task")),
+                wire("w5", "results", ("wa", "result"), ("join", "a")),
+                wire("w6", "results", ("wb", "result"), ("join", "b")),
+                wire("w7", "runsNext", ("join", "then"), ("cmd", "run")),
+                wire("w8", "runsNext", ("cmd", "then"), ("r", "report")),
+            ]),
+        );
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+        setup.mcp = false;
+        let mut h = Harness::start(setup);
+        let project = h.dir.join("project");
+        std::fs::write(project.join("shared.py"), "VAL = 'base'\n").unwrap();
+        git(&project, &["add", "shared.py"]);
+        git(&project, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add shared.py"]);
+
+        h.prompt("Edit shared.py in parallel.");
+        let outcome = h.until_finished(1);
+        assert!(
+            matches!(&outcome, RunOutcome::Failure(reason) if reason.contains("conflict")),
+            "mode={merge_mode}: expected conflict failure, got {outcome:?}; flow={:#?}",
+            h.flow()
+        );
+        assert!(
+            !project.join("downstream_ran.txt").exists(),
+            "mode={merge_mode}: downstream RunCommand must NEVER run after Merged::Conflict!"
+        );
+        assert!(
+            h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Failed(msg), .. } if &**node == "join" && msg.contains("conflict"))),
+            "mode={merge_mode}: WaitForAll must report Failed with conflict reason: {:#?}",
+            h.flow()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #883 (2): Direct `RunsNext` parallel joins halt on `Merged::Conflict`
+/// even when the conflicting worker finishes BEFORE the clean worker, and
+/// `merge: "review"` (`Merged::Held`) halts downstream `Commit`/`RunCommand`.
+#[test]
+fn conflict_and_held_merge_halt_direct_join_and_downstream_commit() {
+    // Part A: Direct RunsNext join where WorkerA hits conflict FIRST (main moved)
+    // and WorkerB merges cleanly SECOND -> RunCommand must still NOT execute.
+    {
+        let project_ref: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+        let project_s = project_ref.clone();
+        let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            let name = me(ctx).to_ascii_lowercase();
+            if name.starts_with("workera") {
+                if results(ctx).is_empty() {
+                    // Mutate main repo after worktree creation so WorkerA hits conflict immediately.
+                    if let Some(proj) = project_s.lock().unwrap().as_ref() {
+                        std::fs::write(proj.join("shared.py"), "VAL = 'main_moved'\n").unwrap();
+                    }
+                    return tool("write", json!({ "path": "shared.py", "content": "VAL = 'worker_a'\n", "overwrite": true }));
+                }
+                return tool("yield", json!({ "result": "A done" }));
+            }
+            if results(ctx).is_empty() {
+                std::thread::sleep(Duration::from_millis(120));
+                return tool("write", json!({ "path": "clean_b.py", "content": "B = 1\n" }));
+            }
+            tool("yield", json!({ "result": "B done" }))
+        };
+        let flow = small_flow(
+            "Direct join conflict first",
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+                {
+                    "id": "wa",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "WorkerA",
+                    "model": "anthropic/claude-opus-5-5",
+                    "tools": { "builtin": ["editFiles"] },
+                    "limits": { "ownWorktree": true, "merge": "patch" },
+                    "purpose": "Edits shared.py."
+                },
+                {
+                    "id": "wb",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "WorkerB",
+                    "model": "anthropic/claude-opus-5-5",
+                    "tools": { "builtin": ["editFiles"] },
+                    "limits": { "ownWorktree": true, "merge": "patch" },
+                    "purpose": "Writes clean_b.py."
+                },
+                { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Deploy", "command": "echo BAD > direct_join_ran.txt" },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+                wire("w3", "handsWorkTo", ("par", "a"), ("wa", "task")),
+                wire("w4", "handsWorkTo", ("par", "b"), ("wb", "task")),
+                wire("w5", "runsNext", ("wa", "then"), ("cmd", "run")),
+                wire("w6", "runsNext", ("wb", "then"), ("cmd", "run")),
+                wire("w7", "runsNext", ("cmd", "then"), ("r", "report")),
+            ]),
+        );
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+        setup.mcp = false;
+        let mut h = Harness::start(setup);
+        let project = h.dir.join("project");
+        std::fs::write(project.join("shared.py"), "VAL = 'base'\n").unwrap();
+        git(&project, &["add", "shared.py"]);
+        git(&project, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add shared.py"]);
+        *project_ref.lock().unwrap() = Some(project.clone());
+
+        h.prompt("Run parallel direct join.");
+        let outcome = h.until_finished(1);
+        assert!(matches!(&outcome, RunOutcome::Failure(msg) if msg.contains("conflict")), "{outcome:?}");
+        assert!(!project.join("direct_join_ran.txt").exists(), "direct join RunCommand must halt when first arm conflicted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Part B: `merge: "review"` (`Merged::Held`) wired to `Commit` halts `Commit`.
+    {
+        let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            if !has_tool(ctx, "yield") {
+                if results(ctx).is_empty() {
+                    return tool(
+                        "task",
+                        json!({
+                            "context": "Write held.py.",
+                            "blocking": true,
+                            "tasks": [{ "name": "Coder1", "agent": "coder", "task": "Write held.py." }]
+                        }),
+                    );
+                }
+                return answer("Done.");
+            }
+            if results(ctx).is_empty() {
+                return tool("write", json!({ "path": "held.py", "content": "HELD = 1\n" }));
+            }
+            tool("yield", json!({ "result": "wrote held.py" }))
+        };
+        let flow = small_flow(
+            "Held review halts commit",
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Flock", "model": "anthropic/claude-opus-5-5", "purpose": "Lead." },
+                {
+                    "id": "coder",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "Coder",
+                    "model": "anthropic/claude-opus-5-5",
+                    "tools": { "builtin": ["editFiles"] },
+                    "limits": { "ownWorktree": true, "merge": "review" },
+                    "purpose": "Writes held.py."
+                },
+                {
+                    "id": "commit",
+                    "at": [0, 0],
+                    "kind": "commit",
+                    "message": { "type": "template", "text": "feat: should not commit held work" },
+                    "push": false
+                },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+                wire("w3", "handsWorkTo", ("lead", "hands"), ("coder", "task")),
+                wire("w4", "runsNext", ("coder", "then"), ("commit", "run")),
+                wire("w5", "runsNext", ("lead", "then"), ("r", "report")),
+            ]),
+        );
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+        setup.mcp = false;
+        let mut h = Harness::start(setup);
+        let project = h.dir.join("project");
+        configure_git_identity(&project);
+
+        h.prompt("Write held.py.");
+        let outcome = h.until_finished(1);
+        assert!(matches!(&outcome, RunOutcome::Failure(msg) if msg.contains("held for review")), "{outcome:?}");
+        let log = git_output(&project, &["log", "--oneline"]);
+        assert!(!log.contains("should not commit held work"), "Commit must not run after Merged::Held:\n{log}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #883 (3): `Commit` must stage ONLY paths created, modified, or deleted
+/// by the flow run — never sweeping pre-existing untracked files, pre-existing
+/// dirty edits, or pre-existing staged changes, while cleanly handling spaces
+/// and deletions.
+#[test]
+fn commit_stages_only_flow_changes_ignoring_preexisting_untracked_and_dirty_files() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let step = results(ctx).len();
+        match step {
+            0 => tool("write", json!({ "path": "feature.py", "content": "OK = 1\n" })),
+            1 => tool("write", json!({ "path": "dir with spaces/my note [1].txt", "content": "spaced\n" })),
+            2 => tool("write", json!({ "path": "README.md", "content": "updated by flow\n", "overwrite": true })),
+            3 => tool("bash", json!({ "command": "rm obsolete.txt" })),
+            _ => {
+                if has_tool(ctx, "yield") {
+                    tool("yield", json!({ "result": "updated repo" }))
+                } else {
+                    answer("Updated repo.")
+                }
+            }
+        }
+    };
+    let flow = small_flow(
+        "Commit dirty tree",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            {
+                "id": "coder",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "Coder",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles", "terminal"] },
+                "limits": { "ownWorktree": false },
+                "purpose": "Edits files."
+            },
+            {
+                "id": "commit",
+                "at": [0, 0],
+                "kind": "commit",
+                "message": { "type": "template", "text": "feat: add feature" },
+                "push": false
+            },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("coder", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("coder", "task")),
+            wire("w3", "runsNext", ("coder", "then"), ("commit", "run")),
+            wire("w4", "runsNext", ("commit", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+    configure_git_identity(&project);
+    // Commit tracked baseline files, then create pre-existing untracked, dirty, and staged files.
+    std::fs::write(project.join("pre_dirty.txt"), "orig\n").unwrap();
+    std::fs::write(project.join("pre_staged.txt"), "orig\n").unwrap();
+    std::fs::write(project.join("obsolete.txt"), "remove me\n").unwrap();
+    git(&project, &["add", "pre_dirty.txt", "pre_staged.txt", "obsolete.txt"]);
+    git(&project, &["commit", "-q", "-m", "baseline files"]);
+
+    std::fs::write(project.join("untracked_secret.txt"), "DO_NOT_COMMIT_SECRET\n").unwrap();
+    std::fs::write(project.join("pre_dirty.txt"), "user local edit\n").unwrap();
+    std::fs::write(project.join("pre_staged.txt"), "user staged edit\n").unwrap();
+    git(&project, &["add", "pre_staged.txt"]);
+
+    h.prompt("Write feature.py and commit.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    let log = git_output(&project, &["log", "--stat", "-n", "1"]);
+    assert!(log.contains("feat: add feature"), "expected flow commit:\n{log}");
+    assert!(log.contains("feature.py"), "feature.py missing:\n{log}");
+    assert!(log.contains("dir with spaces/my note [1].txt"), "spaced filename missing:\n{log}");
+    assert!(log.contains("README.md"), "modified tracked file missing:\n{log}");
+    assert!(log.contains("obsolete.txt"), "deleted tracked file missing:\n{log}");
+    assert!(!log.contains("untracked_secret.txt"), "Commit swept pre-existing untracked_secret.txt!\n{log}");
+    assert!(!log.contains("pre_dirty.txt"), "Commit swept pre-existing dirty edit!\n{log}");
+    assert!(!log.contains("pre_staged.txt"), "Commit swept pre-existing staged edit!\n{log}");
+
+    let status = git_output(&project, &["status", "--short"]);
+    assert!(status.contains("?? untracked_secret.txt"), "untracked_secret.txt should stay untracked:\n{status}");
+    assert!(status.contains("M pre_dirty.txt"), "pre_dirty.txt should stay modified:\n{status}");
+    assert!(status.contains("M  pre_staged.txt"), "pre_staged.txt should stay staged:\n{status}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #883 (4): `LoopUntil` must reset `worker_patches` each round so stale
+/// patches from round 1 do not bleed into round 2, and `p-ddmin` must localize
+/// a worker whose fault is deleting a required file (`ch.theirs == None`).
+#[test]
+fn loop_until_resets_worker_patches_each_round_and_localizes_deletions() {
+    let round_a = Arc::new(AtomicUsize::new(0));
+    let round_b = Arc::new(AtomicUsize::new(0));
+    let round_a_s = round_a.clone();
+    let round_b_s = round_b.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workera") {
+            if results(ctx).is_empty() {
+                let r = round_a_s.fetch_add(1, Ordering::SeqCst) + 1;
+                return tool("write", json!({ "path": format!("clean_a_{r}.txt"), "content": format!("ok {r}\n") }));
+            }
+            return tool("yield", json!({ "result": "A done" }));
+        }
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                let r = round_b_s.fetch_add(1, Ordering::SeqCst) + 1;
+                if r == 1 {
+                    return tool("write", json!({ "path": "bad_flag.txt", "content": "FAIL_R1\n" }));
+                }
+                // Round 2: delete required.txt (ch.theirs == None).
+                return tool("bash", json!({ "command": "rm required.txt" }));
+            }
+            return tool("yield", json!({ "result": "B done" }));
+        }
+        panic!("unexpected agent {name}");
+    };
+    let (test_cmd, cleanup_cmd) = match crate::tools::bash::shell().kind {
+        crate::tools::bash::ShellKind::Bash => {
+            ("test ! -f bad_flag.txt && test -f required.txt", "printf '%s\\n===ROUND===\\n' {input} >> diags.txt && rm -f bad_flag.txt")
+        }
+        crate::tools::bash::ShellKind::PowerShell => (
+            "if (Test-Path bad_flag.txt) { exit 1 } elseif (Test-Path required.txt) { exit 0 } else { exit 1 }",
+            "Add-Content -Path diags.txt -Value ({input} + \"`n===ROUND===\"); if (Test-Path bad_flag.txt) { Remove-Item -Force bad_flag.txt }",
+        ),
+    };
+    let flow = small_flow(
+        "LoopUntil p-ddmin reset and deletion",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lp", "at": [0, 0], "kind": "loopUntil", "condition": { "type": "passed" }, "maxRounds": 2 },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            {
+                "id": "wa",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "WorkerA",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles"] },
+                "limits": { "ownWorktree": true, "merge": "patch" },
+                "purpose": "Edits clean_a."
+            },
+            {
+                "id": "wb",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "WorkerB",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles", "terminal"] },
+                "limits": { "ownWorktree": true, "merge": "patch" },
+                "purpose": "Edits or deletes files."
+            },
+            { "id": "join", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+            { "id": "tst", "at": [0, 0], "kind": "runTests", "title": "Check files", "command": test_cmd },
+            { "id": "clean", "at": [0, 0], "kind": "runCommand", "title": "Record and reset", "command": cleanup_cmd },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lp", "start")),
+            wire("w2", "runsNext", ("lp", "body"), ("par", "start")),
+            wire("w3", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w4", "handsWorkTo", ("par", "a"), ("wa", "task")),
+            wire("w5", "handsWorkTo", ("par", "b"), ("wb", "task")),
+            wire("w6", "results", ("wa", "result"), ("join", "a")),
+            wire("w7", "results", ("wb", "result"), ("join", "b")),
+            wire("w8", "runsNext", ("join", "then"), ("tst", "check")),
+            wire("w9", "runsNext", ("tst", "then"), ("clean", "run")),
+            wire("w9o", "results", ("tst", "output"), ("clean", "input")),
+            wire("w9p", "results", ("tst", "passed"), ("lp", "value")),
+            wire("w9n", "runsNext", ("clean", "then"), ("lp", "again")),
+            wire("w10", "runsNext", ("lp", "gaveUp"), ("r", "report")),
+            wire("w11", "runsNext", ("lp", "done"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+    std::fs::write(project.join("required.txt"), "keep\n").unwrap();
+    git(&project, &["add", "required.txt"]);
+    git(&project, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add required.txt"]);
+
+    h.prompt("Run loop.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    let diags = std::fs::read_to_string(project.join("diags.txt")).expect("diags.txt written");
+    let rounds: Vec<&str> = diags.split("===ROUND===").map(str::trim).filter(|s| !s.is_empty()).collect();
+    assert_eq!(rounds.len(), 2, "expected 2 rounds of diagnostics:\n{diags}");
+    assert!(
+        rounds[0].contains("[P-DDMIN FAULT LOCALIZATION") && rounds[0].contains("1 of 2 workers") && rounds[0].contains("Workerb1"),
+        "round 1 should isolate Workerb1 among 2 workers:\n{}",
+        rounds[0]
+    );
+    assert!(
+        rounds[1].contains("[P-DDMIN FAULT LOCALIZATION")
+            && rounds[1].contains("1 of 2 workers")
+            && rounds[1].contains("Workerb1-2")
+            && !rounds[1].contains("Workerb1\n")
+            && !rounds[1].contains("Workerb1,"),
+        "round 2 must reset stale round-1 patches (2 workers, not 4) and isolate deleting Workerb1-2:\n{}",
+        rounds[1]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

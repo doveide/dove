@@ -15,10 +15,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+use dove_llm::AbortSignal;
 
 use crate::tools::graph::{
     ddmin::PatchPoset,
@@ -27,6 +29,11 @@ use crate::tools::graph::{
 };
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default per-probe wall-clock timeout for `p-ddmin` test commands.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a running probe checks `try_wait`, `abort`, and its deadline.
+const PROBE_POLL: Duration = Duration::from_millis(25);
 
 /// Result of deterministic `p-ddmin` fault localization over parallel worker patches.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,25 +146,31 @@ impl Drop for TempDirGuard {
 /// Materialize each downward-closed patch ideal into a clean temporary staging copy of
 /// `repo_root` (excluding build/VCS artifacts) and run `test_command` to isolate failing
 /// parallel workers at **0 LLM tokens**.
+///
+/// Each shell probe is bounded by `probe_timeout` and observes `abort`, terminating the
+/// child process group immediately on timeout or cancellation.
 pub fn localize_in_temp_workspace(
     repo_root: &Path,
     base_files: BTreeMap<String, Vec<u8>>,
     worker_patches: Vec<Patch>,
     test_command: &str,
     max_probes: usize,
+    probe_timeout: Duration,
+    abort: &AbortSignal,
 ) -> Option<LocalizationResult> {
-    if worker_patches.len() < 2 || test_command.trim().is_empty() {
+    if worker_patches.len() < 2 || test_command.trim().is_empty() || abort.is_aborted() {
         return None;
     }
 
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging = std::env::temp_dir().join(format!("dove-pddmin-{}-{seq}", std::process::id()));
     let _guard = TempDirGuard(staging.clone());
-    if copy_source_tree(repo_root, &staging).is_err() {
+    if copy_source_tree(repo_root, &staging).is_err() || abort.is_aborted() {
         return None;
     }
 
-    // Collect every file path touched by any worker so we can cleanly restore/remove between probes.
+    // Collect every file path touched (created, modified, or deleted) by any worker so we
+    // can cleanly restore or remove files between probes.
     let mut tracked_paths: BTreeSet<String> = base_files.keys().cloned().collect();
     for p in &worker_patches {
         tracked_paths.extend(p.files.keys().cloned());
@@ -173,11 +186,15 @@ pub fn localize_in_temp_workspace(
 
     let mut probes_run = 0usize;
     let probe_limit = max_probes.max(2);
-    let mut budget_exhausted = false;
+    let mut halted = false;
 
     let result = localize_with_oracle(Some(repo_root), base_files, worker_patches, |candidate_files| {
+        if halted || abort.is_aborted() {
+            halted = true;
+            return false;
+        }
         if probes_run >= probe_limit {
-            budget_exhausted = true;
+            halted = true;
             return false;
         }
         probes_run += 1;
@@ -202,23 +219,62 @@ pub fn localize_in_temp_workspace(
             }
         }
 
-        let status = run_shell_command(&staging, test_command, &target_dir);
-        !status
+        match run_shell_command(&staging, test_command, &target_dir, probe_timeout, abort) {
+            ProbeOutcome::Passed => false,
+            ProbeOutcome::Failed => true,
+            ProbeOutcome::TimedOut | ProbeOutcome::Aborted => {
+                halted = true;
+                false
+            }
+        }
     });
-    if budget_exhausted { None } else { result }
+    if halted || abort.is_aborted() { None } else { result }
 }
 
-fn run_shell_command(cwd: &Path, command: &str, cargo_target_dir: &str) -> bool {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Passed,
+    Failed,
+    TimedOut,
+    Aborted,
+}
+
+fn run_shell_command(cwd: &Path, command: &str, cargo_target_dir: &str, timeout: Duration, abort: &AbortSignal) -> ProbeOutcome {
+    if abort.is_aborted() {
+        return ProbeOutcome::Aborted;
+    }
+    let mut cmd = crate::tools::bash::shell().command(command);
+    dove_os::spawn::quiet(&mut cmd);
+    dove_os::spawn::own_group(&mut cmd);
+    cmd.current_dir(cwd).env("CARGO_TARGET_DIR", cargo_target_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return ProbeOutcome::Failed,
     };
-    cmd.current_dir(cwd).env("CARGO_TARGET_DIR", cargo_target_dir).output().is_ok_and(|out| out.status.success())
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return if status.success() { ProbeOutcome::Passed } else { ProbeOutcome::Failed },
+            Ok(None) => {}
+            Err(_) => {
+                dove_os::process::kill_tree(child.id());
+                let _ = child.wait();
+                return ProbeOutcome::Failed;
+            }
+        }
+        if abort.is_aborted() {
+            dove_os::process::kill_tree(child.id());
+            let _ = child.wait();
+            return ProbeOutcome::Aborted;
+        }
+        if Instant::now() >= deadline {
+            dove_os::process::kill_tree(child.id());
+            let _ = child.wait();
+            return ProbeOutcome::TimedOut;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(PROBE_POLL));
+    }
 }
 
 fn should_skip_dir(name: &str) -> bool {
@@ -252,7 +308,15 @@ mod tests {
         Patch {
             id: id.into(),
             deps: deps.iter().map(|s| (*s).into()).collect(),
-            files: files.iter().map(|(k, v)| ((*k).into(), v.as_bytes().to_vec())).collect(),
+            files: files.iter().map(|(k, v)| ((*k).into(), Some(v.as_bytes().to_vec()))).collect(),
+        }
+    }
+
+    fn delete_patch(id: &str, deps: &[&str], deleted: &[&str]) -> Patch {
+        Patch {
+            id: id.into(),
+            deps: deps.iter().map(|s| (*s).into()).collect(),
+            files: deleted.iter().map(|k| ((*k).into(), None)).collect(),
         }
     }
 
@@ -358,7 +422,8 @@ mod tests {
 
         let base_files_clone = base_files.clone();
         let worker_patches_clone = worker_patches.clone();
-        let res = localize_in_temp_workspace(&root, base_files, worker_patches, "cargo test --quiet", 12)
+        let abort = AbortSignal::default();
+        let res = localize_in_temp_workspace(&root, base_files, worker_patches, "cargo test --quiet", 12, DEFAULT_PROBE_TIMEOUT, &abort)
             .expect("real cargo test p-ddmin should isolate worker-3-billing");
         assert_eq!(res.culprits, vec!["worker-3-billing".to_owned()]);
         assert!(res.probes <= 4, "expected <= 4 real cargo test probes for 4 workers, got {}", res.probes);
@@ -368,7 +433,77 @@ mod tests {
         );
 
         // Exhausting `max_probes` mid-search must return `None` instead of accusing clean workers.
-        let exhausted = localize_in_temp_workspace(&root, base_files_clone, worker_patches_clone, "cargo test --quiet", 2);
+        let exhausted = localize_in_temp_workspace(
+            &root,
+            base_files_clone,
+            worker_patches_clone,
+            "cargo test --quiet",
+            2,
+            DEFAULT_PROBE_TIMEOUT,
+            &abort,
+        );
         assert!(exhausted.is_none(), "probe budget exhaustion must return None, got {exhausted:?}");
+    }
+
+    #[test]
+    fn pddmin_handles_file_deletions_in_oracle_and_temp_workspace() {
+        let base = BTreeMap::from([("required.txt".to_owned(), b"must exist\n".to_vec()), ("other.txt".to_owned(), b"base\n".to_vec())]);
+        let workers =
+            vec![patch("worker-clean", &[], &[("other.txt", "updated\n")]), delete_patch("worker-deleter", &[], &["required.txt"])];
+        // In-memory oracle: fails when `required.txt` is deleted.
+        let res = localize_with_oracle(None, base.clone(), workers.clone(), |files| !files.contains_key("required.txt"))
+            .expect("deleter should localize");
+        assert_eq!(res.culprits, vec!["worker-deleter".to_owned()]);
+
+        // Real temp workspace: simulate post-merge tree where `required.txt` is already deleted on disk!
+        let root = std::env::temp_dir().join(format!("dove-pddmin-delete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _root_guard = TempDirGuard(root.clone());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("other.txt"), "updated\n").unwrap();
+        let abort = AbortSignal::default();
+        let test_cmd = match crate::tools::bash::shell().kind {
+            crate::tools::bash::ShellKind::Bash => "test -f required.txt",
+            crate::tools::bash::ShellKind::PowerShell => "if (Test-Path required.txt) { exit 0 } else { exit 1 }",
+        };
+        let res = localize_in_temp_workspace(&root, base, workers, test_cmd, 8, DEFAULT_PROBE_TIMEOUT, &abort)
+            .expect("temp workspace p-ddmin should isolate deleting worker");
+        assert_eq!(res.culprits, vec!["worker-deleter".to_owned()]);
+    }
+
+    #[test]
+    fn pddmin_bounds_hanging_probe_with_timeout_and_honors_abort_signal() {
+        let root = std::env::temp_dir().join(format!("dove-pddmin-timeout-abort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _root_guard = TempDirGuard(root.clone());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "1\n").unwrap();
+        fs::write(root.join("b.txt"), "1\n").unwrap();
+        let base = BTreeMap::from([("a.txt".to_owned(), b"1\n".to_vec()), ("b.txt".to_owned(), b"1\n".to_vec())]);
+        let workers = vec![patch("w1", &[], &[("a.txt", "2\n")]), patch("w2", &[], &[("b.txt", "2\n")])];
+        let sleep_cmd = match crate::tools::bash::shell().kind {
+            crate::tools::bash::ShellKind::Bash => "sleep 30",
+            crate::tools::bash::ShellKind::PowerShell => "Start-Sleep -Seconds 30",
+        };
+
+        // 1. Timeout bounds a hanging test command and kills the child promptly.
+        let abort = AbortSignal::default();
+        let t0 = Instant::now();
+        let timed_out = localize_in_temp_workspace(&root, base.clone(), workers.clone(), sleep_cmd, 8, Duration::from_millis(200), &abort);
+        assert!(timed_out.is_none(), "timed-out probe must return None");
+        assert!(t0.elapsed() < Duration::from_secs(10), "timeout should kill child promptly, took {:?}", t0.elapsed());
+
+        // 2. AbortSignal cancels an in-flight probe promptly without waiting for timeout.
+        let cancel = AbortSignal::default();
+        let cancel_bg = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_bg.abort();
+        });
+        let t1 = Instant::now();
+        let cancelled = localize_in_temp_workspace(&root, base, workers, sleep_cmd, 8, Duration::from_secs(30), &cancel);
+        trigger.join().unwrap();
+        assert!(cancelled.is_none(), "aborted probe must return None");
+        assert!(t1.elapsed() < Duration::from_secs(10), "abort should kill child promptly, took {:?}", t1.elapsed());
     }
 }

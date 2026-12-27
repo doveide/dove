@@ -28,5 +28,5 @@ pub(crate) mod trace;
 pub(crate) use budget::{Admission, Budget, Gates, SeatHandle, SeatYield};
 pub(crate) use compile::{Compiled, CompiledAgent, McpAllow, RunMode};
 pub(crate) use dove_agent_model::{NodePath, RunId};
-pub(crate) use run::{CopyRun, DeferredActivations, EntryOutcome, EntryWait, FlowRun, Payload, RunCx, RunReport};
+pub(crate) use run::{CopyRun, DeferredActivations, EntryOutcome, EntryWait, FlowRun, MergeGate, Payload, RunCx, RunReport};
 pub(crate) use talk::{Kin, TalkPolicy};
