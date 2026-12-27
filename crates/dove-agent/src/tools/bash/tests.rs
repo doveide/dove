@@ -1885,3 +1885,77 @@ fn ownership_boundary_blocks_out_of_scope_bash_mutations_and_allows_in_scope() {
     assert!(!h.exists("src/billing/moved.rs"));
     assert!(!h.exists("src/billing/copied.rs"));
 }
+
+#[test]
+fn ownership_boundary_allows_scratch_variables_and_mktemp_and_blocks_evasion_with_and_without_scratch() {
+    if !is_bash() {
+        return;
+    }
+    for with_scratch in [true, false] {
+        let mut h = Harness::new();
+        h.owns = vec!["pkg/audit.py".into(), "src/auth/**".into()];
+        h.write_file("pkg/audit.py", "def audit():\n    return 42\n");
+        h.write_file("src/billing/b.rs", "billing\n");
+
+        let external_tmp = h
+            .root
+            .parent()
+            .unwrap()
+            .join(format!("dove-owns-notmp-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let scratch = Arc::new(Scratch::new(&h.root.join("__scratch_parent__"), "owns-e2e"));
+        if !with_scratch {
+            std::fs::create_dir_all(&external_tmp).unwrap();
+            h.env.push(("TMPDIR".into(), util::slash(&external_tmp)));
+        }
+
+        let run_cmd = |command: &str| {
+            let mut cx = h.cx();
+            if with_scratch {
+                cx.scratch = Some(&scratch);
+            }
+            BashTool.run(json!({ "command": command }), &cx)
+        };
+
+        let repo = util::slash(&h.root);
+        // Exact live Haiku reproducer: scratch dir setup, copy owned file, create sibling stubs via heredoc.
+        let haiku_cmd = format!(
+            "D=$TMPDIR/chk && rm -rf $D && mkdir -p $D/pkg && cd $D && cp {repo}/pkg/audit.py pkg/ && touch pkg/__init__.py && cat > pkg/constants.py <<'EOF'\nX = 1\nEOF\ntest -f pkg/audit.py && test -f pkg/__init__.py && grep -q 'X = 1' pkg/constants.py"
+        );
+        let out_haiku = run_cmd(&haiku_cmd);
+        assert!(!out_haiku.is_error, "with_scratch={with_scratch}: Haiku scratch workflow must succeed: {}", h.text(&out_haiku));
+
+        // `mktemp -d` scratch workflow MUST succeed and clean up after itself.
+        let mktemp_cmd = "D=$(mktemp -d) && mkdir -p \"$D/sub\" && cd \"$D/sub\" && touch a.txt && test -f a.txt && rm -rf \"$D\"";
+        let out_mktemp = run_cmd(mktemp_cmd);
+        assert!(!out_mktemp.is_error, "with_scratch={with_scratch}: mktemp scratch workflow must succeed: {}", h.text(&out_mktemp));
+
+        // Shell variable evasion, `cd $D` evasion, scratch-to-repo absolute writes, and `$TMPDIR/..` traversal MUST ALL BE BLOCKED!
+        let abs_billing = format!("{repo}/src/billing/b.rs");
+        let cd_tmp_abs_write = format!("D=$TMPDIR && cd \"$D\" && echo pwned > {abs_billing}");
+        let tmp_traversal = if abs_billing.starts_with('/') {
+            format!("echo pwned > \"$TMPDIR/../../../../../../../../..{abs_billing}\"")
+        } else {
+            "echo pwned > \"$TMPDIR/../../../src/billing/b.rs\"".to_owned()
+        };
+        for bad_cmd in [
+            "X=src/billing/b.rs && echo pwned > $X",
+            "D=src/billing && cd $D && echo pwned > b.rs",
+            cd_tmp_abs_write.as_str(),
+            tmp_traversal.as_str(),
+            "echo pwned > \"$TMPDIR/../escape.txt\"",
+            "D=$(mktemp -p src/billing -d) && touch \"$D/pwned\"",
+            "D=$(mktemp --tmpdir=src/billing -d) && touch \"$D/pwned\"",
+            "TMPDIR=src/billing && echo pwned > \"$TMPDIR/b.rs\"",
+            "X=src/billing/b.rs && bash -c 'echo pwned > $X'",
+        ] {
+            let out = run_cmd(bad_cmd);
+            assert!(out.is_error, "with_scratch={with_scratch}: `{bad_cmd}` must be blocked");
+            assert_eq!(out.details.error_kind, Some("ownership"), "with_scratch={with_scratch}: `{bad_cmd}`: {:?}", out.details.error_kind);
+            assert!(h.text(&out).contains("Ownership boundary violation:"), "with_scratch={with_scratch}: `{bad_cmd}`: {}", h.text(&out));
+        }
+
+        // Unowned repo file must remain 100% untouched on disk!
+        assert_eq!(h.read_file("src/billing/b.rs"), "billing\n");
+        let _ = std::fs::remove_dir_all(&external_tmp);
+    }
+}

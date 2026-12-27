@@ -327,7 +327,7 @@ impl ToolCx<'_> {
 /// Expand bash `{a,b}` brace groups up to `limit`, failing closed (`None`) on
 /// unbalanced braces, bash sequence expressions (`{a..z}` / `{1..5}`), or
 /// expansions exceeding `limit`.
-fn expand_bash_braces(raw: &str, limit: usize) -> Option<Vec<String>> {
+pub(crate) fn expand_bash_braces(raw: &str, limit: usize) -> Option<Vec<String>> {
     if has_brace_sequence(raw) {
         return None;
     }
