@@ -888,12 +888,16 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   while the main task is actively working (bypassing queueing and steering). Side threads inherit
   the main session's full tool, MCP, approval mode, and per-session grant access while keeping
   inherited messages collapsed behind a `Forked from <task> · N msgs · Show` divider (preserving
-  full context and prompt caching). The header carries a live back-pill (`‹ ● <main task>`,
-  `Alt+Left`) that reflects whether the main task is working, ready, or needs approval (with a
-  `Jump back` alert strip when an approval arrives). Multiple `/btw` threads off the same task stay
-  in a flat sibling switcher (`N btw ▾`) without cluttering the Tasks list or Agents board, and skip
-  idle keep-warm pings and memory consolidation until promoted. Click `Split` to pop a side thread
-  out beside the main chat (`Dock` returns it), or `Promote` to graduate it into a standalone task.
+  full context and prompt caching). The agent is told it is in a side thread: the earlier work, its
+  plan and any call still running are the main task's, so it answers the question and changes things
+  only when a message in the side thread asks for it. It knows the main task by name, so it can look
+  up what that is doing now and pass on what you ask it to. The header carries a live back-pill
+  (`‹ ● <main task>`, `Alt+Left`) that reflects whether the main task is working, ready, or needs
+  approval (with a `Jump back` alert strip when an approval arrives). Multiple `/btw` threads off the
+  same task stay in a flat sibling switcher (`N btw ▾`) without cluttering the Tasks list or Agents
+  board, and skip idle keep-warm pings and memory consolidation until promoted. Click `Split` to pop
+  a side thread out beside the main chat (`Dock` returns it), or `Promote` to graduate it into a
+  standalone task.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
   replay from `dove.db` and the chat goes on where it was (work dove closed during comes back

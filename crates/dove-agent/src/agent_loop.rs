@@ -34,6 +34,7 @@ use dove_llm::{
 };
 
 mod arguments;
+mod aside;
 pub(crate) mod auto_effort;
 mod batching;
 mod boundary;
@@ -761,6 +762,9 @@ pub(crate) struct Agent {
     side_thread: Option<crate::session::SideThreadRecord>,
     /// Number of replayed items inherited from the parent at fork time.
     forked_items: usize,
+    /// The promoted side thread has been told so, where it had to be
+    /// ([`Self::side_note`]).
+    promotion_told: bool,
 }
 
 impl Agent {
@@ -907,6 +911,7 @@ impl Agent {
             auto: None,
             side_thread: None,
             forked_items: 0,
+            promotion_told: false,
             shared,
         };
         agent.apply_flow();
@@ -1110,6 +1115,7 @@ impl Agent {
             auto: setup.auto,
             side_thread: None,
             forked_items: 0,
+            promotion_told: false,
         };
         agent.guard_problems = agent.init_guards();
         agent
@@ -1228,8 +1234,9 @@ impl Agent {
                         }
                         // Each call gets its result, so the next request is
                         // whole without dropping the calls.
+                        let why = if inherited_cut { Unran::Inherited } else { Unran::Closed };
                         for UnfinishedCall { id, name, .. } in unfinished {
-                            let text = unran_text(Unran::Closed);
+                            let text = unran_text(why);
                             self.persist(EntryBody::Message {
                                 message: Message::ToolResult(ToolResultMessage {
                                     tool_call_id: id,
@@ -3356,6 +3363,9 @@ impl Agent {
                     _ => return self.fail(error),
                 },
             };
+            if let Some(note) = self.side_note() {
+                self.add_user(note);
+            }
             let mut messages = match self.log.context() {
                 Ok(context) => context.messages,
                 Err(error) => return self.fail(format!("Can't rebuild the session: {error:#}")),
@@ -4215,12 +4225,15 @@ impl Agent {
             Err(error) => return failed(self, format!("Can't read the session: {error:#}")),
         };
         let settings = self.shared.live_settings().compaction;
-        let Some(plan) = plan_compaction(&branch, &settings, Some(model)) else {
+        let Some(mut plan) = plan_compaction(&branch, &settings, Some(model)) else {
             if manual {
                 failed(self, "Nothing to compact yet: the conversation fits in the part kept verbatim.".into());
             }
             return Compacted::Nothing;
         };
+        if let Some(own) = self.side_plan(&branch) {
+            plan.plan = own;
+        }
         let before = match self.log.context() {
             Ok(context) => self.context_tokens(&context.messages).max(plan.tokens_before),
             Err(_) => plan.tokens_before,
@@ -6181,6 +6194,8 @@ pub(crate) enum Unran<'a> {
     /// dove closed while the call ran (found when the session reopens, or
     /// as the session closes under it).
     Closed,
+    /// The main task was running it when this side thread was forked.
+    Inherited,
 }
 
 /// The failed result written for a call that [`Unran`].
@@ -6209,6 +6224,9 @@ pub(crate) fn unran_text(why: Unran) -> String {
         Unran::Closed => "Interrupted: dove closed while this call was running. It may have done part of its work (a \
                           file partly written, a command partly run): check the state before you rely on it or run it \
                           again."
+            .into(),
+        Unran::Inherited => "No result here: the main task was running this call when this side thread was forked from \
+                             it, and the result goes to the main task. Don't run the call again for it."
             .into(),
     }
 }

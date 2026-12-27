@@ -2880,6 +2880,14 @@ impl Member {
         (!text.is_empty()).then(|| format!("<flock-briefing>\n{text}</flock-briefing>"))
     }
 
+    /// The name of the lead whose chat is `session` (a side thread's main
+    /// task), while it is open here.
+    pub fn lead_of(&self, session: &str) -> Option<Arc<str>> {
+        let st = self.hub.lock();
+        let (key, _) = st.runs.iter().find(|(_, run)| !run.team && run.session == session)?;
+        st.seat(*key).filter(|_| st.live(*key)).map(|seat| seat.name.clone())
+    }
+
     /// One entry of its transcript, kept so it can be revived.
     pub fn save_entry(&self, entry: &Entry) {
         let json = serde_json::json!({

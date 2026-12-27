@@ -6937,6 +6937,82 @@ fn reopening_mid_turn_btw_fork_before_its_first_turn_stays_idle() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A side thread starts from the main task's whole chat, so it is told what
+/// it is: once, again after its chat was condensed, and otherwise once it is
+/// a task of its own.
+#[test]
+fn a_side_thread_is_told_the_earlier_work_is_the_main_tasks() {
+    fn respond(ctx: &Context, _opts: &StreamOptions, sink: Sink) {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let answer = if asked_for_notes(ctx) { "## Goal\nNOTES".to_owned() } else { "x".repeat(400) };
+        reply(sink, vec![text(&answer)], StopReason::Stop);
+    }
+    fn ask(h: &mut Harness, prompt: &str) -> Context {
+        h.send(Command::Prompt { text: prompt.into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+        h.requests().into_iter().rfind(|ctx| !is_title(ctx) && !asked_for_notes(ctx)).unwrap()
+    }
+    fn notes(ctx: &Context) -> Vec<String> {
+        user_texts(ctx).into_iter().filter(|text| text.starts_with("<flock-briefing>\nSide thread: ")).collect()
+    }
+
+    let mut main = Harness::start(Setup::new(respond));
+    main.until_status(Status::Idle);
+    assert!(notes(&ask(&mut main, "build the parser")).is_empty(), "the main task is no side thread");
+    // It has a plan, and a call of its is running as the user types `/btw`.
+    let root = main.store.list_recent(&main.cwd, 1).unwrap()[0].id.clone();
+    let assistant = |content| Message::Assistant(message(content, StopReason::ToolUse, None));
+    let planned = Message::ToolResult(dove_llm::ToolResultMessage {
+        tool_call_id: "p1".into(),
+        tool_name: crate::tools::plan::NAME.into(),
+        content: vec![text("saved")],
+        is_error: false,
+        timestamp: 6,
+    });
+    let turn = [
+        EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) },
+        EntryBody::Message { message: Message::User(dove_llm::UserMessage { content: vec![text("go on")], timestamp: 5 }) },
+        EntryBody::Message { message: assistant(vec![call("p1", crate::tools::plan::NAME, json!({ "set": ["Write the lexer"] }))]) },
+        EntryBody::Message { message: planned },
+        EntryBody::Message { message: assistant(vec![call("b1", "bash", json!({ "command": "cargo test" }))]) },
+    ];
+    for body in turn {
+        main.store.append(&root, body).unwrap();
+    }
+    main.store.fork_side_thread(&root).unwrap();
+
+    let mut setup = Setup::new(respond);
+    setup.config = Some(json!({ "compaction": { "keepRecentTokens": 1 } }));
+    setup.dir = Some(main.dir.clone());
+    setup.resume = true;
+    let mut side = Harness::start(setup);
+    side.until_status(Status::Idle);
+
+    let first = ask(&mut side, "where are you?");
+    let users = user_texts(&first);
+    let [.., question, note] = users.as_slice() else { panic!("{users:#?}") };
+    assert_eq!(question, "where are you?");
+    assert!(note.starts_with("<flock-briefing>\nSide thread: ") && note.contains("belongs to the main task, @Flock"), "{note}");
+    let (_, cut, _) = results(&first).pop().unwrap();
+    assert!(cut.contains("the main task was running this call") && !cut.contains("dove closed"), "{cut}");
+    assert_eq!(notes(&ask(&mut side, "and the tests?")).len(), 1, "said once");
+
+    side.send(Command::Compact);
+    let done = side.until("compacted", |e| matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. })));
+    let Event::Compaction(CompactionEvent::Done { summary, .. }) = done else { panic!("{done:?}") };
+    assert!(summary.contains("NOTES") && !summary.contains("Write the lexer"), "the plan is the main task's: {summary}");
+    side.until_status(Status::Done);
+    assert_eq!(notes(&ask(&mut side, "what is left?")).len(), 1, "said again once condensed");
+
+    side.send(Command::PromoteSideThread);
+    ask(&mut side, "then do it");
+    let told = notes(&ask(&mut side, "and the rest"));
+    assert_eq!(told.len(), 2, "{told:#?}");
+    assert!(told[1].contains("a task of its own"), "{told:#?}");
+}
+
 /// When an in-provider retry discards an earlier thinking block and emits a
 /// text reply at the same index 0, the live transcript clears the stale
 /// thinking item instead of appending reply text into it.
