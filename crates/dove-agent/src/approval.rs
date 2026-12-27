@@ -269,7 +269,7 @@ impl ApprovalPolicy {
         if let Some(reason) = &tier.override_reason {
             return Decision::Prompt { reason: Some(reason.clone()) };
         }
-        if cwd.is_some_and(|cwd| permissions::request::changes_rules(tool, args, cwd, self.agent_dir.as_deref())) {
+        if permissions::request::changes_rules_for(tool, args, cwd, self.project.as_deref(), self.agent_dir.as_deref()) {
             return Decision::Prompt { reason: Some(RULES_REASON.to_owned()) };
         }
         let mode = self.effective_mode();

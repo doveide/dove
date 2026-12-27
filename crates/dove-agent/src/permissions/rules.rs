@@ -833,14 +833,29 @@ mod tests {
     #[test]
     fn a_never_rule_sees_past_wrappers_and_into_what_a_line_runs() {
         let user = TempDir::new();
-        add(&user_file(user.path()), rule(Target::Command, Effect::Deny, &["rm -rf *"])).unwrap();
+        add(&user_file(user.path()), rule(Target::Command, Effect::Deny, &["rm -rf *", "touch *"])).unwrap();
         add(&user_file(user.path()), rule(Target::Site, Effect::Allow, &["docs.rs"])).unwrap();
         let added = Added::load(Some(user.path()), None);
-        for line in
-            ["sudo rm -rf x", "timeout 5 rm -rf x", "sudo -u bob rm -rf x", "echo $(rm -rf x)", "bash -c 'rm -rf x'", "eval rm -rf x"]
-        {
+        for line in [
+            "sudo rm -rf x",
+            "timeout 5 rm -rf x",
+            "sudo -u bob rm -rf x",
+            "echo $(rm -rf x)",
+            "bash -c 'rm -rf x'",
+            "bash -cx 'touch escaped_cx.txt'",
+            "bash -ce 'touch escaped_ce.txt'",
+            "bash -xc 'touch escaped_xc.txt'",
+            "bash -ec 'touch escaped_ec.txt'",
+            "bash -o errexit -cx 'touch escaped_o.txt'",
+            "bash -co errexit 'touch escaped_co.txt'",
+            "bash -cx -- 'touch escaped_dash.txt'",
+            "sh -ceu 'touch escaped_sh.txt'",
+            "eval rm -rf x",
+        ] {
             assert!(added.denied_command(line).is_some(), "{line}");
         }
+        assert!(added.denied_command("bash -- -c 'touch not_a_script.txt'").is_none());
+        assert!(added.denied_command("bash script.sh -cx 'touch not_a_script.txt'").is_none());
         assert!(added.denied_command("rm -r x").is_none());
         assert!(added.allows_reading("curl https://docs.rs/serde").is_some());
         assert!(added.allows_reading("curl https://docs.rs/$(cat notes.txt)").is_none(), "an address only known as it runs");

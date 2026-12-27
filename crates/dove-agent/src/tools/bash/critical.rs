@@ -11,7 +11,10 @@
 //! to lose. The approval prompt shows one sentence naming what the command
 //! would hit and that risk.
 
-use std::{fmt::Display, path::Path};
+use std::{
+    fmt::Display,
+    path::{Path, PathBuf},
+};
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -30,9 +33,11 @@ const WRAPPERS: &[&str] =
 /// Commands that write every file argument (`tee`, PowerShell's content
 /// cmdlets).
 const FILE_WRITERS: &[&str] = &["tee", "set-content", "add-content", "out-file"];
-/// Commands that write their last argument (copy and move, in Unix, cmd and
-/// PowerShell spelling).
-const FILE_COPIERS: &[&str] = &["cp", "mv", "install", "copy", "move", "xcopy", "copy-item", "move-item"];
+/// Commands that copy to their last argument (or `-t`/`--target-directory`).
+const FILE_COPIERS: &[&str] = &["cp", "install", "copy", "xcopy", "copy-item"];
+/// Commands that move/rename: both sources (removed/relocated) and destination
+/// (overwritten) are mutated.
+const FILE_MOVERS: &[&str] = &["mv", "move", "move-item"];
 
 /// What a critical command puts at stake. Every detection maps to one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,11 +76,81 @@ pub(crate) struct Dirs<'a> {
     pub run: &'a Path,
 }
 
+/// Effective working directory tracked across sequential `cd` commands.
+#[derive(Clone, Debug, Default)]
+struct CwdTrack {
+    /// Absolute project folder, when known (`Dirs::project`).
+    project: Option<PathBuf>,
+    /// Current absolute run folder, when known (`Dirs::run`, updated by `cd`).
+    abs: Option<PathBuf>,
+    /// Relative/spelled `cd` path when `abs` is `None`.
+    spelled: Option<String>,
+}
+
+impl CwdTrack {
+    fn from_dirs(dirs: Option<Dirs>) -> Self {
+        Self { project: dirs.map(|d| d.project.to_path_buf()), abs: dirs.map(|d| d.run.to_path_buf()), spelled: None }
+    }
+
+    fn dirs(&self) -> Option<Dirs<'_>> {
+        Some(Dirs { project: self.project.as_deref()?, run: self.abs.as_deref()? })
+    }
+
+    fn apply_cd(&mut self, target: Option<&str>) {
+        let written = shown(target.unwrap_or("~"));
+        if written.is_empty() || written == "-" || written.contains('$') || written.contains('%') || written.contains('`') {
+            return;
+        }
+        if let Some(abs) = &self.abs {
+            self.abs = Some(util::resolve_path(abs, written));
+            return;
+        }
+        let next = written.replace('\\', "/");
+        if next.starts_with('/') || next.starts_with('~') || is_drive_path(&next) {
+            self.spelled = Some(next);
+        } else {
+            self.spelled = Some(match &self.spelled {
+                Some(prev) => format!("{prev}/{next}"),
+                None => next,
+            });
+        }
+    }
+
+    /// Resolve `path` against the tracked directory, when a directory is tracked
+    /// and `path` does not rely on shell variable expansion.
+    fn resolve(&self, path: &str) -> Option<String> {
+        let written = shown(path);
+        if written.is_empty() || written.contains('$') || written.contains('%') {
+            return None;
+        }
+        if let Some(abs) = &self.abs {
+            return Some(util::slash(&util::resolve_path(abs, written)));
+        }
+        let spelled = self.spelled.as_deref()?;
+        let slash = written.replace('\\', "/");
+        if slash.starts_with('/') || slash.starts_with('~') || is_drive_path(&slash) {
+            return None;
+        }
+        Some(format!("{spelled}/{slash}"))
+    }
+}
+
 /// Why `command` needs the user's yes even in yolo mode
 /// (`ToolTier::override_reason`), or `None` for an ordinary command.
 /// Without `dirs`, paths are judged by their spelling alone.
 pub(crate) fn reason(command: &str, dirs: Option<Dirs>) -> Option<String> {
-    scan(command, 0, dirs)
+    let mut cwd = CwdTrack::from_dirs(dirs);
+    scan_with(command, 0, &mut cwd)
+}
+
+/// File paths that `command` writes to, overwrites, moves, truncates, or
+/// removes (recursing into `bash -c`/`-cx`, `eval`, redirections, and
+/// subshells, and prefixing relative targets with any preceding `cd`).
+pub(crate) fn mutated_paths(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cwd = CwdTrack::default();
+    collect_mutated(command, 0, &mut cwd, &mut out);
+    out
 }
 
 /// The prompt sentence: what the command does to what, then the risk.
@@ -95,35 +170,85 @@ fn shadow_copies() -> String {
     asks(Risk::DataLoss, "deletes Windows shadow copies (restore points and earlier file versions)")
 }
 
-/// `verb` (`writes to`, `removes`) on a protected file, when `path` is one.
-fn protected_reason(verb: &str, path: &str) -> Option<String> {
-    let (risk, noun) = protected_file(path)?;
+/// `verb` (`writes to`, `removes`, `moves`) on a protected file, when `path` is one.
+fn protected_reason(verb: &str, path: &str, cwd: &CwdTrack) -> Option<String> {
+    let (risk, noun) = protected_file(path).or_else(|| cwd.resolve(path).and_then(|resolved| protected_file(&resolved)))?;
     Some(asks(risk, format!("{verb} {} ({noun})", shown(path))))
 }
 
-fn scan(source: &str, depth: usize, dirs: Option<Dirs>) -> Option<String> {
+fn scan_with(source: &str, depth: usize, cwd: &mut CwdTrack) -> Option<String> {
     if depth > MAX_DEPTH || source.trim().is_empty() {
         return None;
     }
     let tree = parse(source)?;
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        let found = match node.kind() {
-            "command" => Cmd::of(node, source).and_then(|cmd| cmd.reason(source, depth, dirs)),
-            "file_redirect" => redirect_reason(node, source),
-            "pipeline" => pipes_download_into_shell(node, source).map(|from| downloaded_code(&from)),
-            "function_definition" => fork_bomb(node, source).map(|name| {
-                asks(Risk::Outage, format!("defines `{name}`, a function that keeps launching copies of itself (a fork bomb)"))
-            }),
-            _ => None,
-        };
-        if found.is_some() {
-            return found;
+    scan_node(tree.root_node(), source, depth, cwd)
+}
+
+fn scan_node(node: Node, source: &str, depth: usize, cwd: &mut CwdTrack) -> Option<String> {
+    let found = match node.kind() {
+        "command" => Cmd::of(node, source).and_then(|cmd| cmd.reason(source, depth, cwd)),
+        "file_redirect" => redirect_reason(node, source, cwd),
+        "pipeline" => pipes_download_into_shell(node, source).map(|from| downloaded_code(&from)),
+        "function_definition" => fork_bomb(node, source)
+            .map(|name| asks(Risk::Outage, format!("defines `{name}`, a function that keeps launching copies of itself (a fork bomb)"))),
+        _ => None,
+    };
+    if found.is_some() {
+        return found;
+    }
+    let isolated = matches!(node.kind(), "subshell" | "command_substitution" | "process_substitution");
+    let mut inner_cwd = isolated.then(|| cwd.clone());
+    let child_cwd = inner_cwd.as_mut().unwrap_or(cwd);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(hit) = scan_node(child, source, depth, child_cwd) {
+            return Some(hit);
         }
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
     }
     None
+}
+
+fn collect_mutated(source: &str, depth: usize, cwd: &mut CwdTrack, out: &mut Vec<String>) {
+    if depth > MAX_DEPTH || source.trim().is_empty() {
+        return;
+    }
+    let Some(tree) = parse(source) else { return };
+    collect_mutated_node(tree.root_node(), source, depth, cwd, out);
+}
+
+fn push_mutated(path: &str, cwd: &CwdTrack, out: &mut Vec<String>) {
+    let written = shown(path);
+    if written.is_empty() {
+        return;
+    }
+    if let Some(resolved) = cwd.resolve(written) {
+        out.push(resolved);
+    } else {
+        out.push(written.to_owned());
+    }
+}
+
+fn collect_mutated_node(node: Node, source: &str, depth: usize, cwd: &mut CwdTrack, out: &mut Vec<String>) {
+    match node.kind() {
+        "file_redirect" => {
+            if let Some(target) = redirect_target(node, source) {
+                push_mutated(&target, cwd, out);
+            }
+        }
+        "command" => {
+            if let Some(cmd) = Cmd::of(node, source) {
+                cmd.collect_mutated(depth, cwd, out);
+            }
+        }
+        _ => {}
+    }
+    let isolated = matches!(node.kind(), "subshell" | "command_substitution" | "process_substitution");
+    let mut inner_cwd = isolated.then(|| cwd.clone());
+    let child_cwd = inner_cwd.as_mut().unwrap_or(cwd);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_mutated_node(child, source, depth, child_cwd, out);
+    }
 }
 
 fn parse(source: &str) -> Option<Tree> {
@@ -188,7 +313,7 @@ impl<'t> Cmd<'t> {
         self.values().map(str::to_ascii_lowercase).collect()
     }
 
-    fn reason(&self, source: &str, depth: usize, dirs: Option<Dirs>) -> Option<String> {
+    fn reason(&self, source: &str, depth: usize, cwd: &mut CwdTrack) -> Option<String> {
         let args: Vec<&str> = self.values().collect();
         let lower = self.lower();
         let has = |word: &str| lower.iter().any(|arg| arg == word);
@@ -196,23 +321,33 @@ impl<'t> Cmd<'t> {
         let operand = args.iter().rev().copied().find(|arg| !arg.starts_with('-'));
         let name = self.name.as_str();
         match name {
-            "rm" | "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir" => self.removal(dirs),
+            "cd" | "pushd" | "set-location" | "sl" => {
+                let target = args.iter().copied().find(|arg| !arg.starts_with('-') || *arg == "-");
+                cwd.apply_cd(target);
+                None
+            }
+            "rm" | "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir" | "unlink" => self.removal(cwd),
             "chmod" | "chown" | "chgrp" => {
                 let recursive = args.iter().any(|arg| *arg == "--recursive" || is_short_cluster(arg) && arg.contains('R'));
                 if !recursive {
                     return None;
                 }
                 let what = if name == "chmod" { "the permissions" } else { "the owner" };
+                let dirs = cwd.dirs();
                 args.iter().filter(|arg| !arg.starts_with('-')).find_map(|arg| {
                     destructive_place(arg, dirs)
                         .map(|hit| asks(Risk::Access, format!("changes {what} of {} recursively ({})", shown(arg), hit.phrase())))
                 })
             }
-            "dd" => args
-                .iter()
-                .find_map(|arg| arg.get(..3).filter(|key| key.eq_ignore_ascii_case("of=")).map(|_| &arg[3..]))
-                .filter(|target| overwrites_device(target))
-                .map(|target| asks(Risk::DataLoss, format!("dd writes raw data straight onto {target}, overwriting what is stored there"))),
+            "dd" => args.iter().find_map(|arg| arg.get(..3).filter(|key| key.eq_ignore_ascii_case("of=")).map(|_| &arg[3..])).and_then(
+                |target| {
+                    if overwrites_device(target) {
+                        Some(asks(Risk::DataLoss, format!("dd writes raw data straight onto {target}, overwriting what is stored there")))
+                    } else {
+                        protected_reason("writes to", target, cwd)
+                    }
+                },
+            ),
             name if name.starts_with("mkfs") || name == "mke2fs" => {
                 let target = operand.unwrap_or("a disk");
                 Some(asks(Risk::DataLoss, format!("{name} formats {target}, erasing what is on it")))
@@ -221,14 +356,33 @@ impl<'t> Cmd<'t> {
             "cryptsetup" => Some(asks(Risk::DataLoss, format!("cryptsetup can encrypt or erase {}", operand.unwrap_or("a disk")))),
             "diskpart" => Some(asks(Risk::DataLoss, "diskpart can erase or repartition any disk")),
             "bcdedit" => Some(asks(Risk::BrokenSystem, "bcdedit changes how Windows starts")),
-            "shred" => args
-                .iter()
-                .find(|arg| overwrites_device(arg))
-                .map(|device| asks(Risk::DataLoss, format!("shred overwrites {device}, destroying its data"))),
-            name if FILE_WRITERS.contains(&name) => {
-                args.iter().filter(|arg| !arg.starts_with('-')).find_map(|arg| protected_reason("writes to", arg))
+            "shred" => args.iter().find_map(|arg| {
+                if overwrites_device(arg) {
+                    Some(asks(Risk::DataLoss, format!("shred overwrites {arg}, destroying its data")))
+                } else if !arg.starts_with('-') {
+                    protected_reason("overwrites", arg, cwd)
+                } else {
+                    None
+                }
+            }),
+            "truncate" => truncate_targets(&args).into_iter().find_map(|target| protected_reason("writes to", target, cwd)),
+            "sed" if is_sed_in_place(&args) => {
+                sed_operands(&args).into_iter().find_map(|target| protected_reason("writes to", target, cwd))
             }
-            name if FILE_COPIERS.contains(&name) => operand.and_then(|target| protected_reason("writes to", target)),
+            name if FILE_WRITERS.contains(&name) => {
+                args.iter().filter(|arg| !arg.starts_with('-')).find_map(|arg| protected_reason("writes to", arg, cwd))
+            }
+            name if FILE_COPIERS.contains(&name) || name == "ln" => {
+                let (dests, _) = transfer_paths(name, &args, false);
+                dests.iter().find_map(|target| protected_reason("writes to", target, cwd))
+            }
+            name if FILE_MOVERS.contains(&name) => {
+                let (dests, sources) = transfer_paths(name, &args, false);
+                dests
+                    .iter()
+                    .find_map(|target| protected_reason("writes to", target, cwd))
+                    .or_else(|| sources.iter().find_map(|src| protected_reason("moves", src, cwd)))
+            }
             "kill" => kills_init(&lower).then(|| asks(Risk::Outage, "kill -9 aimed at PID 1 or -1 stops init or every process")),
             "shutdown" | "poweroff" | "reboot" | "halt" | "stop-computer" | "restart-computer" => Some(power(name)),
             "init" | "telinit" => (has("0") || has("6")).then(|| power(name)),
@@ -262,7 +416,10 @@ impl<'t> Cmd<'t> {
                 })
             }
             "source" | "." => self.runs_download(source, "process_substitution").map(|from| downloaded_code(&from)),
-            "eval" => self.runs_download(source, "command_substitution").map(|from| downloaded_code(&from)),
+            "eval" => self.runs_download(source, "command_substitution").map(|from| downloaded_code(&from)).or_else(|| {
+                let script = args.join(" ");
+                scan_with(&script, depth + 1, cwd)
+            }),
             name if EVALUATORS.contains(&name) => lower
                 .iter()
                 .any(|arg| arg.contains("downloadstring") || DOWNLOADERS.iter().any(|tool| arg.contains(tool)))
@@ -273,17 +430,100 @@ impl<'t> Cmd<'t> {
                 {
                     return Some(downloaded_code(&from));
                 }
-                shell_script(name, &args).and_then(|script| scan(&script, depth + 1, dirs))
+                shell_script(name, &args).and_then(|script| scan_with(&script, depth + 1, &mut cwd.clone()))
             }
-            "cmd" | "powershell" | "pwsh" => shell_script(name, &args).and_then(|script| scan(&script, depth + 1, dirs)),
+            "cmd" | "powershell" | "pwsh" => shell_script(name, &args).and_then(|script| scan_with(&script, depth + 1, &mut cwd.clone())),
             _ => None,
         }
+    }
+
+    fn collect_mutated(&self, depth: usize, cwd: &mut CwdTrack, out: &mut Vec<String>) {
+        let args: Vec<&str> = self.values().collect();
+        let name = self.name.as_str();
+        match name {
+            "cd" | "pushd" | "set-location" | "sl" => {
+                let target = args.iter().copied().find(|arg| !arg.starts_with('-') || *arg == "-");
+                cwd.apply_cd(target);
+            }
+            "rm" | "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir" | "unlink" => {
+                for target in self.removal_targets() {
+                    push_mutated(target, cwd, out);
+                }
+            }
+            "dd" => {
+                for target in args.iter().filter_map(|arg| arg.get(..3).filter(|k| k.eq_ignore_ascii_case("of=")).map(|_| &arg[3..])) {
+                    push_mutated(target, cwd, out);
+                }
+            }
+            "shred" => {
+                for target in args.iter().copied().filter(|arg| !arg.starts_with('-')) {
+                    push_mutated(target, cwd, out);
+                }
+            }
+            "truncate" => {
+                for target in truncate_targets(&args) {
+                    push_mutated(target, cwd, out);
+                }
+            }
+            "sed" if is_sed_in_place(&args) => {
+                for target in sed_operands(&args) {
+                    push_mutated(target, cwd, out);
+                }
+            }
+            name if FILE_WRITERS.contains(&name) => {
+                for target in args.iter().copied().filter(|arg| !arg.starts_with('-')) {
+                    push_mutated(target, cwd, out);
+                }
+            }
+            name if FILE_COPIERS.contains(&name) || name == "ln" => {
+                let (dests, _) = transfer_paths(name, &args, true);
+                for target in dests {
+                    push_mutated(&target, cwd, out);
+                }
+            }
+            name if FILE_MOVERS.contains(&name) => {
+                let (dests, sources) = transfer_paths(name, &args, true);
+                for target in dests.into_iter().chain(sources) {
+                    push_mutated(&target, cwd, out);
+                }
+            }
+            "eval" => {
+                let script = args.join(" ");
+                collect_mutated(&script, depth + 1, cwd, out);
+            }
+            name if SHELLS.contains(&name) || matches!(name, "cmd" | "powershell" | "pwsh") => {
+                if let Some(script) = shell_script(name, &args) {
+                    collect_mutated(&script, depth + 1, &mut cwd.clone(), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn removal_targets(&self) -> Vec<&str> {
+        let mut targets = Vec::new();
+        let mut options = true;
+        let cmd_style = matches!(self.name.as_str(), "del" | "erase" | "rd" | "rmdir");
+        for arg in self.values() {
+            let lower = arg.to_ascii_lowercase();
+            if options && lower == "--" {
+                options = false;
+            } else if options
+                && ((lower.len() > 1 && lower.starts_with('-'))
+                    || (cmd_style && lower.len() == 2 && lower.starts_with('/') && lower != "/"))
+            {
+                continue;
+            } else {
+                targets.push(arg);
+            }
+        }
+        targets
     }
 
     /// Any removal of a protected file; `rm` with `-r` or `-f` of anything
     /// at the filesystem root (or any `sudo rm`); recursive removal
     /// (`rd /s`, `Remove-Item -Recurse`) of a drive root or a user profile.
-    fn removal(&self, dirs: Option<Dirs>) -> Option<String> {
+    fn removal(&self, cwd: &CwdTrack) -> Option<String> {
         if self.name == "rm" && self.sudo {
             return Some(asks(Risk::DataLoss, "sudo rm deletes with full system rights, past every permission check"));
         }
@@ -316,13 +556,20 @@ impl<'t> Cmd<'t> {
                 targets.push(arg);
             }
         }
-        if let Some(found) = targets.iter().find_map(|target| protected_reason("removes", target)) {
+        if let Some(found) = targets.iter().find_map(|target| protected_reason("removes", target, cwd)) {
             return Some(found);
         }
-        let armed = if self.name == "rm" { recursive || forced } else { recursive };
+        let armed = if self.name == "rm" {
+            recursive || forced
+        } else if self.name == "unlink" {
+            false
+        } else {
+            recursive
+        };
         if !armed {
             return None;
         }
+        let dirs = cwd.dirs();
         targets.iter().find_map(|target| {
             destructive_place(target, dirs).map(|hit| asks(Risk::DataLoss, format!("removes {} ({})", shown(target), hit.phrase())))
         })
@@ -424,11 +671,181 @@ fn wrapper_value_options(wrapper: &str) -> &'static [&'static str] {
     }
 }
 
-/// The script a shell runs from its arguments: `bash -c '…'`, `cmd /c …`,
-/// `powershell -Command …`. `name` as [`program`] spells it.
+/// File targets of `truncate` (skipping `-s`/`--size`/`-r`/`--reference` values).
+fn truncate_targets<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut options = true;
+    while i < args.len() {
+        let arg = args[i];
+        if options && arg == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && matches!(arg, "-s" | "--size" | "-r" | "--reference") {
+            i += 2;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        out.push(arg);
+        i += 1;
+    }
+    out
+}
+
+/// Whether `sed` modifies files in place (`-i`, `-i.bak`, `--in-place`, `-Ei`).
+fn is_sed_in_place(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-e" | "-f" | "--expression" | "--file") {
+            i += 2;
+            continue;
+        }
+        if arg == "--in-place" || arg.starts_with("--in-place=") || arg.starts_with("-i") {
+            return true;
+        }
+        if is_short_cluster(arg) && arg.contains('i') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Non-option file operands of `sed` (skipping `-e`/`-f` values).
+fn sed_operands<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut options = true;
+    while i < args.len() {
+        let arg = args[i];
+        if options && arg == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && matches!(arg, "-e" | "-f" | "--expression" | "--file") {
+            i += 2;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        out.push(arg);
+        i += 1;
+    }
+    out
+}
+
+/// Destinations and sources of a copy, move, install, or link command.
+/// When `always_join_dir` is true (exact-path checks in `changes_rules`),
+/// `dest/<basename(src)>` is always synthesized; otherwise only when `dest`
+/// names a sensitive parent directory (`.dove`, `.ssh`, `.git/hooks`, `~`,
+/// `/etc`, `.`, etc.) so backups like `cp ~/.bashrc backup/` stay quiet.
+fn transfer_paths(name: &str, args: &[&str], always_join_dir: bool) -> (Vec<String>, Vec<String>) {
+    let mut target_dir: Option<&str> = None;
+    let mut operands: Vec<&str> = Vec::new();
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        let lower = arg.to_ascii_lowercase();
+        if options && arg == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options {
+            if let Some(dir) = arg.strip_prefix("--target-directory=") {
+                target_dir = Some(dir);
+                i += 1;
+                continue;
+            }
+            if matches!(arg, "-t" | "--target-directory") || (matches!(name, "copy-item" | "move-item") && lower == "-destination") {
+                if let Some(&dir) = args.get(i + 1) {
+                    target_dir = Some(dir);
+                }
+                i += 2;
+                continue;
+            }
+            if (name == "install" && matches!(arg, "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group" | "-S" | "--suffix"))
+                || matches!(arg, "-S" | "--suffix")
+            {
+                i += 2;
+                continue;
+            }
+            if matches!(name, "copy-item" | "move-item") && matches!(lower.as_str(), "-path" | "-literalpath") {
+                if let Some(&src) = args.get(i + 1) {
+                    operands.push(src);
+                }
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                i += 1;
+                continue;
+            }
+        }
+        operands.push(arg);
+        i += 1;
+    }
+
+    let join_if_applicable = |dest: &str, srcs: &[&str], out: &mut Vec<String>| {
+        let dest_clean = shown(dest);
+        out.push(dest_clean.to_owned());
+        let should_join = always_join_dir || is_sensitive_parent_dir(dest_clean);
+        if !should_join {
+            return;
+        }
+        let base_dest = dest_clean.trim_end_matches(['/', '\\']);
+        for src in srcs {
+            let file = shown(src).rsplit(['/', '\\']).next().unwrap_or("");
+            if !file.is_empty() && file != "." && file != ".." {
+                out.push(if base_dest.is_empty() { format!("/{file}") } else { format!("{base_dest}/{file}") });
+            }
+        }
+    };
+
+    let mut dests = Vec::new();
+    let mut sources = Vec::new();
+    if let Some(dir) = target_dir {
+        join_if_applicable(dir, &operands, &mut dests);
+        sources.extend(operands.iter().map(|src| shown(src).to_owned()));
+    } else if operands.len() >= 2 {
+        let dest = operands[operands.len() - 1];
+        let srcs = &operands[..operands.len() - 1];
+        join_if_applicable(dest, srcs, &mut dests);
+        sources.extend(srcs.iter().map(|src| shown(src).to_owned()));
+    } else if let [only] = operands.as_slice() {
+        dests.push(shown(only).to_owned());
+    }
+    (dests, sources)
+}
+
+fn is_sensitive_parent_dir(path: &str) -> bool {
+    let raw = path.replace('\\', "/").to_ascii_lowercase();
+    let norm = normalize_path(&raw);
+    matches!(norm.as_str(), "" | "." | "~" | "$home" | "${home}" | "/etc" | "/etc/sudoers.d")
+        || path_ends_with(&norm, ".dove")
+        || path_ends_with(&norm, ".ssh")
+        || path_within_dir(&norm, ".git/hooks")
+        || path_within_dir(&norm, ".dove/flows")
+}
+
+/// The script a shell runs from its arguments: `bash -c '…'`, `bash -cx '…'`,
+/// `cmd /c …`, `powershell -Command …`. `name` as [`program`] spells it.
 pub(crate) fn shell_script(name: &str, args: &[&str]) -> Option<String> {
     match name {
-        name if SHELLS.contains(&name) => script_after(args, |arg| arg == "-c" || is_short_cluster(arg) && arg.ends_with('c')),
+        name if SHELLS.contains(&name) => posix_shell_script(name, args),
         "cmd" => script_after(args, |arg| matches!(arg.to_ascii_lowercase().as_str(), "/c" | "/k" | "/r")),
         "powershell" | "pwsh" => script_after(args, |arg| {
             let arg = arg.to_ascii_lowercase();
@@ -436,6 +853,107 @@ pub(crate) fn shell_script(name: &str, args: &[&str]) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// Extract the command string passed to a POSIX/Unix shell (`-c`, `-cx`, `-ce`,
+/// `-xc`, `-ec`, `-o pipefail -cx`, `-co errexit`, `-c --`, etc.), respecting
+/// `--` end-of-options and `-o <opt>` / `--rcfile <file>` option values.
+fn posix_shell_script(name: &str, args: &[&str]) -> Option<String> {
+    let mut has_c = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" || arg == "-" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with("--") {
+            if name == "fish" {
+                if let Some(script) = arg.strip_prefix("--command=") {
+                    return (!script.is_empty()).then(|| script.to_owned());
+                }
+                if arg == "--command" {
+                    return args.get(i + 1).filter(|s| !s.is_empty()).map(|s| (*s).to_owned());
+                }
+            }
+            if matches!(arg, "--rcfile" | "--init-file") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if name == "zsh"
+            && let Some((is_minus, flags)) = parse_zsh_flag_word(arg)
+        {
+            if let Some((saw_c, takes_next)) = scan_zsh_flags(is_minus, flags) {
+                if saw_c {
+                    has_c = true;
+                }
+                i += if takes_next { 2 } else { 1 };
+                continue;
+            }
+            break;
+        }
+        if is_short_cluster(arg) {
+            let flags = &arg[1..];
+            if flags.contains('c') {
+                has_c = true;
+            }
+            let opt_args = flags.bytes().filter(|&b| b == b'o' || b == b'O').count();
+            i += 1 + opt_args;
+            continue;
+        }
+        if let Some(flags) = arg.strip_prefix('+')
+            && !flags.is_empty()
+            && flags.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            let opt_args = flags.bytes().filter(|&b| b == b'o' || b == b'O').count();
+            i += 1 + opt_args;
+            continue;
+        }
+        break;
+    }
+    if !has_c {
+        return None;
+    }
+    args.get(i).filter(|script| !script.is_empty()).map(|script| (*script).to_owned())
+}
+
+/// Split a candidate zsh short-option word (`-flags` or `+flags`) into
+/// `(is_minus, flags)`, excluding `-`, `--`, and `+`.
+fn parse_zsh_flag_word(arg: &str) -> Option<(bool, &str)> {
+    if let Some(flags) = arg.strip_prefix('-') {
+        (!flags.is_empty() && !flags.starts_with('-')).then_some((true, flags))
+    } else if let Some(flags) = arg.strip_prefix('+') {
+        (!flags.is_empty()).then_some((false, flags))
+    } else {
+        None
+    }
+}
+
+/// Scan zsh short flags left-to-right. Returns `Some((saw_c, takes_next))`,
+/// where `o`/`O` consumes any trailing characters in the same word as an
+/// attached option name (e.g. `-oerrexit`, `-coerrexit`, `-oNO_CLOBBER`) or
+/// takes the next argument when `o`/`O` ends the word.
+fn scan_zsh_flags(is_minus: bool, flags: &str) -> Option<(bool, bool)> {
+    let mut saw_c = false;
+    for (idx, b) in flags.bytes().enumerate() {
+        if b == b'o' || b == b'O' {
+            let rest = &flags[idx + 1..];
+            if rest.is_empty() {
+                return Some((saw_c, true));
+            }
+            return rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-').then_some((saw_c, false));
+        }
+        if !b.is_ascii_alphabetic() {
+            return None;
+        }
+        if is_minus && b == b'c' {
+            saw_c = true;
+        }
+    }
+    Some((saw_c, false))
 }
 
 /// `-abc`: single-letter flags run together.
@@ -524,15 +1042,17 @@ fn pipes_download_into_shell(node: Node, source: &str) -> Option<String> {
     None
 }
 
-/// `> /dev/sda`, `> \\.\PhysicalDrive0`, `>> /etc/passwd`.
-fn redirect_reason(node: Node, source: &str) -> Option<String> {
+/// Destination of an output redirection (`>`, `>>`, `>|`, `&>`, `<>`, etc.).
+fn redirect_target(node: Node, source: &str) -> Option<String> {
     let destination = node.child_by_field_name("destination")?;
     let operator = &source[node.start_byte()..destination.start_byte()];
-    if !operator.contains('>') {
-        return None;
-    }
-    let target = value(destination, source);
-    if let Some(found) = protected_reason("writes to", &target) {
+    operator.contains('>').then(|| value(destination, source))
+}
+
+/// `> /dev/sda`, `> \\.\PhysicalDrive0`, `>> /etc/passwd`, `> .dove/permissions.json`.
+fn redirect_reason(node: Node, source: &str, cwd: &CwdTrack) -> Option<String> {
+    let target = redirect_target(node, source)?;
+    if let Some(found) = protected_reason("writes to", &target, cwd) {
         return Some(found);
     }
     (device(&target) == Some(Device::Disk))
@@ -654,32 +1174,80 @@ fn is_raw_disk(name: &str) -> bool {
 /// `DEFAULT` the machine's configuration), `drivers\etc\hosts`, the boot
 /// manager (`\bootmgr`), boot configuration (`\Boot\BCD`), the EFI system
 /// partition (`\EFI\`) and a user's own hive, `NTUSER.DAT`.
+/// Fold `.`, `..`, and redundant `/` in a slash-separated lowercase path,
+/// keeping leading `/` (for absolute paths) and leading `..` (for relative paths).
+fn normalize_path(raw: &str) -> String {
+    let abs = raw.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last()
+                    && last != ".."
+                    && !is_drive_path(last)
+                {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..");
+                }
+            }
+            p => parts.push(p),
+        }
+    }
+    if abs { format!("/{}", parts.join("/")) } else { parts.join("/") }
+}
+
+/// Whether normalized `path` equals `suffix` or ends with `/<suffix>`.
+fn path_ends_with(path: &str, suffix: &str) -> bool {
+    path == suffix || path.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('/'))
+}
+
+/// Whether normalized `path` is `dir` or inside `dir/` (relative or absolute).
+fn path_within_dir(path: &str, dir: &str) -> bool {
+    path == dir
+        || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+        || path.strip_suffix(dir).is_some_and(|prefix| prefix.ends_with('/'))
+        || path.contains(&format!("/{dir}/"))
+}
+
 fn protected_file(path: &str) -> Option<(Risk, &'static str)> {
-    let text = shown(path).replace('\\', "/").to_ascii_lowercase();
-    if text.ends_with("/.ssh/authorized_keys") || text.ends_with("/.ssh/authorized_keys2") || text.ends_with("/.ssh/config") {
+    let raw = shown(path).replace('\\', "/").to_ascii_lowercase();
+    let text = normalize_path(&raw);
+    if path_ends_with(&text, ".ssh/authorized_keys")
+        || path_ends_with(&text, ".ssh/authorized_keys2")
+        || path_ends_with(&text, ".ssh/config")
+    {
         return Some((Risk::Access, "the SSH keys or configuration"));
     }
-    if text.ends_with("/.bashrc")
-        || text.ends_with("/.zshrc")
-        || text.ends_with("/.bash_profile")
-        || text.ends_with("/.zprofile")
-        || text.ends_with("/.profile")
-        || text.ends_with("/.gitconfig")
+    if path_ends_with(&text, ".bashrc")
+        || path_ends_with(&text, ".zshrc")
+        || path_ends_with(&text, ".bash_profile")
+        || path_ends_with(&text, ".zprofile")
+        || path_ends_with(&text, ".profile")
+        || path_ends_with(&text, ".gitconfig")
     {
         return Some((Risk::Access, "your shell or git startup configuration"));
     }
-    if text.ends_with("/.dove/permissions.json")
-        || text.ends_with("/projects-trusted.json")
-        || text.ends_with("/mcp-trust.json")
-        || text.ends_with("/auth.key")
-        || text.ends_with("/auth.db")
+    if path_ends_with(&text, ".dove/permissions.json")
+        || path_ends_with(&text, ".dove/settings.json")
+        || path_ends_with(&text, ".dove/settings.jsonc")
+        || path_ends_with(&text, ".mcp.json")
+        || path_ends_with(&text, "projects-trusted.json")
+        || path_ends_with(&text, "mcp-trust.json")
+        || path_ends_with(&text, "auth.key")
+        || path_ends_with(&text, "auth.db")
+        || path_within_dir(&text, ".dove/flows")
     {
         return Some((Risk::Access, "dove's permission or credential files"));
     }
-    if text == "ntuser.dat" || text.ends_with("/ntuser.dat") {
+    if path_within_dir(&text, ".git/hooks") {
+        return Some((Risk::Access, "git hooks that run automatically on git commands"));
+    }
+    if path_ends_with(&text, "ntuser.dat") {
         return Some((Risk::BrokenSystem, "a user's registry hive"));
     }
-    let path = system_path(&text)?;
+    let path = system_path(&raw)?;
     let found = match path.as_str() {
         "/etc/passwd" => (Risk::Access, "the list of user accounts"),
         "/etc/group" => (Risk::Access, "the list of groups"),

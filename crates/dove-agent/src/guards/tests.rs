@@ -426,6 +426,102 @@ fn ast_conditions_match_introduced_code() {
 }
 
 #[test]
+fn files_array_content_before_path_matches_path_scoped_regex_and_ast_guards() {
+    let regex_guard = compiled("---\ncondition: 'unsafe'\nscope: tool:write(*.rs)\n---\nNo unsafe.\n");
+    let eoi_guard = compiled("---\ncondition: 'unsafe \\{ \\}'\nscope: tool:write(*.rs)\n---\nNo empty unsafe.\n");
+    let ast_guard = compiled("---\nastCondition: '$X.unwrap()'\nscope: tool:write(*.rs)\n---\nNo unwrap.\n");
+
+    // Exact issue #866 payload: `content` arrives before `path` inside `files[]`.
+    let single = r#"{"files":[{"content":"pub fn boom() { unsafe { } }","overwrite":true,"path":"src/lib.rs"}]}"#;
+    for chunk in [1, 3, 7, single.len()] {
+        let mut scan = scan_of(vec![regex_guard.clone()]);
+        scan.tool_start(0, "write");
+        let mut hit = None;
+        for piece in single.as_bytes().chunks(chunk) {
+            hit = hit.or(scan.tool_delta(0, std::str::from_utf8(piece).unwrap()));
+        }
+        let hit = hit.or_else(|| scan.finish().into_iter().next()).unwrap_or_else(|| panic!("missed with chunk={chunk}"));
+        assert_eq!(hit.path.as_deref(), Some(Path::new("src/lib.rs")));
+        assert_eq!(hit.tool.as_deref(), Some("write"));
+        assert!(hit.excerpt.contains("unsafe"), "{}", hit.excerpt);
+    }
+
+    // EOI-dependent regex match when content ends right on the match.
+    let eoi_payload = r#"{"files":[{"content":"unsafe { }","path":"src/lib.rs"}]}"#;
+    let mut scan = scan_of(vec![eoi_guard.clone()]);
+    scan.tool_start(0, "write");
+    let hit = scan.tool_delta(0, eoi_payload).or_else(|| scan.finish().into_iter().next()).expect("EOI match");
+    assert_eq!(hit.path.as_deref(), Some(Path::new("src/lib.rs")));
+
+    // AST guard on `write` `files[]` with `content` before `path`, even when followed by another item.
+    let ast_multi =
+        r#"{"files":[{"content":"pub fn a(s: &str) -> u32 { s.parse().unwrap() }","path":"src/a.rs"},{"content":"ok","path":"notes.md"}]}"#;
+    let mut scan = scan_of(vec![ast_guard.clone()]);
+    scan.tool_start(0, "write");
+    let mut hits: Vec<_> = scan.tool_delta(0, ast_multi).into_iter().collect();
+    hits.extend(scan.finish());
+    assert_eq!(hits.len(), 1, "{:?}", scan.errors);
+    assert_eq!(hits[0].path.as_deref(), Some(Path::new("src/a.rs")));
+    assert!(hits[0].excerpt.contains("unwrap()"));
+
+    // Multi-item `files[]` separates objects cleanly: `notes.md` content must not leak to `src/b.rs`,
+    // and item 2's content must attach to `src/b.rs`.
+    let non_leaking =
+        r#"{"files":[{"content":"pub fn a() { unsafe { } }","path":"notes.md"},{"content":"pub fn b() {}","path":"src/b.rs"}]}"#;
+    let mut scan = scan_of(vec![regex_guard.clone()]);
+    scan.tool_start(0, "write");
+    assert!(scan.tool_delta(0, non_leaking).is_none());
+    assert!(scan.finish().is_empty(), "notes.md content must not leak into src/b.rs");
+
+    let second_hits =
+        r#"{"files":[{"content":"pub fn a() {}","path":"src/a.rs"},{"content":"pub fn b() { unsafe { } }","path":"src/b.rs"}]}"#;
+    for chunk in [1, 5, second_hits.len()] {
+        let mut scan = scan_of(vec![regex_guard.clone()]);
+        scan.tool_start(0, "write");
+        let mut hit = None;
+        for piece in second_hits.as_bytes().chunks(chunk) {
+            hit = hit.or(scan.tool_delta(0, std::str::from_utf8(piece).unwrap()));
+        }
+        let hit = hit.or_else(|| scan.finish().into_iter().next()).expect("item 2 matches");
+        assert_eq!(hit.path.as_deref(), Some(Path::new("src/b.rs")));
+    }
+
+    // Mixed key orderings across items (path-first then content-first, and vice versa).
+    let mixed_1 = r#"{"files":[{"path":"notes.md","content":"unsafe { }"},{"content":"unsafe { }","path":"src/b.rs"}]}"#;
+    let mut scan = scan_of(vec![regex_guard.clone()]);
+    scan.tool_start(0, "write");
+    let hit = scan.tool_delta(0, mixed_1).or_else(|| scan.finish().into_iter().next()).expect("mixed 1 matches b.rs");
+    assert_eq!(hit.path.as_deref(), Some(Path::new("src/b.rs")));
+
+    let mixed_2 = r#"{"files":[{"content":"unsafe { }","path":"src/a.rs"},{"path":"notes.md","content":"ok"}]}"#;
+    let mut scan = scan_of(vec![regex_guard]);
+    scan.tool_start(0, "write");
+    let hit = scan.tool_delta(0, mixed_2).or_else(|| scan.finish().into_iter().next()).expect("mixed 2 matches a.rs");
+    assert_eq!(hit.path.as_deref(), Some(Path::new("src/a.rs")));
+
+    // `edit` `files[]` with `edits` / `changes` / headerless `diff` before `path`.
+    let edit_regex = compiled("---\ncondition: 'unwrap\\(\\)'\nscope: tool:edit(*.rs)\n---\nNo unwrap.\n");
+    let edit_ast = compiled("---\nastCondition: '$X.unwrap()'\nscope: tool:edit(*.rs)\n---\nNo unwrap.\n");
+    for payload in [
+        r#"{"files":[{"edits":[{"old":"x","new":"s.parse().unwrap()"}],"kind":"replace","path":"src/a.rs"}]}"#,
+        r#"{"files":[{"changes":[{"expect":["x"],"from":1,"text":"fn f() { s.unwrap() }","to":1}],"kind":"lines","path":"src/a.rs"}]}"#,
+        r#"{"files":[{"diff":"@@ -1 +1 @@\n-old\n+fn f() { s.unwrap() }\n","kind":"diff","path":"src/a.rs"}]}"#,
+    ] {
+        let mut scan = scan_of(vec![edit_regex.clone()]);
+        scan.tool_start(0, "edit");
+        let hit = scan.tool_delta(0, payload).or_else(|| scan.finish().into_iter().next()).unwrap_or_else(|| panic!("regex: {payload}"));
+        assert_eq!(hit.path.as_deref(), Some(Path::new("src/a.rs")));
+
+        let mut scan = scan_of(vec![edit_ast.clone()]);
+        scan.tool_start(0, "edit");
+        let mut hits: Vec<_> = scan.tool_delta(0, payload).into_iter().collect();
+        hits.extend(scan.finish());
+        assert_eq!(hits.len(), 1, "ast: {payload} errors={:?}", scan.errors);
+        assert_eq!(hits[0].path.as_deref(), Some(Path::new("src/a.rs")));
+    }
+}
+
+#[test]
 fn the_live_test_reports_matches_and_gates() {
     let guard =
         parse_guard("g", "---\ncondition: 'rm -rf'\nscope: tool:bash\nmodels: ['*deepseek*']\n---\nNo.\n", source(GuardOrigin::Project))
