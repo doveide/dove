@@ -324,8 +324,8 @@ impl Call {
 
         let mut sink = Sink::new(artifact_path(cx.artifacts_dir, &id));
         let program = shell.program.display().to_string();
-        // Files the command makes or changes are the session's own (`write`).
-        let running = cx.snapshots.command_started();
+        // Files the command makes or changes are this agent's own (`write`).
+        let running = cx.snapshots.command_started_for(cx.agent);
         let watch = services.map(|services| Watch { limits: services.limits(), stall: !self.timed });
         let ran = run::execute(process, Some(self.timeout), cx, &mut sink, &program, watch);
         drop(running);

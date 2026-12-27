@@ -99,7 +99,7 @@ impl Tool for McpTool {
             return self.caller.call(self, args, cx);
         }
         let watched = Watched::before(&args, cx);
-        let running = cx.snapshots.command_started();
+        let running = cx.snapshots.command_started_for(cx.agent);
         let mut output = self.caller.call(self, args, cx);
         drop(running);
         output.details.more_diffs.extend(watched.changes());

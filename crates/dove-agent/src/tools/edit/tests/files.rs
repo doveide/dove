@@ -64,6 +64,27 @@ fn files_are_deleted_and_moved_and_a_move_never_overwrites() {
 }
 
 #[test]
+fn move_concurrency_includes_destination_path() {
+    use crate::tools::{Concurrency, Tool, edit::EditTool};
+
+    let tool = EditTool::default();
+    let mv = tool.concurrency(&json!({ "kind": "file", "path": "src/a.rs", "op": "move", "to": "src/b.rs" }));
+    let edit_dest = tool.concurrency(&json!({ "kind": "replace", "path": "src/b.rs", "edits": [{ "old": "x", "new": "y" }] }));
+    let edit_other = tool.concurrency(&json!({ "kind": "replace", "path": "src/c.rs", "edits": [{ "old": "x", "new": "y" }] }));
+
+    assert_eq!(mv, Concurrency::Files(vec!["src/a.rs".into(), "src/b.rs".into()]));
+    let Concurrency::Files(mv_paths) = mv else { unreachable!() };
+    let Concurrency::Files(dest_paths) = edit_dest else { unreachable!() };
+    let Concurrency::Files(other_paths) = edit_other else { unreachable!() };
+    assert!(Concurrency::overlaps(&mv_paths, &dest_paths), "move to b.rs must serialize with edit of b.rs");
+    assert!(!Concurrency::overlaps(&mv_paths, &other_paths), "move a.rs -> b.rs stays parallel with edit of c.rs");
+
+    // Inline lines edit with numeric `to` must not mistake the line number for a file path.
+    let inline_lines = tool.concurrency(&json!({ "path": "src/a.rs", "version": "v123456", "from": 1, "to": "5", "text": "x" }));
+    assert_eq!(inline_lines, Concurrency::Files(vec!["src/a.rs".into()]));
+}
+
+#[test]
 fn a_multi_file_call_that_fails_validation_changes_nothing() {
     let h = Harness::new();
     h.write_file("a.txt", "a\n");
