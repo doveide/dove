@@ -1,11 +1,16 @@
+use std::str::FromStr as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use iroh_tickets::endpoint::EndpointTicket;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::frame::{self, BULK_CAP, Bytes, CONTROL_CAP, Frame};
-use crate::net::{self, Backlog, Wire};
+use crate::guest::GuestTimeouts;
+use crate::host::accept_with_slots;
+use crate::net::{self, Backlog, Net, Wire};
 use crate::{ALPN, Identity, Network, PROTOCOL, PeerId, PeerInfo, Session, ShareEvent, parse_link, write_key};
 
 fn info(name: &str) -> PeerInfo {
@@ -107,7 +112,7 @@ fn host_and_two_guests_talk() {
     assert_eq!(payload(&bo), (host_id.clone(), big.clone()));
     ann.send_bulk(Some(&bo_id), big.clone());
     assert_eq!(payload(&bo), (ann_id.clone(), big.clone()));
-    // A plain send that's too big goes as bulk.
+    // A plain send larger than 1 MiB stays ordered on the control stream.
     ann.send(None, big.clone());
     assert_eq!(payload(&host), (ann_id.clone(), big.clone()));
     assert_eq!(payload(&bo), (ann_id.clone(), big));
@@ -341,10 +346,6 @@ fn doves_creating_the_key_at_once_agree() {
 
 #[test]
 fn a_guest_lost_for_good_asks_again() {
-    use std::str::FromStr as _;
-
-    use iroh_tickets::endpoint::EndpointTicket;
-
     let host = host();
     let identity = Identity::generate();
     let ticket = parse_link(&host.link().expect("link")).expect("ticket");
@@ -397,4 +398,400 @@ fn a_guest_lost_for_good_asks_again() {
     host.end();
     drop(again);
     drop(endpoint);
+}
+
+#[test]
+fn control_queue_saturation_never_drops_membership_frames() {
+    let host = host();
+    let link = host.link().expect("link");
+    let ticket = EndpointTicket::from_str(&parse_link(&link).expect("parse")).expect("ticket");
+    let host_addr = iroh::EndpointAddr::from(ticket);
+
+    let slow_ident = Identity::generate();
+    let slow_id = slow_ident.id();
+    let slow_info = PeerInfo { id: slow_id.clone(), name: "SlowGuest".into(), version: "test".into() };
+
+    let (slow_ep, slow_conn, _slow_send, mut slow_recv) = net::RUNTIME.block_on(async {
+        let ep = net::bind(&slow_ident, Network::Local, false).await.expect("bind");
+        let conn = ep.connect(host_addr, ALPN).await.expect("connect");
+        let (mut send, recv) = conn.open_bi().await.expect("open");
+        let hello = frame::encode(&Frame::Hello { protocol: PROTOCOL, info: slow_info.clone() }).expect("hello");
+        send.write_all(&hello).await.expect("write hello");
+        (ep, conn, send, recv)
+    });
+
+    match next(&host) {
+        ShareEvent::JoinRequest(who) => {
+            assert_eq!(who.id, slow_id);
+            host.admit(&who.id, true);
+        }
+        other => panic!("expected JoinRequest, got {other:?}"),
+    }
+    assert_eq!(next(&host), ShareEvent::PeerJoined(slow_info.clone()));
+
+    net::RUNTIME.block_on(async {
+        let welcome = tokio::time::timeout(Duration::from_secs(10), frame::read(&mut slow_recv, CONTROL_CAP))
+            .await
+            .expect("welcome timeout")
+            .expect("welcome read")
+            .expect("welcome frame");
+        assert!(matches!(welcome, Frame::Welcome { .. }), "expected Welcome, got {welcome:?}");
+    });
+
+    // Saturate SlowGuest's outbound user-payload queue beyond CONTROL_QUEUE_CAP
+    // (16 MiB) and pack any remaining slack with tiny payloads smaller than a
+    // membership frame.
+    const BIG_COUNT: usize = 40;
+    const SMALL_COUNT: usize = 8_000;
+    let chunk = "A".repeat(700 * 1024);
+    for i in 0..BIG_COUNT {
+        host.send(Some(&slow_id), json!({ "seq": i, "pad": chunk }));
+    }
+    for i in 0..SMALL_COUNT {
+        host.send(None, json!(i));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+
+    // While the payload queue is saturated, Guest 2 joins and leaves.
+    let g2 = Session::join(&Identity::generate(), &link, info("Guest Two"), Network::Local).expect("join g2");
+    let g2_id = g2.me().id.clone();
+    match next(&host) {
+        ShareEvent::JoinRequest(who) => {
+            assert_eq!(who.id, g2_id);
+            host.admit(&who.id, true);
+        }
+        other => panic!("expected JoinRequest for g2, got {other:?}"),
+    }
+    match next(&g2) {
+        ShareEvent::Admitted { peers, .. } => assert_eq!(peers.len(), 1),
+        other => panic!("expected Admitted for g2, got {other:?}"),
+    }
+    assert_eq!(next(&host), ShareEvent::PeerJoined(g2.me().clone()));
+    g2.end();
+    assert!(matches!(next(&g2), ShareEvent::Ended(_)));
+    assert!(matches!(next(&host), ShareEvent::PeerLeft { peer, .. } if peer == g2_id));
+
+    // Resume reading on SlowGuest; periodically send a sentinel until drained.
+    let host_for_sentinel = host.clone();
+    let slow_id_for_sentinel = slow_id.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let sentinel = std::thread::spawn(move || {
+        let mut n = 0u64;
+        while done_rx.try_recv().is_err() {
+            host_for_sentinel.send(Some(&slow_id_for_sentinel), json!({ "sentinel": n }));
+            n += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let (recv_payloads, saw_joined, saw_left) = net::RUNTIME.block_on(async {
+        let mut payloads = 0usize;
+        let mut saw_joined = false;
+        let mut saw_left = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, frame::read(&mut slow_recv, BULK_CAP)).await {
+                Ok(Ok(Some(Frame::Payload { payload, .. }))) => {
+                    if payload.get("sentinel").is_some() {
+                        break;
+                    }
+                    payloads += 1;
+                }
+                Ok(Ok(Some(Frame::PeerJoined { info }))) if info.id == g2_id => saw_joined = true,
+                Ok(Ok(Some(Frame::PeerLeft { peer, .. }))) if peer == g2_id => saw_left = true,
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        (payloads, saw_joined, saw_left)
+    });
+
+    let _ = done_tx.send(());
+    let _ = sentinel.join();
+    net::RUNTIME.block_on(async {
+        slow_conn.close(0u32.into(), b"done");
+        slow_ep.close().await;
+    });
+    host.end();
+
+    assert!(recv_payloads < BIG_COUNT + SMALL_COUNT, "expected payload saturation to drop excess payloads");
+    assert!(saw_joined, "PeerJoined was dropped under payload queue saturation");
+    assert!(saw_left, "PeerLeft was dropped under payload queue saturation");
+}
+
+#[test]
+fn large_send_preserves_order_and_backlogs_while_offline() {
+    let host = host();
+    let ann = join(&host, "Ann", &[]);
+    let bo = join(&host, "Bo", &[&ann]);
+    let (host_id, ann_id, bo_id) = (host.me().id.clone(), ann.me().id.clone(), bo.me().id.clone());
+
+    let big_pad = "Z".repeat(1_500_000);
+    const ROUNDS: usize = 8;
+
+    let check_pair = |label: &str, sender: &Session, to: &PeerId, receiver: &Session| {
+        for r in 0..ROUNDS {
+            sender.send(Some(to), json!({ "round": r, "seq": 1, "pad": big_pad }));
+            sender.send(Some(to), json!({ "round": r, "seq": 2, "pad": "tiny-100b" }));
+
+            let (from1, p1) = payload(receiver);
+            let (from2, p2) = payload(receiver);
+            assert_eq!(from1, sender.me().id, "{label} round {r}");
+            assert_eq!(from2, sender.me().id, "{label} round {r}");
+            assert_eq!(p1["round"], json!(r), "{label} round {r}");
+            assert_eq!(p2["round"], json!(r), "{label} round {r}");
+            assert_eq!(p1["seq"], json!(1), "{label} round {r}: small payload overtook 1.5 MiB payload");
+            assert_eq!(p2["seq"], json!(2), "{label} round {r}: wrong second payload");
+        }
+    };
+
+    check_pair("host->guest", &host, &ann_id, &ann);
+    check_pair("guest->guest", &ann, &bo_id, &bo);
+
+    // Sending a 1.5 MiB payload followed by a small one while offline must
+    // backlog both and deliver them in order once reconnected.
+    ann.drop_connection();
+    ann.send(Some(&host_id), json!({ "offline": "large", "pad": big_pad }));
+    ann.send(Some(&host_id), json!({ "offline": "small" }));
+
+    assert!(matches!(next(&ann), ShareEvent::Admitted { .. }));
+    assert!(matches!(next(&host), ShareEvent::PeerJoined(who) if who.id == ann_id));
+
+    let (f1, m1) = payload(&host);
+    let (f2, m2) = payload(&host);
+    assert_eq!(f1, ann_id);
+    assert_eq!(f2, ann_id);
+    assert_eq!(m1["offline"], json!("large"));
+    assert_eq!(m2["offline"], json!("small"));
+
+    host.end();
+}
+
+#[test]
+fn pending_guest_cannot_exceed_pre_admission_frame_cap() {
+    let host = host();
+    let link = host.link().expect("link");
+    let addr = iroh::EndpointAddr::from(EndpointTicket::from_str(&parse_link(&link).expect("parse")).expect("ticket"));
+    let ident = Identity::generate();
+
+    let (ep, conn, mut send, _recv) = net::RUNTIME.block_on(async {
+        let ep = net::bind(&ident, Network::Local, false).await.expect("bind");
+        let conn = ep.connect(addr, ALPN).await.expect("connect");
+        let (mut send, recv) = conn.open_bi().await.expect("open");
+        let hello = frame::encode(&Frame::Hello {
+            protocol: PROTOCOL,
+            info: PeerInfo { id: ident.id(), name: "Pending".into(), version: "test".into() },
+        })
+        .expect("hello");
+        send.write_all(&hello).await.expect("write hello");
+        (ep, conn, send, recv)
+    });
+
+    assert!(matches!(next(&host), ShareEvent::JoinRequest(who) if who.id == ident.id()));
+
+    // Before the host admits this peer, sending a >1 MiB frame on the control
+    // stream must fail the pre-admission cap and drop the pending request.
+    net::RUNTIME.block_on(async {
+        let oversize = numbered(1, CONTROL_CAP + 64);
+        let _ = send.write_all(&oversize).await;
+    });
+
+    assert!(matches!(next(&host), ShareEvent::PeerLeft { peer, .. } if peer == ident.id()));
+    net::RUNTIME.block_on(async {
+        conn.close(0u32.into(), b"done");
+        ep.close().await;
+    });
+    host.end();
+}
+
+#[test]
+fn handshake_semaphore_bounds_concurrent_connections() {
+    net::RUNTIME.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let server_ident = Identity::generate();
+            let server = net::bind(&server_ident, Network::Local, true).await.expect("bind server");
+            let addr = net::ticket(&server, Network::Local).await.endpoint_addr().clone();
+            let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+            let slots = Arc::new(Semaphore::new(2));
+            let acceptor = tokio::spawn(accept_with_slots(server.clone(), net_tx, slots.clone()));
+
+            // Open 2 connections that hold handshake permits by not sending Hello.
+            let mut stalled = Vec::new();
+            for _ in 0..2 {
+                let ep = net::bind(&Identity::generate(), Network::Local, false).await.expect("bind");
+                let conn = ep.connect(addr.clone(), ALPN).await.expect("connect stalled");
+                let (send, recv) = conn.open_bi().await.expect("open_bi stalled");
+                stalled.push((ep, conn, send, recv));
+            }
+            // Wait for both handshakes to acquire their permits.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while slots.available_permits() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("stalled handshakes acquired both permits");
+
+            // A 3rd concurrent connection must be refused immediately while both
+            // handshake permits are occupied.
+            let third_ep = net::bind(&Identity::generate(), Network::Local, false).await.expect("bind 3rd");
+            let third_res = tokio::time::timeout(Duration::from_secs(5), third_ep.connect(addr.clone(), ALPN)).await;
+            assert!(
+                matches!(third_res, Ok(Err(_))),
+                "expected 3rd connection to be refused while 2 handshakes occupy the semaphore, got {third_res:?}"
+            );
+            third_ep.close().await;
+
+            // Release one stalled connection so a permit frees up.
+            let (ep0, conn0, send0, recv0) = stalled.remove(0);
+            drop((send0, recv0));
+            conn0.close(0u32.into(), b"release");
+            ep0.close().await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while slots.available_permits() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("released handshake freed a permit");
+
+            // Now a valid connection completes its handshake and delivers Net::Hello.
+            let ok_ident = Identity::generate();
+            let ok_ep = net::bind(&ok_ident, Network::Local, false).await.expect("bind ok");
+            let ok_conn = ok_ep.connect(addr, ALPN).await.expect("connect ok");
+            let (mut ok_send, _ok_recv) = ok_conn.open_bi().await.expect("open_bi ok");
+            let hello = frame::encode(&Frame::Hello {
+                protocol: PROTOCOL,
+                info: PeerInfo { id: ok_ident.id(), name: "Allowed".into(), version: "test".into() },
+            })
+            .expect("hello");
+            ok_send.write_all(&hello).await.expect("write hello");
+
+            match tokio::time::timeout(Duration::from_secs(5), net_rx.recv()).await {
+                Ok(Some(Net::Hello { info, .. })) => assert_eq!(info.id, ok_ident.id()),
+                Ok(Some(_)) => panic!("expected Net::Hello after semaphore slot freed"),
+                Ok(None) => panic!("net channel closed before Net::Hello"),
+                Err(_) => panic!("timed out waiting for Net::Hello after semaphore slot freed"),
+            }
+
+            acceptor.abort();
+            ok_conn.close(0u32.into(), b"done");
+            ok_ep.close().await;
+            for (ep, conn, _, _) in stalled {
+                conn.close(0u32.into(), b"done");
+                ep.close().await;
+            }
+            server.close().await;
+        })
+        .await
+        .expect("handshake semaphore test finished in time");
+    });
+}
+
+#[test]
+fn guest_welcome_timeout_ends_stalled_initial_join() {
+    let host_ident = Identity::generate();
+    let (server, link, hold_rx) = net::RUNTIME.block_on(async {
+        let server = net::bind(&host_ident, Network::Local, true).await.expect("bind fake host");
+        let ticket = net::ticket(&server, Network::Local).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let server_task = server.clone();
+        tokio::spawn(async move {
+            if let Some(incoming) = server_task.accept().await
+                && let Ok(conn) = incoming.await
+                && let Ok((send, mut recv)) = conn.accept_bi().await
+            {
+                let _ = frame::read_raw(&mut recv, CONTROL_CAP).await;
+                // Keep the connection open without ever sending Welcome or Denied.
+                let _ = tx.send((conn, send, recv));
+            }
+        });
+        (server, format!("dove://join/{ticket}"), rx)
+    });
+
+    let timeouts = GuestTimeouts { join_welcome: Duration::from_millis(300), tick: Duration::from_millis(50), ..GuestTimeouts::default() };
+    let guest = Session::join_with_timeouts(&Identity::generate(), &link, info("Waiter"), Network::Local, timeouts).expect("join");
+
+    let started = Instant::now();
+    match next(&guest) {
+        ShareEvent::Ended(reason) => {
+            assert!(reason.contains("didn't answer in time"), "unexpected end reason: {reason}");
+        }
+        other => panic!("expected Ended after welcome timeout, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "welcome timeout took too long: {:?}", started.elapsed());
+
+    drop(hold_rx);
+    net::RUNTIME.block_on(server.close());
+}
+
+#[test]
+fn guest_reconnect_window_is_bounded_across_failed_attempts() {
+    let host_ident = Identity::generate();
+    let host_info = PeerInfo { id: host_ident.id(), name: "FlakyHost".into(), version: "test".into() };
+    let reconnect_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_bg = reconnect_attempts.clone();
+
+    let (server, link, server_task) = net::RUNTIME.block_on(async {
+        let server = net::bind(&host_ident, Network::Local, true).await.expect("bind flaky host");
+        let ticket = net::ticket(&server, Network::Local).await;
+        let server_bg = server.clone();
+        let task = tokio::spawn(async move {
+            // Connection 0: admit the guest, then abruptly drop the connection.
+            let incoming = server_bg.accept().await.expect("initial incoming");
+            let conn = incoming.await.expect("initial conn");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("initial bi");
+            let _ = frame::read_raw(&mut recv, CONTROL_CAP).await;
+            let welcome = frame::encode(&Frame::Welcome { host: host_info, peers: Vec::new() }).expect("welcome");
+            send.write_all(&welcome).await.expect("write welcome");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            conn.close(1u32.into(), b"network-drop");
+
+            // Subsequent reconnect attempts: alternate between immediate drops
+            // and stalled connections that never send Welcome.
+            let mut held = Vec::new();
+            while let Some(incoming) = server_bg.accept().await {
+                if let Ok(conn) = incoming.await
+                    && let Ok((send, mut recv)) = conn.accept_bi().await
+                {
+                    let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = frame::read_raw(&mut recv, CONTROL_CAP).await;
+                    if n.is_multiple_of(2) {
+                        // Drop right after Hello without sending Welcome.
+                        conn.close(1u32.into(), b"flaky-drop");
+                    } else {
+                        // Stall without Welcome to exercise reconnect_welcome timeout.
+                        held.push((conn, send, recv));
+                    }
+                }
+            }
+        });
+        (server, format!("dove://join/{ticket}"), task)
+    });
+
+    let timeouts = GuestTimeouts {
+        reconnect_window: Duration::from_millis(900),
+        reconnect_welcome: Duration::from_millis(250),
+        retry_pause: Duration::from_millis(50),
+        tick: Duration::from_millis(50),
+        ..GuestTimeouts::default()
+    };
+    let guest = Session::join_with_timeouts(&Identity::generate(), &link, info("Resilient"), Network::Local, timeouts).expect("join");
+
+    assert!(matches!(next(&guest), ShareEvent::Admitted { .. }));
+    let drop_started = Instant::now();
+    match next(&guest) {
+        ShareEvent::Ended(reason) => {
+            assert!(reason.contains("Lost the connection to the host"), "unexpected end reason: {reason}");
+        }
+        other => panic!("expected Ended after bounded reconnect window, got {other:?}"),
+    }
+    let elapsed = drop_started.elapsed();
+    let seen_attempts = reconnect_attempts.load(Ordering::SeqCst);
+    assert!(seen_attempts >= 2, "expected multiple failed reconnect attempts, saw {seen_attempts}");
+    assert!(elapsed < Duration::from_secs(10), "offline reconnect window was not bounded: elapsed={elapsed:?}, attempts={seen_attempts}");
+
+    server_task.abort();
+    net::RUNTIME.block_on(server.close());
 }

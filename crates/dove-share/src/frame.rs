@@ -10,9 +10,9 @@ use serde_json::Value;
 
 use crate::{PROTOCOL, PeerId, PeerInfo};
 
-/// The largest frame on the control stream.
+/// The largest pre-admission frame on the control stream.
 pub(crate) const CONTROL_CAP: usize = 1 << 20;
-/// The largest bulk frame (one per stream).
+/// The largest payload frame (ordered or bulk).
 pub(crate) const BULK_CAP: usize = 32 << 20;
 
 /// An encoded frame, length included; cheap to share between recipients.
@@ -90,13 +90,14 @@ fn encode_with(value: &impl Serialize) -> Option<Bytes> {
     Some(out.into())
 }
 
-/// Whether an encoded frame is too big for the control stream.
-pub(crate) fn is_bulk(bytes: &[u8]) -> bool {
-    bytes.len() - 4 > CONTROL_CAP
-}
-
 /// The next frame's JSON, or `None` when the stream finished cleanly.
 pub(crate) async fn read_raw(recv: &mut RecvStream, cap: usize) -> Result<Option<Vec<u8>>> {
+    read_raw_with(recv, || cap).await
+}
+
+/// Like [`read_raw`], reading the current cap after the length prefix arrives
+/// so admitting a peer raises its limit without racing the next frame.
+pub(crate) async fn read_raw_with(recv: &mut RecvStream, cap: impl FnOnce() -> usize) -> Result<Option<Vec<u8>>> {
     let mut len = [0; 4];
     match recv.read_exact(&mut len).await {
         Ok(()) => {}
@@ -104,6 +105,7 @@ pub(crate) async fn read_raw(recv: &mut RecvStream, cap: usize) -> Result<Option
         Err(err) => return Err(err.into()),
     }
     let len = u32::from_be_bytes(len) as usize;
+    let cap = cap();
     if len > cap {
         bail!("a {len}-byte frame is over the {cap}-byte limit");
     }
@@ -119,7 +121,11 @@ pub(crate) async fn read_raw(recv: &mut RecvStream, cap: usize) -> Result<Option
 }
 
 pub(crate) async fn read(recv: &mut RecvStream, cap: usize) -> Result<Option<Frame>> {
-    match read_raw(recv, cap).await? {
+    read_with(recv, || cap).await
+}
+
+pub(crate) async fn read_with(recv: &mut RecvStream, cap: impl FnOnce() -> usize) -> Result<Option<Frame>> {
+    match read_raw_with(recv, cap).await? {
         Some(body) => Ok(Some(serde_json::from_slice(&body)?)),
         None => Ok(None),
     }
@@ -156,7 +162,6 @@ pub mod fuzz {
         let Some(bytes) = encode(&frame) else { return };
         let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
         assert_eq!(len, bytes.len() - 4, "the length prefix is the body's");
-        let _ = is_bulk(&bytes);
         let again: Frame = serde_json::from_slice(&bytes[4..]).expect("an encoded frame reads back");
         assert_eq!(serde_json::to_value(&frame).ok(), serde_json::to_value(&again).ok(), "a frame changed on the way through");
         if let Frame::Payload { from, to, payload } = &frame {

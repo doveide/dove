@@ -1,12 +1,13 @@
 //! The host's side: admitting guests and routing everyone's frames.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iroh::Endpoint;
 use iroh::endpoint::{Incoming, SendStream};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::frame::{self, Bytes, CONTROL_CAP, Frame};
@@ -15,6 +16,8 @@ use crate::{Api, PeerId, PeerInfo, Peers, ShareEvent};
 
 /// Maximum un-admitted peers held waiting for host approval at once.
 const MAX_PENDING_PEERS: usize = 16;
+/// Maximum incoming connections completing their handshake at once.
+const MAX_CONCURRENT_HANDSHAKES: usize = MAX_PENDING_PEERS * 2;
 /// How long a join request waits for the host's answer.
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// How long a new connection gets to say hello.
@@ -61,6 +64,15 @@ impl Guest {
             None => self.backlog.push(bytes),
         }
     }
+
+    /// Sends a protocol control frame on the priority lane when connected.
+    /// Offline guests receive a fresh `Welcome` roster snapshot on reconnect,
+    /// so membership and ping frames aren't queued in the payload backlog.
+    fn send_control(&self, bytes: Bytes) {
+        if let Some(wire) = &self.wire {
+            wire.send_control(bytes);
+        }
+    }
 }
 
 impl Host {
@@ -83,7 +95,7 @@ impl Host {
     }
 
     pub(crate) async fn run(mut self, mut api: mpsc::UnboundedReceiver<Api>) {
-        let acceptor = tokio::spawn(accept(self.endpoint.clone(), self.net.clone()));
+        let acceptor = tokio::spawn(accept_with_limit(self.endpoint.clone(), self.net.clone(), MAX_CONCURRENT_HANDSHAKES));
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -205,10 +217,10 @@ impl Host {
         match frame {
             Frame::Payload { to, payload, .. } => self.route(&peer, to.as_ref(), payload, false),
             Frame::Ping { nonce } => {
-                if let Some(guest) = self.guests.get_mut(&peer)
-                    && let Some(bytes) = frame::encode(&Frame::Pong { nonce })
+                if let Some(guest) = self.guests.get(&peer)
+                    && let Some(wire) = &guest.wire
                 {
-                    guest.send(bytes);
+                    wire.send_control_frame(&Frame::Pong { nonce });
                 }
             }
             Frame::Pong { nonce } => {
@@ -251,11 +263,9 @@ impl Host {
         if self.last_ping.is_none_or(|at| at.elapsed() >= PING_EVERY) {
             self.last_ping = Some(Instant::now());
             self.pings.prune();
-            for (id, guest) in &mut self.guests {
-                if guest.wire.is_some()
-                    && let Some(bytes) = frame::encode(&self.pings.ping(id))
-                {
-                    guest.send(bytes);
+            for (id, guest) in &self.guests {
+                if let Some(wire) = &guest.wire {
+                    wire.send_control_frame(&self.pings.ping(id));
                 }
             }
         }
@@ -282,13 +292,13 @@ impl Host {
         let peers: Vec<PeerInfo> = self.guests.values().filter(|guest| &guest.info.id != id).map(|guest| guest.info.clone()).collect();
         let guest = self.guests.get_mut(id).expect("welcomed guest");
         let Some(wire) = &guest.wire else { return };
-        wire.send_frame(&Frame::Welcome { host: self.me.clone(), peers });
+        wire.send_control_frame(&Frame::Welcome { host: self.me.clone(), peers });
         guest.backlog.flush(wire);
-        wire.send_frame(&self.pings.ping(id));
+        wire.send_control_frame(&self.pings.ping(id));
         let info = guest.info.clone();
         if let Some(bytes) = frame::encode(&Frame::PeerJoined { info: info.clone() }) {
-            for other in self.guests.values_mut().filter(|other| &other.info.id != id) {
-                other.send(bytes.clone());
+            for other in self.guests.values().filter(|other| &other.info.id != id) {
+                other.send_control(bytes.clone());
             }
         }
         self.sync_peers();
@@ -317,8 +327,8 @@ impl Host {
             drop(wire.close(None));
         }
         if let Some(bytes) = frame::encode(&Frame::PeerLeft { peer: peer.clone(), reason: reason.clone() }) {
-            for other in self.guests.values_mut() {
-                other.send(bytes.clone());
+            for other in self.guests.values() {
+                other.send_control(bytes.clone());
             }
         }
         self.sync_peers();
@@ -347,7 +357,6 @@ impl Host {
     /// Sends a payload from `from` on to guests: `to`, or all but `from`.
     fn forward(&mut self, from: &PeerId, to: Option<&PeerId>, payload: &Value, bulk: bool) {
         let Some(bytes) = frame::encode_payload(Some(from), to, payload) else { return };
-        let bulk = bulk || frame::is_bulk(&bytes);
         let recipients = self.guests.values_mut().filter(|guest| match to {
             Some(to) => &guest.info.id == to,
             None => &guest.info.id != from,
@@ -392,9 +401,22 @@ impl Host {
     }
 }
 
-async fn accept(endpoint: Endpoint, net: mpsc::UnboundedSender<Net>) {
+pub(crate) async fn accept_with_limit(endpoint: Endpoint, net: mpsc::UnboundedSender<Net>, max_handshakes: usize) {
+    accept_with_slots(endpoint, net, Arc::new(Semaphore::new(max_handshakes))).await;
+}
+
+pub(crate) async fn accept_with_slots(endpoint: Endpoint, net: mpsc::UnboundedSender<Net>, slots: Arc<Semaphore>) {
     while let Some(incoming) = endpoint.accept().await {
-        tokio::spawn(handshake(incoming, net.clone()));
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            log::debug!("Live Share: refused an incoming connection (too many handshakes in flight)");
+            incoming.refuse();
+            continue;
+        };
+        let net = net.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            handshake(incoming, net).await;
+        });
     }
 }
 
