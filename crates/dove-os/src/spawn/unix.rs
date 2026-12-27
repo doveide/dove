@@ -11,12 +11,51 @@ pub(super) fn quiet(_command: &mut Command) {}
 
 pub(super) fn own_group(command: &mut Command) {
     command.process_group(0);
+    unblock_signals(command);
 }
 
 /// Out of dove's process group, so a Ctrl+C or hangup aimed at dove doesn't
 /// reach it.
 pub(super) fn detached(command: &mut Command) -> io::Result<Child> {
-    command.process_group(0).spawn()
+    own_group(command);
+    command.spawn()
+}
+
+/// `command`'s child starts with no signal blocked, as in a terminal. It
+/// inherits what the thread that starts it blocks, and the threads of macOS's
+/// dispatch queues, where the app's background work runs, block nearly every
+/// signal, as do the threads started from them: `kill`, `timeout` and Ctrl+C
+/// would have no effect on the child or on anything it starts.
+fn unblock_signals(command: &mut Command) {
+    // Only where it is needed: with a `pre_exec`, std forks dove instead of
+    // using the faster `posix_spawn`.
+    if !blocks_signals() {
+        return;
+    }
+    // SAFETY: between fork and exec only `sigemptyset` and `sigprocmask`,
+    // which are async-signal-safe, on a set of the closure's own.
+    unsafe {
+        command.pre_exec(|| {
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            if libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Whether this thread blocks any signal.
+fn blocks_signals() -> bool {
+    // SAFETY: no new set is given, so this only reads the mask into a set of
+    // this function's own.
+    unsafe {
+        let mut blocked: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut blocked);
+        libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut blocked);
+        (1..32).any(|signal| libc::sigismember(&blocked, signal) == 1)
+    }
 }
 
 pub(super) fn shell_line(line: &str) -> Command {
