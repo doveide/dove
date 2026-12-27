@@ -1278,20 +1278,25 @@ pub fn verification_problems(flow: &Flow, report: &ProofReport) -> Vec<Problem> 
     };
     let mut out = Vec::with_capacity(report.violations.len());
     for violation in &report.violations {
-        let (message, at) = match violation {
+        let (severity, message, at) = match violation {
             Violation::TaintedSink { sink, sources, .. } => {
                 let srcs = sources.iter().map(title).collect::<Vec<_>>().join(", ");
                 (
+                    Severity::Warning,
                     format!("Safety (V01): untrusted input from {srcs} can reach ‘{}’ without an Ask me or test gate.", title(sink)),
                     vec![target(sink)],
                 )
             }
-            Violation::MissingApprovalDominance { sink, .. } => {
-                (format!("Safety (V02): ‘{}’ can run without an Ask me approval gate in front of it.", title(sink)), vec![target(sink)])
-            }
-            Violation::ApprovalReplay { gate, reason } => {
-                (format!("Safety (V02b): ‘{}’ approval reaches multiple destructive steps ({reason}).", title(gate)), vec![target(gate)])
-            }
+            Violation::MissingApprovalDominance { sink, .. } => (
+                Severity::Warning,
+                format!("Safety (V02): ‘{}’ can run without an Ask me approval gate in front of it.", title(sink)),
+                vec![target(sink)],
+            ),
+            Violation::ApprovalReplay { gate, reason } => (
+                Severity::Warning,
+                format!("Safety (V02b): ‘{}’ approval reaches multiple destructive steps ({reason}).", title(gate)),
+                vec![target(gate)],
+            ),
             Violation::AliasedWorktree { parallel, agents } => {
                 let names = agents.iter().map(title).collect::<Vec<_>>().join(", ");
                 let mut at: Vec<Target> = agents.iter().map(target).collect();
@@ -1299,20 +1304,83 @@ pub fn verification_problems(flow: &Flow, report: &ProofReport) -> Vec<Problem> 
                 if !at.contains(&par_target) {
                     at.push(par_target);
                 }
-                (format!("Safety (V03): parallel writers ({names}) share the same working tree; turn on Own worktree."), at)
+                (
+                    Severity::Warning,
+                    format!("Safety (V03): parallel writers ({names}) share the same working tree; turn on Own worktree."),
+                    at,
+                )
             }
             Violation::StaleTestWitness { sink, mutator, .. } => (
+                Severity::Warning,
                 format!("Safety (V04): ‘{}’ edits files after tests before ‘{}’ without re-running tests.", title(mutator), title(sink)),
                 vec![target(mutator), target(sink)],
             ),
-            Violation::MutuallyExclusiveJoin { join, branch, reason, .. } => {
-                (format!("Liveness (V06): ‘{}’ deadlocks because {reason}.", title(join)), vec![target(join), target(branch)])
-            }
+            Violation::MutuallyExclusiveJoin { join, branch, reason, .. } => (
+                Severity::Error,
+                format!("Liveness (V06): ‘{}’ deadlocks because {reason}.", title(join)),
+                vec![target(join), target(branch)],
+            ),
             Violation::HeadlessBudgetPause { trigger, reason } => {
-                (format!("Liveness (V06): ‘{}’ ({reason}).", title(trigger)), vec![target(trigger), Target::Flow])
+                (Severity::Warning, format!("Liveness (V06): ‘{}’ ({reason}).", title(trigger)), vec![target(trigger), Target::Flow])
+            }
+            Violation::UnmergedWorktreePublish { agent, sink, reason } => (
+                Severity::Error,
+                format!("Safety (V07): isolated ‘{}’ feeds ‘{}’ with merge set to review ({reason}).", title(agent), title(sink)),
+                vec![target(agent), target(sink)],
+            ),
+            Violation::UngatedWorktreePublish { agent, sink, reason } => (
+                Severity::Warning,
+                format!(
+                    "Safety (V07): isolated ‘{}’ publishes to ‘{}’ without a test, build, check, or Ask me gate ({reason}).",
+                    title(agent),
+                    title(sink)
+                ),
+                vec![target(agent), target(sink)],
+            ),
+            Violation::InvalidOutputSchema { node, reason } => {
+                (Severity::Error, format!("Schema (V08): ‘{}’ has an invalid output schema ({reason}).", title(node)), vec![target(node)])
+            }
+            Violation::UnknownFieldReference { node, field, available, upstream } => {
+                let avail = if available.is_empty() { "none".to_owned() } else { available.join(", ") };
+                let mut at = vec![target(node)];
+                for up in upstream {
+                    let t = target(up);
+                    if !at.contains(&t) {
+                        at.push(t);
+                    }
+                }
+                (
+                    Severity::Error,
+                    format!(
+                        "Schema (V08): ‘{}’ checks field `{field}`, which is not declared in the upstream output schema (available: {avail}).",
+                        title(node)
+                    ),
+                    at,
+                )
+            }
+            Violation::InvalidOwnershipGlob { node, pattern, reason } => (
+                Severity::Error,
+                format!("Ownership (V09): ‘{}’ has an invalid owns glob `{pattern}` ({reason}).", title(node)),
+                vec![target(node)],
+            ),
+            Violation::OverlappingOwnership { parallel, left, right, left_glob, right_glob } => {
+                let mut at = vec![target(left), target(right)];
+                let p = target(parallel);
+                if !at.contains(&p) {
+                    at.push(p);
+                }
+                (
+                    Severity::Error,
+                    format!(
+                        "Ownership (V09): concurrent ‘{}’ (`{left_glob}`) and ‘{}’ (`{right_glob}`) declare overlapping owns globs.",
+                        title(left),
+                        title(right)
+                    ),
+                    at,
+                )
             }
         };
-        out.push(Problem { severity: Severity::Warning, code: violation.code(), message, at });
+        out.push(Problem { severity, code: violation.code(), message, at });
     }
     out
 }
@@ -1425,5 +1493,97 @@ mod tests {
         // Verify Undo restores original positions byte-for-byte.
         edit.inverse().apply(&mut flow);
         assert_eq!(flow, original);
+    }
+
+    #[test]
+    fn verification_problems_surface_v07_v08_v09_with_proper_severities() {
+        use dove_flow::model::{
+            AgentLimits, AgentNode, Builtin, CommitMessage, Condition, MergeMode, PortId, PortRef, ToolGrants, WireKind,
+        };
+        use serde_json::json;
+
+        // V07 blocking (UnmergedWorktreePublish) -> Severity::Error; after Make safe -> clean!
+        let mut v07 = dove_flow::templates::template("blank").expect("blank template");
+        let trig = v07.graph.nodes[0].id.clone();
+        v07.graph.nodes.retain(|n| n.id == trig);
+        v07.graph.wires.clear();
+        v07.graph.nodes.extend([
+            Node::new(
+                NodeId::new("c"),
+                [200.0, 0.0],
+                NodeKind::Agent(AgentNode {
+                    role: "Coder".into(),
+                    tools: ToolGrants { builtin: BTreeSet::from([Builtin::EditFiles]), ..Default::default() },
+                    limits: AgentLimits { own_worktree: true, merge: Some(MergeMode::Review), ..Default::default() },
+                    ..Default::default()
+                }),
+            ),
+            Node::new(NodeId::new("cm"), [400.0, 0.0], NodeKind::Commit { message: CommitMessage::Written, push: false }),
+        ]);
+        v07.graph.wires.extend([
+            Wire::new(
+                WireId::new("w1"),
+                WireKind::RunsNext,
+                PortRef { node: trig.clone(), port: PortId::new("then") },
+                PortRef { node: NodeId::new("c"), port: PortId::new("start") },
+            ),
+            Wire::new(
+                WireId::new("w2"),
+                WireKind::RunsNext,
+                PortRef { node: NodeId::new("c"), port: PortId::new("then") },
+                PortRef { node: NodeId::new("cm"), port: PortId::new("run") },
+            ),
+        ]);
+        let doc = FlowDoc::new(v07, None);
+        assert!(doc.problems().any(|p| p.code == "V07" && p.severity == Severity::Error));
+        assert!(doc.can_make_safe());
+        let repaired = apply_make_safe(doc.flow(), doc.cached_repairs()).expect("V07 make safe succeeds");
+        assert!(repaired.verify_report.is_safe(), "{:?}", repaired.verify_report.violations);
+
+        // V08 UnknownFieldReference + V09 InvalidOwnershipGlob -> Severity::Error
+        let mut v08_v09 = dove_flow::templates::template("blank").expect("blank template");
+        let trig2 = v08_v09.graph.nodes[0].id.clone();
+        v08_v09.graph.nodes.retain(|n| n.id == trig2);
+        v08_v09.graph.wires.clear();
+        v08_v09.graph.nodes.extend([
+            Node::new(
+                NodeId::new("rev"),
+                [200.0, 0.0],
+                NodeKind::Agent(AgentNode {
+                    role: "Reviewer".into(),
+                    output: Some(json!({ "properties": { "verdict": { "type": "string" } } })),
+                    limits: AgentLimits { owns: vec!["../bad/**".into()], merge: Some(MergeMode::Patch), ..Default::default() },
+                    ..Default::default()
+                }),
+            ),
+            Node::new(
+                NodeId::new("br"),
+                [400.0, 0.0],
+                NodeKind::Branch { condition: Condition::Field { path: "verdcit".into(), equals: json!("ok") } },
+            ),
+        ]);
+        v08_v09.graph.wires.extend([
+            Wire::new(
+                WireId::new("w1"),
+                WireKind::RunsNext,
+                PortRef { node: trig2, port: PortId::new("then") },
+                PortRef { node: NodeId::new("rev"), port: PortId::new("start") },
+            ),
+            Wire::new(
+                WireId::new("w2"),
+                WireKind::RunsNext,
+                PortRef { node: NodeId::new("rev"), port: PortId::new("then") },
+                PortRef { node: NodeId::new("br"), port: PortId::new("check") },
+            ),
+            Wire::new(
+                WireId::new("w3"),
+                WireKind::Results,
+                PortRef { node: NodeId::new("rev"), port: PortId::new("result") },
+                PortRef { node: NodeId::new("br"), port: PortId::new("value") },
+            ),
+        ]);
+        let doc2 = FlowDoc::new(v08_v09, None);
+        assert!(doc2.problems().any(|p| p.code == "V08" && p.severity == Severity::Error));
+        assert!(doc2.problems().any(|p| p.code == "V09" && p.severity == Severity::Error));
     }
 }

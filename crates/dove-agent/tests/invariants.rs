@@ -351,6 +351,7 @@ proptest! {
             after: None,
             checks: &checks,
             commit_check: None,
+            owns: &[],
         };
         let tool = EditTool::default();
         let out = tool.run(

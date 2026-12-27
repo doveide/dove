@@ -15,6 +15,7 @@ mod critical;
 mod decode;
 pub(crate) mod env;
 mod mutated;
+mod owns;
 mod render;
 mod run;
 mod serving;
@@ -133,7 +134,14 @@ impl Tool for BashTool {
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
         match prepare(&args, cx) {
-            Ok(call) => call.run(cx, None),
+            Ok(call) => {
+                if let Err(message) = owns::check_command(&call.line, &call.dir, cx) {
+                    let mut out = util::err(message);
+                    out.details.error_kind = Some("ownership");
+                    return out;
+                }
+                call.run(cx, None)
+            }
             Err(message) => util::err(message),
         }
     }
@@ -174,7 +182,14 @@ impl Tool for SessionBash {
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
         match prepare(&args, cx) {
-            Ok(call) => call.run(cx, Some(&self.services)),
+            Ok(call) => {
+                if let Err(message) = owns::check_command(&call.line, &call.dir, cx) {
+                    let mut out = util::err(message);
+                    out.details.error_kind = Some("ownership");
+                    return out;
+                }
+                call.run(cx, Some(&self.services))
+            }
             Err(message) => util::err(message),
         }
     }

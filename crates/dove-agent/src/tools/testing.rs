@@ -31,6 +31,8 @@ pub struct Harness {
     pub cards: Mutex<Vec<ToolCard>>,
     /// Extra environment for the commands calls run.
     pub env: Vec<(String, String)>,
+    /// Declared ownership globs enforced on write/edit/bash calls in tests.
+    pub owns: Vec<String>,
 }
 
 impl ToolUi for Harness {
@@ -66,6 +68,7 @@ impl Harness {
             progress: Mutex::new(String::new()),
             cards: Mutex::new(Vec::new()),
             env: Vec::new(),
+            owns: Vec::new(),
         }
     }
 
@@ -107,6 +110,7 @@ impl Harness {
             after: None,
             checks: &self.checks,
             commit_check: None,
+            owns: &self.owns,
         }
     }
 

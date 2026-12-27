@@ -216,6 +216,16 @@ pub struct ToolCx<'a> {
     /// Optional commit-time re-check called immediately before an edit or
     /// write mutates disk (used by Live Share to shrink the TOCTOU window).
     pub commit_check: Option<&'a (dyn Fn(&[edit::Preview]) -> Result<(), String> + Sync)>,
+    /// Project-relative file ownership globs declared on this agent node
+    /// (`AgentLimits::owns`). Empty means unrestricted.
+    pub owns: &'a [String],
+}
+
+pub(crate) fn ownership_violation_message(rel: &str, owns: &[String]) -> String {
+    let globs = owns.iter().map(|g| format!("\"{g}\"")).collect::<Vec<_>>().join(", ");
+    format!(
+        "Ownership boundary violation: '{rel}' is outside this agent's declared owns globs ([{globs}]). Stay within your owned paths or coordinate via the lead."
+    )
 }
 
 impl ToolCx<'_> {
@@ -224,6 +234,163 @@ impl ToolCx<'_> {
     pub fn resolve(&self, raw: &str) -> PathBuf {
         util::resolve_path_in(self.cwd, raw, self.scratch.map(|scratch| &**scratch))
     }
+
+    /// Enforce declared `owns` globs before mutating `abs` on disk.
+    /// Empty `owns` means unrestricted; session scratch paths (`$TMPDIR`) are allowed.
+    pub fn check_owns(&self, abs: &Path) -> Result<(), String> {
+        if self.owns.is_empty() {
+            return Ok(());
+        }
+        let norm_cwd = util::canonical_key(self.cwd);
+        let norm_abs = util::canonical_key(abs);
+        if let Some(scratch) = self.scratch {
+            let scratch_dir = util::canonical_key(scratch.dir());
+            if scratch.holds(&norm_abs) || norm_abs.starts_with(&scratch_dir) {
+                return Ok(());
+            }
+        }
+        let rel = match norm_abs.strip_prefix(&norm_cwd) {
+            Ok(rest) => util::slash(rest),
+            Err(_) => {
+                let shown = util::display_path(self.cwd, abs);
+                return Err(ownership_violation_message(&shown, self.owns));
+            }
+        };
+        if rel.is_empty() || rel == "." {
+            return Err(ownership_violation_message(".", self.owns));
+        }
+        if self.owns.iter().any(|glob| dove_flow::verify::glob_matches_path(glob, &rel)) {
+            Ok(())
+        } else {
+            Err(ownership_violation_message(&rel, self.owns))
+        }
+    }
+
+    /// Enforce declared `owns` globs on a bash path operand resolved against `dir`
+    /// (expanding `{a,b}` brace groups and conservatively checking wildcard operands
+    /// such as `src/billing/*.rs`).
+    pub(crate) fn check_owns_bash_target(&self, dir: &Path, raw: &str) -> Result<(), String> {
+        if self.owns.is_empty() {
+            return Ok(());
+        }
+        if raw.contains(['{', '}']) {
+            let Some(expanded) = expand_bash_braces(raw, 64) else {
+                return Err(ownership_violation_message(raw, self.owns));
+            };
+            for candidate in expanded {
+                self.check_owns_bash_target_single(dir, &candidate)?;
+            }
+            return Ok(());
+        }
+        self.check_owns_bash_target_single(dir, raw)
+    }
+
+    fn check_owns_bash_target_single(&self, dir: &Path, raw: &str) -> Result<(), String> {
+        let abs = util::resolve_path_in(dir, raw, self.scratch.map(|scratch| &**scratch));
+        let has_glob = raw.contains(['*', '?', '[']);
+        if !has_glob {
+            return self.check_owns(&abs);
+        }
+        let norm_cwd = util::canonical_key(self.cwd);
+        let norm_abs = util::canonical_key(&abs);
+        if let Some(scratch) = self.scratch {
+            let scratch_dir = util::canonical_key(scratch.dir());
+            if scratch.holds(&norm_abs) || norm_abs.starts_with(&scratch_dir) {
+                return Ok(());
+            }
+        }
+        let rel = match norm_abs.strip_prefix(&norm_cwd) {
+            Ok(rest) => util::slash(rest),
+            Err(_) => {
+                let shown = util::display_path(self.cwd, &abs);
+                return Err(ownership_violation_message(&shown, self.owns));
+            }
+        };
+        if rel.is_empty() || rel == "." {
+            return Err(ownership_violation_message(".", self.owns));
+        }
+        let deep = rel.replace("**", "__a/__b");
+        let wide = rel.replace('*', "___multi___");
+        let q_num = rel.replace('?', "0");
+        let q_alpha = rel.replace('?', "a");
+        let allowed = self.owns.iter().any(|glob| {
+            dove_flow::verify::glob_matches_path(glob, &rel)
+                && (deep == rel || dove_flow::verify::glob_matches_path(glob, &deep))
+                && (wide == rel || dove_flow::verify::glob_matches_path(glob, &wide))
+                && (q_num == rel
+                    || (dove_flow::verify::glob_matches_path(glob, &q_num) && dove_flow::verify::glob_matches_path(glob, &q_alpha)))
+        });
+        if allowed { Ok(()) } else { Err(ownership_violation_message(&rel, self.owns)) }
+    }
+}
+
+/// Expand bash `{a,b}` brace groups up to `limit`, failing closed (`None`) on
+/// unbalanced braces, bash sequence expressions (`{a..z}` / `{1..5}`), or
+/// expansions exceeding `limit`.
+fn expand_bash_braces(raw: &str, limit: usize) -> Option<Vec<String>> {
+    if has_brace_sequence(raw) {
+        return None;
+    }
+    dove_flow::verify::expand_braces(raw, limit)
+}
+
+/// Returns `true` if any `{...}` group outside `[...]` has no top-level `,` and
+/// contains `..` (e.g. `{a..z}`, `{1..5}`, `{..}`).
+fn has_brace_sequence(raw: &str) -> bool {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < chars.len() {
+        if in_class {
+            if chars[i] == ']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match chars[i] {
+            '[' => in_class = true,
+            '{' => {
+                let mut depth = 0usize;
+                let mut has_comma = false;
+                let mut inner_class = false;
+                let start = i + 1;
+                let mut close = None;
+                for (j, &c) in chars.iter().enumerate().skip(start) {
+                    if inner_class {
+                        if c == ']' {
+                            inner_class = false;
+                        }
+                        continue;
+                    }
+                    match c {
+                        '[' => inner_class = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            if depth == 0 {
+                                close = Some(j);
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        ',' if depth == 0 => has_comma = true,
+                        _ => {}
+                    }
+                }
+                if let Some(end) = close
+                    && !has_comma
+                {
+                    let inner: String = chars[start..end].iter().collect();
+                    if inner.contains("..") {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -454,5 +621,31 @@ mod tests {
         assert_eq!(yield_tool.spec().name, "yield");
         assert_eq!(yield_tool.tier(&none).tier, Tier::Read);
         assert_eq!(yield_tool.concurrency(&none), Concurrency::Shared);
+    }
+
+    #[test]
+    fn check_owns_bash_target_expands_braces_and_blocks_traversal_escape() {
+        let mut h = testing::Harness::new();
+        h.owns = vec!["src/auth/**".into()];
+        let cx = h.cx();
+
+        // All alternatives inside owned scope -> allowed.
+        assert!(cx.check_owns_bash_target(&h.root, "src/auth/{a.rs,b.rs}").is_ok());
+        assert!(cx.check_owns_bash_target(&h.root, "src/auth/{*.rs,sub/*.rs}").is_ok());
+
+        // Brace expansion with `..` escaping into `src/billing` -> rejected!
+        let err = cx
+            .check_owns_bash_target(&h.root, "src/auth/{a.rs,../billing/b.rs}")
+            .expect_err("brace traversal out of src/auth/** must be rejected");
+        assert!(err.contains("Ownership boundary violation:"), "{err}");
+        assert!(err.contains("src/billing/b.rs"), "{err}");
+
+        // Brace expansion combined with wildcard escaping out of owned dir -> rejected!
+        assert!(cx.check_owns_bash_target(&h.root, "src/auth/{a.rs,../billing/*.rs}").is_err());
+
+        // Unbalanced braces or sequence expressions fail closed!
+        assert!(cx.check_owns_bash_target(&h.root, "src/auth/{a.rs,b.rs").is_err());
+        assert!(cx.check_owns_bash_target(&h.root, "src/auth/a.rs}").is_err());
+        assert!(cx.check_owns_bash_target(&h.root, "src/auth/{a..z}.rs").is_err());
     }
 }

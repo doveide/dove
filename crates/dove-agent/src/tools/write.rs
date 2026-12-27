@@ -76,6 +76,15 @@ impl Tool for WriteTool {
             return util::err("`files` is a list of files, each {\"path\": …, \"content\": …}.");
         }
         let entries = entries(&args);
+        if !cx.owns.is_empty() {
+            for entry in &entries {
+                if let Some(path) = util::str_arg(entry, "path").map(str::trim).filter(|p| !p.is_empty())
+                    && let Err(message) = cx.check_owns(&cx.resolve(path))
+                {
+                    return refused_ownership(message);
+                }
+            }
+        }
         if let [entry] = entries.as_slice() {
             return Self::one(entry, cx);
         }
@@ -128,6 +137,9 @@ impl WriteTool {
             return util::err(numbered::numbered_refusal("content"));
         }
         let abs = cx.resolve(path);
+        if let Err(message) = cx.check_owns(&abs) {
+            return refused_ownership(message);
+        }
         let display = util::display_path(cx.cwd, &abs);
         if abs.is_dir() {
             return util::err(format!("{display} is a folder; `path` names a file."));
@@ -268,6 +280,12 @@ fn refused(message: String) -> ToolOutput {
 fn refused_clobber(message: String) -> ToolOutput {
     let mut output = util::err(message);
     output.details.error_kind = Some("clobber");
+    output
+}
+
+fn refused_ownership(message: String) -> ToolOutput {
+    let mut output = util::err(message);
+    output.details.error_kind = Some("ownership");
     output
 }
 
@@ -880,5 +898,48 @@ mod tests {
             assert_eq!(loser.details.error_kind, Some("version"));
             assert_eq!(h.read_file("race.txt"), format!("{winner}-{round}\n"));
         }
+    }
+
+    #[test]
+    fn ownership_boundary_blocks_out_of_scope_single_and_batch_writes() {
+        let mut h = Harness::new();
+        h.owns = vec!["src/auth/**".into()];
+
+        // In-scope write succeeds cleanly.
+        let ok = h.run(&WriteTool, json!({ "path": "src/auth/login.rs", "content": "pub fn ok() {}\n" }));
+        assert!(!ok.is_error, "{}", h.text(&ok));
+        assert_eq!(h.read_file("src/auth/login.rs"), "pub fn ok() {}\n");
+
+        // Out-of-scope write is blocked before touching disk.
+        let bad = h.run(&WriteTool, json!({ "path": "src/billing/charge.rs", "content": "nope\n" }));
+        assert!(bad.is_error);
+        assert_eq!(bad.details.error_kind, Some("ownership"));
+        assert!(
+            h.text(&bad).contains("Ownership boundary violation: 'src/billing/charge.rs' is outside this agent's declared owns globs"),
+            "{}",
+            h.text(&bad)
+        );
+        assert!(!h.exists("src/billing/charge.rs"), "out-of-scope write must never touch disk");
+
+        // Traversal back out of owned dir is blocked.
+        let trav = h.run(&WriteTool, json!({ "path": "src/auth/../billing/sneak.rs", "content": "nope\n" }));
+        assert!(trav.is_error);
+        assert_eq!(trav.details.error_kind, Some("ownership"));
+        assert!(!h.exists("src/billing/sneak.rs"));
+
+        // Multi-file `files[]` is atomic: if ANY file violates `owns`, NOTHING is written!
+        let batch = h.run(
+            &WriteTool,
+            json!({
+                "files": [
+                    { "path": "src/auth/batch_ok.rs", "content": "ok\n" },
+                    { "path": "src/billing/batch_bad.rs", "content": "bad\n" }
+                ]
+            }),
+        );
+        assert!(batch.is_error);
+        assert_eq!(batch.details.error_kind, Some("ownership"));
+        assert!(!h.exists("src/auth/batch_ok.rs"), "atomic ownership check must prevent partial batch write");
+        assert!(!h.exists("src/billing/batch_bad.rs"));
     }
 }

@@ -1913,7 +1913,6 @@ impl FlowRun {
         let session = {
             let mut state = self.lock();
             state.report = Some(report);
-            state.finished = true;
             state.saved_end = Some(saved.clone());
             state.session.clone()
         };
@@ -1933,6 +1932,10 @@ impl FlowRun {
             duration_ms: self.started.elapsed().as_millis() as u64,
             files,
         });
+        // Mark settled only after RunFinished is emitted so callers polling
+        // `settled()` (e.g. deferred flow switches) cannot observe a finished
+        // run or load the next flow before the first run's RunFinished goes out.
+        self.lock().finished = true;
         self.changed.notify_all();
         (self.cx.wake)();
     }

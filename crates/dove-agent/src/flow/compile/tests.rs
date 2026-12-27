@@ -182,6 +182,7 @@ fn compile_enforces_tiered_flow_verification_with_allow_unsafe_override() {
         let mut a = AgentNode { role: role.into(), ..Default::default() };
         a.tools.builtin = builtins.iter().copied().collect();
         a.limits.own_worktree = own_worktree;
+        a.limits.merge = own_worktree.then_some(dove_flow::MergeMode::Patch);
         Node::new(NodeId::new(id), [0.0, 0.0], NodeKind::Agent(a))
     };
 
@@ -265,4 +266,125 @@ fn compile_enforces_tiered_flow_verification_with_allow_unsafe_override() {
     let compiled = compile(&advisory, &defs, Routing::Inherit).expect("advisory-only V02/V04/V06(headless) must not block compile()");
     assert!(!compiled.verification.is_safe());
     assert!(!compiled.verification.has_blocking_violations(&advisory));
+}
+
+#[test]
+fn all_bundled_and_gallery_templates_compile_cleanly_under_v07_v08_v09() {
+    let defs = bundled();
+    for listed in dove_flow::templates::TEMPLATES {
+        let flow = dove_flow::templates::template(listed.id).expect("template exists");
+        let res = compile(&flow, &defs, Routing::Inherit);
+        if matches!(listed.id, "research-build" | "reverse-engineering") {
+            // Intentionally pair web-reading agents directly with an unapproved Slack destination (blocking V01).
+            // Verify zero V07/V08/V09 blocking errors, and that allow_unsafe compiles cleanly.
+            let errs = res.err().unwrap_or_default();
+            assert!(errs.iter().all(|p| p.code == "V01"), "template `{}` unexpected non-V01 errors: {errs:?}", listed.id);
+            assert!(compile_with(&flow, &defs, Routing::Inherit, CompileOptions { allow_unsafe: true }).is_ok());
+        } else {
+            assert!(res.is_ok(), "bundled template `{}` failed compile: {:?}", listed.id, res.err());
+        }
+    }
+    for entry in dove_flow::gallery::GALLERY {
+        let flow = dove_flow::gallery::gallery(entry.id).expect("gallery exists");
+        let res = compile(&flow, &defs, Routing::Inherit);
+        if let Err(errs) = &res {
+            assert!(
+                !errs.iter().any(|p| matches!(p.code, "V07" | "V08" | "V09")),
+                "gallery template `{}` failed V07/V08/V09 compile: {errs:?}",
+                entry.id
+            );
+        }
+    }
+}
+
+#[test]
+fn compile_rejects_blocking_v07_v08_v09_and_propagates_owns() {
+    use dove_flow::{
+        AgentLimits, AgentNode, Builtin, CommitMessage, Condition, MergeMode, Node, NodeId, NodeKind, PortId, PortRef, ToolGrants, Wire,
+        WireId, WireKind,
+    };
+    use serde_json::json;
+
+    let defs = bundled();
+
+    // 1. Blocking V07 (UnmergedWorktreePublish) rejected at compile time; advisory (UngatedWorktreePublish) allowed!
+    let mut v07 = dove_flow::templates::template("blank").unwrap();
+    let trig = v07.graph.nodes[0].id.clone();
+    v07.graph.nodes.retain(|n| n.id == trig);
+    v07.graph.wires.clear();
+    v07.graph.nodes.extend([
+        Node::new(
+            NodeId::new("c"),
+            [200.0, 0.0],
+            NodeKind::Agent(AgentNode {
+                role: "Coder".into(),
+                tools: ToolGrants { builtin: [Builtin::EditFiles].into(), ..Default::default() },
+                limits: AgentLimits {
+                    own_worktree: true,
+                    merge: Some(MergeMode::Review),
+                    owns: vec!["src/auth/**".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        ),
+        Node::new(NodeId::new("cm"), [400.0, 0.0], NodeKind::Commit { message: CommitMessage::Written, push: false }),
+    ]);
+    v07.graph.wires.extend([
+        Wire::new(
+            WireId::new("w1"),
+            WireKind::RunsNext,
+            PortRef { node: trig.clone(), port: PortId::new("then") },
+            PortRef { node: NodeId::new("c"), port: PortId::new("start") },
+        ),
+        Wire::new(
+            WireId::new("w1t"),
+            WireKind::HandsWorkTo,
+            PortRef { node: trig.clone(), port: PortId::new("task") },
+            PortRef { node: NodeId::new("c"), port: PortId::new("task") },
+        ),
+        Wire::new(
+            WireId::new("w2"),
+            WireKind::RunsNext,
+            PortRef { node: NodeId::new("c"), port: PortId::new("then") },
+            PortRef { node: NodeId::new("cm"), port: PortId::new("run") },
+        ),
+    ]);
+    let err = compile(&v07, &defs, Routing::Inherit).err().expect("V07 blocking must fail compile");
+    assert!(err.iter().any(|p| p.code == "V07" && p.severity == Severity::Error), "{err:?}");
+    // Explicit override allows compilation when requested.
+    assert!(compile_with(&v07, &defs, Routing::Inherit, CompileOptions { allow_unsafe: true }).is_ok());
+
+    // Setting merge: None (inherits isolation.merge = Patch) turns it into advisory-only UngatedWorktreePublish -> compiles and propagates `owns`!
+    if let NodeKind::Agent(a) = &mut v07.graph.nodes[1].kind {
+        a.limits.merge = None;
+    }
+    let compiled = compile(&v07, &defs, Routing::Inherit).expect("advisory V07 (merge: None) must compile");
+    assert_eq!(compiled.agent("c").unwrap().owns, vec!["src/auth/**".to_owned()]);
+
+    // 2. Blocking V08 (UnknownFieldReference) rejected at compile time.
+    let mut solo = dove_flow::templates::template("solo-reviewer").unwrap();
+    for n in &mut solo.graph.nodes {
+        if let NodeKind::Branch { condition: Condition::Field { path, .. } } = &mut n.kind {
+            *path = "verdcit".into();
+        }
+    }
+    let err_v08 = compile(&solo, &defs, Routing::Inherit).err().expect("V08 field typo must fail compile");
+    assert!(err_v08.iter().any(|p| p.code == "V08" && p.severity == Severity::Error), "{err_v08:?}");
+
+    // 3. Blocking V08 (InvalidOutputSchema) rejected at compile time.
+    let mut bad_schema = dove_flow::templates::template("blank").unwrap();
+    if let NodeKind::TeamLead(a) = &mut bad_schema.graph.nodes[1].kind {
+        a.output = Some(json!({ "properties": {} }));
+    }
+    let err_schema = compile(&bad_schema, &defs, Routing::Inherit).err().expect("V08 invalid schema must fail compile");
+    assert!(err_schema.iter().any(|p| p.code == "V08" && p.severity == Severity::Error), "{err_schema:?}");
+
+    // 4. Blocking V09 (InvalidOwnershipGlob & OverlappingOwnership) rejected at compile time.
+    let mut bad_glob = dove_flow::templates::template("blank").unwrap();
+    if let NodeKind::TeamLead(a) = &mut bad_glob.graph.nodes[1].kind {
+        a.limits.owns = vec!["../secret/**".into()];
+    }
+    let err_v09 = compile(&bad_glob, &defs, Routing::Inherit).err().expect("V09 invalid glob must fail compile");
+    assert!(err_v09.iter().any(|p| p.code == "V09" && p.severity == Severity::Error), "{err_v09:?}");
 }

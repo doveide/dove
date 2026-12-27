@@ -564,6 +564,10 @@ pub struct AgentLimits {
     /// What its finished changes do; `None`: `isolation.merge`.
     #[serde(default)]
     pub merge: Option<MergeMode>,
+    /// Project-relative file ownership globs (`src/auth/**`, `tests/*.rs`).
+    /// Empty means unrestricted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owns: Vec<String>,
 }
 
 fn one() -> u16 {
@@ -572,7 +576,7 @@ fn one() -> u16 {
 
 impl Default for AgentLimits {
     fn default() -> Self {
-        Self { copies: 1, budget_per_task: None, own_worktree: false, merge: None }
+        Self { copies: 1, budget_per_task: None, own_worktree: false, merge: None, owns: Vec::new() }
     }
 }
 

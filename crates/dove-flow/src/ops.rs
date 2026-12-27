@@ -137,6 +137,8 @@ pub struct NodePatch {
     #[serde(default)]
     pub merge: Option<MergeMode>,
     #[serde(default)]
+    pub owns: Option<Vec<String>>,
+    #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
     pub question: Option<String>,
@@ -778,6 +780,9 @@ fn apply_one(flow: &mut Flow, op: &FlowOp) -> Result<(), String> {
                     if let Some(merge) = patch.merge {
                         a.limits.merge = Some(merge);
                     }
+                    if let Some(owns) = &patch.owns {
+                        a.limits.owns = owns.clone();
+                    }
                 }
                 NodeKind::RunTests { command, .. } => {
                     if let Some(cmd) = &patch.command {
@@ -1236,6 +1241,7 @@ fn add_step(graph: &mut Graph, spec: &StepSpec) -> Result<NodeId, String> {
                         budget_per_task: *budget_per_task,
                         own_worktree: *own_worktree,
                         merge: *merge,
+                        owns: Vec::new(),
                     },
                     ..Default::default()
                 }),

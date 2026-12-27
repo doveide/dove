@@ -3003,6 +3003,8 @@ fn conflict_and_held_merge_halt_direct_join_and_downstream_commit() {
         );
         let dir = flows_dir();
         let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        // V07 blocks `merge: "review" -> Commit` statically; opt in so this test exercises the runtime `Merged::Held` guard.
+        setup.allow_unsafe_flow = true;
         setup.real_tools = Some(crate::tools::waiting::testing::FAST);
         setup.mcp = false;
         let mut h = Harness::start(setup);
@@ -3233,5 +3235,171 @@ fn loop_until_resets_worker_patches_each_round_and_localizes_deletions() {
         "round 2 must reset stale round-1 patches (2 workers, not 4) and isolate deleting Workerb1-2:\n{}",
         rounds[1]
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn flow_agent_owns_globs_enforced_end_to_end_across_write_edit_and_bash() {
+    let seen_violations = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = seen_violations.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let res = results(ctx);
+        for (_, text) in &res {
+            if text.contains("Ownership boundary violation:") {
+                seen_clone.lock().unwrap().push(text.clone());
+            }
+        }
+        match res.len() {
+            0 => tool("write", json!({ "path": "src/billing/forbidden.rs", "content": "nope\n" })),
+            1 => tool("edit", json!({ "kind": "replace", "path": "src/billing/keep.rs", "edits": [{ "old": "keep", "new": "hacked" }] })),
+            2 => tool("bash", json!({ "command": "echo hacked > src/billing/keep.rs" })),
+            3 => tool("write", json!({ "path": "src/auth/allowed.rs", "content": "pub fn auth_ok() {}\n" })),
+            _ => {
+                // Parallel child uses `yield`; entry agent finishes with plain text.
+                let is_child = ctx.tools.iter().any(|t| t.name == "yield");
+                if is_child { tool("yield", json!({ "result": "DONE" })) } else { answer("DONE") }
+            }
+        }
+    };
+    let flow = small_flow(
+        "Owned Auth Worker",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            {
+                "id": "a",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "AuthWorker",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles", "terminal"] },
+                "limits": { "owns": ["src/auth/**"] },
+                "purpose": "Edits auth files only."
+            },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("a", "start")),
+            wire("w1t", "handsWorkTo", ("p", "task"), ("a", "task")),
+            wire("w2", "runsNext", ("a", "then"), ("r", "report")),
+            wire("w3", "results", ("a", "result"), ("r", "results")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+    std::fs::create_dir_all(project.join("src/billing")).unwrap();
+    std::fs::write(project.join("src/billing/keep.rs"), "keep\n").unwrap();
+
+    h.prompt("Update auth.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Out-of-scope write, edit, and bash were all blocked before touching disk!
+    assert!(!project.join("src/billing/forbidden.rs").exists(), "out-of-scope write must be blocked");
+    assert_eq!(std::fs::read_to_string(project.join("src/billing/keep.rs")).unwrap(), "keep\n", "out-of-scope edit/bash must be blocked");
+    // In-scope write succeeded cleanly!
+    assert_eq!(std::fs::read_to_string(project.join("src/auth/allowed.rs")).unwrap(), "pub fn auth_ok() {}\n");
+    assert!(
+        seen_violations.lock().unwrap().len() >= 3,
+        "expected >=3 ownership violation tool results, got {:?}",
+        *seen_violations.lock().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn parallel_shared_worktree_disjoint_owns_runs_and_enforces_subagent_boundaries_e2e() {
+    let auth_blocked = Arc::new(AtomicUsize::new(0));
+    let billing_blocked = Arc::new(AtomicUsize::new(0));
+    let (ab, bb) = (auth_blocked.clone(), billing_blocked.clone());
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        let res = results(ctx);
+        if name.starts_with("auth") {
+            let blocked = res.iter().filter(|(_, t)| t.contains("Ownership boundary violation:")).count();
+            ab.store(blocked, Ordering::SeqCst);
+            match res.len() {
+                0 => tool("write", json!({ "path": "src/billing/sneak.rs", "content": "bad\n" })),
+                1 => tool("write", json!({ "path": "src/auth/mod.rs", "content": "pub mod auth;\n" })),
+                _ => tool("yield", json!({ "result": "AUTH_OK" })),
+            }
+        } else if name.starts_with("billing") {
+            let blocked = res.iter().filter(|(_, t)| t.contains("Ownership boundary violation:")).count();
+            bb.store(blocked, Ordering::SeqCst);
+            match res.len() {
+                0 => tool("bash", json!({ "command": "echo bad > src/auth/sneak.rs" })),
+                1 => tool("write", json!({ "path": "src/billing/mod.rs", "content": "pub mod billing;\n" })),
+                _ => tool("yield", json!({ "result": "BILLING_OK" })),
+            }
+        } else {
+            panic!("unexpected agent in disjoint parallel test: {name}");
+        }
+    };
+    let flow = small_flow(
+        "Disjoint Parallel Shared Worktree",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            {
+                "id": "a",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "Auth",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles", "terminal"] },
+                "limits": { "ownWorktree": false, "owns": ["src/auth/**"] },
+                "purpose": "Auth subsystem."
+            },
+            {
+                "id": "b",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "Billing",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles", "terminal"] },
+                "limits": { "ownWorktree": false, "owns": ["src/billing/**"] },
+                "purpose": "Billing subsystem."
+            },
+            { "id": "join", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w1b", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w2", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w3", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w4", "results", ("a", "result"), ("join", "a")),
+            wire("w5", "results", ("b", "result"), ("join", "b")),
+            wire("w6", "runsNext", ("join", "then"), ("r", "report")),
+            wire("w7", "results", ("join", "all"), ("r", "results")),
+        ]),
+    );
+    // Statically V03-safe AND V09-safe (provably disjoint shared worktree)!
+    let proof = dove_flow::verify::verify_flow(&flow, dove_flow::verify::VerifyPolicy::default());
+    assert!(proof.is_safe(), "disjoint shared-worktree parallel flow must verify safe: {:?}", proof.violations);
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+    h.prompt("Build auth and billing in parallel.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    assert!(!project.join("src/billing/sneak.rs").exists());
+    assert!(!project.join("src/auth/sneak.rs").exists());
+    assert_eq!(std::fs::read_to_string(project.join("src/auth/mod.rs")).unwrap(), "pub mod auth;\n");
+    assert_eq!(std::fs::read_to_string(project.join("src/billing/mod.rs")).unwrap(), "pub mod billing;\n");
+    assert!(auth_blocked.load(Ordering::SeqCst) >= 1, "Auth subagent must have seen ownership refusal");
+    assert!(billing_blocked.load(Ordering::SeqCst) >= 1, "Billing subagent must have seen ownership refusal");
     let _ = std::fs::remove_dir_all(dir);
 }

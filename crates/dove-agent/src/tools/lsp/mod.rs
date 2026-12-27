@@ -977,6 +977,7 @@ impl<'a> Call<'a> {
                 continue;
             }
             let path = uri_to_path(uri).ok_or_else(|| format!("{} is not a file.", uri.as_str()))?;
+            self.cx.check_owns(&path)?;
             let at = match staged.iter().position(|(staged, _)| same_path(staged, &path)) {
                 Some(at) => at,
                 None => {
@@ -997,6 +998,10 @@ impl<'a> Call<'a> {
             entry.text = text::apply_edits(&entry.text, &edits, encoding)?;
             entry.edits += edits.len();
             entry.lines.extend(edits.iter().map(|edit| edit.range.start.line + 1));
+        }
+        // Validate every ResourceOp ownership boundary BEFORE writing any text edit or file op to disk.
+        for operation in &operations {
+            check_resource_op_owns(self.cx, operation)?;
         }
         for (path, staged) in staged {
             let persisted = staged.file.persist(&staged.text);
@@ -1066,6 +1071,21 @@ impl<'a> Call<'a> {
                 Ok(format!("Deleted {}.", self.display(&target)))
             }
         }
+    }
+}
+
+fn check_resource_op_owns(cx: &ToolCx, operation: &lsp::ResourceOp) -> Result<(), String> {
+    if cx.owns.is_empty() {
+        return Ok(());
+    }
+    let path = |uri: &lsp::Uri| uri_to_path(uri).ok_or_else(|| format!("{} is not a file.", uri.as_str()));
+    match operation {
+        lsp::ResourceOp::Create(create) => cx.check_owns(&path(&create.uri)?),
+        lsp::ResourceOp::Rename(rename) => {
+            cx.check_owns(&path(&rename.old_uri)?)?;
+            cx.check_owns(&path(&rename.new_uri)?)
+        }
+        lsp::ResourceOp::Delete(delete) => cx.check_owns(&path(&delete.uri)?),
     }
 }
 
