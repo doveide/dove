@@ -4,9 +4,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::frame::{self, BULK_CAP, Bytes, CONTROL_CAP};
+use crate::frame::{self, BULK_CAP, Bytes, CONTROL_CAP, Frame};
 use crate::net::{self, Backlog, Wire};
-use crate::{ALPN, Identity, Network, PeerId, PeerInfo, Session, ShareEvent, parse_link, write_key};
+use crate::{ALPN, Identity, Network, PROTOCOL, PeerId, PeerInfo, Session, ShareEvent, parse_link, write_key};
 
 fn info(name: &str) -> PeerInfo {
     PeerInfo { id: PeerId::from(""), name: name.into(), version: "test".into() }
@@ -337,4 +337,64 @@ fn doves_creating_the_key_at_once_agree() {
     assert_eq!(Identity::load_or_create(&path).expect("load").id(), saved);
     assert_eq!(std::fs::read_dir(path.parent().expect("dir")).expect("list").count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_guest_lost_for_good_asks_again() {
+    use std::str::FromStr as _;
+
+    use iroh_tickets::endpoint::EndpointTicket;
+
+    let host = host();
+    let identity = Identity::generate();
+    let ticket = parse_link(&host.link().expect("link")).expect("ticket");
+    let addr = iroh::EndpointAddr::from(EndpointTicket::from_str(&ticket).expect("ticket"));
+
+    // A guest that is let in, then vanishes without a bye and never comes back.
+    let (endpoint, conn, _send, _recv) = net::RUNTIME.block_on(async {
+        let endpoint = net::bind(&identity, Network::Local, false).await.expect("bind");
+        let conn = endpoint.connect(addr, ALPN).await.expect("connect");
+        let (mut send, recv) = conn.open_bi().await.expect("open");
+        let hello = frame::encode(&Frame::Hello {
+            protocol: PROTOCOL,
+            info: PeerInfo { id: identity.id(), name: "Ghost".into(), version: "test".into() },
+        })
+        .expect("hello");
+        send.write_all(&hello).await.expect("hello sent");
+        (endpoint, conn, send, recv)
+    });
+    assert!(matches!(next(&host), ShareEvent::JoinRequest(_)));
+    host.admit(&identity.id(), true);
+    assert!(matches!(next(&host), ShareEvent::PeerJoined(_)));
+
+    drop((_send, _recv));
+    conn.close(0u32.into(), b"gone");
+    // The host holds the guest for its reconnect window, then drops it.
+    let events = host.events();
+    let left = smol::block_on(smol::future::or(
+        async {
+            loop {
+                match events.recv().await {
+                    Ok(ShareEvent::PeerLeft { .. }) => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+        },
+        async {
+            smol::Timer::after(Duration::from_secs(120)).await;
+            false
+        },
+    ));
+    assert!(left, "the host never dropped the lost guest");
+
+    // Coming back after that is a new join: the host asks first.
+    let again = Session::join(&identity, &host.link().expect("link"), info("Ghost"), Network::Local).expect("join");
+    match next(&host) {
+        ShareEvent::JoinRequest(who) => assert_eq!(who.id, identity.id()),
+        other => panic!("expected a join request, got {other:?}"),
+    }
+    host.end();
+    drop(again);
+    drop(endpoint);
 }
