@@ -13,6 +13,34 @@ use crate::{ALPN, Api, PROTOCOL, PeerId, PeerInfo, Peers, ShareEvent};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The pause between connection attempts.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
+/// How long an initial join waits for the host to approve (matches the host's
+/// 5-minute admission window plus a small margin for its denial to arrive).
+const JOIN_WELCOME_TIMEOUT: Duration = Duration::from_secs(5 * 60 + 10);
+/// How long a reconnect waits for the host's immediate welcome.
+const RECONNECT_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+pub(crate) struct GuestTimeouts {
+    pub(crate) connect: Duration,
+    pub(crate) retry_pause: Duration,
+    pub(crate) reconnect_window: Duration,
+    pub(crate) join_welcome: Duration,
+    pub(crate) reconnect_welcome: Duration,
+    pub(crate) tick: Duration,
+}
+
+impl Default for GuestTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: CONNECT_TIMEOUT,
+            retry_pause: RETRY_PAUSE,
+            reconnect_window: RECONNECT_WINDOW,
+            join_welcome: JOIN_WELCOME_TIMEOUT,
+            reconnect_welcome: RECONNECT_WELCOME_TIMEOUT,
+            tick: Duration::from_secs(1),
+        }
+    }
+}
 
 pub(crate) struct Guest {
     me: PeerInfo,
@@ -23,13 +51,19 @@ pub(crate) struct Guest {
     peers: Peers,
     net: mpsc::UnboundedSender<Net>,
     net_rx: mpsc::UnboundedReceiver<Net>,
+    timeouts: GuestTimeouts,
     next_wire: u64,
     wire: Option<Wire>,
     /// Whether the current connection got the host's welcome.
     welcomed: bool,
+    /// When the current un-welcomed connection sent `Hello`.
+    connected_at: Option<Instant>,
     /// Whether the host ever let us in.
     admitted: bool,
-    /// Since when we've had no connection (from the start, until the first).
+    /// Since when we've been trying to reach or get welcomed back by the host.
+    /// Cleared on initial connect (where `join_welcome` bounds the approval
+    /// wait) and, once admitted, only cleared when `Welcome` arrives — so
+    /// repeated failed reconnect attempts cannot reset the window forever.
     offline: Option<Instant>,
     host: Option<PeerInfo>,
     /// The other guests.
@@ -53,6 +87,7 @@ impl Guest {
         me: PeerInfo,
         events: smol::channel::Sender<ShareEvent>,
         peers: Peers,
+        timeouts: GuestTimeouts,
     ) -> Guest {
         let (net, net_rx) = mpsc::unbounded_channel();
         Guest {
@@ -64,9 +99,11 @@ impl Guest {
             peers,
             net,
             net_rx,
+            timeouts,
             next_wire: 0,
             wire: None,
             welcomed: false,
+            connected_at: None,
             admitted: false,
             offline: Some(Instant::now()),
             host: None,
@@ -80,7 +117,7 @@ impl Guest {
 
     pub(crate) async fn run(mut self, mut api: mpsc::UnboundedReceiver<Api>) {
         self.connect(Duration::ZERO);
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut tick = tokio::time::interval(self.timeouts.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let last = loop {
             let flow = tokio::select! {
@@ -111,7 +148,6 @@ impl Guest {
                 let Some(bytes) = frame::encode_payload(None, to.as_ref(), &payload) else {
                     return Flow::Go;
                 };
-                let bulk = bulk || frame::is_bulk(&bytes);
                 match (&self.wire, self.welcomed, bulk) {
                     (Some(wire), true, true) => {
                         wire.send_bulk(bytes);
@@ -138,20 +174,29 @@ impl Guest {
     fn net(&mut self, net: Net) -> Flow {
         match net {
             Net::Connected { conn, send, recv } => {
+                if self.offline_expired() {
+                    conn.close(0u32.into(), b"timeout");
+                    return self.stop_offline();
+                }
                 self.next_wire += 1;
                 let wire = Wire::new(self.next_wire, self.host_id.clone(), conn, send, recv, &self.net);
-                wire.send_frame(&Frame::Hello { protocol: PROTOCOL, info: self.me.clone() });
+                wire.allow_large_frames();
+                wire.send_control_frame(&Frame::Hello { protocol: PROTOCOL, info: self.me.clone() });
                 self.wire = Some(wire);
-                self.offline = None;
+                self.connected_at = Some(Instant::now());
+                if !self.admitted {
+                    // Initial join is now waiting for host approval, bounded by
+                    // `join_welcome` rather than `reconnect_window`.
+                    self.offline = None;
+                }
                 Flow::Go
             }
             Net::ConnectFailed(reason) => {
                 self.last_error = reason;
-                if self.offline.is_some_and(|at| at.elapsed() >= RECONNECT_WINDOW) {
-                    let what = if self.admitted { "Lost the connection to the host" } else { "Couldn't reach the host" };
-                    return Flow::Stop(ShareEvent::Ended(format!("{what}: {}", self.last_error)));
+                if self.offline_expired() {
+                    return self.stop_offline();
                 }
-                self.connect(RETRY_PAUSE);
+                self.connect(self.timeouts.retry_pause);
                 Flow::Go
             }
             Net::Frame { wire, frame, .. } => {
@@ -184,13 +229,31 @@ impl Guest {
     /// The connection dropped: try to get back in, unless we never got in.
     fn lost(&mut self, reason: String) -> Flow {
         self.welcomed = false;
+        self.connected_at = None;
         if !self.admitted {
             return Flow::Stop(ShareEvent::Ended(format!("Lost the connection to the host before it answered: {reason}")));
         }
+        self.last_error = reason.clone();
+        let first_drop = self.offline.is_none();
+        if first_drop {
+            self.offline = Some(Instant::now());
+        }
+        if self.offline_expired() {
+            return self.stop_offline();
+        }
         log::info!("Live Share: lost the connection to the host ({reason}); reconnecting");
-        self.offline = Some(Instant::now());
-        self.connect(Duration::ZERO);
+        self.connect(if first_drop { Duration::ZERO } else { self.timeouts.retry_pause });
         Flow::Go
+    }
+
+    fn offline_expired(&self) -> bool {
+        self.offline.is_some_and(|at| at.elapsed() >= self.timeouts.reconnect_window)
+    }
+
+    fn stop_offline(&self) -> Flow {
+        let what = if self.admitted { "Lost the connection to the host" } else { "Couldn't reach the host" };
+        let msg = if self.last_error.is_empty() { what.to_owned() } else { format!("{what}: {}", self.last_error) };
+        Flow::Stop(ShareEvent::Ended(msg))
     }
 
     fn frame(&mut self, frame: Frame) -> Flow {
@@ -223,7 +286,7 @@ impl Guest {
             }
             Frame::Ping { nonce } => {
                 if let Some(wire) = &self.wire {
-                    wire.send_frame(&Frame::Pong { nonce });
+                    wire.send_control_frame(&Frame::Pong { nonce });
                 }
             }
             Frame::Pong { nonce } => {
@@ -240,6 +303,8 @@ impl Guest {
     fn welcome(&mut self, host: PeerInfo, peers: Vec<PeerInfo>) {
         let Some(wire) = &mut self.wire else { return };
         self.welcomed = true;
+        self.connected_at = None;
+        self.offline = None;
         wire.accept_bulk(self.host_id.clone(), &self.net);
         self.backlog.flush(wire);
         if self.admitted {
@@ -258,11 +323,34 @@ impl Guest {
     }
 
     fn tick(&mut self) -> Flow {
+        if !self.welcomed && self.offline_expired() {
+            if let Some(wire) = self.wire.take() {
+                drop(wire.close(None));
+            }
+            self.connected_at = None;
+            return self.stop_offline();
+        }
+        if !self.welcomed
+            && self.wire.is_some()
+            && let Some(connected_at) = self.connected_at
+        {
+            let limit = if self.admitted { self.timeouts.reconnect_welcome } else { self.timeouts.join_welcome };
+            if connected_at.elapsed() >= limit {
+                if let Some(wire) = self.wire.take() {
+                    drop(wire.close(None));
+                }
+                self.connected_at = None;
+                if !self.admitted {
+                    return Flow::Stop(ShareEvent::Ended("The host didn't answer in time.".into()));
+                }
+                return self.lost("the host didn't answer in time".into());
+            }
+        }
         if self.welcomed && self.last_ping.is_none_or(|at| at.elapsed() >= PING_EVERY) {
             self.last_ping = Some(Instant::now());
             self.pings.prune();
             if let Some(wire) = &self.wire {
-                wire.send_frame(&self.pings.ping(&self.host_id));
+                wire.send_control_frame(&self.pings.ping(&self.host_id));
             }
         }
         Flow::Go
@@ -271,7 +359,7 @@ impl Guest {
     /// Tries to connect to the host after `delay`; the outcome comes back as
     /// [`Net::Connected`] or [`Net::ConnectFailed`].
     fn connect(&self, delay: Duration) {
-        let (endpoint, addr, net) = (self.endpoint.clone(), self.addr.clone(), self.net.clone());
+        let (endpoint, addr, net, timeout) = (self.endpoint.clone(), self.addr.clone(), self.net.clone(), self.timeouts.connect);
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let attempt = async {
@@ -279,7 +367,7 @@ impl Guest {
                 let (send, recv) = conn.open_bi().await?;
                 anyhow::Ok(Net::Connected { conn, send, recv })
             };
-            let outcome = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+            let outcome = match tokio::time::timeout(timeout, attempt).await {
                 Ok(Ok(connected)) => connected,
                 Ok(Err(err)) => Net::ConnectFailed(format!("{err:#}")),
                 Err(_) => Net::ConnectFailed("timed out".into()),

@@ -277,6 +277,21 @@ impl Session {
     /// Returns at once; [`ShareEvent::Admitted`] or [`ShareEvent::Denied`]
     /// (or [`ShareEvent::Ended`] when the host can't be reached) follows.
     pub fn join(identity: &Identity, link: &str, me: PeerInfo, network: Network) -> Result<Session> {
+        Self::join_inner(identity, link, me, network, guest::GuestTimeouts::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn join_with_timeouts(
+        identity: &Identity,
+        link: &str,
+        me: PeerInfo,
+        network: Network,
+        timeouts: guest::GuestTimeouts,
+    ) -> Result<Session> {
+        Self::join_inner(identity, link, me, network, timeouts)
+    }
+
+    fn join_inner(identity: &Identity, link: &str, me: PeerInfo, network: Network, timeouts: guest::GuestTimeouts) -> Result<Session> {
         let ticket = parse_link(link).context("that isn't a Live Share link")?;
         let ticket = EndpointTicket::from_str(&ticket).context("that isn't a Live Share link")?;
         let addr = iroh::EndpointAddr::from(ticket);
@@ -289,7 +304,7 @@ impl Session {
         let (api, api_rx) = mpsc::unbounded_channel();
         let (events_tx, events) = smol::channel::unbounded();
         let peers = Peers::default();
-        let guest = guest::Guest::new(endpoint, addr, me.clone(), events_tx, peers.clone());
+        let guest = guest::Guest::new(endpoint, addr, me.clone(), events_tx, peers.clone(), timeouts);
         runtime.spawn(guest.run(api_rx));
         Ok(Session { inner: Arc::new(Inner { role: Role::Guest, me, link: None, api, events, peers }) })
     }
@@ -322,8 +337,9 @@ impl Session {
         self.api(Api::Remove(peer.clone()));
     }
 
-    /// Sends a small payload to one peer or (`None`) everyone else. A
-    /// sender's payloads arrive in order. Doesn't block.
+    /// Sends a payload (up to 32 MiB) to one peer or (`None`) everyone else.
+    /// A sender's payloads arrive in order, and are backlogged briefly while
+    /// disconnected. Doesn't block.
     pub fn send(&self, to: Option<&PeerId>, payload: Value) {
         self.api(Api::Send { to: to.cloned(), payload, bulk: false });
     }
