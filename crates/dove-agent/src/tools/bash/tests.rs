@@ -29,7 +29,7 @@ use crate::tools::{
     util,
     waiting::{
         Limits,
-        testing::{FAST, PATIENT, SLEEPS, WORKS, asks, listens},
+        testing::{FAST, PATIENT, SLEEPS, WORKS, asks, busy_server, listens},
     },
 };
 
@@ -1514,6 +1514,62 @@ fn a_command_listening_on_the_port_it_named_runs_on_as_a_service() {
     let tool = ServiceTool::new(services.clone());
     let name = text.split("as service `").nth(1).and_then(|rest| rest.split('`').next()).unwrap();
     assert!(listed_once_ended(&harness, &tool, name).contains(&format!("{name}: stopped")));
+}
+
+/// A genuinely idle server that prints `Listening on http://127.0.0.1:8080`
+/// and waits with ~0% CPU still hands over cleanly as a service.
+#[test]
+fn an_idle_server_printing_listening_url_still_hands_over() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let services = Services::with_limits(None, FAST);
+    let tool = ServiceTool::new(services.clone());
+    let command = "printf 'Listening on http://127.0.0.1:8080\\n'; sleep 120";
+    let begun = Instant::now();
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": command }));
+    let text = harness.text(&output);
+    assert!(begun.elapsed() < Duration::from_secs(30), "ended once idle, not at timeout: {:?}\n{text}", begun.elapsed());
+    assert!(!output.is_error && output.details.exit.is_none(), "{text}");
+    assert!(text.starts_with("[Still running after ") && text.contains(": it is a server, up]\n"), "{text}");
+    assert!(text.contains("it printed `Listening on http://127.0.0.1:8080`, then nothing for 1.5 s."), "{text}");
+    services.stop_kept();
+    let name = text.split("as service `").nth(1).and_then(|rest| rest.split('`').next()).unwrap();
+    assert!(listed_once_ended(&harness, &tool, name).contains(&format!("{name}: stopped")));
+}
+
+/// A CPU-busy command that prints a server-ready URL (and even binds a port)
+/// while doing active work is NOT prematurely handed over at `limits.served`:
+/// it runs to completion cleanly.
+#[test]
+fn a_cpu_busy_command_printing_a_server_banner_is_not_handed_over() {
+    if !is_bash() {
+        return;
+    }
+    let limits = Limits { served: Duration::from_secs(2), ..PATIENT };
+
+    // 1. Shell-level busy loop printing a listening URL.
+    let harness = Harness::new();
+    let services = Services::with_limits(None, limits);
+    let command = "printf 'Listening on http://127.0.0.1:8080\\n'; end=$((SECONDS+5)); while [ $SECONDS -lt $end ]; do :; done; echo done > job_finished.txt; echo ALL DONE";
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": command, "timeout": 120 }));
+    let text = harness.text(&output);
+    assert!(!output.is_error && text.contains("ALL DONE"), "{text}");
+    assert!(!text.contains("[Still running") && !text.contains("[Stopped"), "{text}");
+    assert_eq!(std::fs::read_to_string(harness.path("job_finished.txt")).unwrap().trim(), "done");
+    assert_eq!(harness.text(&harness.run(&ServiceTool::new(services), json!({ "op": "list" }))), "No services.");
+
+    // 2. Child process printing a listening URL + binding a real TCP port
+    //    while actively burning CPU in the process group.
+    let (harness, command) = busy_server();
+    let services = Services::with_limits(None, limits);
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": command, "timeout": 120 }));
+    let text = harness.text(&output);
+    assert!(!output.is_error && text.contains("ALL DONE"), "{text}");
+    assert!(!text.contains("[Still running") && !text.contains("[Stopped"), "{text}");
+    assert_eq!(std::fs::read_to_string(harness.path("job_finished.txt")).unwrap().trim(), "done");
+    assert_eq!(harness.text(&harness.run(&ServiceTool::new(services), json!({ "op": "list" }))), "No services.");
 }
 
 /// A call that named its own timeout waits that long, short of the cap
