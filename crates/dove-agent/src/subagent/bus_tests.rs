@@ -1193,6 +1193,19 @@ fn tasks_in_one_project_see_what_each_other_is_doing() {
 }
 
 #[test]
+fn a_chats_lead_is_found_while_it_is_open() {
+    let one = std::env::temp_dir().join("dove-lead-of");
+    let [main, side, _] = tasks_in(&one, &one.join("elsewhere"));
+    main.set_session("s1");
+    side.set_session("s2");
+    main.join_child("Worker1", "worker", "m", None);
+    assert_eq!(side.lead_of("s1").as_deref(), Some("Flock"));
+    assert_eq!(side.lead_of("s3"), None);
+    main.leave();
+    assert_eq!(side.lead_of("s1"), None);
+}
+
+#[test]
 fn changing_a_file_another_task_changed_is_said_once_to_both() {
     let (one, two) = (std::env::temp_dir().join("dove-lap-one"), std::env::temp_dir().join("dove-lap-two"));
     let [a, b, c] = tasks_in(&one, &two);
