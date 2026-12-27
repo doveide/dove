@@ -502,6 +502,14 @@ fn in_place_replies_count_only_as_notes() {
     assert!(in_place_notes(&reply(vec![text_block("## Goal\nship it")], StopReason::Stop)).is_some());
     assert!(in_place_notes(&reply(vec![text_block("## Goal\nship")], StopReason::Length)).is_none());
     assert!(in_place_notes(&reply(vec![tool_call("c", "bash", json!({}))], StopReason::ToolUse)).is_none());
+    // Reject half-finished tool-using prose even when it opens with a `## ` heading.
+    assert!(
+        in_place_notes(&reply(vec![text_block("## Goal\nLet me check"), tool_call("c", "read", json!({}))], StopReason::ToolUse)).is_none()
+    );
+    assert!(in_place_notes(&reply(vec![text_block("## Goal\nLet me check")], StopReason::ToolUse)).is_none());
+    assert!(
+        in_place_notes(&reply(vec![text_block("## Goal\nLet me check"), tool_call("c", "read", json!({}))], StopReason::Stop)).is_none()
+    );
     let rambling = format!("{}## Goal", "Let me check one more thing.\n".repeat(20));
     assert!(in_place_notes(&reply(vec![text_block(&rambling)], StopReason::Stop)).is_none());
     assert!(in_place_notes(&reply(vec![text_block("Here: use `## ` headings")], StopReason::Stop)).is_none());

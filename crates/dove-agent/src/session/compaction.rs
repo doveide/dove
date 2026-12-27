@@ -665,11 +665,11 @@ pub fn assemble_summary(plan: &CompactionPlan, history: Option<&str>, turn_prefi
 /// Lines of a reply searched for the notes' first heading.
 const NOTES_HEADING_WITHIN: usize = 12;
 
-/// The notes in an in-place reply: it ended normally and its text opens as
-/// notes (a `## ` heading among its first lines) rather than going on with
-/// the work. Its tool calls never run. `None`: the reply is no use.
+/// The notes in an in-place reply: it ended normally without tool calls and
+/// its text opens as notes (a `## ` heading among its first lines) rather
+/// than going on with the work. `None`: the reply is no use.
 pub(crate) fn in_place_notes(reply: &AssistantMessage) -> Option<String> {
-    if !matches!(reply.stop_reason, StopReason::Stop | StopReason::ToolUse) {
+    if reply.stop_reason != StopReason::Stop || reply.content.iter().any(|block| matches!(block, Content::ToolCall { .. })) {
         return None;
     }
     let text = reply

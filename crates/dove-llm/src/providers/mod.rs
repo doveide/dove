@@ -529,6 +529,11 @@ impl<'a> Turn<'a> {
         self.partial_args.get(&index).map(String::as_str)
     }
 
+    /// Characters streamed so far (text, reasoning, tool arguments).
+    pub fn streamed_chars(&self) -> usize {
+        self.streamed
+    }
+
     pub fn has_tool_calls(&self) -> bool {
         self.msg.content.iter().any(|block| matches!(block, Content::ToolCall { .. }))
     }

@@ -3,8 +3,9 @@
 //!
 //! Every agent has its own instance (the session's agent, each subagent),
 //! so "one item `doing`" holds per agent. The list lives in the instance
-//! and in the session: [`replay`] rebuilds it from the calls that
-//! succeeded, and [`PlanTool::with_items`] goes on from there.
+//! and in the session: [`replay_state`] rebuilds it and its next item number
+//! from the calls that succeeded, and [`PlanTool::with_state`] goes on from
+//! there.
 
 use std::{
     collections::HashMap,
@@ -127,8 +128,12 @@ struct Plan {
 
 impl Plan {
     fn new(items: Vec<PlanItem>) -> Self {
-        let next = items.iter().map(|item| item.id).max().unwrap_or(0).saturating_add(1);
-        Self { items, next }
+        Self::with_state(items, 1)
+    }
+
+    fn with_state(items: Vec<PlanItem>, next: u32) -> Self {
+        let min_next = items.iter().map(|item| item.id).max().unwrap_or(0).saturating_add(1);
+        Self { items, next: next.max(min_next) }
     }
 
     /// Run one call. All or nothing: a refused call leaves the plan as it
@@ -399,6 +404,12 @@ impl PlanTool {
     pub fn with_items(items: Vec<PlanItem>) -> Self {
         Self { plan: Mutex::new(Plan::new(items)) }
     }
+
+    /// Going on with a plan and its next item number (a resumed session's,
+    /// see [`replay_state`]), so shrunk plans never reuse earlier numbers.
+    pub fn with_state(items: Vec<PlanItem>, next: u32) -> Self {
+        Self { plan: Mutex::new(Plan::with_state(items, next)) }
+    }
 }
 
 impl Default for PlanTool {
@@ -433,9 +444,10 @@ impl Tool for PlanTool {
     }
 }
 
-/// The plan as a session's `plan` calls left it: each call that succeeded,
-/// run again in order (a call does the same to the same plan every time).
-pub fn replay(branch: &[Entry]) -> Vec<PlanItem> {
+/// The plan and next item number as a session's `plan` calls left them:
+/// each call that succeeded, run again in order (a call does the same to
+/// the same plan every time).
+pub fn replay_state(branch: &[Entry]) -> (Vec<PlanItem>, u32) {
     let mut calls: HashMap<&str, &Json> = HashMap::new();
     let mut plan = Plan::new(Vec::new());
     for entry in branch {
@@ -458,7 +470,13 @@ pub fn replay(branch: &[Entry]) -> Vec<PlanItem> {
             _ => {}
         }
     }
-    plan.items
+    (plan.items, plan.next)
+}
+
+/// The plan as a session's `plan` calls left it: each call that succeeded,
+/// run again in order (a call does the same to the same plan every time).
+pub fn replay(branch: &[Entry]) -> Vec<PlanItem> {
+    replay_state(branch).0
 }
 
 /// What the agent reads when it ends its turn with items still `todo` or
@@ -689,6 +707,61 @@ mod tests {
         let tool = PlanTool::with_items(items);
         let (text, _, plan) = call(&h, &tool, json!({ "set": [{ "id": 3, "text": "Ship it" }, "Announce it"] }));
         assert_eq!(states(&plan.unwrap()), [(3, PlanState::Todo), (4, PlanState::Todo)], "{text}");
+    }
+
+    #[test]
+    fn replay_state_and_with_state_preserve_next_id_after_shrink_and_resume() {
+        let mut branch = vec![
+            entry(1, assistant("c1", NAME, json!({ "set": ["One", "Two", "Three", "Four"] }))),
+            entry(2, result("c1", NAME, false)),
+            // Shrink the plan so only item 1 remains; next stays 5.
+            entry(3, assistant("c2", NAME, json!({ "set": [{ "id": 1, "text": "One" }] }))),
+            entry(4, result("c2", NAME, false)),
+        ];
+        let (items, next) = replay_state(&branch);
+        assert_eq!(states(&items), [(1, PlanState::Todo)]);
+        assert_eq!(next, 5);
+        assert_eq!(replay(&branch), items);
+
+        // Resume with `with_state`: new item must get ID 5 (not 2) so later updates match replay.
+        let h = Harness::new();
+        let tool = PlanTool::with_state(items, next);
+        let set_args = json!({ "set": [{ "id": 1, "text": "One" }, "Five"] });
+        let (text, failed, plan) = call(&h, &tool, set_args.clone());
+        assert!(!failed, "{text}");
+        assert_eq!(states(&plan.unwrap()), [(1, PlanState::Todo), (5, PlanState::Todo)], "{text}");
+
+        let update_args = json!({ "update": [{ "id": 5, "status": "done" }] });
+        let (text, failed, live_plan) = call(&h, &tool, update_args.clone());
+        assert!(!failed, "{text}");
+        let live_items = live_plan.unwrap();
+        assert_eq!(states(&live_items), [(1, PlanState::Todo), (5, PlanState::Done)], "{text}");
+
+        // Replaying the full branch produces the exact same plan and next id.
+        branch.push(entry(5, assistant("c3", NAME, set_args)));
+        branch.push(entry(6, result("c3", NAME, false)));
+        branch.push(entry(7, assistant("c4", NAME, update_args)));
+        branch.push(entry(8, result("c4", NAME, false)));
+        let (replayed_items, replayed_next) = replay_state(&branch);
+        assert_eq!(replayed_items, live_items);
+        assert_eq!(replayed_next, 6);
+
+        // Shrinking all the way to empty still preserves `next`.
+        branch.push(entry(9, assistant("c5", NAME, json!({ "set": [] }))));
+        branch.push(entry(10, result("c5", NAME, false)));
+        let (empty_items, empty_next) = replay_state(&branch);
+        assert!(empty_items.is_empty());
+        assert_eq!(empty_next, 6);
+        let resumed_empty = PlanTool::with_state(empty_items, empty_next);
+        let (_, failed, plan) = call(&h, &resumed_empty, json!({ "set": ["After empty"] }));
+        assert!(!failed);
+        assert_eq!(states(&plan.unwrap()), [(6, PlanState::Todo)]);
+
+        // `with_state` clamps `next` to at least `max_item_id + 1`.
+        let clamped = PlanTool::with_state(vec![PlanItem { id: 3, text: "Keep".into(), status: PlanState::Todo, note: None }], 1);
+        let (_, failed, plan) = call(&h, &clamped, json!({ "set": [{ "id": 3, "text": "Keep" }, "Next"] }));
+        assert!(!failed);
+        assert_eq!(states(&plan.unwrap()), [(3, PlanState::Todo), (4, PlanState::Todo)]);
     }
 
     #[test]
