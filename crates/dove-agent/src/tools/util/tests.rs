@@ -68,3 +68,61 @@ fn atomic_replace_writes_and_cleans_up() {
     assert_eq!(leftovers, 1, "no temporary files left");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn path_segment_and_identifier_validators_reject_traversal_and_keep_ordinary_names() {
+    for good in ["Worker1", "Auth-Fix", "worker_a", "W", "Engineer_41"] {
+        assert!(is_safe_segment(good), "segment: {good}");
+        assert!(validate_agent_name(good).is_ok(), "agent: {good}");
+        assert!(is_safe_session_id(good), "session: {good}");
+    }
+    assert!(is_safe_segment("v1.0"));
+    assert!(is_safe_session_id("0193c2e4-0000-7000-8000-000000000001"));
+    assert!(is_safe_session_id("session-1"));
+    assert!(is_safe_session_id("v1.0"));
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "../../../../../canary_dir",
+        "foo/bar",
+        r"foo\bar",
+        "C:foo",
+        "foo:bar",
+        "foo\0bar",
+        "foo\nbar",
+        "foo\rbar",
+        "CON",
+        "nul",
+        "COM1.patch",
+        "foo.",
+        "foo ",
+    ] {
+        assert!(!is_safe_segment(bad), "segment should reject {bad:?}");
+        assert!(validate_agent_name(bad).is_err(), "agent should reject {bad:?}");
+        assert!(!is_safe_session_id(bad), "session should reject {bad:?}");
+    }
+
+    // Worker names also reject dots (preventing sidecar collisions) and leading `-`.
+    for bad_agent in ["Worker1.json", "Worker1.patch", "v1.0", "-rf", "Worker 1", "a,b", "@Worker1"] {
+        assert!(validate_agent_name(bad_agent).is_err(), "agent should reject {bad_agent:?}");
+    }
+    // Session IDs reject `..`, leading `.`/`-`, spaces, shell chars, and overly long strings.
+    for bad_session in ["a..b", ".hidden", "-flag", "s 1", "s'1", "$(id)"] {
+        assert!(!is_safe_session_id(bad_session), "session should reject {bad_session:?}");
+    }
+    assert!(!is_safe_session_id(&"a".repeat(129)));
+
+    assert_eq!(sanitize_agent_name("@Worker1"), "Worker1");
+    assert_eq!(sanitize_agent_name(".."), "agent");
+    assert_eq!(sanitize_agent_name("CON"), "agent");
+    assert!(validate_agent_name(&sanitize_agent_name("../../../../../canary_dir")).is_ok());
+
+    assert_eq!(safe_session_dir_name("session-1").as_ref(), "session-1");
+    let hashed = safe_session_dir_name("../../canary");
+    assert!(is_safe_session_id(&hashed) && hashed.starts_with("session-"));
+    assert_eq!(hashed, safe_session_dir_name("../../canary"), "deterministic");
+    assert_ne!(hashed, safe_session_dir_name("../../other"));
+}

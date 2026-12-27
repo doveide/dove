@@ -1418,10 +1418,19 @@ impl SessionStore {
             )
             .optional()?;
 
+        let preferred_session_id = match spec.preferred_session_id.as_deref() {
+            Some(preferred) if !preferred.is_empty() && crate::tools::util::is_safe_session_id(preferred) => Some(preferred),
+            Some(preferred) if !preferred.is_empty() => {
+                log::warn!("ignoring unsafe preferred_session_id `{}` during session import", preferred.escape_debug());
+                None
+            }
+            _ => None,
+        };
+
         // Also check whether a native session with `preferred_session_id` already exists
         // (for restoring a Dove backup onto a machine that already has the session).
         let native_match: Option<String> = if existing.is_none()
-            && let Some(preferred) = spec.preferred_session_id.as_deref()
+            && let Some(preferred) = preferred_session_id
         {
             tx.query_row("SELECT id FROM sessions WHERE id = ?1", [preferred], |row| row.get(0)).optional()?
         } else {
@@ -1482,9 +1491,9 @@ impl SessionStore {
             )?;
             (id, true)
         } else {
-            let id = match (mode, spec.preferred_session_id.as_deref()) {
+            let id = match (mode, preferred_session_id) {
                 (ImportMode::ImportCopy, _) => Uuid::now_v7().to_string(),
-                (_, Some(preferred)) if !preferred.is_empty() => {
+                (_, Some(preferred)) => {
                     let exists: Option<i64> =
                         tx.query_row("SELECT 1 FROM sessions WHERE id = ?1", [preferred], |row| row.get(0)).optional()?;
                     if exists.is_some() { Uuid::now_v7().to_string() } else { preferred.to_owned() }
@@ -2855,5 +2864,42 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert!(recent.iter().any(|s| s.id == done));
         assert!(recent.iter().any(|s| s.id == cut));
+    }
+
+    #[test]
+    fn import_session_rejects_unsafe_preferred_session_ids_and_allocates_safe_ids() {
+        use super::{ImportMode, ImportOutcome, ImportSessionSpec, ImportedEntry};
+
+        let store = memory();
+        for (i, bad_id) in
+            ["../../canary", "../escape", "foo/bar", r"foo\bar", "..", ".", "C:foo", "bad\0id", "bad\nid"].into_iter().enumerate()
+        {
+            let spec = ImportSessionSpec {
+                source: "dove".into(),
+                source_id: format!("bad-{i}"),
+                source_path: None,
+                cwd: std::path::PathBuf::from("/work/proj"),
+                title: Some("Crafted".into()),
+                title_auto: true,
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_001_000,
+                fingerprint: format!("fp-{i}"),
+                entries: vec![ImportedEntry {
+                    id: "e1".into(),
+                    parent_id: None,
+                    created_at: 1_700_000_000_000,
+                    body: message(user("hello")),
+                }],
+                leaf_id: Some("e1".into()),
+                approval_mode: None,
+                exclude_imported_usage: false,
+                preferred_session_id: Some(bad_id.into()),
+            };
+            let ImportOutcome::Imported { session_id } = store.import_session(&spec, ImportMode::SkipExisting).unwrap() else {
+                panic!("expected Imported for {bad_id:?}");
+            };
+            assert_ne!(&*session_id, bad_id);
+            assert!(crate::tools::util::is_safe_session_id(&session_id), "unsafe session id assigned: {session_id:?}");
+        }
     }
 }

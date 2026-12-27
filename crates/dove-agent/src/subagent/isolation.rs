@@ -34,7 +34,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -46,7 +46,7 @@ use xxhash_rust::xxh64::xxh64;
 
 use crate::tools::{
     edit::diff::line_runs,
-    util::{canonical_key, lexical_normalize},
+    util::{canonical_key, is_safe_segment, is_safe_session_id, lexical_normalize, validate_agent_name},
 };
 
 /// The worker's `CARGO_TARGET_DIR`, inside its copy (never merged back).
@@ -299,25 +299,75 @@ impl Merged {
     }
 }
 
+/// Verify `copy` resolves to a single safe direct child strictly inside `dir`
+/// (and is not a symlink escaping `dir`) before any destructive worktree/directory operation.
+fn verify_copy_path(dir: &Path, copy: &Path) -> Result<(), String> {
+    let check_direct_child = |base: &Path, target: &Path| -> Result<(), String> {
+        let Ok(rel) = target.strip_prefix(base) else {
+            return Err(format!("worker copy path {} escapes {}", copy.display(), base.display()));
+        };
+        let mut components = rel.components();
+        let single_safe = matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(part)), None) if part.to_str().is_some_and(is_safe_segment)
+        );
+        if !single_safe || target.parent() != Some(base) {
+            return Err(format!("worker copy path {} is not a direct child of {}", copy.display(), base.display()));
+        }
+        Ok(())
+    };
+    let dir_lex = lexical_normalize(dir);
+    let copy_lex = lexical_normalize(copy);
+    check_direct_child(&dir_lex, &copy_lex)?;
+
+    let base = canonical_key(dir);
+    if let Ok(meta) = fs::symlink_metadata(copy)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("worker copy path {} is a symlink", copy.display()));
+    }
+    let copy_canon = canonical_key(copy);
+    check_direct_child(&base, &copy_canon)?;
+    Ok(())
+}
+
+/// Validate `name` and build its direct child path inside `dir`.
+fn checked_copy_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_agent_name(name).map_err(|reason| format!("invalid worker name `{}`: {reason}", name.escape_debug()))?;
+    let copy = dir.join(name);
+    verify_copy_path(dir, &copy)?;
+    Ok(copy)
+}
+
+/// Append `.ext` to `path` without replacing an existing extension on the file name
+/// (unlike `Path::with_extension`, which would collide dotted names like `v1.0` and `v1.1`).
+fn append_extension(path: &Path, ext: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".");
+    os.push(ext);
+    PathBuf::from(os)
+}
+
 impl Isolation {
     /// A copy of the project around `cwd` for `name`, under `dir`
     /// (`agent_dir/worktrees/<session>`).
     pub fn create(cwd: &Path, dir: &Path, name: &str) -> Result<Isolation, String> {
+        validate_agent_name(name).map_err(|reason| format!("invalid worker name `{}`: {reason}", name.escape_debug()))?;
         fs::create_dir_all(dir).map_err(|error| format!("can't create {}: {error}", dir.display()))?;
         let given = lexical_normalize(cwd);
         let cwd = canonical_key(cwd);
         let dir = canonical_key(dir);
-        let copy = dir.join(name);
+        let copy = checked_copy_path(&dir, name)?;
         let patch_path = dir.join(format!("{name}.patch"));
         let repo = git(&cwd, &["rev-parse", "--show-toplevel"]).ok().map(|top| canonical_key(Path::new(top.trim())));
         let with_head = repo.filter(|root| git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok());
         let (main, kind) = match with_head {
             Some(root) => {
-                let base = create_worktree(&root, &copy)?;
+                let base = create_worktree(&root, &dir, &copy)?;
                 (root, Kind::Git { base })
             }
             None => {
-                let base = create_copy(&cwd, &copy)?;
+                let base = create_copy(&cwd, &dir, &copy)?;
                 (cwd.clone(), Kind::Copy { base })
             }
         };
@@ -345,17 +395,26 @@ impl Isolation {
     /// here, and where its earlier work can't be put back it doesn't go on:
     /// the error says where that work is.
     pub fn reopen(cwd: &Path, dir: &Path, name: &str) -> Result<Isolation, String> {
+        validate_agent_name(name).map_err(|reason| format!("invalid worker name `{}`: {reason}", name.escape_debug()))?;
         let dir_key = canonical_key(dir);
-        let copy = dir_key.join(name);
+        let copy = checked_copy_path(&dir_key, name)?;
         let patch = dir_key.join(format!("{name}.patch"));
         for sidecar in [patch.with_extension("live"), patch.with_extension("json")] {
             let Ok(bytes) = fs::read(&sidecar) else { continue };
             match serde_json::from_slice::<Isolation>(&bytes) {
-                Ok(isolation) if isolation.map.copy.is_dir() => {
+                Ok(isolation)
+                    if isolation.map.copy == copy
+                        && isolation.patch_path == patch
+                        && verify_copy_path(&dir_key, &isolation.map.copy).is_ok()
+                        && isolation.map.copy.is_dir() =>
+                {
                     // Being worked in again: not a change waiting for the user.
                     isolation.record();
                     let _ = fs::remove_file(patch.with_extension("json"));
                     return Ok(isolation);
+                }
+                Ok(isolation) if isolation.map.copy != copy || isolation.patch_path != patch => {
+                    log::warn!("{} points outside expected worker copy {}", sidecar.display(), copy.display());
                 }
                 Ok(_) => {}
                 Err(error) => log::warn!("{} is unreadable: {error}", sidecar.display()),
@@ -707,6 +766,11 @@ impl Isolation {
 
     /// Remove the worker's copy, and its description.
     fn remove(&self) {
+        let safe = self.patch_path.parent().is_some_and(|dir| verify_copy_path(dir, &self.map.copy).is_ok());
+        if !safe {
+            log::warn!("refusing to remove worker copy outside its session directory: {}", self.map.copy.display());
+            return;
+        }
         if let Kind::Git { .. } = self.kind {
             // The build output is most of the copy: gone before the turn at git.
             let _ = fs::remove_dir_all(self.map.copy.join(TARGET_DIR));
@@ -753,21 +817,34 @@ pub struct HeldMerge {
 }
 
 /// Where `session`'s isolated copies are.
-fn session_dir(agent_dir: &Path, session: &str) -> PathBuf {
-    agent_dir.join("worktrees").join(session)
+fn session_dir(agent_dir: &Path, session: &str) -> Result<PathBuf, String> {
+    if !is_safe_session_id(session) {
+        return Err(format!("invalid session id `{}`", session.escape_debug()));
+    }
+    Ok(agent_dir.join("worktrees").join(session))
 }
 
 /// The kept copy of `worker` in `session`.
 fn load_held(agent_dir: &Path, session: &str, worker: &str) -> Result<Isolation, String> {
-    let sidecar = session_dir(agent_dir, session).join(format!("{worker}.json"));
+    validate_agent_name(worker).map_err(|reason| format!("invalid worker name `{}`: {reason}", worker.escape_debug()))?;
+    let dir = canonical_key(&session_dir(agent_dir, session)?);
+    let copy = checked_copy_path(&dir, worker)?;
+    let patch = dir.join(format!("{worker}.patch"));
+    let sidecar = dir.join(format!("{worker}.json"));
     let text = fs::read(&sidecar).map_err(|_| format!("No held change from {worker} in this session."))?;
-    serde_json::from_slice(&text).map_err(|error| format!("{} is unreadable: {error}", sidecar.display()))
+    let isolation: Isolation = serde_json::from_slice(&text).map_err(|error| format!("{} is unreadable: {error}", sidecar.display()))?;
+    if isolation.map.copy != copy || isolation.patch_path != patch {
+        return Err(format!("{} refers to a path outside {}", sidecar.display(), dir.display()));
+    }
+    verify_copy_path(&dir, &isolation.map.copy)?;
+    Ok(isolation)
 }
 
 /// Every change of `session` kept for the user, by agent name, with what
 /// it touches and whether it would merge cleanly now. Blocking (git).
 pub fn held_merges(agent_dir: &Path, session: &str) -> Vec<HeldMerge> {
-    let Ok(entries) = fs::read_dir(session_dir(agent_dir, session)) else { return Vec::new() };
+    let Ok(dir) = session_dir(agent_dir, session) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut sidecars: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -872,7 +949,8 @@ pub struct SavedChange {
 /// patch with no copy beside it (a kept copy is a [`HeldMerge`], one being
 /// worked in has its `.live` record). Blocking (file system).
 pub fn saved_changes(agent_dir: &Path, session: &str) -> Vec<SavedChange> {
-    let Ok(entries) = fs::read_dir(session_dir(agent_dir, session)) else { return Vec::new() };
+    let Ok(dir) = session_dir(agent_dir, session) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut patches: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -886,6 +964,7 @@ pub fn saved_changes(agent_dir: &Path, session: &str) -> Vec<SavedChange> {
         .into_iter()
         .filter_map(|patch| {
             let worker = patch.file_stem()?.to_string_lossy().into_owned();
+            validate_agent_name(&worker).ok()?;
             let text = fs::read_to_string(&patch).ok().filter(|text| !text.trim().is_empty())?;
             Some(SavedChange { files: patch_files(&text), worker, patch })
         })
@@ -910,7 +989,8 @@ fn patch_files(text: &str) -> Vec<String> {
 /// changed. A patch that doesn't apply stays, and the error says where it
 /// is. Blocking (git).
 pub fn apply_saved(agent_dir: &Path, session: &str, worker: &str, cwd: &Path) -> Result<Vec<String>, String> {
-    let patch = session_dir(agent_dir, session).join(format!("{worker}.patch"));
+    validate_agent_name(worker).map_err(|reason| format!("invalid worker name `{}`: {reason}", worker.escape_debug()))?;
+    let patch = session_dir(agent_dir, session)?.join(format!("{worker}.patch"));
     let text = fs::read_to_string(&patch).map_err(|_| format!("No saved change from {worker} in this session."))?;
     let root = git(cwd, &["rev-parse", "--show-toplevel"])
         .map(|top| PathBuf::from(top.trim()))
@@ -930,9 +1010,11 @@ enum Resolution {
 
 /// A worktree of `root`'s `HEAD` at `copy`, with the lead's uncommitted
 /// changes committed on top; returns that commit.
-fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
+fn create_worktree(root: &Path, worktrees_dir: &Path, copy: &Path) -> Result<String, String> {
+    verify_copy_path(worktrees_dir, copy)?;
     {
         let _guard = WORKTREE_ADD.lock().unwrap_or_else(PoisonError::into_inner);
+        verify_copy_path(worktrees_dir, copy)?;
         if copy.exists() {
             worktree::remove(root, copy);
         }
@@ -963,7 +1045,8 @@ fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
 }
 
 /// Copy `root` (what `.gitignore` keeps) to `copy`; returns the hashes.
-fn create_copy(root: &Path, copy: &Path) -> Result<BTreeMap<String, u64>, String> {
+fn create_copy(root: &Path, worktrees_dir: &Path, copy: &Path) -> Result<BTreeMap<String, u64>, String> {
+    verify_copy_path(worktrees_dir, copy)?;
     if copy.exists() {
         fs::remove_dir_all(copy).map_err(|error| format!("can't clear {}: {error}", copy.display()))?;
     }
@@ -1017,8 +1100,11 @@ fn tree_files(root: &Path, skip: Option<&Path>) -> Vec<(String, PathBuf)> {
 /// `git merge-file` of the three versions: the merge, or a conflict with
 /// markers.
 fn merge_file(ours: &[u8], base: &[u8], theirs: &[u8], name: &str, scratch: &Path) -> Resolution {
-    let dir = scratch.with_extension("merge");
-    if fs::create_dir_all(&dir).is_err() {
+    if !is_safe_segment(name) {
+        return Resolution::Conflict(None);
+    }
+    let dir = append_extension(scratch, "merge");
+    if dir.parent() != scratch.parent() || fs::create_dir_all(&dir).is_err() {
         return Resolution::Conflict(None);
     }
     let files = [("ours", ours), ("base", base), ("theirs", theirs)].map(|(file, bytes)| {

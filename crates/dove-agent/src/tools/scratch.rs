@@ -13,6 +13,7 @@
 
 use std::{
     borrow::Cow,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
 };
@@ -38,10 +39,12 @@ pub struct Scratch {
 
 impl Scratch {
     /// The folder for session `name` under `temp` (the system's temp
-    /// folder); nothing is made yet.
+    /// folder); nothing is made yet. Unsafe session names are hashed to a
+    /// safe single segment so the folder never escapes `temp/dove`.
     pub fn new(temp: &Path, name: &str) -> Self {
-        let dir = temp.join("dove").join(name);
-        Self { slashed: util::slash(&dir), below_tmp: format!("/dove/{name}"), dir }
+        let safe = util::safe_session_dir_name(name);
+        let dir = temp.join("dove").join(&*safe);
+        Self { slashed: util::slash(&dir), below_tmp: format!("/dove/{safe}"), dir }
     }
 
     /// The folder for session `name` under the system's temp folder.
@@ -165,7 +168,12 @@ impl Scratch {
 
     /// Deletes the folder and everything in it.
     pub fn remove(&self) {
-        if self.dir.exists() {
+        if self.dir.parent().and_then(Path::file_name) != Some(OsStr::new("dove")) {
+            return;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&self.dir)
+            && !meta.file_type().is_symlink()
+        {
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -279,5 +287,28 @@ mod tests {
         drop(s);
         assert!(!dir.exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unsafe_session_names_cannot_escape_temp_dove_or_delete_outside_dirs() {
+        let base = std::env::temp_dir().join(format!("dove-scratch-escape-{}", uuid::Uuid::now_v7()));
+        let temp = base.join("tmp");
+        let canary = base.join("canary");
+        fs::create_dir_all(&temp).unwrap();
+        fs::create_dir_all(&canary).unwrap();
+        fs::write(canary.join("keep.txt"), "precious").unwrap();
+
+        let dove_root = util::lexical_normalize(&temp.join("dove"));
+        for bad in ["../../canary", "../canary", "foo/bar", r"foo\bar", "..", ".", "C:foo", "bad\0name", "bad\nname"] {
+            let s = Scratch::new(&temp, bad);
+            let normalized = util::lexical_normalize(s.dir());
+            assert_eq!(normalized.parent(), Some(dove_root.as_path()), "escaped for {bad:?}: {}", normalized.display());
+            assert!(s.ensure());
+            drop(s);
+        }
+
+        assert!(canary.is_dir(), "canary directory outside temp/dove must stay intact");
+        assert_eq!(fs::read_to_string(canary.join("keep.txt")).unwrap(), "precious");
+        let _ = fs::remove_dir_all(base);
     }
 }

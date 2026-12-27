@@ -1264,3 +1264,17 @@ fn agents_told_to_stop_are_saved_as_stopped_before_they_leave() {
     drop(lead);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn join_child_sanitizes_traversal_names() {
+    let hub = Hub::new();
+    let lead = hub.join_root(None, None, Arc::new(|_| {}));
+    let escaped = lead.join_child("../../../../../canary_dir", "worker", "m", None);
+    assert!(crate::tools::util::validate_agent_name(escaped.name()).is_ok(), "{}", escaped.name());
+    assert!(!escaped.name().contains("..") && !escaped.name().contains('/'));
+    let dots = lead.join_child("..", "worker", "m", None);
+    assert_eq!(dots.name(), "agent");
+    drop(escaped);
+    drop(dots);
+    drop(lead);
+}

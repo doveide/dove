@@ -783,7 +783,8 @@ impl Agent {
             crate::prompt::digest::prewarm(&options.cwd);
         }
         let name = session.as_deref().map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
-        let artifacts_dir = shared.agent_dir.join("artifacts").join(&name);
+        let safe_name = crate::tools::util::safe_session_dir_name(&name);
+        let artifacts_dir = shared.agent_dir.join("artifacts").join(&*safe_name);
         let run_ctx = Arc::new(RunCtx {
             cwd: options.cwd.clone(),
             snapshots: Arc::new(EditStore::new()),

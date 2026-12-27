@@ -48,7 +48,8 @@ pub(crate) struct Owned {
 
 /// The file whose lock says `session` is open.
 pub(crate) fn lock_path(agent_dir: &Path, session: &str) -> PathBuf {
-    agent_dir.join("open").join(format!("{session}.lock"))
+    let safe = crate::tools::util::safe_session_dir_name(session);
+    agent_dir.join("open").join(format!("{safe}.lock"))
 }
 
 /// Take `session` for this process. Where the folder can't hold a lock

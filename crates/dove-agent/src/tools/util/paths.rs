@@ -1,8 +1,116 @@
 //! Paths as models write them, and as the tools show and key them.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    borrow::Cow,
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
+};
 
 use crate::tools::scratch::Scratch;
+
+/// Windows reserved device basenames (case-insensitive, with or without an extension).
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Whether `segment` is a safe single relative path component across POSIX and Windows:
+/// non-empty, not `.` or `..`, no path separators (`/`, `\`), drive/ADS separator (`:`),
+/// NUL/control characters, Windows-forbidden filename characters, trailing `.`/space,
+/// or Windows reserved device names.
+pub fn is_safe_segment(segment: &str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return false;
+    }
+    if segment.ends_with(['.', ' ']) {
+        return false;
+    }
+    if segment.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
+        return false;
+    }
+    if is_windows_reserved_name(segment) {
+        return false;
+    }
+    let mut components = Path::new(segment).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(part)), None) if part == OsStr::new(segment)
+    )
+}
+
+/// Validate `name` as a safe agent/worker identifier: letters, digits, `-`, and `_`
+/// only, cannot start with `-`, and must be a safe single path segment (no path
+/// separators, dots, control characters, or Windows reserved names).
+pub fn validate_agent_name(name: &str) -> Result<(), String> {
+    if !is_safe_segment(name) || name.starts_with('-') || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
+        return Err(
+            "must be a single identifier of letters, digits, `-` and `_` (cannot start with `-` or contain path separators, dots, or control characters)".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether `name` is a valid, path-safe agent/worker identifier.
+fn is_safe_agent_name(name: &str) -> bool {
+    validate_agent_name(name).is_ok()
+}
+
+/// Sanitize an arbitrary string into a safe agent identifier (falling back to `"agent"`).
+pub fn sanitize_agent_name(name: &str) -> String {
+    let trimmed = name.trim().trim_start_matches(['@', '#']);
+    if is_safe_agent_name(trimmed) {
+        return trimmed.to_owned();
+    }
+    let cleaned: String = trimmed.chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
+    let cleaned = cleaned.trim_start_matches('-');
+    if is_safe_agent_name(cleaned) { cleaned.to_owned() } else { "agent".to_owned() }
+}
+
+/// Whether `id` is a safe single path segment for session directories and files
+/// (`worktrees/<session>`, `artifacts/<session>`, `open/<session>.lock`, `<temp>/dove/<session>`).
+pub fn is_safe_session_id(id: &str) -> bool {
+    const MAX_SESSION_ID_LEN: usize = 128;
+    id.len() <= MAX_SESSION_ID_LEN
+        && is_safe_segment(id)
+        && !id.contains("..")
+        && !id.starts_with(['.', '-'])
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A path-safe directory/file segment for `session_id`: returned verbatim when
+/// [`is_safe_session_id`] holds, otherwise hashed to `session-<hex>` so infallible
+/// path builders (`Scratch::new`, lock/artifact directories) can never escape their base.
+pub fn safe_session_dir_name(id: &str) -> Cow<'_, str> {
+    if is_safe_session_id(id) {
+        Cow::Borrowed(id)
+    } else {
+        Cow::Owned(format!("session-{:016x}", xxhash_rust::xxh64::xxh64(id.as_bytes(), 0)))
+    }
+}
 
 /// The home folder `~` expands to: a test instance's override first, then
 /// `HOME` (what a shell calls home, also under Git Bash), then the system's.

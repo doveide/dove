@@ -327,7 +327,7 @@ fn record_to_spec(rec: BackupSessionRecord, path: &Path) -> ImportSessionSpec {
         leaf_id: rec.leaf_entry_id,
         approval_mode: rec.approval_mode,
         exclude_imported_usage: is_external,
-        preferred_session_id: Some(rec.id),
+        preferred_session_id: crate::tools::util::is_safe_session_id(&rec.id).then_some(rec.id),
     }
 }
 
@@ -395,7 +395,7 @@ fn read_dove_sqlite_specs(path: &Path) -> anyhow::Result<Vec<ImportSessionSpec>>
             leaf_id: leaf,
             approval_mode,
             exclude_imported_usage: is_external,
-            preferred_session_id: Some(id),
+            preferred_session_id: crate::tools::util::is_safe_session_id(&id).then_some(id),
         });
     }
     Ok(specs)
@@ -465,5 +465,73 @@ mod tests {
         let restored2 = import_sessions(&dst_store, None, &new_only, &ImportOptions::default());
         assert_eq!(restored2.imported, 1);
         assert_eq!(dst_store.list_all_sessions().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn malicious_backup_session_id_cannot_preserve_traversal_id() {
+        let dir = TempDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let backup = dir.path().join("evil.dove-sessions.jsonl");
+        let rec = BackupSessionRecord {
+            kind: "session".into(),
+            id: "../../canary".into(),
+            cwd: "/work/alpha".into(),
+            title: Some("Crafted".into()),
+            title_auto: false,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_001_000,
+            leaf_entry_id: Some("e1".into()),
+            approval_mode: None,
+            import_source: None,
+            import_source_id: None,
+            entries: vec![BackupEntry { id: "e1".into(), parent_id: None, created_at: 1_700_000_000_000, body: message(user("hello")) }],
+        };
+        let header = BackupHeader {
+            kind: "dove_backup".into(),
+            version: BACKUP_FORMAT_VERSION,
+            exported_at: 1_700_000_002_000,
+            dove_version: "0.0.0".into(),
+            session_count: 1,
+        };
+        let content = format!("{}\n{}\n", serde_json::to_string(&header).unwrap(), serde_json::to_string(&rec).unwrap());
+        fs::write(&backup, content).unwrap();
+
+        let scan = scan_custom_path(&backup, Some(&store));
+        assert_eq!(scan.sessions.len(), 1);
+        let spec = parse_discovered(&scan.sessions[0]).unwrap();
+        assert_eq!(spec.preferred_session_id, None, "unsafe backup id must not become preferred_session_id");
+
+        let report = import_sessions(&store, None, &scan.sessions, &ImportOptions::default());
+        assert_eq!(report.imported, 1);
+        let imported_id = report.items[0].session_id.as_deref().unwrap();
+        assert_ne!(imported_id, "../../canary");
+        assert!(crate::tools::util::is_safe_session_id(imported_id), "imported id must be safe: {imported_id:?}");
+
+        // Same defense for crafted SQLite backups containing a traversal session ID.
+        let evil_db = dir.path().join("evil.db");
+        let conn = Connection::open(&evil_db).unwrap();
+        conn.execute_batch(crate::session::store::SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, title, title_auto, created_at, updated_at, leaf_entry_id) VALUES (?1, '/work/alpha', 'Crafted SQLite', 0, 1, 2, 'e1')",
+            ["../../canary-sqlite"],
+        )
+        .unwrap();
+        let body = serde_json::to_string(&message(user("hello sqlite"))).unwrap();
+        conn.execute(
+            "INSERT INTO entries (id, session_id, parent_id, seq, kind, body, created_at) VALUES ('e1', ?1, NULL, 0, 'message', ?2, 1)",
+            rusqlite::params!["../../canary-sqlite", body],
+        )
+        .unwrap();
+        drop(conn);
+
+        let scan_db = scan_custom_path(&evil_db, Some(&store));
+        assert_eq!(scan_db.sessions.len(), 1);
+        let spec_db = parse_discovered(&scan_db.sessions[0]).unwrap();
+        assert_eq!(spec_db.preferred_session_id, None, "unsafe sqlite backup id must not become preferred_session_id");
+        let report_db = import_sessions(&store, None, &scan_db.sessions, &ImportOptions::default());
+        assert_eq!(report_db.imported, 1);
+        let imported_db_id = report_db.items[0].session_id.as_deref().unwrap();
+        assert_ne!(imported_db_id, "../../canary-sqlite");
+        assert!(crate::tools::util::is_safe_session_id(imported_db_id), "imported sqlite id must be safe: {imported_db_id:?}");
     }
 }
