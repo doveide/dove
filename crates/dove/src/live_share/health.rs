@@ -245,6 +245,7 @@ mod tests {
             truncated: false,
             at_ms: 0,
             seq: 0,
+            supports_delta: false,
         }
     }
 

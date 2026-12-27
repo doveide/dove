@@ -4,18 +4,22 @@
 //! guard and the bridge read it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use super::{
+    bridge::Link,
     predict::{ConflictSpan, Region, conflicts_detailed},
-    wire::{AgentInfo, ChangeKind, FileChange, FileText, WorkState},
+    wire::{
+        AgentInfo, ChangeKind, FileChange, FileText, IntentClaim, IntentRelease, TeamPayload, WorkDelta, WorkState, normalize_intent_path,
+    },
 };
 use crate::tools::util::canonical_key;
 
@@ -58,11 +62,146 @@ pub struct Overlap {
     pub their_hash: u64,
 }
 
+/// Result of applying an incremental [`WorkDelta`] from a teammate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaOutcome {
+    /// `delta.base_seq` matched `current.seq` and the delta was applied in-place.
+    Applied,
+    /// `delta.seq <= current.seq`: duplicate or out-of-order delta, discarded safely.
+    Stale,
+    /// Missing base snapshot, sequence gap, or repository/head mismatch: request a full resync.
+    Gap { expected_seq: u64 },
+}
+
+/// Deterministic decision returned when acquiring a local pre-write [`IntentClaim`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntentDecision {
+    /// No active higher-priority overlapping claim exists; local agent may proceed.
+    Proceed,
+    /// An overlapping active claim strictly beats the local claim under `(seq, peer_id, agent)`.
+    Yield { winner: IntentClaim },
+}
+
+#[derive(Clone, Debug)]
+struct StoredIntent {
+    claim: IntentClaim,
+    recorded_at: Instant,
+}
+
+#[derive(Default)]
+struct IntentLedger {
+    remote: Vec<StoredIntent>,
+    local: Vec<StoredIntent>,
+}
+
+impl IntentLedger {
+    fn is_expired(entry: &StoredIntent, now: Instant) -> bool {
+        now.saturating_duration_since(entry.recorded_at) >= Duration::from_millis(entry.claim.ttl_ms)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.remote.retain(|entry| !Self::is_expired(entry, now));
+        self.local.retain(|entry| !Self::is_expired(entry, now));
+    }
+
+    fn same_slot(a: &IntentClaim, b: &IntentClaim) -> bool {
+        a.peer_id == b.peer_id && a.agent == b.agent && a.seq == b.seq && normalize_intent_path(&a.path) == normalize_intent_path(&b.path)
+    }
+
+    fn matches_release(claim: &IntentClaim, release: &IntentRelease) -> bool {
+        claim.peer_id == release.peer_id
+            && claim.agent == release.agent
+            && claim.seq == release.seq
+            && normalize_intent_path(&claim.path) == normalize_intent_path(&release.path)
+    }
+
+    fn record_remote(&mut self, claim: IntentClaim, now: Instant) {
+        self.prune(now);
+        if claim.ttl_ms == 0 {
+            return;
+        }
+        if let Some(existing) = self.remote.iter_mut().find(|entry| Self::same_slot(&entry.claim, &claim)) {
+            existing.claim = claim;
+            existing.recorded_at = now;
+        } else {
+            self.remote.push(StoredIntent { claim, recorded_at: now });
+        }
+    }
+
+    fn release_remote(&mut self, release: &IntentRelease, now: Instant) -> bool {
+        self.prune(now);
+        let before = self.remote.len();
+        self.remote.retain(|entry| !Self::matches_release(&entry.claim, release));
+        self.remote.len() != before
+    }
+
+    fn clear_peer(&mut self, peer_id: &str, now: Instant) -> bool {
+        self.prune(now);
+        let before = self.remote.len();
+        self.remote.retain(|entry| entry.claim.peer_id != peer_id);
+        self.remote.len() != before
+    }
+
+    fn record_local(&mut self, claim: IntentClaim, now: Instant) -> bool {
+        self.prune(now);
+        if claim.ttl_ms == 0 {
+            return false;
+        }
+        if let Some(existing) = self.local.iter_mut().find(|entry| Self::same_slot(&entry.claim, &claim)) {
+            existing.claim = claim;
+            existing.recorded_at = now;
+            false
+        } else {
+            self.local.push(StoredIntent { claim, recorded_at: now });
+            true
+        }
+    }
+
+    fn release_local(&mut self, release: &IntentRelease, now: Instant) -> bool {
+        self.prune(now);
+        let before = self.local.len();
+        self.local.retain(|entry| !Self::matches_release(&entry.claim, release));
+        self.local.len() != before
+    }
+
+    /// Active overlapping claims from other agents/peers that strictly beat `claim`,
+    /// sorted in canonical priority order `(seq, peer_id, agent)`.
+    fn conflicts_for(&mut self, claim: &IntentClaim, now: Instant) -> Vec<IntentClaim> {
+        self.prune(now);
+        let mut conflicts: Vec<IntentClaim> = self
+            .remote
+            .iter()
+            .chain(self.local.iter())
+            .filter(|entry| {
+                // Ignore the same claimant's own prior claim record.
+                let same_claimant = entry.claim.peer_id == claim.peer_id && entry.claim.agent == claim.agent;
+                !same_claimant && entry.claim.overlaps(claim) && entry.claim.beats(claim)
+            })
+            .map(|entry| entry.claim.clone())
+            .collect();
+        conflicts.sort_by(|a, b| a.priority_key().cmp(&b.priority_key()));
+        conflicts
+    }
+
+    fn arbitrate(&mut self, claim: &IntentClaim, now: Instant) -> IntentDecision {
+        let mut conflicts = self.conflicts_for(claim, now);
+        if conflicts.is_empty() { IntentDecision::Proceed } else { IntentDecision::Yield { winner: conflicts.remove(0) } }
+    }
+
+    fn active_all(&mut self, now: Instant) -> Vec<IntentClaim> {
+        self.prune(now);
+        let mut all: Vec<IntentClaim> = self.remote.iter().chain(self.local.iter()).map(|entry| entry.claim.clone()).collect();
+        all.sort_by(|a, b| a.priority_key().cmp(&b.priority_key()));
+        all
+    }
+}
+
 /// One repository's team.
 pub struct Team {
     root: PathBuf,
     inner: Mutex<Inner>,
     version: AtomicU64,
+    intent_seq: AtomicU64,
 }
 
 #[derive(Default)]
@@ -72,11 +211,24 @@ struct Inner {
     mine: Option<Arc<WorkState>>,
     /// By [`Person::id`].
     people: BTreeMap<String, Teammate>,
+    /// Per-peer `path -> index in teammate.work.files` for O(delta) updates.
+    work_indices: HashMap<String, HashMap<String, usize>>,
+    /// Live Share link used to broadcast local pre-write intent claims/releases.
+    link: Option<Arc<dyn Link>>,
+    intents: IntentLedger,
+}
+
+fn index_files(files: &[FileChange]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(files.len());
+    for (i, file) in files.iter().enumerate() {
+        index.insert(file.path.clone(), i);
+    }
+    index
 }
 
 impl Team {
     fn new(root: PathBuf) -> Team {
-        Team { root, inner: Mutex::new(Inner::default()), version: AtomicU64::new(0) }
+        Team { root, inner: Mutex::new(Inner::default()), version: AtomicU64::new(0), intent_seq: AtomicU64::new(0) }
     }
 
     /// The repository's root, canonical.
@@ -106,6 +258,34 @@ impl Team {
         self.lock().me = Some(id.to_owned());
     }
 
+    fn observe_intent_seq(&self, seq: u64) {
+        // Clamp below u64::MAX so `next_intent_seq` can never wrap to 0.
+        let clamped = seq.min(u64::MAX - 1);
+        self.intent_seq.fetch_max(clamped, Ordering::AcqRel);
+    }
+
+    /// Monotonic per-dove Lamport sequence number for outgoing [`IntentClaim`]s.
+    pub fn next_intent_seq(&self) -> u64 {
+        loop {
+            let cur = self.intent_seq.load(Ordering::Acquire);
+            let next = cur.saturating_add(1);
+            if self.intent_seq.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return next;
+            }
+        }
+    }
+
+    /// Attach or detach the Live Share [`Link`] used to broadcast local
+    /// [`IntentClaim`] and [`IntentRelease`] messages.
+    pub fn set_link(&self, link: Option<Arc<dyn Link>>) {
+        self.lock().link = link;
+    }
+
+    /// Stable repository fingerprint for [`IntentClaim`] matching.
+    pub fn repo_fingerprint(&self) -> String {
+        self.mine().map(|mine| mine.repo.fingerprint()).unwrap_or_default()
+    }
+
     /// This dove's own work, as last collected.
     pub fn mine(&self) -> Option<Arc<WorkState>> {
         self.lock().mine.clone()
@@ -130,28 +310,201 @@ impl Team {
     }
 
     pub fn remove_person(&self, id: &str) {
-        self.lock().people.remove(id);
+        let mut inner = self.lock();
+        inner.people.remove(id);
+        inner.work_indices.remove(id);
+        inner.intents.clear_peer(id, Instant::now());
+        drop(inner);
         self.changed();
     }
 
     pub fn set_work(&self, id: &str, work: WorkState) {
         let updated = {
             let mut inner = self.lock();
-            match inner.people.get_mut(id) {
-                Some(teammate) => {
-                    if teammate.work.as_deref().is_some_and(|current| work.is_older_than(current)) {
-                        false
-                    } else {
-                        teammate.work = Some(Arc::new(work));
-                        true
-                    }
-                }
-                None => false,
+            if inner.people.get(id).is_some_and(|teammate| teammate.work.as_deref().is_some_and(|current| work.is_older_than(current))) {
+                false
+            } else if inner.people.contains_key(id) {
+                let indices = index_files(&work.files);
+                let teammate = inner.people.get_mut(id).expect("checked above");
+                teammate.work = Some(Arc::new(work));
+                inner.work_indices.insert(id.to_owned(), indices);
+                true
+            } else {
+                false
             }
         };
         if updated {
             self.changed();
         }
+    }
+
+    /// Apply an incremental [`WorkDelta`] from `peer_id` in O(|removed| + |upserted|)
+    /// time. Returns [`DeltaOutcome::Gap`] when the base snapshot is missing,
+    /// unsequenced, behind `delta.base_seq`, or on a different `repo`/`head`.
+    pub fn apply_work_delta(&self, peer_id: &str, delta: WorkDelta) -> DeltaOutcome {
+        let mut inner = self.lock();
+        let Some(teammate) = inner.people.get(peer_id) else {
+            return DeltaOutcome::Gap { expected_seq: 0 };
+        };
+        let Some(current) = teammate.work.as_deref() else {
+            return DeltaOutcome::Gap { expected_seq: 0 };
+        };
+        if current.seq == 0 {
+            return DeltaOutcome::Gap { expected_seq: 0 };
+        }
+        if delta.seq <= current.seq {
+            return DeltaOutcome::Stale;
+        }
+        if delta.base_seq != current.seq || delta.repo != current.repo || delta.head != current.head {
+            return DeltaOutcome::Gap { expected_seq: current.seq };
+        }
+
+        // Apply in-place via `Arc::make_mut` and the companion path index in
+        // O(|removed| + |upserted|).
+        let Inner { people, work_indices, .. } = &mut *inner;
+        let indices = work_indices.entry(peer_id.to_owned()).or_default();
+        let teammate = people.get_mut(peer_id).expect("checked above");
+        let work_arc = teammate.work.as_mut().expect("checked above");
+        let work = Arc::make_mut(work_arc);
+        if indices.len() != work.files.len() {
+            *indices = index_files(&work.files);
+        }
+        for path in delta.removed {
+            if let Some(idx) = indices.remove(&path)
+                && idx < work.files.len()
+            {
+                work.files.swap_remove(idx);
+                if idx < work.files.len() {
+                    let moved_path = work.files[idx].path.clone();
+                    indices.insert(moved_path, idx);
+                }
+            }
+        }
+        for file in delta.upserted {
+            if let Some(&idx) = indices.get(&file.path)
+                && idx < work.files.len()
+            {
+                work.files[idx] = file;
+            } else {
+                let idx = work.files.len();
+                indices.insert(file.path.clone(), idx);
+                work.files.push(file);
+            }
+        }
+        work.seq = delta.seq;
+        work.at_ms = delta.at_ms;
+        drop(inner);
+        self.changed();
+        DeltaOutcome::Applied
+    }
+
+    /// Record an incoming pre-write [`IntentClaim`] from a remote peer,
+    /// pruning expired leases and advancing the local Lamport clock.
+    pub fn record_remote_claim(&self, claim: IntentClaim) {
+        self.observe_intent_seq(claim.seq);
+        self.lock().intents.record_remote(claim, Instant::now());
+        self.changed();
+    }
+
+    /// Release a remote peer's [`IntentClaim`].
+    pub fn release_remote_claim(&self, release: &IntentRelease) {
+        let removed = self.lock().intents.release_remote(release, Instant::now());
+        if removed {
+            self.changed();
+        }
+    }
+
+    /// Clear every active remote intent held by `peer_id` (e.g. on `PeerLeft`).
+    pub fn clear_peer_intents(&self, peer_id: &str) {
+        let removed = self.lock().intents.clear_peer(peer_id, Instant::now());
+        if removed {
+            self.changed();
+        }
+    }
+
+    /// Pre-announce a local intent claim in the local ledger and broadcast it
+    /// to teammates (used when peers broadcast simultaneously before arbitrating).
+    pub fn register_local_intent(&self, claim: IntentClaim) {
+        self.observe_intent_seq(claim.seq);
+        let (inserted, link) = {
+            let mut inner = self.lock();
+            let inserted = inner.intents.record_local(claim.clone(), Instant::now());
+            (inserted, inner.link.clone())
+        };
+        if inserted {
+            self.changed();
+            if let Some(link) = link {
+                link.send(None, TeamPayload::IntentClaim(claim));
+            }
+        }
+    }
+
+    /// Arbitrate and acquire a local pre-write [`IntentClaim`].
+    ///
+    /// Returns [`IntentDecision::Proceed`] (recording the lease locally and
+    /// broadcasting it over the attached link if new) when no active overlapping
+    /// claim strictly beats `claim`; otherwise returns [`IntentDecision::Yield`]
+    /// naming the single canonical winning claim under `(seq, peer_id, agent)`.
+    pub fn acquire_local_intent(&self, claim: IntentClaim) -> IntentDecision {
+        self.observe_intent_seq(claim.seq);
+        let now = Instant::now();
+        let (decision, inserted, link) = {
+            let mut inner = self.lock();
+            match inner.intents.arbitrate(&claim, now) {
+                IntentDecision::Yield { winner } => (IntentDecision::Yield { winner }, false, None),
+                IntentDecision::Proceed => {
+                    let inserted = inner.intents.record_local(claim.clone(), now);
+                    let link = inserted.then(|| inner.link.clone()).flatten();
+                    (IntentDecision::Proceed, inserted, link)
+                }
+            }
+        };
+        if inserted {
+            self.changed();
+            if let Some(link) = link {
+                link.send(None, TeamPayload::IntentClaim(claim));
+            }
+        }
+        decision
+    }
+
+    /// Read-only deterministic arbitration of `claim` against all active
+    /// overlapping intents (pruning expired claims first).
+    pub fn arbitrate_intent(&self, claim: &IntentClaim) -> IntentDecision {
+        self.lock().intents.arbitrate(claim, Instant::now())
+    }
+
+    /// All active overlapping intents that strictly beat `claim`, ordered by
+    /// canonical winner priority `(seq, peer_id, agent)`.
+    pub fn intent_conflicts(&self, claim: &IntentClaim) -> Vec<IntentClaim> {
+        self.lock().intents.conflicts_for(claim, Instant::now())
+    }
+
+    /// Release a local [`IntentClaim`] and broadcast [`TeamPayload::IntentRelease`]
+    /// over the attached link, if any.
+    pub fn release_local_intent(&self, release: &IntentRelease) {
+        let (removed, link) = {
+            let mut inner = self.lock();
+            let removed = inner.intents.release_local(release, Instant::now());
+            (removed, inner.link.clone())
+        };
+        if removed {
+            self.changed();
+        }
+        if let Some(link) = link {
+            link.send(None, TeamPayload::IntentRelease(release.clone()));
+        }
+    }
+
+    /// Every active (non-expired) intent in this repository's ledger, sorted
+    /// by `(seq, peer_id, agent)`.
+    pub fn active_intents(&self) -> Vec<IntentClaim> {
+        self.lock().intents.active_all(Instant::now())
+    }
+
+    /// Look up a teammate by peer id.
+    pub fn person(&self, id: &str) -> Option<Person> {
+        self.lock().people.get(id).map(|teammate| teammate.person.clone())
     }
 
     pub fn set_agents(&self, id: &str, agents: Vec<AgentInfo>) {
@@ -563,6 +916,7 @@ mod tests {
             truncated: false,
             at_ms: 0,
             seq: 0,
+            supports_delta: false,
         }
     }
 
@@ -862,6 +1216,7 @@ mod tests {
             truncated: collected.truncated,
             at_ms: 1000,
             seq: 0,
+            supports_delta: false,
         };
         let renamed = work_alice.file("old.rs").expect("rename tracked via old_path");
         assert_eq!(renamed.kind, ChangeKind::Renamed);
@@ -951,5 +1306,165 @@ mod tests {
         assert_eq!(team.overlaps_content("logo.png", Version::Opaque(h1), Version::Unknown).len(), 1);
         // Unchanged binary produces no overlap.
         assert!(team.overlaps_content("logo.png", Version::Opaque(h1), Version::Opaque(h1)).is_empty());
+    }
+
+    fn sequenced_work(seq: u64, at_ms: u64, head: &str, files: Vec<FileChange>) -> WorkState {
+        WorkState { seq, at_ms, head: head.into(), ..work("github.com/a/b", files) }
+    }
+
+    #[test]
+    fn work_delta_applies_in_place_discards_stale_and_detects_gaps() {
+        let base = lines(10);
+        let initial = sequenced_work(
+            1,
+            100,
+            "head-1",
+            vec![
+                change("src/a.rs", Some(&base), Some(&set(&base, 1, "a1"))),
+                change("src/b.rs", Some(&base), Some(&set(&base, 2, "b1"))),
+                change("src/c.rs", Some(&base), Some(&set(&base, 3, "c1"))),
+                change("src/e.rs", Some(&base), Some(&set(&base, 4, "e1"))),
+            ],
+        );
+        let team = team_with("p1", initial.clone());
+        let v1 = team.version();
+
+        // Update one file, add one file, remove one file (3 changes < 4 files -> delta).
+        let next = sequenced_work(
+            2,
+            200,
+            "head-1",
+            vec![
+                change("src/a.rs", Some(&base), Some(&set(&base, 1, "a2"))),
+                change("src/b.rs", Some(&base), Some(&set(&base, 2, "b1"))),
+                change("src/e.rs", Some(&base), Some(&set(&base, 4, "e1"))),
+                change("src/d.rs", None, Some("d1\n")),
+            ],
+        );
+        let delta = next.diff_from(&initial).expect("delta smaller than full snapshot");
+        assert_eq!(delta.upserted.len(), 2);
+        assert_eq!(delta.removed, vec!["src/c.rs"]);
+        assert_eq!(team.apply_work_delta("p1", delta.clone()), DeltaOutcome::Applied);
+        assert!(team.version() > v1);
+
+        let applied = team.teammates()[0].work.clone().unwrap();
+        assert_eq!((applied.seq, applied.at_ms), (2, 200));
+        assert_eq!(applied.files.len(), 4);
+        assert_eq!(applied.file("src/a.rs").unwrap().current.as_ref().unwrap().text.as_deref(), Some(set(&base, 1, "a2").as_str()));
+        assert!(applied.file("src/c.rs").is_none());
+        assert_eq!(applied.file("src/d.rs").unwrap().current.as_ref().unwrap().text.as_deref(), Some("d1\n"));
+
+        // Replaying the same or older delta is Stale and doesn't bump version.
+        let v2 = team.version();
+        assert_eq!(team.apply_work_delta("p1", delta.clone()), DeltaOutcome::Stale);
+        assert_eq!(team.version(), v2);
+
+        // Sequence gap triggers Gap with current seq.
+        let gap_delta = WorkDelta { seq: 4, base_seq: 3, ..delta.clone() };
+        assert_eq!(team.apply_work_delta("p1", gap_delta), DeltaOutcome::Gap { expected_seq: 2 });
+
+        // Head mismatch triggers Gap.
+        let head_delta = WorkDelta { seq: 3, base_seq: 2, head: "head-2".into(), ..delta };
+        assert_eq!(team.apply_work_delta("p1", head_delta), DeltaOutcome::Gap { expected_seq: 2 });
+
+        // Unknown peer or unsequenced legacy snapshot triggers Gap { expected_seq: 0 }.
+        assert_eq!(
+            team.apply_work_delta(
+                "missing",
+                WorkDelta {
+                    seq: 2,
+                    base_seq: 1,
+                    at_ms: 0,
+                    repo: initial.repo.clone(),
+                    head: "head-1".into(),
+                    upserted: Vec::new(),
+                    removed: Vec::new(),
+                },
+            ),
+            DeltaOutcome::Gap { expected_seq: 0 }
+        );
+        let legacy = team_with("p2", work("github.com/a/b", vec![change("src/a.rs", Some(&base), Some(&set(&base, 1, "a1")))]));
+        assert_eq!(
+            legacy.apply_work_delta(
+                "p2",
+                WorkDelta {
+                    seq: 1,
+                    base_seq: 0,
+                    at_ms: 10,
+                    repo: initial.repo,
+                    head: "h".into(),
+                    upserted: Vec::new(),
+                    removed: Vec::new(),
+                },
+            ),
+            DeltaOutcome::Gap { expected_seq: 0 }
+        );
+    }
+
+    fn claim(peer: &str, agent: &str, seq: u64, range: Option<(usize, usize)>, ttl_ms: u64) -> IntentClaim {
+        IntentClaim {
+            repo_fingerprint: "remote:github.com/a/b".into(),
+            path: "src/api.rs".into(),
+            line_range: range,
+            peer_id: peer.into(),
+            agent: agent.into(),
+            seq,
+            ttl_ms,
+        }
+    }
+
+    #[test]
+    fn intent_ledger_arbitrates_deterministically_expires_and_cleans_up_on_peer_left() {
+        let team = Team::new(PathBuf::from("repo"));
+        team.upsert_person(Person { id: "peer-a".into(), name: "Alice".into(), handle: "alice".into() });
+        team.upsert_person(Person { id: "peer-b".into(), name: "Bob".into(), handle: "bob".into() });
+
+        // Two remote peers hold overlapping claims; peer-a (seq 1) beats peer-b (seq 2).
+        let alice = claim("peer-a", "Worker1", 1, Some((10, 20)), 10_000);
+        let bob = claim("peer-b", "Worker2", 2, Some((15, 25)), 10_000);
+        team.record_remote_claim(bob.clone());
+        team.record_remote_claim(alice.clone());
+
+        // Local agent on overlapping lines with higher seq yields to the single minimum winner (Alice).
+        let local_overlapping = claim("peer-c", "Flock", 3, Some((18, 22)), 10_000);
+        assert_eq!(team.acquire_local_intent(local_overlapping.clone()), IntentDecision::Yield { winner: alice.clone() });
+
+        // Local agent on disjoint lines proceeds immediately.
+        let local_disjoint = claim("peer-c", "Flock", 3, Some((30, 40)), 10_000);
+        assert_eq!(team.acquire_local_intent(local_disjoint.clone()), IntentDecision::Proceed);
+        team.release_local_intent(&local_disjoint.to_release());
+
+        // Local agent with strictly lower (seq, peer_id, agent) wins over both remotes.
+        let local_higher_priority = claim("peer-0", "Flock", 1, Some((10, 20)), 10_000);
+        assert_eq!(team.acquire_local_intent(local_higher_priority.clone()), IntentDecision::Proceed);
+        team.release_local_intent(&local_higher_priority.to_release());
+
+        // Releasing Alice hands off to Bob as the next canonical winner.
+        team.release_remote_claim(&alice.to_release());
+        assert_eq!(team.acquire_local_intent(local_overlapping.clone()), IntentDecision::Yield { winner: bob.clone() });
+
+        // PeerLeft (`remove_person`) clears Bob's intents so local agent proceeds.
+        team.remove_person("peer-b");
+        assert_eq!(team.acquire_local_intent(local_overlapping.clone()), IntentDecision::Proceed);
+        team.release_local_intent(&local_overlapping.to_release());
+
+        // Crashed peer with short TTL auto-expires without IntentRelease.
+        let short = claim("peer-a", "Crashed", 1, None, 25);
+        team.record_remote_claim(short.clone());
+        assert_eq!(team.acquire_local_intent(local_overlapping.clone()), IntentDecision::Yield { winner: short });
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(team.acquire_local_intent(local_overlapping), IntentDecision::Proceed);
+    }
+
+    #[test]
+    fn lamport_intent_seq_advances_on_remote_claims() {
+        let team = Team::new(PathBuf::from("repo"));
+        assert_eq!(team.next_intent_seq(), 1);
+        team.record_remote_claim(claim("peer-a", "Flock", 50, Some((0, 5)), 10_000));
+        // Even if local peer id sorts earlier, causal next_intent_seq (51) won't preempt active seq 50.
+        let next = team.next_intent_seq();
+        assert_eq!(next, 51);
+        let local = claim("peer-0", "Flock", next, Some((0, 5)), 10_000);
+        assert!(matches!(team.acquire_local_intent(local), IntentDecision::Yield { winner } if winner.seq == 50));
     }
 }

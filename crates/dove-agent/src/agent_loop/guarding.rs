@@ -22,8 +22,61 @@ use crate::{
         judge,
     },
     session::{Entry, EntryBody},
+    team::{
+        state::{IntentDecision, Team},
+        wire::{DEFAULT_INTENT_TTL_MS, IntentClaim, normalize_intent_path},
+    },
     tools::{ToolCx, bash, edit, write},
 };
+
+/// Soft pre-write [`IntentClaim`] leases held by the running step; released
+/// per-call as each tool finishes, or all at once when the step finishes, is
+/// dropped, or the agent exits.
+#[derive(Default)]
+pub(super) struct ActiveIntents(Vec<(String, Arc<Team>, IntentClaim)>);
+
+impl ActiveIntents {
+    fn replace(&mut self, next: Vec<(String, Arc<Team>, IntentClaim)>) {
+        self.release_all();
+        self.0 = next;
+    }
+
+    fn extend_for_call(&mut self, next: Vec<(String, Arc<Team>, IntentClaim)>) {
+        self.0.extend(next);
+    }
+
+    fn has_call(&self, call_id: &str) -> bool {
+        self.0.iter().any(|(id, _, _)| id == call_id)
+    }
+
+    fn claims_for(&self, call_id: &str) -> Vec<(Arc<Team>, IntentClaim)> {
+        self.0.iter().filter(|(id, _, _)| id == call_id).map(|(_, team, claim)| (team.clone(), claim.clone())).collect()
+    }
+
+    pub(super) fn release_call(&mut self, call_id: &str) {
+        let mut i = 0;
+        while i < self.0.len() {
+            if self.0[i].0 == call_id {
+                let (_, team, claim) = self.0.swap_remove(i);
+                team.release_local_intent(&claim.to_release());
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub(super) fn release_all(&mut self) {
+        for (_, team, claim) in self.0.drain(..) {
+            team.release_local_intent(&claim.to_release());
+        }
+    }
+}
+
+impl Drop for ActiveIntents {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
 
 /// A call that ran, as the behaviour detectors read it.
 pub(super) struct RanCall {
@@ -254,7 +307,7 @@ impl Agent {
                         sighting.call.as_deref() == Some(id.as_str()) && self.policy.asks_outside(name, args, &self.cwd)
                     })
             });
-            seen.extend(self.team_sightings(&calls));
+            seen.extend(self.team_sightings(&calls, false));
             if calls.is_empty() {
                 // Healed calls arrived as calls: only what is left as text counts.
                 let written = match dsml_leaked {
@@ -289,15 +342,26 @@ impl Agent {
                     self.deliver_steering();
                     Guarded::Retry
                 }
-                Answered::Stop => Guarded::Stop,
+                Answered::Stop => {
+                    self.active_intents.release_all();
+                    Guarded::Stop
+                }
             },
         }
     }
 
     /// Live Share: the planned `edit`s, `write`s, and mutating `bash` commands
-    /// that would conflict with a teammate's change in a shared repository,
-    /// about which the agent hasn't coordinated with them yet.
-    fn team_sightings(&mut self, calls: &[(String, String, Json)]) -> Vec<Sighting> {
+    /// that would conflict with a teammate's change in a shared repository, or
+    /// yield to a remote peer's higher-priority pre-write [`IntentClaim`].
+    ///
+    /// When `is_recheck` is `true` (per-call re-check before launching one tool
+    /// in a batch), existing leases held by sibling calls in the same batch are
+    /// preserved: only the checked call's own leases are re-arbitrated,
+    /// extended, or released on conflict.
+    fn team_sightings(&mut self, calls: &[(String, String, Json)], is_recheck: bool) -> Vec<Sighting> {
+        if !is_recheck {
+            self.active_intents.release_all();
+        }
         let registry = crate::team::state::registry();
         let mutates = calls.iter().any(|(_, name, _)| name == edit::NAME || name == write::NAME || name == bash::NAME);
         if !mutates || !registry.sharing() || !self.guards.watches(dove_agent_model::Detector::TeamOverlap) {
@@ -306,6 +370,7 @@ impl Agent {
         let run_ctx = self.run_ctx.clone();
         let (progress, card) = (|_: &str| {}, |_: dove_agent_model::ToolCard| {});
         let mut seen = Vec::new();
+        let mut acquired: Vec<(String, Arc<Team>, IntentClaim)> = Vec::new();
         for (id, name, args) in calls {
             if name != write::NAME && name != edit::NAME && name != bash::NAME {
                 continue;
@@ -342,12 +407,77 @@ impl Agent {
                 bash::NAME => bash_team_previews(&args, &cx, run_ctx.paths.as_deref()),
                 _ => Vec::new(),
             };
+            let already_held = is_recheck && self.active_intents.has_call(id);
+            let call_seen_before = seen.len();
             for preview in previews {
                 let path = run_ctx.paths.as_ref().map_or_else(|| preview.path.clone(), |paths| paths.to_main(&preview.path));
                 let Some((team, rel)) = registry.for_path(&path) else { continue };
+                let seen_before = seen.len();
                 for overlap in team.overlaps_content(&rel, preview.current.as_version(), preview.planned.as_version()) {
                     seen.extend(self.guards.behaviour.team.sighting(&overlap, id, preview.planned.is_absent()));
                 }
+                if already_held {
+                    continue;
+                }
+                let line_range = match preview_line_range(&preview.current, &preview.planned) {
+                    PreviewLines::NoChange => continue,
+                    PreviewLines::WholeFile => None,
+                    PreviewLines::Range(start, end) => Some((start, end)),
+                };
+                let claim = IntentClaim {
+                    repo_fingerprint: team.repo_fingerprint(),
+                    path: rel,
+                    line_range,
+                    peer_id: team.me().unwrap_or_else(|| "local".to_owned()),
+                    agent: self.agent_name.as_deref().unwrap_or("Flock").to_owned(),
+                    seq: team.next_intent_seq(),
+                    ttl_ms: DEFAULT_INTENT_TTL_MS,
+                };
+                if seen.len() > seen_before {
+                    // Already blocked by a WorkState overlap; report any winning
+                    // intent conflict too without acquiring a new lease.
+                    if let Some(winner) = team.intent_conflicts(&claim).into_iter().next() {
+                        let person = team.person(&winner.peer_id);
+                        seen.extend(self.guards.behaviour.team.intent_sighting(&winner, person.as_ref(), id));
+                    }
+                    continue;
+                }
+                match team.acquire_local_intent(claim.clone()) {
+                    IntentDecision::Proceed => acquired.push((id.clone(), team, claim)),
+                    IntentDecision::Yield { winner } => {
+                        let person = team.person(&winner.peer_id);
+                        if let Some(sighting) = self.guards.behaviour.team.intent_sighting(&winner, person.as_ref(), id) {
+                            seen.push(sighting);
+                        } else {
+                            // Explicitly coordinated or user-allowed for this
+                            // lease sequence: still broadcast our write intent.
+                            team.register_local_intent(claim.clone());
+                            acquired.push((id.clone(), team, claim));
+                        }
+                    }
+                }
+            }
+            if already_held {
+                for (team, claim) in self.active_intents.claims_for(id) {
+                    if let Some(winner) = team.intent_conflicts(&claim).into_iter().next() {
+                        let person = team.person(&winner.peer_id);
+                        seen.extend(self.guards.behaviour.team.intent_sighting(&winner, person.as_ref(), id));
+                    }
+                }
+                if seen.len() > call_seen_before {
+                    self.active_intents.release_call(id);
+                }
+            }
+        }
+        if seen.is_empty() {
+            if is_recheck {
+                self.active_intents.extend_for_call(acquired);
+            } else {
+                self.active_intents.replace(acquired);
+            }
+        } else {
+            for (_, team, claim) in acquired {
+                team.release_local_intent(&claim.to_release());
             }
         }
         seen
@@ -361,18 +491,20 @@ impl Agent {
             return None;
         }
         let (target, target_args) = self.effective_call(name, args);
-        let seen = self.team_sightings(&[(id.to_owned(), target, target_args)]);
+        let seen = self.team_sightings(&[(id.to_owned(), target, target_args)], true);
         (!seen.is_empty()).then(|| seen.into_iter().map(|sighting| sighting.detail).collect::<Vec<_>>().join("\n\n"))
     }
 
     /// Commit-time re-check passed into `ToolCx` so `edit` and `write` verify
-    /// `Team::overlaps_content` immediately before mutating disk.
+    /// `Team::overlaps_content` and active pre-write intents immediately
+    /// before mutating disk.
     pub(super) fn team_commit_checker(&self, call_id: String) -> Option<Arc<dyn Fn(&[edit::Preview]) -> Result<(), String> + Send + Sync>> {
         if !self.guards.is_on() || !self.guards.watches(dove_agent_model::Detector::TeamOverlap) {
             return None;
         }
         let coord = self.guards.behaviour.team.clone();
         let paths = self.run_ctx.paths.clone();
+        let held_claims = self.active_intents.claims_for(&call_id);
         Some(Arc::new(move |previews: &[edit::Preview]| {
             let registry = crate::team::state::registry();
             if !registry.sharing() {
@@ -387,6 +519,18 @@ impl Agent {
                         details.push(sighting.detail);
                     }
                 }
+                let norm_rel = normalize_intent_path(&rel);
+                for (claim_team, claim) in &held_claims {
+                    if claim_team.root() == team.root()
+                        && normalize_intent_path(&claim.path) == norm_rel
+                        && let Some(winner) = claim_team.intent_conflicts(claim).into_iter().next()
+                    {
+                        let person = claim_team.person(&winner.peer_id);
+                        if let Some(sighting) = coord.intent_sighting_shared(&winner, person.as_ref(), &call_id) {
+                            details.push(sighting.detail);
+                        }
+                    }
+                }
             }
             if details.is_empty() { Ok(()) } else { Err(details.join("\n\n")) }
         }))
@@ -395,6 +539,7 @@ impl Agent {
     /// A dropped step: its cost counted, its shown calls marked as never
     /// run, what it cost and saved on the firings.
     fn drop_step(&mut self, model: &Model, message: &mut AssistantMessage, items: &[ItemId], firings: &mut [GuardFiring]) {
+        self.active_intents.release_all();
         self.account_aside(model, message);
         self.fail_streamed_tools("Dropped by a guard before it ran.");
         let output = if message.usage.output > 0 {
@@ -486,6 +631,7 @@ impl Agent {
     /// none). Nudges ride on the results (or follow a reply as a
     /// correction); a pause asks before the next request.
     pub(super) fn guard_after(&mut self, results: Option<&mut Vec<ToolResultMessage>>) -> After {
+        self.active_intents.release_all();
         let ran = std::mem::take(&mut self.ran_calls);
         if !self.guards.is_on() {
             return After { stop: false, correction: None };
@@ -700,6 +846,41 @@ enum Answered {
 /// The guards of an agent before it is set up.
 pub(super) fn no_guards(agent_dir: std::path::PathBuf) -> Guards {
     Guards::off(agent_dir)
+}
+
+enum PreviewLines {
+    NoChange,
+    WholeFile,
+    Range(usize, usize),
+}
+
+/// 0-based half-open line range changed between `current` and `planned`.
+fn preview_line_range(current: &edit::PreviewContent, planned: &edit::PreviewContent) -> PreviewLines {
+    use edit::PreviewContent;
+    match (current, planned) {
+        (PreviewContent::Text(old), PreviewContent::Text(new)) => {
+            if old == new {
+                return PreviewLines::NoChange;
+            }
+            if old.is_empty() {
+                return PreviewLines::WholeFile;
+            }
+            let diff = dove_diff::Diff::new(old, new, &dove_diff::DiffOptions::default());
+            if !diff.has_changes() {
+                return PreviewLines::NoChange;
+            }
+            let mut start = usize::MAX;
+            let mut end = 0usize;
+            for block in diff.blocks() {
+                start = start.min(block.old.start);
+                end = end.max(block.old.end.max(block.old.start.saturating_add(1)));
+            }
+            if start == usize::MAX { PreviewLines::WholeFile } else { PreviewLines::Range(start, end) }
+        }
+        (PreviewContent::Absent, PreviewContent::Absent) => PreviewLines::NoChange,
+        (PreviewContent::Opaque(a), PreviewContent::Opaque(b)) if a == b => PreviewLines::NoChange,
+        _ => PreviewLines::WholeFile,
+    }
 }
 
 /// Synthesize whole-file [`edit::Preview`]s for paths mutated by a `bash`

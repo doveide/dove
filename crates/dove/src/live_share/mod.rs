@@ -21,22 +21,21 @@ mod health;
 mod join;
 mod link;
 pub(crate) mod panel;
+#[cfg(test)]
+mod sync_tests;
 mod work;
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use dove_agent::team::{
     bridge::Bridge,
-    state::{Overlap, Person, Team, registry},
-    wire::{AgentInfo, TeamPayload, WorkState},
+    state::{DeltaOutcome, Overlap, Person, Team, registry},
+    wire::{AgentInfo, TeamPayload, WorkResyncRequest, WorkState},
 };
 use dove_share::{Identity, PeerId, PeerInfo, Role, Session, ShareEvent};
 use gpui_kit::component::{dock::DockPlacement, tooltip::Tooltip};
@@ -115,13 +114,11 @@ pub(crate) struct Live {
     asking: Option<Asking>,
     /// Work that came before its sender was announced.
     early_work: HashMap<String, WorkState>,
-    /// Monotonic per-session sequence counter stamped onto outgoing work snapshots.
-    work_seq: Arc<AtomicU64>,
+    /// Tracks `work_seq`, cached snapshot JSON, and peer delta capabilities so
+    /// local edits broadcast compact deltas when every peer supports them.
+    work_publisher: Arc<Mutex<work::WorkPublisher>>,
     collecting: bool,
     collect_again: bool,
-    /// Last collected & broadcast `WorkState` digest and pre-encoded JSON bytes,
-    /// reused on peer joins/resends and used to skip redundant re-encoding.
-    sent_work: Option<(u64, Arc<[u8]>)>,
     /// When local work was last collected (throttles idle `ProjectEvent::Tick`
     /// fallback scans).
     last_collected: Option<Instant>,
@@ -557,7 +554,7 @@ impl LiveShare {
             Incoming::Event(ShareEvent::Ended(reason)) => self.finish(reason, NoticeLevel::Info, cx),
             Incoming::Closed => self.finish("The session ended.", NoticeLevel::Info, cx),
             Incoming::Event(event) => live.on_event(event, cx),
-            Incoming::Payload(from, payload) => live.on_payload(from.as_str(), payload),
+            Incoming::Payload(from, payload) => live.on_payload(from.as_str(), payload, cx),
         }
         cx.notify();
     }
@@ -600,21 +597,14 @@ impl LiveShare {
         }
     }
 
-    fn collected(&mut self, generation: u64, result: anyhow::Result<Option<(u64, Arc<[u8]>)>>, cx: &mut Context<Self>) {
+    fn collected(&mut self, generation: u64, result: anyhow::Result<()>, cx: &mut Context<Self>) {
         let State::On(live) = &mut self.state else { return };
         if live.generation != generation {
             return;
         }
         live.collecting = false;
         live.last_collected = Some(Instant::now());
-        let error = match result {
-            Ok(Some(sent)) => {
-                live.sent_work = Some(sent);
-                None
-            }
-            Ok(None) => None,
-            Err(err) => Some(SharedString::from(format!("{err:#}"))),
-        };
+        let error = result.err().map(|err| SharedString::from(format!("{err:#}")));
         if error.is_some() && error != live.work_error {
             log::warn!("live share: can't collect the work in {}: {}", live.root.display(), error.as_deref().unwrap_or_default());
         }
@@ -680,9 +670,11 @@ impl LiveShare {
 
 /// Feed `session`'s events to the service, decoding payloads on the
 /// background executor, and tick once a second, until the session ends.
-/// Bulk `work` payloads decode on an independent ordered channel so small
-/// `mail`, `agents`, and `ping`/`pong` messages never head-of-line block
-/// behind a multi-megabyte `WorkState` JSON parse.
+/// Work-sync payloads (`work`, `work_delta`, `work_resync`) decode on an
+/// independent ordered channel so small `mail`, `agents`, `intent_*`, and
+/// `ping`/`pong` messages never head-of-line block behind a multi-megabyte
+/// `WorkState` JSON parse, while `work_delta` can never overtake its base
+/// `work` snapshot.
 fn listen(session: &Session, generation: u64, cx: &mut Context<LiveShare>) {
     let events = session.events();
     let (work_tx, work_rx) = smol::channel::unbounded::<(PeerId, serde_json::Value)>();
@@ -705,7 +697,7 @@ fn listen(session: &Session, generation: u64, cx: &mut Context<LiveShare>) {
         while let Ok(event) = events.recv().await {
             let incoming = match event {
                 ShareEvent::Payload { from, payload } => {
-                    if payload.get("t").and_then(serde_json::Value::as_str) == Some("work") {
+                    if matches!(payload.get("t").and_then(serde_json::Value::as_str), Some("work" | "work_delta" | "work_resync")) {
                         let _ = work_tx.try_send((from, payload));
                         continue;
                     }
@@ -760,15 +752,9 @@ impl Live {
             requests: VecDeque::new(),
             asking: None,
             early_work: HashMap::new(),
-            // Seed from wall-clock microseconds so a guest that crashes/restarts and
-            // rejoins within the 65 s reconnect window starts strictly ahead of its
-            // pre-restart sequence numbers rather than having updates dropped as stale.
-            work_seq: Arc::new(AtomicU64::new(
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_micros() as u64),
-            )),
+            work_publisher: Arc::new(Mutex::new(work::WorkPublisher::seeded())),
             collecting: false,
             collect_again: false,
-            sent_work: None,
             last_collected: None,
             work_error: None,
             conflicts: Vec::new(),
@@ -889,6 +875,7 @@ impl Live {
                     }
                 }
                 self.people = now;
+                self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).sync_peers(self.people.keys().map(String::as_str));
                 self.host = Some(host);
                 self.sync_people(|_| true);
                 self.resend_work(None, cx);
@@ -903,6 +890,7 @@ impl Live {
                 if self.people.insert(id.to_string(), info.clone()).is_none() {
                     self.joined.push(info.name);
                 }
+                self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).peer_joined(id.as_str());
                 self.sync_people(|person| person == id.as_str());
                 self.resend_work(Some(id), cx);
                 self.collect(cx);
@@ -934,6 +922,7 @@ impl Live {
     /// `id` is no longer in the session: off the team and the bus.
     fn forget(&mut self, id: &str) -> Option<PeerInfo> {
         let info = self.people.remove(id)?;
+        self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).peer_left(id);
         self.persons.remove(id);
         self.links.remove(id);
         self.reached.remove(id);
@@ -976,15 +965,40 @@ impl Live {
         }
     }
 
-    fn on_payload(&mut self, from: &str, payload: TeamPayload) {
+    fn on_payload(&mut self, from: &str, payload: TeamPayload, cx: &mut Context<LiveShare>) {
         match payload {
-            TeamPayload::Work(work) => match &self.team {
-                Some(team) if self.persons.contains_key(from) => team.set_work(from, work),
-                // Work goes on a stream of its own and can overtake the
-                // news of who sent it.
-                _ => store_early_work(&mut self.early_work, from, work),
-            },
+            TeamPayload::Work(work) => {
+                if work.supports_delta {
+                    self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
+                }
+                match &self.team {
+                    Some(team) if self.persons.contains_key(from) => team.set_work(from, work),
+                    // Work goes on a stream of its own and can overtake the
+                    // news of who sent it.
+                    _ => store_early_work(&mut self.early_work, from, work),
+                }
+            }
+            TeamPayload::WorkDelta(delta) => {
+                self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
+                match &self.team {
+                    Some(team) if self.persons.contains_key(from) => {
+                        if let DeltaOutcome::Gap { expected_seq } = team.apply_work_delta(from, delta) {
+                            self.session.send(Some(&PeerId::from(from)), work::work_resync_value(&WorkResyncRequest { expected_seq }));
+                        }
+                    }
+                    _ => {
+                        self.session.send(Some(&PeerId::from(from)), work::work_resync_value(&WorkResyncRequest { expected_seq: 0 }));
+                    }
+                }
+            }
+            TeamPayload::WorkResync(_) => {
+                self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
+                self.resend_work(Some(PeerId::from(from)), cx);
+            }
             payload => {
+                if matches!(payload, TeamPayload::IntentClaim(_) | TeamPayload::IntentRelease(_)) {
+                    self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
+                }
                 if let Some(bridge) = &self.bridge {
                     bridge.receive(from, payload);
                 }
@@ -996,22 +1010,24 @@ impl Live {
     /// reusing the cached JSON bytes when unchanged so peer joins never
     /// re-encode megabytes of `WorkState`.
     fn resend_work(&self, to: Option<PeerId>, cx: &mut Context<LiveShare>) {
-        if let Some((_, raw)) = &self.sent_work {
-            self.session.send_bulk_raw(to.as_ref(), raw.clone());
+        if let Some(raw) = self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).cached_json() {
+            self.session.send_bulk_raw(to.as_ref(), raw);
             return;
         }
         let Some(mine) = self.team.as_ref().and_then(|team| team.mine()) else { return };
-        let session = self.session.clone();
+        let (session, publisher) = (self.session.clone(), self.work_publisher.clone());
         cx.background_spawn(async move {
             if let Some(raw) = work::work_json(&mine) {
+                publisher.lock().unwrap_or_else(PoisonError::into_inner).cache_json(mine.seq, raw.clone());
                 session.send_bulk_raw(to.as_ref(), raw);
             }
         })
         .detach();
     }
 
-    /// Collect this dove's work on the background executor; when its digest
-    /// changed, encode once to raw JSON bytes, update the team, and broadcast.
+    /// Collect this dove's work on the background executor; when it changed,
+    /// update the team and broadcast (as a compact delta when every joined
+    /// peer supports deltas, or a full snapshot on bulk stream otherwise).
     fn collect(&mut self, cx: &mut Context<LiveShare>) {
         let Some(team) = self.team.clone() else { return };
         if self.collecting {
@@ -1020,21 +1036,12 @@ impl Live {
         }
         self.collecting = true;
         self.collect_again = false;
-        let last_digest = self.sent_work.as_ref().map(|(digest, _)| *digest);
-        let (root, session, generation, work_seq) = (self.root.clone(), self.session.clone(), self.generation, self.work_seq.clone());
+        let (root, session, publisher, generation) =
+            (self.root.clone(), self.session.clone(), self.work_publisher.clone(), self.generation);
         let task = cx.background_spawn(async move {
-            let mut state = work::collect(&root)?;
-            let digest = work::work_digest(&state);
-            if last_digest == Some(digest) && team.mine().is_some_and(|mine| work::same_work(&mine, &state)) {
-                return Ok(None);
-            }
-            state.seq = work_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let raw = work::work_json(&state);
-            team.set_mine(state);
-            if let Some(raw) = &raw {
-                session.send_bulk_raw(None, raw.clone());
-            }
-            anyhow::Ok(raw.map(|raw| (digest, raw)))
+            let state = work::collect(&root)?;
+            work::publish(&session, &team, &publisher, state);
+            anyhow::Ok(())
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1195,6 +1202,7 @@ mod tests {
             truncated: false,
             at_ms,
             seq,
+            supports_delta: false,
         }
     }
 

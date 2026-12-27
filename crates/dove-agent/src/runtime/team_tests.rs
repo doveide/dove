@@ -18,8 +18,9 @@ use serde_json::json;
 use super::{Harness, Setup, call, reply, results, text, text_output, title_reply, user_texts};
 use crate::{
     team::{
+        bridge::Link,
         state::{Person, registry},
-        wire::{AgentInfo, ChangeKind, FileChange, FileText, RepoIdentity, WorkState},
+        wire::{AgentInfo, ChangeKind, FileChange, FileText, IntentClaim, RepoIdentity, TeamPayload, WorkState},
     },
     tools::{Concurrency, Tier, Tool, ToolCx, ToolOutput, ToolTier, bash::BashTool, edit::EditTool},
 };
@@ -150,6 +151,7 @@ fn work(files: Vec<FileChange>) -> WorkState {
         truncated: false,
         at_ms: 0,
         seq: 0,
+        supports_delta: false,
     }
 }
 
@@ -466,4 +468,144 @@ fn commit_time_recheck_blocks_edit_when_teammate_change_arrives_after_streaming(
     let edit_result = results(&requests[1]).into_iter().find(|(tool, _, _)| tool == "edit").expect("edit tool result");
     assert!(edit_result.2, "edit must fail on commit-time re-check: {edit_result:?}");
     assert!(edit_result.1.contains("Live Share: this edit to src/lib.rs would conflict with Alice's work"), "{edit_result:?}");
+}
+
+#[test]
+fn a_pre_write_intent_claim_causes_deterministic_yield_then_proceeds_on_release() {
+    struct CaptureLink(Arc<Mutex<Vec<TeamPayload>>>);
+
+    impl Link for CaptureLink {
+        fn send(&self, _to: Option<&str>, payload: TeamPayload) {
+            self.0.lock().unwrap().push(payload);
+        }
+    }
+
+    let base = numbered(20);
+    let edit = json!({ "kind": "replace", "path": "src/lib.rs", "edits": [{ "old": "l10\n", "new": "mine\n" }] });
+    let released_remote = Arc::new(Mutex::new(None::<(Arc<crate::team::state::Team>, IntentClaim)>));
+    let remote_slot = released_remote.clone();
+    let script = edit.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let ran: Vec<String> = results(ctx).into_iter().map(|(tool, _, _)| tool).collect();
+        let yielded = user_texts(ctx).iter().any(|text| text.contains("yielding pre-write edit"));
+        if ran.iter().any(|tool| tool == "edit") {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        } else if yielded {
+            // Remote peer finishes its edit and sends IntentRelease; local agent retries.
+            if let Some((team, claim)) = remote_slot.lock().unwrap().take() {
+                team.release_remote_claim(&claim.to_release());
+            }
+            reply(sink, vec![call("e2", "edit", script.clone())], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![call("e1", "edit", script.clone())], StopReason::ToolUse);
+        }
+    });
+    setup.tools = Some(Box::new(|| vec![Arc::new(EditTool::default()) as Arc<dyn Tool>]));
+    let mut h = Harness::start_with_files(setup, &[("src/lib.rs", &base)]);
+
+    let team = registry().open(&h.cwd);
+    let outbound = Arc::new(Mutex::new(Vec::new()));
+    team.set_link(Some(Arc::new(CaptureLink(outbound.clone()))));
+    team.set_me("peer-bob");
+    team.set_mine(work(Vec::new()));
+    team.upsert_person(Person { id: "peer-alice".into(), name: "Alice".into(), handle: "alice".into() });
+
+    // Alice hasn't written a WorkState change yet (pure TOCTOU window), only broadcast a pre-write IntentClaim.
+    let alice_claim = IntentClaim {
+        repo_fingerprint: team.repo_fingerprint(),
+        path: "src/lib.rs".into(),
+        line_range: Some((8, 15)),
+        peer_id: "peer-alice".into(),
+        agent: "Worker1".into(),
+        seq: 1,
+        ttl_ms: 15_000,
+    };
+    team.record_remote_claim(alice_claim.clone());
+    *released_remote.lock().unwrap() = Some((team.clone(), alice_claim));
+
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "change line 11".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    registry().close(&h.cwd);
+
+    // Step 1 rewound cleanly due to Alice's higher-priority IntentClaim; after IntentRelease, step 2 succeeded.
+    let requests = h.requests();
+    assert_eq!(requests.len(), 3, "edit (rewound on intent yield), edit (after release), done");
+    let correction = user_texts(&requests[1]).pop().unwrap();
+    assert!(correction.contains("yielding pre-write edit to src/lib.rs (lines 9–15)"), "{correction}");
+    assert!(correction.contains("Alice (@alice/Worker1, peer peer-alice)"), "{correction}");
+    assert_eq!(std::fs::read_to_string(h.cwd.join("src/lib.rs")).unwrap(), base.replace("l10\n", "mine\n"));
+
+    // Local agent broadcast its own IntentClaim before mutating and IntentRelease right after finishing.
+    let sent = outbound.lock().unwrap();
+    assert!(
+        sent.iter().any(|p| matches!(p, TeamPayload::IntentClaim(c) if c.path == "src/lib.rs" && c.line_range == Some((10, 11)))),
+        "{sent:?}"
+    );
+    assert!(sent.iter().any(|p| matches!(p, TeamPayload::IntentRelease(r) if r.path == "src/lib.rs")), "{sent:?}");
+}
+
+#[test]
+fn per_call_recheck_in_batch_preserves_sibling_active_intents() {
+    let base = numbered(10);
+    let edit_a = json!({ "kind": "replace", "path": "src/a.rs", "edits": [{ "old": "l1\n", "new": "a_new\n" }] });
+    let edit_b = json!({ "kind": "replace", "path": "src/b.rs", "edits": [{ "old": "l2\n", "new": "b_new\n" }] });
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_fn = step.clone();
+    let (ea, eb) = (edit_a.clone(), edit_b.clone());
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        match step_fn.fetch_add(1, Ordering::SeqCst) {
+            // Single batch: edit src/a.rs, then exclusive sync_hook (which observes active intents), then edit src/b.rs.
+            0 => reply(
+                sink,
+                vec![call("e1", "edit", ea.clone()), call("h1", "sync_hook", json!({})), call("e2", "edit", eb.clone())],
+                StopReason::ToolUse,
+            ),
+            _ => reply(sink, vec![text("Done.")], StopReason::Stop),
+        }
+    });
+
+    let seen_b_still_active = Arc::new(AtomicBool::new(false));
+    let hook_fn: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+    let hook_ref = hook_fn.clone();
+    setup.tools = Some(Box::new(move || {
+        let hook_ref = hook_ref.clone();
+        vec![
+            Arc::new(EditTool::default()) as Arc<dyn Tool>,
+            Arc::new(InjectConflictTool {
+                on_run: Arc::new(move || {
+                    if let Some(f) = hook_ref.lock().unwrap().as_ref() {
+                        f();
+                    }
+                }),
+            }),
+        ]
+    }));
+    let mut h = Harness::start_with_files(setup, &[("src/a.rs", &base), ("src/b.rs", &base)]);
+
+    let team = registry().open(&h.cwd);
+    team.set_me("peer-bob");
+    team.set_mine(work(Vec::new()));
+    let team_for_hook = team.clone();
+    let flag = seen_b_still_active.clone();
+    *hook_fn.lock().unwrap() = Some(Arc::new(move || {
+        // After e1 ran (and was rechecked + finished), e2's intent on src/b.rs MUST still be held!
+        let active = team_for_hook.active_intents();
+        if active.iter().any(|c| c.path == "src/b.rs") && !active.iter().any(|c| c.path == "src/a.rs") {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }));
+
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "edit a then b".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    assert!(seen_b_still_active.load(Ordering::SeqCst), "e2's intent on src/b.rs must survive e1's team_recheck_before_run");
+    assert!(team.active_intents().is_empty(), "all batch intents must be released after completion");
+    registry().close(&h.cwd);
 }
