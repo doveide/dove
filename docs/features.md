@@ -1091,8 +1091,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     OpenAI, Anthropic and Google as well as local servers, and refreshing automatically after a
     new sign-in or key — change the key, a budget, hide from pickers, sign out or remove the key),
     keys found in the environment (one a role already runs on shows without Connect), Add a
-    provider (search, categories, sign in or paste a key checked as you type, any
-    OpenAI-compatible server), starred models (first in every model picker), which model does
+    provider (search, categories, sign in or paste a key checked as you type, one that isn't
+    listed with a link and a key), starred models (first in every model picker), which model does
     what, effort (Low, Medium, High, Extra high or Max; the chat's model picker offers those its
     model has), what gets sent (files never sent, the project's file list), and spending (this
     month and a monthly budget that pauses paid tasks or just tells you).
@@ -1208,7 +1208,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     Z.AI, Kimi, OpenRouter, GitHub Copilot, Cursor, Gemini CLI, … ~100) with a dedicated
     **Subscriptions** category, top subscriptions surfaced in **Popular**, and direct switches
     inside Connect between paired API-key and subscription providers (Anthropic, OpenAI, Google,
-    xAI, Z.AI). A browser login waits
+    xAI, Z.AI). "Can't find yours?", right under the search, adds one that isn't listed with a
+    link and a key (any OpenAI-compatible server); a search that finds nothing offers to add what
+    you searched for, its name (or its address, when that is what you typed) filled in, by a click
+    or Enter. A browser login waits
     with *Open the page again*, a paste field and Cancel; a device login shows its code big with
     Copy and *Open page*; logins of their own ask first (GitHub Enterprise domain, Snowflake
     account URL); logins with an account risk (Google Antigravity's suspensions) display their

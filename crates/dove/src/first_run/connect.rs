@@ -738,14 +738,8 @@ impl FirstRun {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child("Can't find yours?"))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(14.))
-                                    .text_color(t.text_muted)
-                                    .child("Add any OpenAI-compatible server with a link and a key"),
-                            ),
+                            .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(dialog::UNLISTED))
+                            .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(dialog::UNLISTED_HOW)),
                     )
                     .child(
                         ui::outline_btn("connect-by-hand", "Add by hand", None, t)
