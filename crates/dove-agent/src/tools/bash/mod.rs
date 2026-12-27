@@ -37,7 +37,7 @@ use serde_json::json;
 
 pub use checks::CheckRuns;
 pub(crate) use checks::outcome as check_outcome;
-pub(crate) use critical::{command_start, shell_script};
+pub(crate) use critical::{command_start, mutated_paths, shell_script};
 pub use env::set_user_env;
 pub(crate) use env::{keys_removed, session_command};
 pub(crate) use shell::{PreparedCommand, ScriptFile};
@@ -117,14 +117,14 @@ impl Tool for BashTool {
     /// however it is spelled.
     fn tier_in(&self, args: &Json, cwd: &Path) -> ToolTier {
         let Some(command) = util::str_arg(args, "command") else { return critical_tier(None) };
-        let run = match util::str_arg(args, "cwd").filter(|dir| !dir.trim().is_empty()) {
-            Some(dir) => util::resolve_path(cwd, dir),
+        let (run, rest) = match util::str_arg(args, "cwd").filter(|dir| !dir.trim().is_empty()) {
+            Some(dir) => (util::resolve_path(cwd, dir), command),
             None => match cd::leading_cd(command, shell().kind == ShellKind::Bash) {
-                Some((dir, _)) => util::resolve_path(cwd, &dir),
-                None => cwd.to_path_buf(),
+                Some((dir, rest)) => (util::resolve_path(cwd, &dir), rest),
+                None => (cwd.to_path_buf(), command),
             },
         };
-        critical_tier(critical::reason(command, Some(critical::Dirs { project: cwd, run: &run })))
+        critical_tier(critical::reason(rest, Some(critical::Dirs { project: cwd, run: &run })))
     }
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {

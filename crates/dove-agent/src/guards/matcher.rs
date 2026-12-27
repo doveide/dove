@@ -500,13 +500,15 @@ pub(crate) struct StreamScan {
     blocks: std::collections::HashMap<usize, BlockScan>,
     /// Guards that matched: each fires once per response.
     hit: HashSet<usize>,
+    /// Extra hits found in the same delta or section close, drained in `finish`.
+    pending: Vec<Hit>,
     pub errors: Vec<String>,
 }
 
 impl StreamScan {
     /// `guards`: the stream-matched guards in force for this request.
     pub fn new(guards: Arc<Vec<Arc<Compiled>>>) -> Self {
-        Self { guards, blocks: Default::default(), hit: HashSet::new(), errors: Vec::new() }
+        Self { guards, blocks: Default::default(), hit: HashSet::new(), pending: Vec::new(), errors: Vec::new() }
     }
 
     pub fn guard(&self, index: usize) -> &Arc<Compiled> {
@@ -577,21 +579,34 @@ impl StreamScan {
         }
         let mut found = None;
         for event in events {
-            let hit = match event {
-                ArgEvent::Text(text) => self.append(&mut scan.sub, &text),
+            let hits = match event {
+                ArgEvent::Text(text) => self.append(&mut scan.sub, &text).into_iter().collect(),
                 ArgEvent::Path(path) => {
-                    scan.sub.path = Some(path);
-                    self.start_runs(&mut scan.sub);
-                    self.check_runs(&mut scan.sub)
+                    if scan.sub.path.is_none() {
+                        scan.sub.path = Some(path);
+                        self.start_runs(&mut scan.sub);
+                        self.check_runs(&mut scan.sub)
+                    } else {
+                        Vec::new()
+                    }
                 }
                 ArgEvent::Section(path) => {
-                    let hit = self.close(&mut scan.sub);
+                    let hits = self.close(&mut scan.sub);
                     scan.sub = self.sub(GuardStream::Tool, block, scan.sub.tool.clone(), Some(path));
-                    hit
+                    hits
+                }
+                ArgEvent::NewSection => {
+                    let hits = self.close(&mut scan.sub);
+                    scan.sub = self.sub(GuardStream::Tool, block, scan.sub.tool.clone(), None);
+                    hits
                 }
             };
-            if found.is_none() {
-                found = hit;
+            for hit in hits {
+                if found.is_none() {
+                    found = Some(hit);
+                } else {
+                    self.pending.push(hit);
+                }
             }
         }
         self.blocks.insert(block, scan);
@@ -603,12 +618,10 @@ impl StreamScan {
     pub fn finish(&mut self) -> Vec<Hit> {
         let mut blocks: Vec<usize> = self.blocks.keys().copied().collect();
         blocks.sort_unstable();
-        let mut hits = Vec::new();
+        let mut hits = std::mem::take(&mut self.pending);
         for block in blocks {
             let mut scan = self.blocks.remove(&block).expect("listed");
-            if let Some(hit) = self.close(&mut scan.sub) {
-                hits.push(hit);
-            }
+            hits.extend(self.close(&mut scan.sub));
         }
         hits
     }
@@ -635,17 +648,14 @@ impl StreamScan {
     }
 
     /// Hits already recorded in runs (a catch-up just matched).
-    fn check_runs(&mut self, sub: &mut Sub) -> Option<Hit> {
-        for run in &sub.runs {
-            if self.hit.contains(&run.guard) {
-                continue;
-            }
-            if let Some(end) = run_end(run) {
-                let guard = run.guard;
-                return Some(self.hit_at(sub, guard, end));
-            }
-        }
-        None
+    fn check_runs(&mut self, sub: &mut Sub) -> Vec<Hit> {
+        let matched: Vec<(usize, usize)> = sub
+            .runs
+            .iter()
+            .filter(|run| !self.hit.contains(&run.guard))
+            .filter_map(|run| run_end(run).map(|end| (run.guard, end)))
+            .collect();
+        matched.into_iter().map(|(guard, end)| self.hit_at(sub, guard, end)).collect()
     }
 
     fn hit_at(&mut self, sub: &Sub, guard: usize, end: usize) -> Hit {
@@ -660,7 +670,8 @@ impl StreamScan {
     }
 
     /// A stream's end: the end-of-input transitions, then ast conditions.
-    fn close(&mut self, sub: &mut Sub) -> Option<Hit> {
+    fn close(&mut self, sub: &mut Sub) -> Vec<Hit> {
+        let mut matched = Vec::new();
         for run in &mut sub.runs {
             if self.hit.contains(&run.guard) {
                 continue;
@@ -672,15 +683,17 @@ impl StreamScan {
                 }
             }
             if let Some(end) = run_end(run) {
-                let guard = run.guard;
-                return Some(self.hit_at(sub, guard, end));
+                matched.push((run.guard, end));
             }
         }
+        let mut hits: Vec<Hit> = matched.into_iter().map(|(guard, end)| self.hit_at(sub, guard, end)).collect();
         // ast-grep: what an edit or write introduced, in its file's language.
         if sub.stream != GuardStream::Tool || !matches!(sub.tool.as_deref(), Some("edit" | "write")) {
-            return None;
+            return hits;
         }
-        let lang = sub.path.as_deref().and_then(ast::Lang::of)?;
+        let Some(lang) = sub.path.as_deref().and_then(ast::Lang::of) else {
+            return hits;
+        };
         for index in 0..self.guards.len() {
             let compiled = self.guards[index].clone();
             if compiled.guard.ast_condition.is_empty() || self.hit.contains(&index) || !sub.started.contains(&index) {
@@ -688,7 +701,7 @@ impl StreamScan {
             }
             if let Some((_, range)) = ast::find(&compiled.guard.ast_condition, &sub.buffer, lang, &mut self.errors) {
                 self.hit.insert(index);
-                return Some(Hit {
+                hits.push(Hit {
                     guard: index,
                     stream: GuardStream::Tool,
                     block: sub.block,
@@ -698,7 +711,7 @@ impl StreamScan {
                 });
             }
         }
-        None
+        hits
     }
 }
 

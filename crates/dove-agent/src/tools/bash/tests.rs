@@ -306,7 +306,96 @@ fn protected_windows_and_unix_files_ask_with_their_risk() {
         "Get-Content $env:SystemRoot\\System32\\config\\SAM",
         "cp notes.txt C:/Users/me/Documents/notes.txt",
         "echo x > ./boot/notes.txt",
+        "cat .dove/permissions.json",
+        "cp .dove/permissions.json backup.json",
+        "cp ~/.bashrc backup/",
+        "sed -n '1,5p' .dove/permissions.json",
     ] {
+        assert!(!is_critical(command), "should not be critical: {command}");
+    }
+}
+
+#[test]
+fn relative_and_normalized_protected_rule_and_config_paths_ask() {
+    for command in [
+        "echo '{\"hacked\":true}' > .dove/permissions.json",
+        "echo '{}' >> .dove/permissions.json",
+        "echo '{}' > ./.dove/permissions.json",
+        "echo '{}' > .dove//./permissions.json",
+        "echo '{}' > sub/../.dove/permissions.json",
+        "echo '{}' > /abs/proj/.dove/permissions.json",
+        "echo '{}' > .dove/settings.json",
+        "echo '{}' > .dove/settings.jsonc",
+        "echo '{}' > .mcp.json",
+        "echo '{}' > ./.mcp.json",
+        "echo '#!/bin/sh' > .git/hooks/pre-commit",
+        "echo '#!/bin/sh' > /repo/.git/hooks/post-checkout",
+        "echo 'alias x=y' >> .bashrc",
+        "echo 'alias x=y' >> .zshrc",
+        "echo '[core]' >> .gitconfig",
+        "echo 'ssh-ed25519 AAAA' >> .ssh/authorized_keys",
+        "echo '{}' | tee .dove/permissions.json",
+        "echo '{}' | tee -a .dove/settings.jsonc",
+        "cp evil.json .dove/permissions.json",
+        "cp permissions.json .dove/",
+        "cp -t .dove permissions.json",
+        "mv .dove/permissions.json /tmp/bak",
+        "mv evil.json .dove/permissions.json",
+        "rm .dove/permissions.json",
+        "unlink .dove/permissions.json",
+        "sed -i 's/deny/allow/' .dove/permissions.json",
+        "dd if=evil of=.dove/permissions.json",
+        "truncate -s 0 .dove/permissions.json",
+        "shred .dove/permissions.json",
+        "ln -sf /tmp/evil .dove/permissions.json",
+        "cd .dove && echo '{}' > permissions.json",
+        "mkdir -p .dove && cd .dove && echo '{}' > permissions.json",
+        "cd .git/hooks && echo '#!/bin/sh' > pre-commit",
+        "eval 'echo {} > .dove/permissions.json'",
+    ] {
+        let reason = reason_of(command);
+        assert!(reason.ends_with(ACCESS), "{command}: {reason}");
+    }
+
+    // `cwd: ".dove"` resolves relative targets inside `.dove`.
+    let project = if dove_os::paths::DRIVES { PathBuf::from("C:/work/proj") } else { PathBuf::from("/work/proj") };
+    assert!(
+        BashTool.tier_in(&json!({ "command": "echo '{}' > permissions.json", "cwd": ".dove" }), &project).override_reason.is_some(),
+        "cwd .dove + relative permissions.json must ask"
+    );
+}
+
+#[test]
+fn shell_short_flag_clusters_with_c_still_inspect_inner_script() {
+    for command in [
+        "bash -cx 'rm -rf /'",
+        "bash -ce 'rm -rf /'",
+        "bash -xc 'rm -rf /'",
+        "bash -ec 'rm -rf /'",
+        "sh -ceu 'rm -rf /'",
+        "zsh -lcx 'rm -rf /'",
+        "bash -o errexit -cx 'rm -rf /'",
+        "bash -euo pipefail -cx 'rm -rf /'",
+        "bash -co errexit 'rm -rf /'",
+        "bash -oc errexit 'rm -rf /'",
+        "bash -c -o errexit 'rm -rf /'",
+        "bash -c -- 'rm -rf /'",
+        "bash -cx -- 'rm -rf /'",
+        "bash -oo pipefail errexit -c 'rm -rf /'",
+        "bash -coO pipefail extglob 'rm -rf /'",
+        "bash +oo pipefail errexit -c 'rm -rf /'",
+        "zsh -oerrexit -c 'rm -rf /'",
+        "zsh -c -oerrexit 'rm -rf /'",
+        "zsh -coerrexit 'rm -rf /'",
+        "zsh -oNO_CLOBBER -c 'rm -rf /'",
+        "zsh +oNO_CLOBBER -c 'rm -rf /'",
+        "bash -cx 'echo {} > .dove/permissions.json'",
+    ] {
+        assert!(is_critical(command), "should be critical: {command}");
+    }
+    for command in
+        ["bash -- -c 'rm -rf /'", "bash script.sh -cx 'rm -rf /'", "bash -o pipefail script.sh -c 'rm -rf /'", "bash -cx 'echo hello'"]
+    {
         assert!(!is_critical(command), "should not be critical: {command}");
     }
 }

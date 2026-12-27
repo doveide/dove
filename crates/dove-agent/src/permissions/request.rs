@@ -469,21 +469,26 @@ pub fn reaches_outside(tool: &str, args: &Value, cwd: &Path) -> bool {
     matches!(tool, "edit" | "write") && paths(args).into_iter().any(|path| is_outside(&path, cwd))
 }
 
-/// Whether an `edit` or `write` call changes what agents may do: permission
-/// rules, project/agent settings, MCP configs, trust files, project flows,
-/// git hooks, or credential stores (following symlinks as well as lexical paths).
+/// Whether a call (`edit`, `write`, or a shell command via `bash`/`service`/`build`)
+/// changes what agents may do: permission rules, project/agent settings, MCP
+/// configs, trust files, project flows, git hooks, or credential stores
+/// (following symlinks as well as lexical paths).
 pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Path>) -> bool {
-    if !matches!(tool, "edit" | "write") {
+    changes_rules_for(tool, args, Some(cwd), None, agent_dir)
+}
+
+/// [`changes_rules`], also guarding a separate `project` folder (for workers
+/// running in a copy of the project) and supporting calls where `cwd` is `None`.
+pub(crate) fn changes_rules_for(tool: &str, args: &Value, cwd: Option<&Path>, project: Option<&Path>, agent_dir: Option<&Path>) -> bool {
+    let is_file_tool = matches!(tool, "edit" | "write");
+    let command = shell_command(tool, args);
+    if !is_file_tool && command.is_none() {
         return false;
     }
     let norm = |path: &Path| crate::tools::util::lexical_normalize(path).to_string_lossy().replace('\\', "/").to_lowercase();
     let canon = |path: &Path| crate::tools::util::canonical_key(path).to_string_lossy().replace('\\', "/").to_lowercase();
-    let guarded_files: Vec<PathBuf> = [
-        Some(rules::project_file(cwd)),
-        Some(cwd.join(".dove").join("settings.json")),
-        Some(cwd.join(".dove").join("settings.jsonc")),
-        Some(cwd.join(".mcp.json")),
-        Some(cwd.join("mcp.json")),
+
+    let mut guarded_files: Vec<PathBuf> = [
         agent_dir.map(rules::user_file),
         agent_dir.map(|dir| dir.join("config.json")),
         agent_dir.and_then(Path::parent).map(|dir| dir.join("settings.json")),
@@ -498,7 +503,16 @@ pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Pa
     .into_iter()
     .flatten()
     .collect();
-    let guarded_dirs: Vec<PathBuf> = vec![cwd.join(".dove").join("flows"), cwd.join(".git").join("hooks")];
+    let mut guarded_dirs: Vec<PathBuf> = Vec::new();
+    for root in [cwd, project].into_iter().flatten() {
+        guarded_files.push(rules::project_file(root));
+        guarded_files.push(root.join(".dove").join("settings.json"));
+        guarded_files.push(root.join(".dove").join("settings.jsonc"));
+        guarded_files.push(root.join(".mcp.json"));
+        guarded_files.push(root.join("mcp.json"));
+        guarded_dirs.push(root.join(".dove").join("flows"));
+        guarded_dirs.push(root.join(".git").join("hooks"));
+    }
 
     let matches_file = |target: &Path| {
         let tn = norm(target);
@@ -519,10 +533,68 @@ pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Pa
         })
     };
 
-    paths(args).into_iter().any(|path| {
-        let resolved = crate::tools::util::resolve_path(cwd, &path);
+    let targets: Vec<String> = if is_file_tool {
+        paths(args)
+    } else if let Some(line) = command {
+        crate::tools::bash::mutated_paths(line)
+    } else {
+        Vec::new()
+    };
+
+    let resolve_base: Option<PathBuf> = if command.is_some() {
+        let sub = args
+            .get("cwd")
+            .or_else(|| (tool == "build").then(|| args.get("path")).flatten())
+            .and_then(Value::as_str)
+            .filter(|dir| !dir.trim().is_empty());
+        match (cwd, sub) {
+            (Some(cwd), Some(sub)) => Some(crate::tools::util::resolve_path(cwd, sub)),
+            (Some(cwd), None) => Some(cwd.to_path_buf()),
+            (None, Some(sub)) if Path::new(sub).is_absolute() => Some(PathBuf::from(sub)),
+            (None, _) => None,
+        }
+    } else {
+        cwd.map(Path::to_path_buf)
+    };
+
+    targets.into_iter().any(|raw| {
+        let expanded = expand_shell_home_vars(&raw);
+        let resolved = match &resolve_base {
+            Some(base) => crate::tools::util::resolve_path(base, &expanded),
+            None => {
+                let candidate = Path::new(&expanded);
+                if candidate.is_absolute() || expanded.starts_with('~') {
+                    crate::tools::util::resolve_path(Path::new("."), &expanded)
+                } else {
+                    return false;
+                }
+            }
+        };
         matches_file(&resolved) || matches_dir(&resolved)
     })
+}
+
+/// Expand leading `$HOME`/`${HOME}`/`$DOVE_HOME`/`${DOVE_HOME}` in shell paths
+/// so `resolve_path` can match them against guarded rule files.
+fn expand_shell_home_vars(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    for prefix in ["$HOME/", "${HOME}/", "$HOME\\", "${HOME}\\"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return format!("~/{rest}");
+        }
+    }
+    if trimmed == "$HOME" || trimmed == "${HOME}" {
+        return "~".to_owned();
+    }
+    for prefix in ["$DOVE_HOME/", "${DOVE_HOME}/", "$DOVE_HOME\\", "${DOVE_HOME}\\"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && let Some(home) =
+                dove_home::overridden().or_else(|| std::env::var_os("DOVE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+        {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    raw.to_owned()
 }
 
 /// Whether `path` (as the call names it) is outside `cwd`, compared the

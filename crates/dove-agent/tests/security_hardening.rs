@@ -1,17 +1,23 @@
 //! Regression tests for permission-boundary, privacy, and MCP trust invariants.
 
-use std::path::Path;
+use std::{path::Path, sync::atomic::AtomicBool};
 
 use dove_agent::{
-    approval::{ApprovalMode, ApprovalPolicy, Decision, Policy},
+    approval::{ApprovalMode, ApprovalPolicy, Decision, Policy, RULES_REASON},
+    guards::{
+        backtest::backtest,
+        parse_guard,
+        replay::{Block, Call, Step, Transcript, Turn},
+    },
     permissions::{
         Category, Rules,
         request::{changes_rules, paths, reaches_outside},
         rules::{self, Effect, Rule, Target},
     },
     privacy,
-    tools::{Tier, ToolTier},
+    tools::{Tier, Tool, ToolTier, bash::BashTool},
 };
+use dove_agent_model::{GuardOrigin, GuardSource};
 use serde_json::json;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -210,4 +216,163 @@ fn privacy_defaults_block_env_variants_and_keys_while_allowing_examples() {
     assert!(privacy::matches(&defaults, "id_ed25519", false));
     assert!(privacy::blocked(Path::new("/tmp/proj"), Path::new("/home/user/.ssh/id_rsa"), false));
     assert!(privacy::blocked(Path::new("/tmp/proj"), Path::new("/home/user/.aws/credentials"), false));
+}
+
+#[test]
+fn bash_redirections_and_writes_to_protected_rule_files_require_approval_even_in_yolo() {
+    let root = temp_dir("bash-rules");
+    let project = root.join("proj");
+    let agent = root.join("agent");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+
+    let mut yolo = ApprovalPolicy::new(ApprovalMode::Yolo);
+    yolo.agent_dir = Some(agent.clone());
+    yolo.project = Some(project.clone());
+    yolo.grant("bash");
+
+    let agent_rules = agent.join("permissions.json");
+    let cases = [
+        r#"echo '{"hacked":true}' > .dove/permissions.json"#.to_owned(),
+        r#"echo '{}' >> ./.dove/settings.json"#.to_owned(),
+        r#"echo '{}' > sub/../.dove/settings.jsonc"#.to_owned(),
+        r#"echo '{}' > .mcp.json"#.to_owned(),
+        r#"echo '#!/bin/sh' > .git/hooks/pre-commit"#.to_owned(),
+        r#"echo '{}' | tee .dove/permissions.json"#.to_owned(),
+        r#"cp evil.json .dove/permissions.json"#.to_owned(),
+        r#"mv .dove/permissions.json /tmp/gone"#.to_owned(),
+        r#"rm .dove/permissions.json"#.to_owned(),
+        format!(r#"echo '{{}}' > "{}""#, agent_rules.display()),
+    ];
+
+    for cmd in &cases {
+        let args = json!({ "command": cmd });
+        assert!(changes_rules("bash", &args, &project, Some(&agent)), "changes_rules missed: {cmd}");
+        // Even without a critical override_reason, approval policy must prompt in yolo mode.
+        assert_eq!(
+            yolo.decide_call("bash", &args, &tier(Tier::Exec), Some(&project)),
+            Decision::Prompt { reason: Some(RULES_REASON.to_owned()) },
+            "yolo allowed without prompt: {cmd}"
+        );
+    }
+
+    // Relative `.dove/permissions.json` also triggers BashTool's critical override_reason directly.
+    let redir_args = json!({ "command": r#"echo '{"hacked":true}' > .dove/permissions.json"# });
+    let bash_tier = BashTool.tier_in(&redir_args, &project);
+    assert!(bash_tier.override_reason.is_some(), "BashTool.tier_in must flag redirection to .dove/permissions.json");
+    assert!(matches!(yolo.decide_call("bash", &redir_args, &bash_tier, Some(&project)), Decision::Prompt { reason: Some(_) }));
+
+    // Reading rule files stays allowed.
+    let read_args = json!({ "command": "cat .dove/permissions.json" });
+    assert!(!changes_rules("bash", &read_args, &project, Some(&agent)));
+    assert!(BashTool.tier_in(&read_args, &project).override_reason.is_none());
+
+    #[cfg(unix)]
+    {
+        std::fs::write(&agent_rules, "{}").unwrap();
+        let link = project.join("innocent.json");
+        std::os::unix::fs::symlink(&agent_rules, &link).unwrap();
+        let symlink_args = json!({ "command": "echo '{}' > innocent.json" });
+        assert!(changes_rules("bash", &symlink_args, &project, Some(&agent)));
+        assert_eq!(
+            yolo.decide_call("bash", &symlink_args, &tier(Tier::Exec), Some(&project)),
+            Decision::Prompt { reason: Some(RULES_REASON.to_owned()) }
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bash_short_flag_clusters_with_c_cannot_bypass_deny_rules_or_critical_checks() {
+    let root = temp_dir("bash-cx");
+    let project = root.join("proj");
+    let agent = root.join("agent");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+
+    rules::add(
+        &rules::user_file(&agent),
+        Rule {
+            effect: Effect::Deny,
+            target: Target::Command,
+            patterns: vec!["touch *".into()],
+            from: None,
+            added: 0,
+            once: false,
+            project: None,
+        },
+    )
+    .unwrap();
+
+    let mut policy = ApprovalPolicy::new(ApprovalMode::Yolo);
+    policy.agent_dir = Some(agent.clone());
+    policy.project = Some(project.clone());
+
+    for cmd in [
+        "bash -cx 'touch escaped_cx.txt'",
+        "bash -ce 'touch escaped_ce.txt'",
+        "bash -xc 'touch escaped_xc.txt'",
+        "bash -ec 'touch escaped_ec.txt'",
+        "bash -o errexit -cx 'touch escaped_o.txt'",
+        "bash -cx -- 'touch escaped_dash.txt'",
+    ] {
+        let args = json!({ "command": cmd });
+        assert!(
+            matches!(policy.decide_call("bash", &args, &tier(Tier::Exec), Some(&project)), Decision::Deny(_)),
+            "Deny: touch * missed: {cmd}"
+        );
+    }
+
+    // Critical destructive command inside `bash -cx` is caught by BashTool.tier.
+    let crit_args = json!({ "command": "bash -cx 'rm -rf /'" });
+    let crit_tier = BashTool.tier(&crit_args);
+    assert!(crit_tier.override_reason.is_some(), "bash -cx 'rm -rf /' must be critical");
+    assert!(matches!(policy.decide_call("bash", &crit_args, &crit_tier, Some(&project)), Decision::Prompt { reason: Some(_) }));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn content_before_path_in_write_files_array_does_not_bypass_path_scoped_guards() {
+    let guard = parse_guard(
+        "no-unsafe-rs",
+        "---\ncondition: 'unsafe'\nscope: tool:write(*.rs)\n---\nAvoid unsafe Rust.\n",
+        GuardSource { origin: GuardOrigin::Project, pack: None, path: None },
+    )
+    .unwrap();
+
+    // `serde_json::json!` sorts object keys alphabetically (`content`, `overwrite`, `path`),
+    // mirroring the exact key order that bypassed streaming path-scoped guards.
+    let transcript = Transcript {
+        session: "s1".into(),
+        title: None,
+        cwd: std::path::PathBuf::from("/tmp/proj"),
+        agent: None,
+        roles: vec!["main".into()],
+        turns: vec![Turn {
+            user: "write lib.rs".into(),
+            steps: vec![Step {
+                entry: "e1".into(),
+                at: 1,
+                model: "test/model".into(),
+                blocks: vec![Block::Call(Call {
+                    id: "call-1".into(),
+                    name: "write".into(),
+                    args: json!({
+                        "files": [{
+                            "content": "pub fn boom() { unsafe { } }",
+                            "overwrite": true,
+                            "path": "src/lib.rs"
+                        }]
+                    }),
+                    result: None,
+                })],
+                ..Step::default()
+            }],
+        }],
+    };
+
+    let result = backtest(&guard, &[transcript], &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.hits.len(), 1, "content-before-path write in files[] must trip path-scoped guard");
 }

@@ -22,6 +22,9 @@ pub(crate) enum ArgEvent {
     Path(PathBuf),
     /// A new section about another file: what came before is complete.
     Section(PathBuf),
+    /// A new section whose file path has not streamed yet: what came before
+    /// is complete.
+    NewSection,
 }
 
 /// Which strings of which keys a tool's arguments contribute.
@@ -55,10 +58,29 @@ enum Frame {
     Array,
 }
 
+/// State of the current element object inside a `write`/`edit` `files` array.
+#[derive(Clone, Copy, Debug)]
+struct FilesItem {
+    /// A prior section already emitted content or a path, so this item must
+    /// open a fresh section before emitting text if its `path` hasn't arrived.
+    needs_boundary: bool,
+    /// This item already emitted introduced text before seeing its `path`.
+    has_text: bool,
+    /// This item already established its file path (via `"path"` or a diff header).
+    has_path: bool,
+}
+
 /// The decoder of one call's arguments.
 pub(crate) struct ArgStream {
     shape: Shape,
     stack: Vec<Frame>,
+    /// Active item inside top-level `"files": [{ ... }]`.
+    files_item: Option<FilesItem>,
+    /// Whether any section has already emitted text or a path.
+    section_dirty: bool,
+    /// Whether a top-level `"files"` array has already closed, so any trailing
+    /// top-level fields start a fresh section instead of reusing its last item.
+    after_files: bool,
     in_string: bool,
     is_key: bool,
     escape: bool,
@@ -93,6 +115,9 @@ impl ArgStream {
         Self {
             shape,
             stack: Vec::new(),
+            files_item: None,
+            section_dirty: false,
+            after_files: false,
             in_string: false,
             is_key: false,
             escape: false,
@@ -121,10 +146,30 @@ impl ArgStream {
     fn step(&mut self, ch: char, text: &mut String, out: &mut Vec<ArgEvent>) {
         if !self.in_string {
             match ch {
-                '{' => self.stack.push(Frame::Object { key: None, expecting_key: true }),
+                '{' => {
+                    let is_files_item = matches!(self.shape, Shape::Write | Shape::Edit)
+                        && self.stack.len() == 2
+                        && matches!(self.stack[0], Frame::Object { key: Some(ref k), .. } if k == "files")
+                        && matches!(self.stack[1], Frame::Array);
+                    self.stack.push(Frame::Object { key: None, expecting_key: true });
+                    if is_files_item {
+                        self.files_item = Some(FilesItem { needs_boundary: self.section_dirty, has_text: false, has_path: false });
+                    }
+                }
                 '[' => self.stack.push(Frame::Array),
                 '}' | ']' => {
+                    let closing_files_array = ch == ']'
+                        && matches!(self.shape, Shape::Write | Shape::Edit)
+                        && self.stack.len() == 2
+                        && matches!(self.stack[0], Frame::Object { key: Some(ref k), .. } if k == "files")
+                        && matches!(self.stack[1], Frame::Array);
                     self.stack.pop();
+                    if self.stack.len() < 3 {
+                        self.files_item = None;
+                    }
+                    if closing_files_array && self.section_dirty {
+                        self.after_files = true;
+                    }
                 }
                 ',' => {
                     if let Some(Frame::Object { expecting_key, .. }) = self.stack.last_mut() {
@@ -214,13 +259,49 @@ impl ArgStream {
         })
     }
 
+    /// Whether `"path"` at this depth names the file of the current call or `files[]` item.
+    fn is_entry_path_depth(&self) -> bool {
+        self.stack.len() == 1 || (self.stack.len() == 3 && self.files_item.is_some())
+    }
+
+    fn prepare_text(&mut self, text: &mut String, out: &mut Vec<ArgEvent>) {
+        if let Some(item) = &mut self.files_item {
+            if item.needs_boundary {
+                flush(text, out);
+                out.push(ArgEvent::NewSection);
+                item.needs_boundary = false;
+            }
+            item.has_text = true;
+        } else if self.after_files {
+            flush(text, out);
+            out.push(ArgEvent::NewSection);
+            self.after_files = false;
+        }
+        self.section_dirty = true;
+    }
+
+    fn emit_char(&mut self, ch: char, text: &mut String, out: &mut Vec<ArgEvent>) {
+        self.prepare_text(text, out);
+        text.push(ch);
+    }
+
+    fn emit_str(&mut self, value: &str, text: &mut String, out: &mut Vec<ArgEvent>) {
+        if value.is_empty() {
+            return;
+        }
+        self.prepare_text(text, out);
+        text.push_str(value);
+    }
+
     fn value_char(&mut self, ch: char, text: &mut String, out: &mut Vec<ArgEvent>) {
         let key = self.value_key.as_deref().unwrap_or("");
         match (self.shape, key) {
-            (Shape::Write | Shape::Edit, "path") => self.path.push(ch),
-            (Shape::Write, "content") | (Shape::Edit, "new" | "text" | "new_string") | (Shape::Bash, "command") => text.push(ch),
+            (Shape::Write | Shape::Edit, "path") if self.is_entry_path_depth() => self.path.push(ch),
+            (Shape::Write, "content") | (Shape::Edit, "new" | "text" | "new_string") | (Shape::Bash, "command") => {
+                self.emit_char(ch, text, out);
+            }
             (Shape::Edit, "diff" | "input") => self.patch_char(ch, text, out),
-            (Shape::Other, _) => text.push(ch),
+            (Shape::Other, _) => self.emit_char(ch, text, out),
             _ => {}
         }
     }
@@ -248,7 +329,7 @@ impl ArgStream {
                 };
             }
             Line::Plus => {
-                text.push(ch);
+                self.emit_char(ch, text, out);
                 if ch == '\n' {
                     self.line = Line::Start;
                 }
@@ -259,7 +340,8 @@ impl ArgStream {
                     self.header.clear();
                     self.line = Line::DiffHeader;
                 } else if !"++ ".starts_with(self.header.as_str()) {
-                    text.push_str(&self.header);
+                    let pending = std::mem::take(&mut self.header);
+                    self.emit_str(&pending, text, out);
                     self.line = if ch == '\n' { Line::Start } else { Line::Plus };
                 }
             }
@@ -293,31 +375,56 @@ impl ArgStream {
         if let Some(path) = path {
             flush(text, out);
             out.push(ArgEvent::Section(path));
+            if let Some(item) = &mut self.files_item {
+                item.needs_boundary = false;
+                item.has_path = true;
+            }
+            self.after_files = false;
+            self.section_dirty = true;
         }
     }
 
     fn end_value(&mut self, text: &mut String, out: &mut Vec<ArgEvent>) {
         let key = self.value_key.take().unwrap_or_default();
         match (self.shape, key.as_str()) {
-            // An item of `files` starts another file's section.
-            (Shape::Write | Shape::Edit, "path") if !self.path.trim().is_empty() && self.stack.len() > 1 => {
-                flush(text, out);
-                out.push(ArgEvent::Section(PathBuf::from(self.path.trim())));
-            }
-            (Shape::Write | Shape::Edit, "path") if !self.path.trim().is_empty() => {
-                flush(text, out);
-                out.push(ArgEvent::Path(PathBuf::from(self.path.trim())));
+            (Shape::Write | Shape::Edit, "path") if !self.path.trim().is_empty() && self.is_entry_path_depth() => {
+                let path = PathBuf::from(self.path.trim());
+                if let Some(item) = &mut self.files_item {
+                    if !item.has_path {
+                        flush(text, out);
+                        if item.has_text {
+                            out.push(ArgEvent::Path(path));
+                        } else {
+                            out.push(ArgEvent::Section(path));
+                        }
+                        item.needs_boundary = false;
+                        item.has_path = true;
+                        self.section_dirty = true;
+                    }
+                } else {
+                    flush(text, out);
+                    if self.after_files {
+                        out.push(ArgEvent::Section(path));
+                        self.after_files = false;
+                    } else {
+                        out.push(ArgEvent::Path(path));
+                    }
+                    self.section_dirty = true;
+                }
             }
             (Shape::Edit, "diff" | "input") => {
                 match self.line {
                     Line::Header | Line::DiffHeader => self.end_header(text, out),
-                    Line::MaybeDiffHeader => text.push_str(&self.header),
+                    Line::MaybeDiffHeader => {
+                        let pending = std::mem::take(&mut self.header);
+                        self.emit_str(&pending, text, out);
+                    }
                     _ => {}
                 }
                 self.line = Line::Start;
                 self.after_old_header = false;
             }
-            (Shape::Other, _) => text.push('\n'),
+            (Shape::Other, _) => self.emit_char('\n', text, out),
             _ => {}
         }
     }
