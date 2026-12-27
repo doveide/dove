@@ -24,6 +24,7 @@ pub mod edit;
 mod flow_tab;
 pub mod geometry;
 pub mod inspector;
+mod left_width;
 pub mod models;
 pub mod node_card;
 pub mod paint;
@@ -58,9 +59,10 @@ use self::{
     doc::{DocEvent, FlowDoc, Outside, Place, SaveState, Selection},
     flow_tab::FlowTab,
     inspector::{Inspector, InspectorEvent},
+    left_width::LeftWidth,
     palette::{Existing, NodeSearch, Palette, PaletteEvent, Pick, SearchEvent},
     trying::{Trying, TryingEvent},
-    ui::{HEADER_H, LEFT_W, TABS_H},
+    ui::{HEADER_H, TABS_H},
 };
 use crate::{
     agents::AgentStore,
@@ -171,6 +173,7 @@ pub struct FlowEditor {
     session: Option<Session>,
     palette: Entity<Palette>,
     left: Left,
+    left_width: LeftWidth,
     /// A narrow window: the left panel open as a drawer over the canvas.
     drawer: Option<Left>,
     /// An unsaved copy of a template ("Change it first"): ‹ Templates and Discard.
@@ -271,6 +274,7 @@ impl FlowEditor {
             session: None,
             palette,
             left: Left::Nodes,
+            left_width: LeftWidth::load(),
             drawer: None,
             template: None,
             deleted: None,
@@ -417,6 +421,7 @@ impl FlowEditor {
         self.env_signature = None;
         self.check_environment(cx);
         self.left = Left::Nodes;
+        self.left_width = LeftWidth::load();
         self.drawer = None;
         self.mode = Mode::Edit;
         self.search = None;
@@ -2248,9 +2253,9 @@ impl FlowEditor {
             .into_any_element()
     }
 
-    fn render_left(&self, session: &Session, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_left(&self, session: &Session, width: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         if let Some(trying) = &session.trying {
-            return div().flex_none().w(px(LEFT_W)).h_full().bg(t.chrome_bg).child(trying.clone()).into_any_element();
+            return div().flex_none().w(px(width)).h_full().bg(t.chrome_bg).child(trying.clone()).into_any_element();
         }
         let tab = |id: &'static str, label: &'static str, which: Left, this: &Self, cx: &mut Context<Self>| {
             let selected = this.left == which;
@@ -2304,7 +2309,7 @@ impl FlowEditor {
         };
         v_flex()
             .flex_none()
-            .w(px(LEFT_W))
+            .w(px(width))
             .h_full()
             .bg(t.chrome_bg)
             .child(tabs)
@@ -2746,6 +2751,10 @@ impl Render for FlowEditor {
             return div().into_any_element();
         }
         cx.set_global(Current(cx.entity().downgrade()));
+        // Let go where nothing takes the drop (outside the editor, the edge itself).
+        if self.left_width.dragging() && !cx.has_active_drag() {
+            self.left_width.finish();
+        }
         let Some(session) = self.session.as_ref() else { return div().into_any_element() };
         let t = tokens(cx);
         let header = self.render_header(session, &t, window, cx);
@@ -2770,8 +2779,7 @@ impl Render for FlowEditor {
             Mode::Edit if crate::narrow::Fit::of(window).sidebar_rail => {
                 // A narrow window (173386): the panels become drawers on
                 // the canvas's sides; the details slide in for a selection.
-                let doc = session.doc.read(cx);
-                let details = !doc.selection().is_empty() || session.trying.is_some();
+                let details = Self::details_shown(session, cx);
                 let rail_button = |id: &'static str, icon: IconName, which: Left, this: &Self, cx: &mut Context<Self>| {
                     let open = this.drawer == Some(which);
                     let ai = which == Left::Ai;
@@ -2799,7 +2807,7 @@ impl Render for FlowEditor {
                 };
                 let rail = v_flex()
                     .flex_none()
-                    .w(px(36.))
+                    .w(px(ui::RAIL_W))
                     .h_full()
                     .py(px(8.))
                     .gap(px(6.))
@@ -2808,35 +2816,35 @@ impl Render for FlowEditor {
                     .child(rail_button("flow-rail-ai", IconName::Sparkles, Left::Ai, self, cx))
                     .child(rail_button("flow-rail-nodes", IconName::Plus, Left::Nodes, self, cx))
                     .child(rail_button("flow-rail-flow", IconName::SlidersHorizontal, Left::Flow, self, cx));
+                let width = self.left_width(session, window, cx);
                 let left = self.drawer.map(|_| {
-                    let panel = self.render_left(session, &t, cx);
+                    let panel = self.render_left(session, width, &t, cx);
                     div().absolute().left_0().top_0().bottom_0().shadow(vec![t.drop_shadow(0., 20., 0x80)]).occlude().child(panel)
                 });
                 let right = details.then(|| {
                     let panel = self.render_right(session, &t, cx);
                     div().absolute().right_0().top_0().bottom_0().shadow(vec![t.drop_shadow(0., 20., 0x80)]).occlude().child(panel)
                 });
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .gap(px(1.))
-                    .child(rail)
-                    .child(div().relative().flex_1().min_w_0().h_full().child(session.canvas.clone()).children(left).children(right))
-                    .into_any_element()
+                let mut area = div().relative().flex_1().min_w_0().h_full().child(session.canvas.clone()).children(left);
+                if self.drawer.is_some() {
+                    area = self.with_left_edge(area, width, cx);
+                }
+                h_flex().flex_1().min_h_0().items_start().gap(px(1.)).child(rail).child(area.children(right)).into_any_element()
             }
             Mode::Edit => {
-                let left = self.render_left(session, &t, cx);
+                let width = self.left_width(session, window, cx);
+                let left = self.render_left(session, width, &t, cx);
                 let right = self.render_right(session, &t, cx);
-                h_flex()
+                let area = h_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .items_start()
                     .gap(px(1.))
                     .child(left)
                     .child(div().flex_1().min_w_0().h_full().child(session.canvas.clone()))
-                    .child(div().flex_none().h_full().child(right))
-                    .into_any_element()
+                    .child(div().flex_none().h_full().child(right));
+                self.with_left_edge(area, width, cx).into_any_element()
             }
         };
         let notice = self.notice.as_ref().map(|text| {

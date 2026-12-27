@@ -620,7 +620,7 @@ impl Render for AiPanel {
             chat = chat.child(match turn {
                 Turn::You(text) => h_flex().w_full().justify_end().child(
                     div()
-                        .max_w(px(200.))
+                        .max_w(relative(0.85))
                         .px(px(11.))
                         .py(px(8.))
                         .rounded(px(11.))

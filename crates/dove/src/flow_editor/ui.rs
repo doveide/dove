@@ -10,9 +10,10 @@ use gpui_kit::*;
 
 use crate::theme::Tokens;
 
-/// The side panels' widths.
-pub const LEFT_W: f32 = 260.;
+/// The right panel's width (the left one's is dragged: `left_width`).
 pub const RIGHT_W: f32 = 320.;
+/// The rail a narrow window's left panel opens from.
+pub const RAIL_W: f32 = 36.;
 /// The flow header's height.
 pub const HEADER_H: f32 = 52.;
 /// The left panel's tab row and the right panel's plain head.
