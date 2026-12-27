@@ -1,7 +1,7 @@
 use std::{
     ffi::OsString,
     io,
-    os::unix::process::{CommandExt as _, ExitStatusExt as _},
+    os::unix::process::ExitStatusExt as _,
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Mutex, Once, PoisonError},
@@ -25,7 +25,7 @@ pub(super) struct Tree {
 
 impl Tree {
     pub(super) fn prepare(command: &mut Command) {
-        command.process_group(0);
+        crate::spawn::own_group(command);
     }
 
     pub(super) fn adopt(child: &Child) -> io::Result<Self> {

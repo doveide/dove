@@ -31,8 +31,10 @@ pub fn quiet(command: &mut Command) -> &mut Command {
 
 /// `command`'s child leads a process group of its own (Unix), so
 /// [`crate::process::kill_tree`] on its pid reaches everything it starts and
-/// a Ctrl+C aimed at dove's group doesn't. On Windows `kill_tree` follows the
-/// processes' parents instead, and nothing changes here.
+/// a Ctrl+C aimed at dove's group doesn't. It starts with no signal blocked,
+/// whatever the thread that calls this blocks, so call it on the thread that
+/// spawns. On Windows `kill_tree` follows the processes' parents instead, and
+/// nothing changes here.
 pub fn own_group(command: &mut Command) -> &mut Command {
     imp::own_group(command);
     command
@@ -156,5 +158,29 @@ mod tests {
             assert_eq!(group, pid);
             assert_ne!(group, own);
         }
+    }
+
+    /// The app starts programs from threads that block nearly every signal
+    /// (macOS's dispatch queues); the programs still take them.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_takes_the_signals_its_starting_thread_blocks() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let ended = std::thread::spawn(|| {
+            // SAFETY: a set of this thread's own, and the mask of this thread only.
+            unsafe {
+                let mut all: libc::sigset_t = std::mem::zeroed();
+                libc::sigfillset(&mut all);
+                assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, &all, std::ptr::null_mut()), 0);
+            }
+            let line = || super::shell_line("kill -TERM $$; exit 3");
+            let children = [
+                super::own_group(&mut line()).spawn(),
+                super::detached(&mut line()),
+                crate::process::ProcessTree::prepare(&mut line()).spawn(),
+            ];
+            children.map(|child| child.unwrap().wait().unwrap().signal())
+        });
+        assert_eq!(ended.join().unwrap(), [Some(libc::SIGTERM); 3]);
     }
 }
