@@ -238,6 +238,12 @@ pub(crate) enum Api {
         payload: Value,
         bulk: bool,
     },
+    /// Pre-serialized JSON payload bytes, sent without a `Value` DOM pass.
+    SendRaw {
+        to: Option<PeerId>,
+        payload_json: Arc<[u8]>,
+        bulk: bool,
+    },
     End,
     /// Drop the connection without a goodbye, as a network failure would.
     #[cfg(test)]
@@ -349,6 +355,13 @@ impl Session {
     /// earlier. Doesn't block.
     pub fn send_bulk(&self, to: Option<&PeerId>, payload: Value) {
         self.api(Api::Send { to: to.cloned(), payload, bulk: true });
+    }
+
+    /// Like [`Self::send_bulk`], taking already-serialized JSON bytes so
+    /// callers can encode large payloads once and reuse the buffer across
+    /// broadcasts and resends without rebuilding a `serde_json::Value` DOM.
+    pub fn send_bulk_raw(&self, to: Option<&PeerId>, payload_json: Arc<[u8]>) {
+        self.api(Api::SendRaw { to: to.cloned(), payload_json, bulk: true });
     }
 
     /// Everyone else in the session (a guest's list starts with the host).

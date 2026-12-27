@@ -414,10 +414,24 @@ mod tests {
             base: Some(FileText::new(b"a\nb\nc\n")),
             current: Some(FileText::new(b"A\nb\nc\n")),
         };
+        let repo = crate::team::wire::RepoIdentity { remotes: vec!["github.com/a/b".into()], root: None };
+        team.set_mine(crate::team::wire::WorkState {
+            repo: repo.clone(),
+            branch: None,
+            head: "h".into(),
+            default_ref: None,
+            base: None,
+            ahead: 0,
+            behind: 0,
+            files: Vec::new(),
+            truncated: false,
+            at_ms: 0,
+            seq: 0,
+        });
         team.set_work(
             "peer",
             crate::team::wire::WorkState {
-                repo: Default::default(),
+                repo,
                 branch: None,
                 head: "h".into(),
                 default_ref: None,

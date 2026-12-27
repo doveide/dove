@@ -67,6 +67,8 @@ pub struct Team {
 
 #[derive(Default)]
 struct Inner {
+    /// This dove's own `PeerId`, when known by the Live Share layer.
+    me: Option<String>,
     mine: Option<Arc<WorkState>>,
     /// By [`Person::id`].
     people: BTreeMap<String, Teammate>,
@@ -93,6 +95,15 @@ impl Team {
 
     fn changed(&self) {
         self.version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// This dove's own `PeerId` in the session, when set.
+    pub fn me(&self) -> Option<String> {
+        self.lock().me.clone()
+    }
+
+    pub fn set_me(&self, id: &str) {
+        self.lock().me = Some(id.to_owned());
     }
 
     /// This dove's own work, as last collected.
@@ -261,11 +272,12 @@ impl Team {
     }
 }
 
-/// Two doves' work is in the same repository; unknown work is assumed to be.
+/// Two doves' work is in the same repository; fails closed when either side's
+/// work or repository identity is not yet known.
 fn same_repo(mine: Option<&WorkState>, theirs: Option<&WorkState>) -> bool {
     match (mine, theirs) {
         (Some(mine), Some(theirs)) => mine.repo.same_repo(&theirs.repo),
-        _ => true,
+        _ => false,
     }
 }
 
@@ -660,6 +672,7 @@ mod tests {
                 vec![change("changed.rs", Some(&base), Some(&set(&base, 1, "theirs"))), change("gone.rs", Some(&base), None)],
             ),
         );
+        team.set_mine(work("github.com/a/b", Vec::new()));
         let found = team.overlaps("changed.rs", Some(&base), None);
         assert_eq!(found.len(), 1);
         assert!(found[0].regions.is_empty());
@@ -692,14 +705,30 @@ mod tests {
     }
 
     #[test]
-    fn other_repositories_dont_count() {
+    fn other_repositories_and_unknown_work_fail_closed() {
         let base = lines(5);
-        let team = team_with("p1", work("github.com/other/repo", vec![change("a.rs", Some(&base), Some(&set(&base, 1, "theirs")))]));
+        let theirs = work("github.com/other/repo", vec![change("a.rs", Some(&base), Some(&set(&base, 1, "theirs")))]);
+        let team = team_with("p1", theirs.clone());
         team.set_mine(work("github.com/a/b", Vec::new()));
         assert!(team.overlaps("a.rs", Some(&base), Some(&set(&base, 1, "mine"))).is_empty());
-        // Unknown work of mine: assumed the same repository.
-        let team = team_with("p1", work("github.com/other/repo", vec![change("a.rs", Some(&base), Some(&set(&base, 1, "theirs")))]));
-        assert_eq!(team.overlaps("a.rs", Some(&base), Some(&set(&base, 1, "mine"))).len(), 1);
+
+        // Unknown local work (`mine == None`): fails closed (no false overlap).
+        let uncollected = team_with("p1", theirs);
+        assert!(uncollected.overlaps("a.rs", Some(&base), Some(&set(&base, 1, "mine"))).is_empty());
+        assert!(uncollected.conflicts().is_empty());
+
+        // Unknown teammate work (`theirs == None`): fails closed.
+        let no_theirs = Team::new(PathBuf::from("repo"));
+        no_theirs.upsert_person(Person { id: "p1".into(), name: "Alice".into(), handle: "alice".into() });
+        no_theirs.set_mine(work("github.com/a/b", Vec::new()));
+        assert!(no_theirs.overlaps("a.rs", Some(&base), Some(&set(&base, 1, "mine"))).is_empty());
+
+        // Empty `RepoIdentity` on either side: fails closed.
+        let mut unknown_repo = work("github.com/a/b", vec![change("a.rs", Some(&base), Some(&set(&base, 1, "theirs")))]);
+        unknown_repo.repo = RepoIdentity::default();
+        let empty_id = team_with("p1", unknown_repo);
+        empty_id.set_mine(work("github.com/a/b", Vec::new()));
+        assert!(empty_id.overlaps("a.rs", Some(&base), Some(&set(&base, 1, "mine"))).is_empty());
     }
 
     #[test]

@@ -129,6 +129,14 @@ impl Host {
                     None => self.forward(&from, None, &payload, bulk),
                 }
             }
+            Api::SendRaw { to, payload_json, bulk } => {
+                let from = self.me.id.clone();
+                match to {
+                    Some(to) if to != from => self.forward_raw(&from, Some(&to), &payload_json, bulk),
+                    Some(_) => {}
+                    None => self.forward_raw(&from, None, &payload_json, bulk),
+                }
+            }
             Api::End => {}
             #[cfg(test)]
             Api::Drop => {
@@ -163,7 +171,7 @@ impl Host {
                     // Back after a drop (or a connection we hadn't seen fail yet).
                     log::info!("Live Share: {} reconnected", guest.info.name);
                     guest.info = info;
-                    wire.accept_bulk(id.clone(), &self.net);
+                    wire.accept_bulk_host(id.clone(), self.me.id.clone(), &self.net);
                     if let Some(old) = guest.wire.replace(wire) {
                         drop(old.close(None));
                     }
@@ -185,6 +193,16 @@ impl Host {
                     && self.is_current(&peer, wire)
                 {
                     self.route(&peer, to.as_ref(), payload, true);
+                }
+            }
+            Net::BulkPayload { peer, wire, to, forwarded, host_value } => {
+                if self.is_current(&peer, wire) {
+                    if let Some(bytes) = forwarded {
+                        self.forward_encoded(&peer, to.as_ref(), bytes, true);
+                    }
+                    if let Some(payload) = host_value {
+                        self.emit(ShareEvent::Payload { from: peer, payload });
+                    }
                 }
             }
             Net::Gone { peer, wire, reason } => {
@@ -281,7 +299,7 @@ impl Host {
 
     fn add_guest(&mut self, info: PeerInfo, mut wire: Wire) {
         let id = info.id.clone();
-        wire.accept_bulk(id.clone(), &self.net);
+        wire.accept_bulk_host(id.clone(), self.me.id.clone(), &self.net);
         self.guests.insert(id.clone(), Guest { info, wire: Some(wire), lost: None, backlog: Backlog::default() });
         self.welcome(&id);
     }
@@ -357,6 +375,17 @@ impl Host {
     /// Sends a payload from `from` on to guests: `to`, or all but `from`.
     fn forward(&mut self, from: &PeerId, to: Option<&PeerId>, payload: &Value, bulk: bool) {
         let Some(bytes) = frame::encode_payload(Some(from), to, payload) else { return };
+        self.forward_encoded(from, to, bytes, bulk);
+    }
+
+    /// Sends pre-serialized JSON payload bytes from `from` on to guests without
+    /// building a `serde_json::Value` DOM.
+    fn forward_raw(&mut self, from: &PeerId, to: Option<&PeerId>, raw_payload: &[u8], bulk: bool) {
+        let Some(bytes) = frame::encode_raw_payload(Some(from), to, raw_payload) else { return };
+        self.forward_encoded(from, to, bytes, bulk);
+    }
+
+    fn forward_encoded(&mut self, from: &PeerId, to: Option<&PeerId>, bytes: Bytes, bulk: bool) {
         let recipients = self.guests.values_mut().filter(|guest| match to {
             Some(to) => &guest.info.id == to,
             None => &guest.info.id != from,

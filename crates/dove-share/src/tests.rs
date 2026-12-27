@@ -112,6 +112,13 @@ fn host_and_two_guests_talk() {
     assert_eq!(payload(&bo), (host_id.clone(), big.clone()));
     ann.send_bulk(Some(&bo_id), big.clone());
     assert_eq!(payload(&bo), (ann_id.clone(), big.clone()));
+    // Pre-serialized raw bulk (host to guest, guest to guest, and broadcast).
+    let raw: Arc<[u8]> = serde_json::to_vec(&big).unwrap().into();
+    host.send_bulk_raw(Some(&ann_id), raw.clone());
+    assert_eq!(payload(&ann), (host_id.clone(), big.clone()));
+    ann.send_bulk_raw(None, raw);
+    assert_eq!(payload(&host), (ann_id.clone(), big.clone()));
+    assert_eq!(payload(&bo), (ann_id.clone(), big.clone()));
     // A plain send larger than 1 MiB stays ordered on the control stream.
     ann.send(None, big.clone());
     assert_eq!(payload(&host), (ann_id.clone(), big.clone()));

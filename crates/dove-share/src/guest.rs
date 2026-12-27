@@ -148,16 +148,13 @@ impl Guest {
                 let Some(bytes) = frame::encode_payload(None, to.as_ref(), &payload) else {
                     return Flow::Go;
                 };
-                match (&self.wire, self.welcomed, bulk) {
-                    (Some(wire), true, true) => {
-                        wire.send_bulk(bytes);
-                    }
-                    (Some(wire), true, false) => {
-                        wire.send(bytes);
-                    }
-                    (_, _, true) => log::debug!("Live Share: dropped a bulk payload (not connected)"),
-                    (_, _, false) => self.backlog.push(bytes),
-                }
+                self.send_encoded(bytes, bulk);
+            }
+            Api::SendRaw { to, payload_json, bulk } => {
+                let Some(bytes) = frame::encode_raw_payload(None, to.as_ref(), &payload_json) else {
+                    return Flow::Go;
+                };
+                self.send_encoded(bytes, bulk);
             }
             Api::Admit(..) | Api::Remove(_) | Api::End => {}
             #[cfg(test)]
@@ -222,7 +219,20 @@ impl Guest {
                 }
                 Flow::Go
             }
-            Net::Hello { .. } => Flow::Go,
+            Net::Hello { .. } | Net::BulkPayload { .. } => Flow::Go,
+        }
+    }
+
+    fn send_encoded(&mut self, bytes: frame::Bytes, bulk: bool) {
+        match (&self.wire, self.welcomed, bulk) {
+            (Some(wire), true, true) => {
+                wire.send_bulk(bytes);
+            }
+            (Some(wire), true, false) => {
+                wire.send(bytes);
+            }
+            (_, _, true) => log::debug!("Live Share: dropped a bulk payload (not connected)"),
+            (_, _, false) => self.backlog.push(bytes),
         }
     }
 

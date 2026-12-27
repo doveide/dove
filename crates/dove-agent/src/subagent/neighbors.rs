@@ -24,29 +24,61 @@ pub(super) struct Place {
     /// The repository the folder is of, the same for all its worktrees; the
     /// folder itself outside one.
     pub project: PathBuf,
+    /// The git working tree root holding `folder`, if any (canonical).
+    pub repo_root: Option<PathBuf>,
 }
 
 impl Place {
     pub fn of(cwd: &Path) -> Self {
         let folder = canonical_key(cwd);
-        let project = repository(&folder).unwrap_or_else(|| folder.clone());
-        Self { folder, project }
+        let (repo_root, project) = match git_place(&folder) {
+            Some((root, common)) => (Some(root), common),
+            None => (None, folder.clone()),
+        };
+        Self { folder, project, repo_root }
+    }
+
+    /// Whether this place belongs to the repository/working-tree at `root`
+    /// (canonicalized path match).
+    ///
+    /// - When `root` is a git repository or worktree root, matches runs whose
+    ///   own git working tree root equals `root` (including subdirectories of
+    ///   `root`, excluding unrelated repos, nested git repos, and separate
+    ///   worktrees).
+    /// - When `root` is a non-git folder (or a subdirectory inside a git repo),
+    ///   matches runs with the same git root whose working folder is at or
+    ///   under `root`.
+    pub fn matches_root(&self, root: &Path) -> bool {
+        let root = canonical_key(root);
+        let root_git = git_worktree_root(&root);
+        match root_git {
+            Some(ref git_root) if *git_root == root => self.repo_root.as_deref() == Some(root.as_path()),
+            Some(git_root) => self.repo_root.as_deref() == Some(git_root.as_path()) && self.folder.starts_with(&root),
+            None => self.repo_root.is_none() && self.folder.starts_with(&root),
+        }
     }
 }
 
-/// The git directory shared by every worktree of the repository holding
-/// `folder`.
-fn repository(folder: &Path) -> Option<PathBuf> {
+/// The git working tree root (parent of `.git`) holding `folder`, if any.
+fn git_worktree_root(folder: &Path) -> Option<PathBuf> {
     let dot_git = folder.ancestors().map(|dir| dir.join(".git")).find(|dot_git| dot_git.exists())?;
+    Some(canonical_key(dot_git.parent()?))
+}
+
+/// The git working tree root and shared git directory (common across worktrees)
+/// holding `folder`.
+fn git_place(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = folder.ancestors().map(|dir| dir.join(".git")).find(|dot_git| dot_git.exists())?;
+    let worktree_root = canonical_key(dot_git.parent()?);
     if dot_git.is_dir() {
-        return Some(canonical_key(&dot_git));
+        return Some((worktree_root, canonical_key(&dot_git)));
     }
     // A worktree's `.git` is a file naming its git directory, whose
     // `commondir` names the repository's.
     let text = std::fs::read_to_string(&dot_git).ok()?;
     let git_dir = dot_git.parent()?.join(text.trim().strip_prefix("gitdir:")?.trim());
     let common = std::fs::read_to_string(git_dir.join("commondir")).map_or_else(|_| git_dir.clone(), |dir| git_dir.join(dir.trim()));
-    Some(canonical_key(&common))
+    Some((worktree_root, canonical_key(&common)))
 }
 
 /// What a task is working on.
@@ -91,7 +123,7 @@ impl Distant {
     pub fn new(session: String, posting: Posting) -> Self {
         let by: Arc<str> = session.as_str().into();
         let work = Work {
-            place: Some(Place { folder: posting.folder.into(), project: posting.project.into() }),
+            place: Some(Place { folder: posting.folder.into(), project: posting.project.into(), repo_root: None }),
             ask: posting.ask,
             changed: posting.files.lines().map(|file| (file.into(), by.clone())).collect(),
             ..Work::default()
@@ -235,6 +267,13 @@ mod tests {
         assert_eq!(at_main.project, at_src.project);
         assert_ne!(at_main.folder, at_tree.folder);
         assert_eq!(Place::of(&plain).project, Place::of(&plain).folder, "no repository: the folder is the project");
+        // Live Share repo scoping: main + src match main, separate worktree and plain folder do not.
+        assert!(at_main.matches_root(&main));
+        assert!(at_src.matches_root(&main));
+        assert!(!at_tree.matches_root(&main));
+        assert!(at_tree.matches_root(&tree));
+        assert!(!Place::of(&plain).matches_root(&main));
+        assert!(Place::of(&plain).matches_root(&plain));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

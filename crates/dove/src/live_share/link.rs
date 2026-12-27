@@ -3,17 +3,21 @@
 use dove_agent::team::{bridge::Link, wire::TeamPayload};
 use dove_share::{PeerId, Session};
 
-use super::work::work_value;
+use super::work::work_json;
 
 pub(crate) struct ShareLink(pub Session);
 
 impl Link for ShareLink {
     /// Queues `payload` (the session's `send` doesn't block); work goes on a
-    /// stream of its own.
+    /// stream of its own, pre-encoded to JSON bytes without a `Value` DOM pass.
     fn send(&self, to: Option<&str>, payload: TeamPayload) {
         let to = to.map(PeerId::from);
         match &payload {
-            TeamPayload::Work(state) => self.0.send_bulk(to.as_ref(), work_value(state)),
+            TeamPayload::Work(state) => {
+                if let Some(bytes) = work_json(state) {
+                    self.0.send_bulk_raw(to.as_ref(), bytes);
+                }
+            }
             _ => match serde_json::to_value(&payload) {
                 Ok(value) => self.0.send(to.as_ref(), value),
                 Err(err) => log::warn!("live share: can't encode a payload: {err}"),
