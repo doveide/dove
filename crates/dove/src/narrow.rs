@@ -97,14 +97,14 @@ pub enum Over {
 /// slides over a narrow window's editor now (its pin docks it), it is
 /// pinned in a narrow window (its pin sends it back to the rail), or it
 /// takes the whole Code view; where Settings › Layout has it sit, and its
-/// group in a side dock, which its header drags it out of.
+/// group, which its header drags it out of.
 #[derive(Clone, Copy, Default)]
 pub struct AgentsPin {
     pub sliding: bool,
     pub pinned: bool,
     pub maximized: bool,
     pub place: Option<DockPlacement>,
-    pub docked: Option<NodeId>,
+    pub group: Option<NodeId>,
 }
 
 impl Global for AgentsPin {}
@@ -192,10 +192,10 @@ pub fn agents_move(t: &Tokens, window: &mut Window, cx: &mut App) -> AnyElement 
         .into_any_element()
 }
 
-/// The agents panel's group while it sits at a side of the editor, which its
-/// header drags it out of.
-pub fn agents_docked(cx: &App) -> Option<NodeId> {
-    cx.try_global::<AgentsPin>().and_then(|pin| pin.docked)
+/// The agents panel's group while it sits at a side of the editor or among
+/// its tabs, which its header drags it out of.
+pub fn agents_group(cx: &App) -> Option<NodeId> {
+    cx.try_global::<AgentsPin>().and_then(|pin| pin.group)
 }
 
 /// Whether the agents panel takes the whole Code view.

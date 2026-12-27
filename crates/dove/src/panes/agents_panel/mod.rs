@@ -808,8 +808,8 @@ impl AgentsPanel {
         let t = tokens(cx);
         let header =
             h_flex().id("agents-panel-header").flex_none().w_full().h(px(44.)).gap(px(8.)).border_b_1().border_color(t.border_subtle);
-        let header = match crate::narrow::agents_docked(cx) {
-            Some(node) => super::skin::agents_handle(header, cx.entity_id().into(), node),
+        let header = match crate::narrow::agents_group(cx) {
+            Some(node) => super::skin::agents_handle(header, cx.entity_id().into(), node, window, cx),
             None => header,
         };
         // Sliding over a narrow window's editor, the pin keeps the panel

@@ -67,7 +67,7 @@ pub(super) fn render(
             let target = InsertTarget::Split { node: root, placement: Placement::Right, size: None };
             super::drop::land(drag, target, &area, &workspace_drop, window, cx);
         })
-        .drag_over::<DragPanel>(move |style, _, _, _| style.bg(blue))
+        .drag_over::<DragPanel>(move |style, _, _, cx| if super::drop::over_side(cx) { style } else { style.bg(blue) })
         .child(div().flex_none().h(t.editor_bar()).w_full().bg(t.chrome_bg).border_b_1().border_color(t.border_subtle))
         .child(div().flex_1().flex().flex_col().items_center().justify_center().pb(px(30.)).map(|this| {
             if reading {

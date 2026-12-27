@@ -4363,7 +4363,8 @@ impl Render for Workspace {
                             .children(narrow.left)
                             .child(div().flex_1().min_w_0().h_full().child(canvas))
                             .children(narrow.right)
-                            .children(narrow.over),
+                            .children(narrow.over)
+                            .children(self.agents_side_drops(window, cx)),
                     )
                     .children(status_bar),
             )
