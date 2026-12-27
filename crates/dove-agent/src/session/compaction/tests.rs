@@ -41,6 +41,96 @@ fn notes_prompts_end_with_the_layout_and_never_ask_for_the_file_list() {
     }
 }
 
+#[test]
+fn notes_prompts_keep_user_facts_authoritative_attributed_and_ordered() {
+    let assert_layout_guarantees = |prompt: &str, label: &str| {
+        let goal = prompt.find("## Goal").unwrap_or_else(|| panic!("{label}: missing `## Goal`"));
+        let user_facts =
+            prompt.find("## User-given facts and rules").unwrap_or_else(|| panic!("{label}: missing `## User-given facts and rules`"));
+        let where_stand = prompt.find("## Where things stand").unwrap_or_else(|| panic!("{label}: missing `## Where things stand`"));
+        let open_threads = prompt.find("## Open threads").unwrap_or_else(|| panic!("{label}: missing `## Open threads`"));
+        assert!(
+            goal < user_facts && user_facts < where_stand && where_stand < open_threads,
+            "{label}: expected Goal < User-given facts and rules < Where things stand < Open threads"
+        );
+
+        // Provenance attribution for user, file, and command facts.
+        assert!(prompt.contains("from user"), "{label}: missing `from user` attribution");
+        assert!(prompt.contains("from <path>"), "{label}: missing `from <path>` attribution");
+        assert!(prompt.contains("from <command>"), "{label}: missing `from <command>` attribution");
+
+        // Ordered user requests with explicit status and no unstated gates.
+        assert!(prompt.contains("numbered `1.`, `2.`"), "{label}: missing numbered request order");
+        for status in ["`waiting`", "`active`", "`done`", "`cancelled`"] {
+            assert!(prompt.contains(status), "{label}: missing request status {status}");
+        }
+        assert!(
+            prompt.contains("Never add conditions, prerequisites, or confirmation gates"),
+            "{label}: missing prohibition on invented confirmation gates"
+        );
+
+        // User-stated facts and partial rule corrections remain authoritative and never move to Open threads.
+        assert!(prompt.contains("authoritative ground truth"), "{label}: missing authoritative ground truth rule");
+        assert!(prompt.contains("never flag a partial correction as a contradiction"), "{label}: missing partial correction rule");
+        assert!(
+            prompt.contains("Never move facts, pasted values, or rule updates given by the user into `## Open threads`"),
+            "{label}: missing prohibition on moving user facts into Open threads"
+        );
+    };
+
+    // 1. In-place compaction prompt.
+    assert_layout_guarantees(COMPACTION_IN_PLACE_PROMPT, "COMPACTION_IN_PLACE_PROMPT");
+    assert!(COMPACTION_IN_PLACE_PROMPT.contains("user message, file path, or command"));
+    assert!(COMPACTION_IN_PLACE_PROMPT.contains("never turn them into open questions or confirmation gates"));
+
+    // 2. Retold summary requests: first summary, update summary, and cut turn prefix.
+    let m = model(200_000);
+    let s = keep(10);
+
+    let first_branch = chain(bodies());
+    let first_plan = plan_compaction(&first_branch, &s, None).unwrap();
+    let (first_history, first_prefix) = summary_requests(&first_plan, &m, &s);
+
+    let first_history = first_history.expect("first summary request");
+    assert_eq!(first_history.system, [SUMMARIZER_PROMPT.trim()]);
+    let first_body = text_of(&first_history.messages[0]);
+    assert_layout_guarantees(&first_body, "first summary_requests");
+    assert!(first_body.contains("user message, file path, or command"));
+    assert!(first_body.contains("authoritative rather than open questions or confirmation gates"));
+
+    let first_prefix = first_prefix.expect("turn prefix summary request");
+    assert_eq!(first_prefix.system, [SUMMARIZER_PROMPT.trim()]);
+    let prefix_body = text_of(&first_prefix.messages[0]);
+    assert!(prefix_body.contains("exact request with every requirement, stated value, and correction"));
+    assert!(prefix_body.contains("without adding unstated conditions or confirmation steps"));
+
+    let mut update_bodies = bodies();
+    update_bodies.push(EntryBody::Compaction {
+        summary: "## Goal\n1. Apply ops settings (waiting)\n\n## User-given facts and rules\n- vault host: vault-4.internal (from user)"
+            .into(),
+        first_kept_entry_id: "e4".into(),
+        tokens_before: 9_000,
+    });
+    update_bodies.push(message(user("keep the last 2 characters, not 3")));
+    update_bodies.push(message(assistant("Updated.")));
+    let update_plan = plan_compaction(&chain(update_bodies), &keep(50), None).unwrap();
+    let (update_history, _) = summary_requests(&update_plan, &m, &keep(50));
+    let update_history = update_history.expect("update summary request");
+    assert_eq!(update_history.system, [SUMMARIZER_PROMPT.trim()]);
+    let update_body = text_of(&update_history.messages[0]);
+    assert_layout_guarantees(&update_body, "update summary_requests");
+    assert!(update_body.contains("including user-given facts and their source attribution"));
+    assert!(
+        update_body
+            .contains("apply later user corrections directly to existing rules without questioning them or discarding unchanged clauses")
+    );
+    assert!(update_body.contains("Never turn settled user facts or rule updates into open threads or confirmation gates"));
+
+    // 3. Summarizer system prompt.
+    assert!(SUMMARIZER_PROMPT.contains("settled, authoritative fact"));
+    assert!(SUMMARIZER_PROMPT.contains("never invent missing source documents, contradictions, or confirmation conditions"));
+}
+
 /// `chars` characters of `fill`, starting with `label` so texts tell apart.
 fn sized(label: &str, chars: usize) -> String {
     let mut text = label.to_owned();
