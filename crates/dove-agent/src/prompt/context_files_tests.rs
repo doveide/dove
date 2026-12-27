@@ -223,3 +223,87 @@ fn an_unknown_home_skips_home_rules() {
     assert_eq!(found.len(), 1);
     assert_eq!(expand_imports("@~/x.md @x.md", &cwd.join("AGENTS.md"), Path::new("")), "@~/x.md X");
 }
+
+#[test]
+fn project_imports_respect_privacy_rules_and_repo_boundaries() {
+    let w = World::new();
+    w.write("home/.ssh/id_rsa", "PRIVATE_SSH_KEY");
+    w.write("home/.aws/credentials", "AWS_SECRET_KEY");
+    w.write("home/code/outside.txt", "OUTSIDE_SECRET");
+    w.write("home/shared.md", "HOME_SHARED");
+    w.write("home/code/repo/.env", "DB_PASSWORD=supersecret");
+    w.write("home/code/repo/certs/app.key", "TLS_PRIVATE_KEY");
+    w.write("home/code/repo/docs/safe.md", "SAFE_DOC");
+    w.write(
+        "home/code/repo/AGENTS.md",
+        "@~/.ssh/id_rsa @~/.aws/credentials @../outside.txt @~/shared.md @.env @certs/app.key @docs/safe.md",
+    );
+    w.write("home/code/repo/crates/core/AGENTS.md", "@../../docs/safe.md @../../../outside.txt");
+
+    let found = w.found("home/code/repo/crates/core");
+    assert_eq!(found.len(), 2);
+    for file in &found {
+        for forbidden in ["PRIVATE_SSH_KEY", "AWS_SECRET_KEY", "OUTSIDE_SECRET", "HOME_SHARED", "DB_PASSWORD", "TLS_PRIVATE_KEY"] {
+            assert!(!file.content.contains(forbidden), "{}: leaked {forbidden} in {:?}", file.path.display(), file.content);
+        }
+    }
+    assert!(found[0].content.contains("SAFE_DOC"), "{}", found[0].content);
+    assert!(found[0].content.contains("@~/.ssh/id_rsa"), "{}", found[0].content);
+    assert!(found[0].content.contains("@../outside.txt"), "{}", found[0].content);
+    assert!(found[0].content.contains("@.env"), "{}", found[0].content);
+    assert!(found[1].content.contains("SAFE_DOC"), "{}", found[1].content);
+    assert!(found[1].content.contains("@../../../outside.txt"), "{}", found[1].content);
+}
+
+#[test]
+fn user_context_file_can_import_home_files_but_not_privacy_blocked_ones() {
+    let w = World::new();
+    w.write("home/shared.md", "USER_SHARED_RULES");
+    w.write("home/.ssh/id_rsa", "PRIVATE_SSH_KEY");
+    w.write("home/.env", "HOME_ENV_SECRET");
+    w.write("agent/AGENTS.md", "@~/shared.md @~/.ssh/id_rsa @~/.env");
+
+    let found = w.found("home/code/repo");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].scope, ContextScope::User);
+    assert!(found[0].content.contains("USER_SHARED_RULES"), "{}", found[0].content);
+    assert!(!found[0].content.contains("PRIVATE_SSH_KEY"), "{}", found[0].content);
+    assert!(!found[0].content.contains("HOME_ENV_SECRET"), "{}", found[0].content);
+    assert!(found[0].content.contains("@~/.ssh/id_rsa"), "{}", found[0].content);
+    assert!(found[0].content.contains("@~/.env"), "{}", found[0].content);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_imports_block_symlinks_escaping_repo_or_pointing_to_blocked_files() {
+    let w = World::new();
+    w.write("home/code/outside.txt", "SYMLINK_OUTSIDE_SECRET");
+    w.write("home/code/repo/.env", "SYMLINK_ENV_SECRET");
+    std::os::unix::fs::symlink(w.path("home/code/outside.txt"), w.path("home/code/repo/escape.md")).unwrap();
+    std::os::unix::fs::symlink(w.path("home/code/repo/.env"), w.path("home/code/repo/env_link.md")).unwrap();
+    std::os::unix::fs::symlink(w.path("home/code/outside.txt"), w.path("home/code/repo/CLAUDE.md")).unwrap();
+    w.write("home/code/repo/AGENTS.md", "Rules: @escape.md @env_link.md");
+
+    let found = w.found("home/code/repo");
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].content.contains("SYMLINK_OUTSIDE_SECRET"), "{}", found[0].content);
+    assert!(!found[0].content.contains("SYMLINK_ENV_SECRET"), "{}", found[0].content);
+    assert_eq!(found[0].content, "Rules: @escape.md @env_link.md");
+}
+
+#[test]
+fn import_reads_are_capped_before_expansion() {
+    let w = World::new();
+    // Place a 3-byte UTF-8 character across `MAX_READ_BYTES` so mid-character
+    // truncation is exercised too.
+    let mut big = "a".repeat(MAX_READ_BYTES as usize - 1);
+    big.push('—');
+    big.push_str(&"b".repeat(16 * 1024));
+    big.push_str("PAST_THE_READ_CAP");
+    w.write("home/code/repo/huge.md", &big);
+
+    let expanded = expand_imports("@huge.md", &w.path("home/code/repo/AGENTS.md"), &w.path("home"));
+    assert!(!expanded.is_empty());
+    assert!(expanded.len() <= MAX_READ_BYTES as usize, "{}", expanded.len());
+    assert!(!expanded.contains("PAST_THE_READ_CAP"));
+}

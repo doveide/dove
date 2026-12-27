@@ -12,6 +12,7 @@
 //! comments are left out, and each file and the whole set are capped.
 
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 /// Import levels below the file that starts an expansion: the four hops
@@ -25,6 +26,11 @@ const FILE_LIMIT: usize = 24 * 1024;
 /// Bytes of all context files together (about 16k tokens): sent with every
 /// request, so they must stay a small share of even a mid-sized window.
 const TOTAL_LIMIT: usize = 64 * 1024;
+/// Maximum bytes read from any single context file or `@path` import before
+/// expansion and size capping, so huge or special files cannot OOM.
+const MAX_READ_BYTES: u64 = 128 * 1024;
+/// Maximum cumulative bytes pulled in via `@path` imports for one context file.
+const MAX_EXPANDED_IMPORT_BYTES: usize = 256 * 1024;
 
 /// Where a context file applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,11 +83,40 @@ fn key(path: &Path) -> String {
     dove_os::paths::fold_case(text)
 }
 
-/// The text of `path` when it is a usable context file: UTF-8, not binary,
-/// not blank.
+/// Read up to `limit` bytes from a regular UTF-8, non-binary file. Refuses
+/// directories, FIFOs, sockets, and device nodes before opening so special
+/// or huge files cannot block or OOM.
+fn read_file_bounded(path: &Path, limit: u64) -> Option<String> {
+    if limit == 0 || !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.contains(&0) {
+        return None;
+    }
+    let truncated = buf.len() as u64 == limit;
+    match String::from_utf8(buf) {
+        Ok(text) => Some(text),
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// The text of `path` when it is a usable context file: regular file, UTF-8,
+/// not binary, not blank.
 fn read_text(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    (!text.trim().is_empty() && !text.contains('\0')).then_some(text)
+    let text = read_file_bounded(path, MAX_READ_BYTES)?;
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// The instruction files `dir` may hold, in reading order: `AGENTS.md`,
@@ -115,14 +150,28 @@ pub(super) fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
 /// (`agent_dir/AGENTS.md`), then each directory's files from the
 /// repository root down to `cwd`. `home` is where `@~/…` imports point.
 pub fn discover_context_files(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<ContextFile> {
+    let dirs = project_dirs(cwd);
+    let project_root = dirs.last().map(PathBuf::as_path).unwrap_or(cwd);
+    let canon_root = std::fs::canonicalize(project_root).ok();
     let mut found: Vec<(PathBuf, String, ContextScope, usize)> = Vec::new();
     let personal = agent_dir.join("AGENTS.md");
-    if let Some(text) = read_text(&personal) {
+    if !crate::privacy::blocked(project_root, &personal, false)
+        && let Some(text) = read_text(&personal)
+    {
         found.push((personal, text, ContextScope::User, 0));
     }
-    for (depth, dir) in project_dirs(cwd).iter().enumerate().rev() {
+    for (depth, dir) in dirs.iter().enumerate().rev() {
         for path in candidates(dir) {
-            if let Some(text) = read_text(&path) {
+            if crate::privacy::blocked(project_root, &path, false) {
+                continue;
+            }
+            let Some(canon) = canon_root
+                .as_deref()
+                .and_then(|root| std::fs::canonicalize(&path).ok().filter(|canon| dove_os::paths::within(root, canon)))
+            else {
+                continue;
+            };
+            if let Some(text) = read_text(&canon) {
                 found.push((path, text, ContextScope::Project, depth));
             }
         }
@@ -135,7 +184,11 @@ pub fn discover_context_files(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<
     let files = found
         .into_iter()
         .map(|(path, text, scope, depth)| {
-            let content = expand_imports(&strip_html_comments(&text), &path, home);
+            let boundary = match scope {
+                ContextScope::Project => Boundary::Confined(canon_root.clone()),
+                ContextScope::User => Boundary::Unconfined,
+            };
+            let content = expand_imports_with_policy(&strip_html_comments(&text), &path, home, project_root, boundary);
             ContextFile { path, content, scope, depth }
         })
         .collect();
@@ -253,16 +306,45 @@ fn strip_html_comments(text: &str) -> String {
 /// Characters that end an import token without being part of it.
 const TOKEN_TRAILERS: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\''];
 
-/// `content` (the text of `path`) with its `@path` imports replaced by the
-/// imported files' text, themselves expanded, up to four levels down. A
-/// file already pulled into this expansion, or missing, leaves its token
-/// as written; so do imports in code.
-pub fn expand_imports(content: &str, path: &Path, home: &Path) -> String {
-    let mut visited = HashSet::from([key(&lexical(path))]);
-    expand(content, path, home, 0, &mut visited)
+enum Boundary {
+    /// User-global context files: imports may resolve outside the project
+    /// (still subject to [`crate::privacy::blocked`]).
+    Unconfined,
+    /// Project-scoped context files: imports must canonicalize inside the
+    /// repository root; `None` fails closed if the root cannot be resolved.
+    Confined(Option<PathBuf>),
 }
 
-fn expand(content: &str, path: &Path, home: &Path, depth: usize, visited: &mut HashSet<String>) -> String {
+struct ImportPolicy<'a> {
+    home: &'a Path,
+    privacy_root: &'a Path,
+    boundary: Boundary,
+    budget: usize,
+}
+
+/// `content` (the text of `path`) with its `@path` imports replaced by the
+/// imported files' text, themselves expanded, up to four levels down. A
+/// file already pulled into this expansion, blocked by privacy rules, or
+/// missing leaves its token as written; so do imports in code.
+pub fn expand_imports(content: &str, path: &Path, home: &Path) -> String {
+    let privacy_root = path
+        .parent()
+        .map(project_dirs)
+        .and_then(|dirs| dirs.into_iter().last())
+        .unwrap_or_else(|| path.parent().unwrap_or(Path::new("")).to_path_buf());
+    expand_imports_with_policy(content, path, home, &privacy_root, Boundary::Unconfined)
+}
+
+fn expand_imports_with_policy(content: &str, path: &Path, home: &Path, privacy_root: &Path, boundary: Boundary) -> String {
+    let mut visited = HashSet::from([key(&lexical(path))]);
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        visited.insert(key(&canon));
+    }
+    let mut policy = ImportPolicy { home, privacy_root, boundary, budget: MAX_EXPANDED_IMPORT_BYTES };
+    expand(content, path, &mut policy, 0, &mut visited)
+}
+
+fn expand(content: &str, path: &Path, policy: &mut ImportPolicy<'_>, depth: usize, visited: &mut HashSet<String>) -> String {
     if depth >= MAX_IMPORT_DEPTH || !content.contains('@') {
         return content.to_owned();
     }
@@ -286,13 +368,13 @@ fn expand(content: &str, path: &Path, home: &Path, depth: usize, visited: &mut H
                 }
             }
         }
-        expand_line(line, dir, home, depth, visited, &mut out);
+        expand_line(line, dir, policy, depth, visited, &mut out);
     }
     out
 }
 
 /// One line outside fenced code, with its imports expanded into `out`.
-fn expand_line(line: &str, dir: &Path, home: &Path, depth: usize, visited: &mut HashSet<String>, out: &mut String) {
+fn expand_line(line: &str, dir: &Path, policy: &mut ImportPolicy<'_>, depth: usize, visited: &mut HashSet<String>, out: &mut String) {
     let bytes = line.as_bytes();
     let mut at = 0;
     let mut copied = 0;
@@ -314,7 +396,7 @@ fn expand_line(line: &str, dir: &Path, home: &Path, depth: usize, visited: &mut 
                     continue;
                 };
                 let end = at + 1 + raw_len;
-                if let Some(text) = import(&target, dir, home, depth, visited) {
+                if let Some(text) = import(&target, dir, policy, depth, visited) {
                     out.push_str(&line[copied..at]);
                     out.push_str(&text);
                     copied = end;
@@ -372,29 +454,46 @@ fn import_token(text: &str) -> Option<(usize, String)> {
 
 /// The expanded text of the file `target` names, or `None` to leave the
 /// token as written.
-fn import(target: &str, dir: &Path, home: &Path, depth: usize, visited: &mut HashSet<String>) -> Option<String> {
+fn import(target: &str, dir: &Path, policy: &mut ImportPolicy<'_>, depth: usize, visited: &mut HashSet<String>) -> Option<String> {
+    if target.starts_with('~') && policy.home.as_os_str().is_empty() {
+        return None;
+    }
     let path = if target == "~" {
-        home.to_path_buf()
-    } else if let Some(rest) = target.strip_prefix("~/") {
-        home.join(rest)
+        policy.home.to_path_buf()
+    } else if let Some(rest) = target.strip_prefix("~/").or_else(|| target.strip_prefix("~\\")) {
+        policy.home.join(rest)
     } else if Path::new(target).is_absolute() {
         PathBuf::from(target)
     } else {
         dir.join(target)
     };
-    if target.starts_with('~') && home.as_os_str().is_empty() {
+    let resolved = lexical(&path);
+    if crate::privacy::blocked(policy.privacy_root, &resolved, false) {
+        log::debug!("context files: {} is blocked by privacy rules; @{target} stays as written", resolved.display());
         return None;
     }
-    let path = lexical(&path);
-    if !visited.insert(key(&path)) {
-        log::debug!("context files: {} is already part of this file; @{target} stays as written", path.display());
-        return None;
-    }
-    let Some(text) = std::fs::read_to_string(&path).ok().filter(|text| !text.contains('\0')) else {
-        log::debug!("context files: can't import {}; @{target} stays as written", path.display());
+    let Ok(canon_resolved) = std::fs::canonicalize(&resolved) else {
+        log::debug!("context files: can't resolve {}; @{target} stays as written", resolved.display());
         return None;
     };
-    Some(expand(&strip_html_comments(&text), &path, home, depth + 1, visited))
+    if let Boundary::Confined(root) = &policy.boundary {
+        let canon_root = root.as_deref()?;
+        if !dove_os::paths::within(canon_root, &canon_resolved) {
+            log::debug!("context files: {} is outside {}; @{target} stays as written", resolved.display(), canon_root.display());
+            return None;
+        }
+    }
+    if !visited.insert(key(&canon_resolved)) {
+        log::debug!("context files: {} is already part of this file; @{target} stays as written", resolved.display());
+        return None;
+    }
+    let limit = MAX_READ_BYTES.min(policy.budget as u64);
+    let Some(text) = read_file_bounded(&canon_resolved, limit) else {
+        log::debug!("context files: can't import {}; @{target} stays as written", resolved.display());
+        return None;
+    };
+    policy.budget = policy.budget.saturating_sub(text.len());
+    Some(expand(&strip_html_comments(&text), &resolved, policy, depth + 1, visited))
 }
 
 #[cfg(test)]
