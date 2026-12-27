@@ -2196,7 +2196,7 @@ impl FlowEditor {
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             let items =
                                 crate::pages::flows::default_team::flow_editor_menu_items(&at, Some(&flow_snap), root.clone(), None, cx);
-                            this.show_menu(items, event.position(), 260., window, cx);
+                            this.show_menu(items, event.position(), crate::pages::flows::default_team::MENU_W, window, cx);
                         }))
                         .into_any_element(),
                 )

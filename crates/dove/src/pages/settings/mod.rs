@@ -149,7 +149,7 @@ impl SettingsView {
         if let Some(permissions) = crate::system_permissions::Permissions::global(cx) {
             subscriptions.push(cx.observe(&permissions, |_, _, cx| cx.notify()));
         }
-        // Settings › Agents › Default team follows flows and default mappings.
+        // Settings › Agents › Default flow follows flows and default mappings.
         if let Some(library) = crate::flow_triggers::FlowLibrary::global(cx) {
             subscriptions.push(cx.observe(&library, |_, _, cx| cx.notify()));
         }
@@ -238,7 +238,7 @@ impl SettingsView {
     }
 
     /// Settings › Permissions checks macOS again each time it is opened, and
-    /// Settings › Agents refreshes saved flows and default-team mappings.
+    /// Settings › Agents refreshes saved flows and default-flow mappings.
     fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         if let Some(ix) = PAGES.iter().filter(|page| page.id.shown()).position(|shown| shown.id == page) {

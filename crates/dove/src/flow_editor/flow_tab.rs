@@ -284,9 +284,9 @@ impl Render for FlowTab {
                         let note = if state.used_here && state.project_override {
                             "Used for new tasks in this project.".to_owned()
                         } else if state.used_here {
-                            "Used for new tasks in every project without its own.".to_owned()
+                            "Used for new tasks in every project without a default of its own.".to_owned()
                         } else if state.global_default {
-                            "Default in other projects; another flow overrides this project.".to_owned()
+                            "This project has a default of its own.".to_owned()
                         } else {
                             let active = default_team::active_default_name(root.as_deref(), cx);
                             format!("New tasks currently start on {active}.")
@@ -296,7 +296,7 @@ impl Render for FlowTab {
                             .child(h_flex().child(ui::select("flow-tab-default-team", btn_label, None, &t).on_click(
                                 move |event, window, cx| {
                                     let items = default_team::flow_editor_menu_items(&at, Some(&flow_snap), root.clone(), None, cx);
-                                    super::open_menu(items, event.position(), 260., window, cx);
+                                    super::open_menu(items, event.position(), default_team::MENU_W, window, cx);
                                 },
                             )))
                             .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(note))
@@ -306,10 +306,10 @@ impl Render for FlowTab {
                         .text_size(px(11.5))
                         .line_height(px(16.))
                         .text_color(t.text_muted)
-                        .child("Save this flow to use it as the default team for new tasks.")
+                        .child("Save this flow to use it as the default for new tasks.")
                         .into_any_element(),
                 };
-                v_flex().gap(px(6.)).child(label("Default for new tasks")).child(body)
+                v_flex().gap(px(6.)).child(label("Default flow for new tasks")).child(body)
             })
             .child(
                 v_flex().gap(px(6.)).child(label("Saved in")).child(

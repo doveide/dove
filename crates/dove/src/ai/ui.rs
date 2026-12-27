@@ -443,7 +443,7 @@ pub fn team_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     .into_any_element()
 }
 
-/// Next enabled row for keyboard navigation in Settings › Agents › Default team.
+/// Next enabled row for keyboard navigation in Settings › Agents › Default flow.
 fn next_enabled_choice(key: &str, highlight: Option<usize>, disabled: &[bool]) -> Option<usize> {
     let first = || disabled.iter().position(|&off| !off);
     let last = || disabled.iter().rposition(|&off| !off);
@@ -462,7 +462,7 @@ fn next_enabled_choice(key: &str, highlight: Option<usize>, disabled: &[bool]) -
     }
 }
 
-/// Settings › Agents › The team › Default team: choose which flow new tasks
+/// Settings › Agents › The team › Default flow: choose which flow new tasks
 /// start on (globally in `All projects` scope, or overridden for the open
 /// project in `<project> only` scope).
 pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> AnyElement {
@@ -488,7 +488,7 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
                 let icon = if id.as_str() == BUILTIN_ID { IconName::Bot } else { IconName::Workflow };
                 (icon, name.clone(), None)
             }
-            _ => (IconName::Workflow, "Same as all projects".into(), Some(global_name.clone())),
+            _ => (IconName::Workflow, default_team::DEFAULT_ALL.into(), Some(global_name.clone())),
         }
     } else {
         let icon = if global_id.as_str() == BUILTIN_ID { IconName::Bot } else { IconName::Workflow };
@@ -519,8 +519,8 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
             section_before: None,
             divider_before: false,
             icon: IconName::Workflow,
-            label: "Same as all projects".into(),
-            description: Some(format!("Follows All projects ({global_name})").into()),
+            label: default_team::FOLLOW_ALL.into(),
+            description: Some(global_name.clone().into()),
             detail: None,
             selected: project_override.is_none(),
             disabled: false,
@@ -576,7 +576,7 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
                 let is_proj_override = project_override.as_ref() == Some(&saved.id);
                 let detail = refusal
                     .clone()
-                    .unwrap_or_else(|| if is_proj_override { format!("active for {proj_label}") } else { format!("{proj_label} only") });
+                    .unwrap_or_else(|| if is_proj_override { format!("default for {proj_label}") } else { format!("{proj_label} only") });
                 choices.push(ChoiceItem {
                     section_before: (ix == 0).then(|| SharedString::from(format!("{proj_label} only (.dove/flows)"))),
                     divider_before: ix == 0,
@@ -614,7 +614,7 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
                 default_team::set_project_default(Some(root), id, window, cx);
             }
             ChoiceAction::SetGlobal(id) => {
-                default_team::set_global_default(id, None, window, cx);
+                default_team::set_global_default(id, window, cx);
             }
             ChoiceAction::ManageFlows => crate::pages::flows::open(window, cx),
         }
@@ -632,7 +632,7 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
     let key_choices = choices.clone();
     let face = div()
         .id("select-agents.team.default_flow")
-        .control(accesskit::Role::ComboBox, format!("Default team: {face_label}"), &t)
+        .control(accesskit::Role::ComboBox, format!("Default flow: {face_label}"), &t)
         .aria_expanded(is_open)
         .flex()
         .flex_none()
@@ -826,21 +826,21 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
             Scope::User => None,
         };
         let back_to = if project_scope {
-            format!("Everywhere: {global_name}")
+            format!("{}: {global_name}", default_team::DEFAULT_ALL)
         } else {
-            format!("Default: {}", crate::pages::flows::data::DEFAULT_TEAM)
+            format!("the built-in {}", crate::pages::flows::data::DEFAULT_TEAM)
         };
         kit::link("reset-agents.team.default_flow", "Reset", 11.5, &t, move |window, cx| match &scope_root {
             Some(r) => {
                 default_team::clear_project_override(r, window, cx);
             }
             None => {
-                default_team::set_global_default(&FlowId::new(BUILTIN_ID), None, window, cx);
+                default_team::set_global_default(&FlowId::new(BUILTIN_ID), window, cx);
             }
         })
         .invisible()
         .group_hover(group.clone(), |this| this.visible())
-        .tooltip(move |window, cx| Tooltip::new(format!("Back to the default ({back_to})")).build(window, cx))
+        .tooltip(move |window, cx| Tooltip::new(format!("Back to {back_to}")).build(window, cx))
     });
 
     let label_line = div()
@@ -850,7 +850,7 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
         .gap(DynamicSpacing::Base06.of(&t))
         .when(changed, |this| this.child(rows::changed_dot(&t)))
         .child(Icon::new(IconName::Workflow).size(px(13.)).text_color(t.text_secondary))
-        .child(kit::label("Default team", &t))
+        .child(kit::label("Default flow", &t))
         .children(marker)
         .children(reset);
 
@@ -866,7 +866,7 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
                         .text_size(TextScale::Base.of(&t))
                         .line_height(px(15.))
                         .text_color(t.text_muted)
-                        .child(format!("Everywhere else: {global_name}. Saved on this computer.")),
+                        .child(format!("{}: {global_name}. Saved on this computer.", default_team::DEFAULT_ALL)),
                 )
                 .child(kit::link("use-that-agents.team.default_flow", "Use that", 12., &t, move |window, cx| {
                     default_team::clear_project_override(&proj_root, window, cx);
@@ -875,16 +875,18 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
         } else {
             let proj = project_name.as_deref().unwrap_or("this project");
             kit::description(
-                format!("Same as everywhere: {global_name}. Pick a flow to override for {proj} only (saved on this computer)."),
+                format!(
+                    "Follows the default for all projects: {global_name}. Pick a flow to override for {proj} only (saved on this computer)."
+                ),
                 &t,
             )
             .into_any_element()
         }
     } else if global_id.as_str() == BUILTIN_ID {
-        kit::description("The flow new tasks start on. Uses the roles below.", &t).into_any_element()
+        kit::description("The default for all projects: new tasks start on it. Uses the roles below.", &t).into_any_element()
     } else {
         kit::description(
-            "The flow new tasks start on in every project without its own. Roles below are used by Default team and @role models.",
+            "The default for all projects: new tasks start on it unless the project has its own. Roles below are used by the built-in Default team and @role models.",
             &t,
         )
         .into_any_element()

@@ -25,8 +25,9 @@ use crate::{
 
 /// The built-in flow's name in the menu and on the Agents tab's flow chip.
 const DEFAULT: &str = "Default team";
-/// The new-task box's row for "whatever the project runs".
-const PROJECT: &str = "The project's flow";
+/// The new-task box's row for "whatever the project runs": its default, not
+/// the built-in [`DEFAULT`].
+const PROJECT: &str = "The default flow";
 
 /// What picking a row does: `None` is the project's flow.
 pub(super) type OnPick = Rc<dyn Fn(Option<FlowChoice>, &mut Window, &mut App)>;
@@ -133,7 +134,7 @@ fn row_detail(choices: &[Choice], current: Option<&str>, pending: Option<&str>, 
 /// The "Flow" row and its submenu. `current` is the flow in use (`None`:
 /// the project's, or not known yet); `pending`, a flow queued to take effect
 /// after the current turn; `project`, the name of the flow the project runs,
-/// adds "The project's flow" as the first choice (the new-task box, where
+/// adds "The default flow" as the first choice (the new-task box, where
 /// nothing runs yet).
 pub(super) fn flow_row(
     current: Option<&str>,
@@ -147,7 +148,7 @@ pub(super) fn flow_row(
     let shown = row_detail(&choices, current, pending, project.as_ref());
     let mut submenu = flow_items(current, pending, project, on_pick, cx);
     submenu.extend(default_team_items(current, root, on_default_changed, cx));
-    let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu_width(290.).submenu(submenu);
+    let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu_width(default_team::MENU_W).submenu(submenu);
     match shown {
         Some(name) => row.detail(name),
         None => row,
@@ -186,7 +187,7 @@ fn promotable_default(
 }
 
 /// Menu rows appended under the per-task flow choices to switch the default
-/// team (for this project or all projects) or jump to **Agents › Flows**.
+/// flow (for this project or all projects) or jump to **Agents › Flows**.
 pub(super) fn default_team_items(
     picked: Option<&str>,
     root: Option<PathBuf>,
@@ -203,10 +204,10 @@ pub(super) fn default_team_items(
     // When a specific runnable flow is picked in the composer or running in a
     // task and differs from the current project default, offer one-click promotion.
     if let Some((promote_id, name)) = promotable_default(picked, &active_id, &own, &flows, root.as_deref()) {
-        let detail = if root.is_some() { "this project" } else { "all projects" };
+        let label = default_team::use_as_default(root.is_some());
         let root_for_promote = root.clone();
         let on_changed = on_changed.clone();
-        items.push(MenuItem::new(format!("Make ‘{name}’ default")).icon(IconName::Check).detail(detail).on_select(move |window, cx| {
+        items.push(MenuItem::new(label).icon(IconName::Workflow).detail(default_team::short_name(&name)).on_select(move |window, cx| {
             if default_team::set_project_default(root_for_promote.as_deref(), &promote_id, window, cx)
                 && let Some(cb) = &on_changed
             {
@@ -217,7 +218,7 @@ pub(super) fn default_team_items(
 
     if root.is_some() {
         items.push(
-            MenuItem::new("Default for this project").detail(active_name).submenu_width(300.).submenu(default_team::project_menu_items(
+            MenuItem::new(default_team::DEFAULT_HERE).detail(active_name).submenu_width(320.).submenu(default_team::project_menu_items(
                 root.clone(),
                 on_changed.clone(),
                 cx,
@@ -225,10 +226,10 @@ pub(super) fn default_team_items(
         );
     }
     items.push(
-        MenuItem::new("Default for all projects")
+        MenuItem::new(default_team::DEFAULT_ALL)
             .detail(global_name)
-            .submenu_width(300.)
-            .submenu(default_team::global_menu_items(root, on_changed, cx)),
+            .submenu_width(320.)
+            .submenu(default_team::global_menu_items(on_changed, cx)),
     );
     items.push(MenuItem::separator());
     items.push(MenuItem::new("Edit flows").on_select(crate::pages::flows::open));
@@ -251,7 +252,7 @@ struct Row {
 /// The menu's rows, `current` checked (`None`: the project's flow) and
 /// `pending` marked `"after this turn"` when it differs from `current`.
 /// With `project`, the name of the flow the project runs (what the chip says
-/// while nothing is picked), "The project's flow" comes first and names it.
+/// while nothing is picked), "The default flow" comes first and names it.
 fn rows(choices: Vec<Choice>, current: Option<&str>, pending: Option<&str>, project: Option<SharedString>) -> Vec<Row> {
     let project = project.map(|runs| Row {
         id: None,
@@ -429,7 +430,7 @@ mod tests {
     }
 
     /// Nothing picked, the chip names the flow the project runs, and the
-    /// menu's checked row, "The project's flow", names the same; once one
+    /// menu's checked row, "The default flow", names the same; once one
     /// is picked, its row is the only one checked.
     #[test]
     fn the_chip_and_its_menu_agree() {
