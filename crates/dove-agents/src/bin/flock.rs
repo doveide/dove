@@ -40,6 +40,8 @@ Runs one prompt with Flock, dove's agent, and prints what it does.
 options:
   --cwd DIR              project directory (default: the current directory)
   --profile NAME         use an isolated profile (config, state, sessions, credentials under profiles/NAME)
+  --saved-logins         with --profile or DOVE_HOME: use the sign-ins dove has saved on this computer;
+                         the run can renew them, never add, remove or disable one
   --config FILE          one-shot JSONC settings overlay (repeatable; never persisted to disk)
   --model SEL            the lead's model: provider/id or @role, optionally :effort (wins over --effort)
   --effort LEVEL         how hard the session thinks: auto (low, then high once the task proves hard),
@@ -158,6 +160,8 @@ struct Cli {
     profile: Option<String>,
     /// Repeatable `--config <file>` one-shot JSONC overlays.
     configs: Vec<PathBuf>,
+    /// `--saved-logins`: the installed dove's sign-ins, not the profile's.
+    saved_logins: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -200,6 +204,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 cli.approve = Some(ApprovalMode::parse(&mode).ok_or(format!("--approve is yolo, write or ask, not `{mode}`"))?);
             }
             "--allow-push" => cli.allow_push = true,
+            "--saved-logins" => cli.saved_logins = true,
             "--json" => cli.json = true,
             "--stats" => cli.stats = true,
             "--resume" => cli.resume = Some(value(&flag)?),
@@ -557,6 +562,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if cli.saved_logins {
+        native::use_saved_logins();
+    }
     if cli.stats {
         return match stats(&cli) {
             Ok(()) => ExitCode::SUCCESS,
@@ -2045,8 +2053,11 @@ mod tests {
                 flow: Some("Reverse engineering".into()),
                 profile: None,
                 configs: Vec::new(),
+                saved_logins: false,
             }
         );
+        let Parsed::Run(cli) = args(&["check", "--profile", "test", "--saved-logins"]).unwrap() else { panic!("not a run") };
+        assert!(cli.saved_logins);
     }
 
     #[test]

@@ -152,6 +152,13 @@ pub fn config_dir() -> Option<PathBuf> {
     data_folder(Folder::Config, &|name| std::env::var_os(name))
 }
 
+/// [`config_dir`] of the dove installed on this computer, also under
+/// `DOVE_HOME`: where its saved logins are. Everything else a test instance
+/// reads comes from [`config_dir`].
+pub fn installed_config_dir() -> Option<PathBuf> {
+    if overridden().is_some() { dirs::config_dir() } else { config_dir() }
+}
+
 /// The roaming data folder (`%APPDATA%`, `~/.local/share`,
 /// `~/Library/Application Support`).
 pub fn data_dir() -> Option<PathBuf> {

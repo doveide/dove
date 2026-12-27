@@ -81,6 +81,11 @@ pub struct AuthStore {
     /// `models.yml`'s keys and `auth` modes, re-read by [`Self::reload_config`].
     config: RwLock<ModelsConfig>,
     agent_dir: PathBuf,
+    /// Where `auth.db` is: `agent_dir`, but for a [`Self::open_saved`] store.
+    login_dir: PathBuf,
+    /// Opened with [`Self::open_saved`]: another dove's logins, which this
+    /// store renews but never adds, removes or disables.
+    borrowed: bool,
     dotenv: DotEnv,
     recovery_notice: Option<&'static str>,
     /// Catalog entries a test adds (a provider whose login points at a mock
@@ -153,6 +158,36 @@ impl AuthStore {
         Self::open_with_key(agent_dir, &key)
     }
 
+    /// The logins dove saved in `saved_dir`, for a run whose own
+    /// `agent_dir` (a test's profile or `DOVE_HOME`) has none. Everything
+    /// else, `models.yml` and `.env` included, is `agent_dir`'s. Nothing is
+    /// created, migrated or archived in `saved_dir`: without a login this
+    /// build can read there, opening fails.
+    pub fn open_saved(agent_dir: &Path, saved_dir: &Path) -> anyhow::Result<Self> {
+        Self::open_saved_with(agent_dir, saved_dir, || read_keyring_key(KEYRING_SERVICE, KEYRING_USER))
+    }
+
+    fn open_saved_with(
+        agent_dir: &Path,
+        saved_dir: &Path,
+        read_keyring: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>,
+    ) -> anyhow::Result<Self> {
+        const NONE: &str = "dove has no saved sign-ins on this computer; sign in under Settings › Providers first";
+        let path = saved_dir.join("auth.db");
+        anyhow::ensure!(path.is_file(), NONE);
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(&path, flags).with_context(|| format!("opening {}", path.display()))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        anyhow::ensure!(database_has_credentials(&db)?, NONE);
+        let key = match read_key_file(saved_dir)? {
+            Some(key) => Some(key),
+            None => read_keyring()?,
+        };
+        let key = key.context("the key of dove's saved sign-ins isn't on this computer")?;
+        anyhow::ensure!(unlocks_database(&db, &key)?, "this build can't read dove's saved sign-ins");
+        Ok(Self { login_dir: saved_dir.to_owned(), borrowed: true, ..Self::new(agent_dir, db, &key) })
+    }
+
     /// Notice for the current launch if unreadable saved sign-ins were archived.
     pub fn recovery_notice(&self) -> Option<&'static str> {
         self.recovery_notice
@@ -201,25 +236,31 @@ impl AuthStore {
         tx.execute("DELETE FROM auth_credentials WHERE source IS NOT NULL AND source != 'dove'", [])
             .with_context(|| format!("dropping copied logins from {}", path.display()))?;
         tx.commit()?;
-        let (config, config_error) = ModelsConfig::load(agent_dir);
-        if let Some(err) = config_error {
-            log::warn!("models.yml ignored for credentials: {err}");
-        }
-        let store = Self {
-            db: Mutex::new(db),
-            cipher: ChaCha20Poly1305::new(Key::from_slice(key)),
-            config: RwLock::new(config),
-            agent_dir: agent_dir.to_owned(),
-            dotenv: DotEnv::load(agent_dir),
-            recovery_notice,
-            #[cfg(test)]
-            test_specs: Vec::new(),
-            refresh_lock: Mutex::new(()),
-        };
+        let store = Self { recovery_notice, ..Self::new(agent_dir, db, key) };
         if let Err(err) = store.split_anthropic_keys() {
             log::warn!("auth.db: moving Anthropic API keys to {}: {err:#}", anthropic::API_PROVIDER);
         }
         Ok(store)
+    }
+
+    fn new(agent_dir: &Path, db: Connection, key: &[u8; 32]) -> Self {
+        let (config, config_error) = ModelsConfig::load(agent_dir);
+        if let Some(err) = config_error {
+            log::warn!("models.yml ignored for credentials: {err}");
+        }
+        Self {
+            db: Mutex::new(db),
+            cipher: ChaCha20Poly1305::new(Key::from_slice(key)),
+            config: RwLock::new(config),
+            agent_dir: agent_dir.to_owned(),
+            login_dir: agent_dir.to_owned(),
+            borrowed: false,
+            dotenv: DotEnv::load(agent_dir),
+            recovery_notice: None,
+            #[cfg(test)]
+            test_specs: Vec::new(),
+            refresh_lock: Mutex::new(()),
+        }
     }
 
     /// Before `anthropic-api`, a Console key was a second login of the
@@ -284,6 +325,7 @@ impl AuthStore {
 
     /// Save a login API key for `provider`, replacing the previous one.
     pub fn set_api_key(&self, provider: &str, key: &str) -> anyhow::Result<()> {
+        self.ensure_own()?;
         let key = key.trim();
         anyhow::ensure!(!key.is_empty(), "the API key is empty");
         let provider = credential_provider(provider);
@@ -309,6 +351,7 @@ impl AuthStore {
     /// [`Self::set_api_key`] stores); its sign-ins and keys stored some
     /// other way stay.
     pub fn remove_api_key(&self, provider: &str) -> anyhow::Result<()> {
+        self.ensure_own()?;
         let provider = credential_provider(provider);
         let saved: Vec<i64> = self
             .rows(provider, Some(CredentialType::ApiKey), false)?
@@ -470,6 +513,7 @@ impl AuthStore {
 
     /// Forget every credential stored for `provider`.
     pub fn logout(&self, provider: &str) -> anyhow::Result<()> {
+        self.ensure_own()?;
         self.lock_db().execute("DELETE FROM auth_credentials WHERE provider = ?1", [provider])?;
         Ok(())
     }
@@ -611,6 +655,7 @@ impl AuthStore {
     /// Store a login: a login of the same identity is replaced (and
     /// re-enabled), another is added beside it.
     fn save_oauth(&self, provider: &str, credentials: &OAuthCredentials) -> anyhow::Result<i64> {
+        self.ensure_own()?;
         let identity = identity_key(provider, credentials);
         let sealed = self.seal(provider, CredentialType::OAuth, &serde_json::to_value(credentials)?)?;
         let db = self.lock_db();
@@ -653,7 +698,17 @@ impl AuthStore {
         Ok(())
     }
 
+    /// Adding and removing logins is for the dove they belong to.
+    fn ensure_own(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.borrowed, "this run uses dove's saved sign-ins and can't change them");
+        Ok(())
+    }
+
     fn disable(&self, id: i64, cause: &str) -> anyhow::Result<()> {
+        if self.borrowed {
+            log::warn!("auth.db: saved credential {id} stays as it is: {cause}");
+            return Ok(());
+        }
         self.lock_db().execute(
             "UPDATE auth_credentials SET disabled_cause = ?1, updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ?2",
             params![cause, id],
@@ -706,7 +761,7 @@ impl AuthStore {
     /// refresh goes ahead without it.
     fn refreshing(&self) -> Refreshing<'_> {
         let thread = self.refresh_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = self.agent_dir.join(REFRESH_LOCK_FILE);
+        let path = self.login_dir.join(REFRESH_LOCK_FILE);
         let file = match OpenOptions::new().create(true).truncate(false).write(true).open(&path) {
             Ok(file) => file,
             Err(err) => {
@@ -1886,6 +1941,45 @@ mod tests {
         assert_eq!(key, again, "the file keeps the key");
         let store = AuthStore::open_with_key(&dir.0, &again).unwrap();
         assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-isolated-round-trip");
+    }
+
+    /// A run with a home of its own uses the logins of another without
+    /// copying them, and can renew but not change them.
+    #[test]
+    fn saved_logins_are_used_where_they_are() {
+        let (saved, own) = (TempDir::new("saved"), TempDir::new("saved-own"));
+        let main = AuthStore::open_isolated(&saved.0).unwrap();
+        let id = claude_login(&main, "sk-ant-oat-saved");
+
+        let store = AuthStore::open_saved_with(&own.0, &saved.0, || panic!("the key is in its file")).unwrap();
+        assert_eq!(store.resolve(anthropic::PROVIDER).unwrap().unwrap().token, "sk-ant-oat-saved");
+        assert_eq!(std::fs::read_dir(&own.0).unwrap().count(), 0, "nothing is copied");
+
+        assert!(store.set_api_key("dove-test-provider", "sk-new").is_err());
+        assert!(store.logout(anthropic::PROVIDER).is_err());
+        // Written just now, so a store of its own would disable it.
+        store.report_failure(id, ErrorClass::Auth);
+        assert_eq!(main.resolve(anthropic::PROVIDER).unwrap().unwrap().token, "sk-ant-oat-saved");
+
+        let renewed = OAuthCredentials { access: "sk-ant-oat-renewed".into(), expires: now_ms() + 3_600_000, ..Default::default() };
+        store.update_oauth(id, anthropic::PROVIDER, &renewed).unwrap();
+        assert_eq!(main.resolve(anthropic::PROVIDER).unwrap().unwrap().token, "sk-ant-oat-renewed");
+    }
+
+    #[test]
+    fn saved_logins_that_cannot_be_read_stay_untouched() {
+        let (saved, own) = (TempDir::new("saved-none"), TempDir::new("saved-none-own"));
+        let open = |key: Option<[u8; 32]>| AuthStore::open_saved_with(&own.0, &saved.0, || Ok(key)).err().unwrap().to_string();
+        assert!(open(None).contains("no saved sign-ins"));
+        assert_eq!(std::fs::read_dir(&saved.0).unwrap().count(), 0, "no store is created");
+
+        let key = random_key();
+        let main = AuthStore::open_with_key(&saved.0, &key).unwrap();
+        claude_login(&main, "sk-ant-oat-saved");
+        assert!(open(None).contains("isn't on this computer"));
+        assert!(open(Some(random_key())).contains("can't read"));
+        assert!(!saved.0.join("auth.key").exists());
+        assert_eq!(main.resolve(anthropic::PROVIDER).unwrap().unwrap().token, "sk-ant-oat-saved");
     }
 
     /// Why only the key is in the keyring: Credential Manager rejects

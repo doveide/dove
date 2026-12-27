@@ -5,7 +5,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::Context as _;
@@ -27,6 +30,15 @@ pub const NAME: &str = "Flock";
 /// Handed to `dove-agent` and `dove-llm`, which never pick it themselves.
 pub fn agent_dir() -> Option<PathBuf> {
     dove_home::dove_config_root().map(|root| root.join("agent"))
+}
+
+static SAVED_LOGINS: AtomicBool = AtomicBool::new(false);
+
+/// Run on the logins the dove installed on this computer has saved, instead
+/// of this profile's or `DOVE_HOME`'s own; the rest stays isolated. For
+/// tests with a live model. Call it before the first session starts.
+pub fn use_saved_logins() {
+    SAVED_LOGINS.store(true, Ordering::Relaxed);
 }
 
 /// What every Flock session shares.
@@ -55,7 +67,10 @@ fn runtime() -> anyhow::Result<Arc<Runtime>> {
     // `--profile <name>` keeps its master key beside its store so credentials
     // stay isolated and never mix across profiles or touch the OS keyring.
     let isolated_home = dove_home::overridden().is_some() || dove_home::active_profile().is_some();
-    let auth = if keeps_key_beside(std::env::var_os("DOVE_AUTOMATION").as_deref(), isolated_home) {
+    let auth = if SAVED_LOGINS.load(Ordering::Relaxed) {
+        let installed = dove_home::installed_config_dir().context("no configuration directory")?;
+        AuthStore::open_saved(&agent_dir, &installed.join("dove").join("agent"))
+    } else if keeps_key_beside(std::env::var_os("DOVE_AUTOMATION").as_deref(), isolated_home) {
         AuthStore::open_isolated(&agent_dir)
     } else {
         AuthStore::open(&agent_dir)

@@ -33,7 +33,8 @@ fn always_blocked_path(path: &Path) -> bool {
     if parts.windows(2).any(|w| w == [".aws", "credentials"]) {
         return true;
     }
-    if let Some(config) = dove_home::config_dir() {
+    // The installed dove's too: a test instance may be using its logins.
+    for config in dove_home::config_dir().into_iter().chain(dove_home::installed_config_dir()) {
         let dove_root = crate::tools::util::canonical_key(&config.join("dove"));
         let target = crate::tools::util::canonical_key(path);
         if dove_os::paths::within(&dove_root, &target)
