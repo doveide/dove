@@ -5854,8 +5854,10 @@ fn an_auto_session_starts_low_and_goes_high_once_when_a_check_keeps_failing() {
     h.send(prompt("make the tests pass"));
     h.until_status(Status::Done);
 
-    // Low until the second failed fix, then high for good.
-    assert_eq!(*efforts.lock().unwrap(), [Some(Low), Some(Low), Some(Low), Some(High), Some(High)]);
+    // Low until the second failed fix, then high for good (including the
+    // follow-up step triggered by the pre-finish `unchecked-edits` reminder
+    // because no check passed after the code edits).
+    assert_eq!(*efforts.lock().unwrap(), [Some(Low), Some(Low), Some(Low), Some(High), Some(High), Some(High)]);
     assert_eq!(auto_entries(&h), [("on".to_owned(), None), ("escalated".to_owned(), Some("check-failing".to_owned()))]);
     assert_eq!(thinking_changes(&h), [Some(Low), Some(High)], "one switch, saved with the session");
     let shown: Vec<dove_agent_model::EffortInfo> = h
@@ -5871,6 +5873,50 @@ fn an_auto_session_starts_low_and_goes_high_once_when_a_check_keeps_failing() {
     assert_eq!(last.level.as_deref(), Some("high"));
     assert!(last.escalated.as_deref().is_some_and(|why| why.contains("pytest")), "{last:?}");
     assert!(h.notices(NoticeLevel::Info).iter().any(|notice| notice.starts_with("Thinking harder from here (high)")));
+}
+
+/// A passed test in Turn 1 must not trigger a false `checks-passed` reminder
+/// when Turn 2 reads back the file edited in Turn 1.
+#[test]
+fn settled_state_resets_across_user_turns() {
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let user_turns = ctx.messages.iter().filter(|m| matches!(m, Message::User(_))).count();
+        let seen_results = results(ctx);
+        match (user_turns, seen_results.len()) {
+            (1, 0) => reply(
+                sink,
+                vec![
+                    call("w1", "write", json!({ "path": "app.py", "content": "x = 1\n" })),
+                    call("b1", "bash", json!({ "command": "python3 -m unittest test_app.py" })),
+                ],
+                StopReason::ToolUse,
+            ),
+            (1, _) => reply(sink, vec![text("Turn 1 done.")], StopReason::Stop),
+            (2, 2) => reply(sink, vec![call("r1", "read", json!({ "path": "app.py" }))], StopReason::ToolUse),
+            _ => reply(sink, vec![text("Line 1 is x = 1.")], StopReason::Stop),
+        }
+    });
+    setup.tools = Some(Box::new(|| {
+        vec![
+            Canned::tool("write", &["Wrote app.py"], false),
+            Canned::tool("bash", &["Ran 1 test in 0.001s\n\nOK"], false),
+            Canned::tool("read", &["x = 1\n"], false),
+        ]
+    }));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(prompt("Update app.py and run tests."));
+    h.until_status(Status::Done);
+    h.send(prompt("Now inspect app.py and confirm line 1."));
+    h.until_status(Status::Done);
+
+    let last = results(h.requests().last().unwrap());
+    let (tool, output, _) = last.last().unwrap();
+    assert_eq!(tool, "read");
+    assert!(!output.contains("reason=\"checks-passed\""), "Turn 2 read got stale Turn 1 reminder: {output}");
 }
 
 #[test]

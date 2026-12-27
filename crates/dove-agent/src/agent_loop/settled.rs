@@ -26,13 +26,14 @@ pub(crate) const UNCHECKED_REMINDER_PREFIX: &str = "<system-reminder reason=\"un
 
 #[derive(Default)]
 pub(crate) struct Settled {
-    /// The checks (a command line, or `build`'s arguments) that passed with
-    /// no file changed since and no check failing since. Empty: not settled.
+    /// The checks (a command line, or `build`'s arguments) that passed in
+    /// this turn with no file changed since and no check failing since.
+    /// Empty: not settled.
     passed: HashSet<String>,
-    /// Files this agent wrote or edited.
+    /// Files this agent wrote or edited in this turn.
     own: HashSet<PathBuf>,
-    /// Source-code files modified via `write`/`edit` since the last build/test
-    /// check ran in this session.
+    /// Source-code files modified via `write`/`edit` since the last passing
+    /// build/test check ran in this turn.
     edited_code: Vec<PathBuf>,
     /// Whether any build/test check has ever run in this session.
     saw_check: bool,
@@ -44,6 +45,8 @@ pub(crate) struct Settled {
 
 impl Settled {
     pub(crate) fn new_turn(&mut self) {
+        self.passed.clear();
+        self.own.clear();
         self.reminded = false;
         self.unchecked_reminded = false;
         self.edited_code.clear();
@@ -65,7 +68,7 @@ impl Settled {
         let more = self.edited_code.len().saturating_sub(shown.len());
         let list = if more > 0 { format!("{} (+{more} more)", shown.join(", ")) } else { shown.join(", ") };
         Some(format!(
-            "{UNCHECKED_REMINDER_PREFIX}You modified code ({list}) without running a build or test check since your last edit. Run the relevant build/test check to verify your changes before concluding, or explain briefly why checks cannot run here.</system-reminder>"
+            "{UNCHECKED_REMINDER_PREFIX}You modified code ({list}) without a passing build or test check since your last edit. Run the relevant build/test check to verify your changes before concluding, or explain briefly why checks cannot run here.</system-reminder>"
         ))
     }
 
@@ -93,7 +96,6 @@ impl Settled {
                 }
                 (_, Some((_, false))) => {
                     self.saw_check = true;
-                    self.edited_code.clear();
                     self.passed.clear();
                     false
                 }
@@ -276,14 +278,96 @@ mod tests {
         let mut results = [result("bash", "3 passed in 0.1s", false)];
         settled.observe(cwd, &calls, &mut results);
         assert_eq!(reminded(&results), [false]);
-        // A new turn: another check is new work; the same one again re-verifies.
+        // A new turn clears prior-turn settled state: a check from Turn 1 is
+        // fresh work again, while repeating a check within Turn 2 re-verifies.
         settled.new_turn();
         let other = [call("bash", json!({ "command": "cargo test --test api" }))];
         let mut passing = [result("bash", "test result: ok. 4 passed; 0 failed", false)];
         settled.observe(cwd, &other, &mut passing);
         assert_eq!(reminded(&passing), [false]);
         settled.observe(cwd, &calls, &mut results);
-        assert_eq!(reminded(&results), [true]);
+        assert_eq!(reminded(&results), [false]);
+        let mut repeat_other = [result("bash", "test result: ok. 4 passed; 0 failed", false)];
+        settled.observe(cwd, &other, &mut repeat_other);
+        assert_eq!(reminded(&repeat_other), [true]);
+    }
+
+    #[test]
+    fn new_turn_clears_passed_and_own_preventing_cross_turn_reminder() {
+        let cwd = Path::new("C:/work/p");
+        let mut settled = Settled::default();
+        // Turn 1: edit app.py and pass unittest.
+        let mut turn1 = [result("write", "Wrote app.py", false), result("bash", "Ran 1 test in 0.001s\n\nOK", false)];
+        settled.observe(
+            cwd,
+            &[
+                call("write", json!({ "path": "app.py", "content": "def add(a, b): return a + b\n" })),
+                call("bash", json!({ "command": "python3 -m unittest test_app.py" })),
+            ],
+            &mut turn1,
+        );
+        assert_eq!(reminded(&turn1), [false, false]);
+
+        // Turn 2: user asks to inspect app.py; first read must NOT get a false
+        // `checks-passed` reminder from Turn 1.
+        settled.new_turn();
+        let read_app = [call("read", json!({ "path": "app.py" }))];
+        let mut read_res = [result("read", "def add(a, b): return a + b\n", false)];
+        settled.observe(cwd, &read_app, &mut read_res);
+        assert_eq!(reminded(&read_res), [false]);
+
+        // Even after a passing check in Turn 2, reading a file last edited in
+        // Turn 1 (not Turn 2) does not trigger `checks-passed` because `own`
+        // was cleared on the turn boundary.
+        let check = [call("bash", json!({ "command": "python3 -m unittest test_app.py" }))];
+        let mut check_res = [result("bash", "Ran 1 test in 0.001s\n\nOK", false)];
+        settled.observe(cwd, &check, &mut check_res);
+        assert_eq!(reminded(&check_res), [false]);
+        let mut read_again = [result("read", "def add(a, b): return a + b\n", false)];
+        settled.observe(cwd, &read_app, &mut read_again);
+        assert_eq!(reminded(&read_again), [false]);
+
+        // Re-running Turn 2's own passed check within Turn 2 still reminds once.
+        let mut check_repeat = [result("bash", "Ran 1 test in 0.001s\n\nOK", false)];
+        settled.observe(cwd, &check, &mut check_repeat);
+        assert_eq!(reminded(&check_repeat), [true]);
+    }
+
+    #[test]
+    fn failing_check_keeps_edited_code_pending_until_check_passes() {
+        let dir = crate::session::testing::TempDir::new();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let cwd = dir.path();
+
+        // Direct failing check does NOT clear edited_code.
+        let mut settled = Settled::default();
+        let mut edit = [result("edit", "Edited src/lib.rs", false)];
+        settled.observe(cwd, &[call("edit", json!({ "path": "src/lib.rs" }))], &mut edit);
+        let mut fail = [result("bash", "test result: FAILED. 0 passed; 1 failed", true)];
+        settled.observe(cwd, &[call("bash", json!({ "command": "cargo test" }))], &mut fail);
+        let reminder = settled.unchecked_edit_reminder(cwd).expect("failing check must keep unchecked-edits active");
+        assert!(reminder.contains(UNCHECKED_REMINDER_PREFIX));
+        assert!(reminder.contains("src/lib.rs"));
+
+        // Piped failing check (`is_error == false` with failed check footer)
+        // also keeps edited_code pending.
+        settled.new_turn();
+        let mut edit2 = [result("edit", "Edited src/app.rs", false)];
+        settled.observe(cwd, &[call("edit", json!({ "path": "src/app.rs" }))], &mut edit2);
+        let mut piped_fail = [result("bash", "[check: `pytest` exited 1 (failed)]", false)];
+        settled.observe(cwd, &[call("bash", json!({ "command": "pytest | tail" }))], &mut piped_fail);
+        let piped_reminder = settled.unchecked_edit_reminder(cwd).expect("piped failing check must keep unchecked-edits active");
+        assert!(piped_reminder.contains("src/app.rs"));
+
+        // A subsequent passing check clears edited_code so finishing needs no reminder.
+        settled.new_turn();
+        let mut edit3 = [result("edit", "Edited src/app.rs", false)];
+        settled.observe(cwd, &[call("edit", json!({ "path": "src/app.rs" }))], &mut edit3);
+        let mut fail_first = [result("bash", "1 failed", true)];
+        settled.observe(cwd, &[call("bash", json!({ "command": "pytest" }))], &mut fail_first);
+        let mut pass = [result("bash", "3 passed in 0.1s", false)];
+        settled.observe(cwd, &[call("bash", json!({ "command": "pytest" }))], &mut pass);
+        assert!(settled.unchecked_edit_reminder(cwd).is_none());
     }
 
     #[test]

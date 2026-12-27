@@ -269,10 +269,10 @@ pub struct Limits {
     pub stalled: Duration,
     /// A `bash` command that says it serves (a ready line such as Vite's
     /// `Local: http://localhost:5173/`, or a port it named that a process
-    /// of its tree listens on) and has printed nothing for this long is a
-    /// server up and waiting for requests: it would hold the call until
-    /// its timeout, so it runs on as a service. Long enough for a server
-    /// that prints its first page's build a moment after its banner.
+    /// of its tree listens on) and has printed nothing and done no work for
+    /// this long is a server up and waiting for requests: it would hold the
+    /// call until its timeout, so it runs on as a service. Long enough for a
+    /// server that prints its first page's build a moment after its banner.
     pub served: Duration,
     /// A stall ends even a `bash` call given its own `timeout` once the
     /// command has printed nothing and done no work for this long: the
@@ -431,10 +431,13 @@ impl Lookout {
         true
     }
 
-    /// Look at the program: `Some` ends the wait.
-    pub fn look(&mut self, tree: &ProcessTree, stdin: Option<&Stdin>, quiet: Duration, tail: &str) -> Option<WaitReason> {
-        let now = Instant::now();
-        let census = tree.census();
+    /// Sample the process tree's current census and update continuous idle
+    /// tracking. Call at each [`due`](Self::due) tick.
+    pub fn sample(&mut self, tree: &ProcessTree) {
+        self.sample_at(tree.census(), Instant::now());
+    }
+
+    fn sample_at(&mut self, census: Option<Census>, now: Instant) {
         self.idle_since = match (&census, &self.last) {
             (Some(census), Some((before, at))) if !census.worked_since(before, now.duration_since(*at)) => self.idle_since,
             // The first look, or it worked since the last one.
@@ -442,10 +445,31 @@ impl Lookout {
             (None, _) => None,
         };
         self.last = census.map(|census| (census, now));
+    }
+
+    /// How long the tree has continuously done no work as of its latest
+    /// sample; `None` when no census is available (or before the first sample).
+    pub fn idle(&self) -> Option<Duration> {
+        let (_, at) = self.last.as_ref()?;
+        Some(at.saturating_duration_since(self.idle_since?))
+    }
+
+    /// The PIDs observed in the latest sample.
+    pub fn pids(&self) -> &[u32] {
+        self.last.as_ref().map_or(&[], |(census, _)| &census.pids)
+    }
+
+    /// Run all detectors against the latest sample.
+    pub fn detect(&mut self, stdin: Option<&Stdin>, quiet: Duration, tail: &str) -> Option<WaitReason> {
         let (pids, stopped) = self.last.as_ref().map_or((&[][..], false), |(census, _)| (&census.pids[..], census.stopped));
-        let seen =
-            Seen { pids, stopped, stdin, quiet, idle: self.idle_since.map(|since| now.duration_since(since)), tail, limits: &self.limits };
+        let seen = Seen { pids, stopped, stdin, quiet, idle: self.idle(), tail, limits: &self.limits };
         self.detectors.iter_mut().find_map(|detector| detector.detect(&seen))
+    }
+
+    /// Look at the program: `Some` ends the wait.
+    pub fn look(&mut self, tree: &ProcessTree, stdin: Option<&Stdin>, quiet: Duration, tail: &str) -> Option<WaitReason> {
+        self.sample(tree);
+        self.detect(stdin, quiet, tail)
     }
 }
 
@@ -516,6 +540,13 @@ pub(crate) mod testing {
         asking("listen")
     }
 
+    /// A CPU-busy program that prints a server-ready banner and binds a local
+    /// port, then burns CPU continuously for five seconds before writing
+    /// `job_finished.txt`, printing `ALL DONE`, and exiting 0.
+    pub(crate) fn busy_server() -> (Harness, String) {
+        asking("busy_server")
+    }
+
     fn asking(how: &str) -> (Harness, String) {
         let mut harness = Harness::new();
         harness.env.push(("DOVE_WAITING_CHILD".to_owned(), how.to_owned()));
@@ -558,6 +589,22 @@ pub(crate) mod testing {
             std::thread::sleep(Duration::from_secs(120));
             std::process::exit(0);
         }
+        if how == "busy_server" {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            say(&format!("Listening on http://{}\n", listener.local_addr().unwrap()));
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            let mut acc = 0u64;
+            while std::time::Instant::now() < until {
+                for i in 0..10_000u64 {
+                    acc = acc.wrapping_add(i.wrapping_mul(i));
+                }
+                std::hint::black_box(acc);
+            }
+            drop(listener);
+            std::fs::write("job_finished.txt", "done\n").unwrap();
+            say("ALL DONE\n");
+            std::process::exit(0);
+        }
         if how == "twice" {
             say("First? [y/N] ");
             let first = line_by_bytes();
@@ -575,5 +622,51 @@ pub(crate) mod testing {
         }
         say(&format!("answer: {}\n", line.trim()));
         std::process::exit(0);
+    }
+
+    #[test]
+    fn lookout_idle_accumulates_at_rest_and_resets_when_working() {
+        use std::time::Instant;
+
+        use dove_os::process::Census;
+
+        use super::Lookout;
+
+        let mut lookout = Lookout::new(FAST);
+        assert_eq!(lookout.idle(), None);
+        assert!(lookout.pids().is_empty());
+
+        let base = Instant::now();
+        let census =
+            |pids: &[u32], cpu_ms: u64| Census { pids: pids.to_vec(), cpu: Duration::from_millis(cpu_ms), started: None, stopped: false };
+
+        // First sample establishes a baseline (0 ms proven idle).
+        lookout.sample_at(Some(census(&[100], 50)), base);
+        assert_eq!(lookout.idle(), Some(Duration::ZERO));
+        assert_eq!(lookout.pids(), &[100]);
+
+        // No work over 1s and 2s -> idle accumulates monotonically.
+        lookout.sample_at(Some(census(&[100], 55)), base + Duration::from_secs(1));
+        assert_eq!(lookout.idle(), Some(Duration::from_secs(1)));
+        lookout.sample_at(Some(census(&[100], 60)), base + Duration::from_secs(2));
+        assert_eq!(lookout.idle(), Some(Duration::from_secs(2)));
+
+        // Heavy CPU burn resets idle to 0.
+        lookout.sample_at(Some(census(&[100], 960)), base + Duration::from_secs(3));
+        assert_eq!(lookout.idle(), Some(Duration::ZERO));
+
+        // Staying quiet again after work accumulates from the new baseline.
+        lookout.sample_at(Some(census(&[100], 960)), base + Duration::from_secs(5));
+        assert_eq!(lookout.idle(), Some(Duration::from_secs(2)));
+
+        // Process churn also resets idle.
+        lookout.sample_at(Some(census(&[100, 101], 960)), base + Duration::from_secs(6));
+        assert_eq!(lookout.idle(), Some(Duration::ZERO));
+        assert_eq!(lookout.pids(), &[100, 101]);
+
+        // Unavailable census clears idle rather than claiming stillness.
+        lookout.sample_at(None, base + Duration::from_secs(7));
+        assert_eq!(lookout.idle(), None);
+        assert!(lookout.pids().is_empty());
     }
 }

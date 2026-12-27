@@ -11,7 +11,11 @@ use std::{
 
 use dove_os::process::{ProcessTree, Spawned};
 
-use super::{decode::Decoder, serving::Signs, sink::Sink};
+use super::{
+    decode::Decoder,
+    serving::{self, Signs},
+    sink::Sink,
+};
 use crate::tools::{
     ToolCx,
     service::Running,
@@ -173,44 +177,46 @@ pub(crate) fn execute(
             }
             break End::Waiting(reason);
         }
-        // A server up, printing nothing more: it serves until stopped, so
-        // waiting on it only holds the turn, timeout or not.
-        if keep
-            && quiet >= limits.served
-            && let Some(signs) = &output.signs
-        {
-            if signs.said.is_some() {
-                kept = true;
-                break End::Serving { said: signs.said.clone(), port: signs.port() };
-            }
-            if !signs.ports.is_empty() && ports_looked.elapsed() >= PORT_LOOK {
-                ports_looked = Instant::now();
-                let pids = tree.census().map(|census| census.pids).unwrap_or_default();
-                let ours = |port: &u16| dove_os::process::listening_pid(*port).is_some_and(|pid| pids.contains(&pid));
-                if let Some(port) = signs.ports.iter().copied().find(ours) {
+        if guessing && lookout.due(quiet) {
+            lookout.sample(&tree);
+            // A server up, printing nothing more and doing no work: it serves
+            // until stopped, so waiting on it only holds the turn, timeout or
+            // not. A CPU-busy command that happened to print a URL is still
+            // working and must not be handed over early.
+            if keep
+                && let Some(signs) = &output.signs
+                && serving::is_quiescent(quiet, lookout.idle(), limits.served)
+            {
+                if signs.said.is_some() {
                     kept = true;
-                    break End::Serving { said: None, port: Some(port) };
+                    break End::Serving { said: signs.said.clone(), port: signs.port() };
+                }
+                if !signs.ports.is_empty() && ports_looked.elapsed() >= PORT_LOOK {
+                    ports_looked = Instant::now();
+                    let pids = lookout.pids();
+                    let ours = |port: &u16| dove_os::process::listening_pid(*port).is_some_and(|pid| pids.contains(&pid));
+                    if let Some(port) = signs.ports.iter().copied().find(ours) {
+                        kept = true;
+                        break End::Serving { said: None, port: Some(port) };
+                    }
                 }
             }
-        }
-        if guessing
-            && lookout.due(quiet)
-            && let Some(reason) = lookout.look(&tree, None, quiet, &dove_build::ansi::strip(&output.recent))
-        {
-            match reason {
-                WaitReason::Prompt { reading: true, .. } if keep => {
-                    tree.kill();
-                    break End::Waiting(reason);
+            if let Some(reason) = lookout.detect(None, quiet, &dove_build::ansi::strip(&output.recent)) {
+                match reason {
+                    WaitReason::Prompt { reading: true, .. } if keep => {
+                        tree.kill();
+                        break End::Waiting(reason);
+                    }
+                    // A call that said how long to wait gets that long, unless
+                    // the command sits silent and idle for longer than any
+                    // command a turn should wait on.
+                    WaitReason::Stalled { quiet, .. } if !stall && quiet < limits.quiet_cap => {}
+                    _ if keep => {
+                        kept = true;
+                        break End::Waiting(reason);
+                    }
+                    _ => guessing = false,
                 }
-                // A call that said how long to wait gets that long, unless
-                // the command sits silent and idle for longer than any
-                // command a turn should wait on.
-                WaitReason::Stalled { quiet, .. } if !stall && quiet < limits.quiet_cap => {}
-                _ if keep => {
-                    kept = true;
-                    break End::Waiting(reason);
-                }
-                _ => guessing = false,
             }
         }
     };

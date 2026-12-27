@@ -1,11 +1,12 @@
-//! Whether a command that went quiet is a server up and waiting for
+//! Whether a command that went quiet and idle is a server up and waiting for
 //! requests: it printed a ready line (Vite's `Local: http://localhost:5173/`,
 //! `Listening on port 3000`, `Serving HTTP on 0.0.0.0 port 8000`), or a
-//! process of its tree listens on a port it named. Such a command never
-//! ends by itself, so `bash` hands it over as a service rather than hold
-//! the call until its timeout ([`super::run::execute`]).
+//! process of its tree listens on a port it named, and its process tree has
+//! been quiescent (near-zero CPU, no process churn) for the quiet window.
+//! Such a command never ends by itself, so `bash` hands it over as a service
+//! rather than hold the call until its timeout ([`super::run::execute`]).
 
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 use regex::Regex;
 
@@ -102,6 +103,13 @@ fn is_ready_line(line: &str, has_port: bool) -> bool {
     READY.iter().any(|words| lower.contains(words)) && (has_port || lower.contains("://"))
 }
 
+/// Whether a quiet command has also been quiescent (no process churn, idle
+/// CPU) for `limit` ([`crate::tools::waiting::Limits::served`]), ruling out
+/// CPU-busy builds, tests, or benchmarks that happened to print a URL.
+pub(super) fn is_quiescent(quiet: Duration, idle: Option<Duration>, limit: Duration) -> bool {
+    quiet >= limit && idle.is_some_and(|idle| idle >= limit)
+}
+
 /// The ports on this machine `line` names.
 fn ports(line: &str) -> Vec<u16> {
     PORT.captures_iter(line)
@@ -167,5 +175,16 @@ mod tests {
         signs.push("host:5173/\n");
         assert_eq!(signs.said.as_deref(), Some("➜  Local:   http://localhost:5173/"));
         assert_eq!(signs.port(), Some(5173));
+    }
+
+    #[test]
+    fn server_handover_requires_quiescent_process_tree() {
+        let limit = Duration::from_secs(20);
+        assert!(is_quiescent(limit, Some(limit), limit), "quiet and idle for the full window");
+        assert!(is_quiescent(Duration::from_secs(25), Some(Duration::from_secs(21)), limit));
+        assert!(!is_quiescent(limit, Some(Duration::ZERO), limit), "quiet stdout but actively burning CPU");
+        assert!(!is_quiescent(Duration::from_secs(25), Some(Duration::from_secs(5)), limit), "only briefly idle after recent CPU work");
+        assert!(!is_quiescent(Duration::from_secs(19), Some(Duration::from_secs(20)), limit), "not quiet long enough");
+        assert!(!is_quiescent(limit, None, limit), "unmeasured CPU does not assume idle");
     }
 }
