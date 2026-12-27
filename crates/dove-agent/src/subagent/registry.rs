@@ -42,7 +42,7 @@ use super::{
 use crate::{
     agent_loop::{Agent, ChildOutcome, ChildSetup, Emit, Inbox, auto_effort::AutoEffort, clamp_effort, effort_name, model_id, resuming},
     approval::ApprovalPolicy,
-    flow::{Compiled, FlowRun, McpAllow, NodePath, run::CopyRun},
+    flow::{Admission, Compiled, FlowRun, McpAllow, NodePath, SeatHandle, run::CopyRun},
     roles::split_effort,
     runtime::Shared,
     session::Entry,
@@ -544,6 +544,9 @@ pub(crate) struct Spawner {
     pub node: Option<NodePath>,
     /// The flow run its agents belong to: its gates, budget and events.
     pub run: Option<Arc<FlowRun>>,
+    /// The parent agent's own flow seat handle (if seated in a flow run),
+    /// yielded while parked inside a blocking [`SubagentSpawner::run_batch`].
+    pub seat: Option<SeatHandle>,
     /// The parent's static system block: its children send it byte for
     /// byte, so their first request reads the cache the lead wrote.
     pub static_block: Option<String>,
@@ -559,6 +562,9 @@ impl SubagentSpawner for Spawner {
     fn run_batch(&self, call: &str, context: &str, tasks: Vec<TaskSpec>, abort: &AbortSignal) -> Vec<TaskResult> {
         let jobs = self.prepare(tasks);
         let (slots, _) = self.call_slots(call);
+        // Release the parent's flow seat while parked waiting on children so
+        // nested tasks cannot deadlock on `max_agents` or `copies`.
+        let _yielded = self.seat.as_ref().map(|seat| seat.yield_seat(abort));
         // The tool call returns the results; the bus copy is history.
         self.run_jobs(&jobs, context, &slots, 0, abort, true)
     }
@@ -955,12 +961,15 @@ impl Spawner {
     fn run_seated(&self, job: &Job, context: &str, slots: &Arc<Slots>, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
         match (&self.run, &job.plan) {
             (Some(run), Ok(plan)) => match run.admit(&plan.node, job.flow_copy, abort) {
-                Ok(_seat) => self.run_one(job, context, shared_tree, abort, quiet),
+                Ok(seat) => {
+                    let flow_seat = seat.as_ref().map(Admission::handle);
+                    self.run_one(job, context, shared_tree, abort, quiet, flow_seat)
+                }
                 Err(why) => self.refused(job, plan, why, quiet),
             },
             _ => {
                 let _slot = slots.take(abort);
-                self.run_one(job, context, shared_tree, abort, quiet)
+                self.run_one(job, context, shared_tree, abort, quiet, None)
             }
         }
     }
@@ -1056,7 +1065,15 @@ impl Spawner {
     /// (`quiet`: already read, for a blocking batch). In a flow run, the
     /// copy's continuation (tests, retries, a sibling) runs before its
     /// parent reads the result.
-    fn run_one(&self, job: &Job, context: &str, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
+    fn run_one(
+        &self,
+        job: &Job,
+        context: &str,
+        shared_tree: bool,
+        abort: &AbortSignal,
+        quiet: bool,
+        flow_seat: Option<SeatHandle>,
+    ) -> TaskResult {
         let Job { id, spec, plan, seat, revival, answers, flow_copy } = job;
         let started = Instant::now();
         let agent_name = spec.agent.as_deref().unwrap_or(DEFAULT_AGENT).to_owned();
@@ -1323,6 +1340,7 @@ impl Spawner {
                     session: self.session.clone(),
                     node: Some(plan.node.clone()),
                     flow_run: self.run.clone(),
+                    seat: flow_seat.clone(),
                     budget_per_task: node.and_then(|node| node.budget_per_task),
                     leads: node.is_some_and(|node| node.leads),
                     static_block: self.static_block.clone(),
@@ -1422,6 +1440,7 @@ impl Spawner {
                 abort,
                 flow_copy: *flow_copy,
                 ask_back: !*flow_copy && plan.ask_back,
+                seat: flow_seat.as_ref(),
                 rerun: &rerun,
             };
             let (next_result, deferred) = run.continuation(copy, result, self);

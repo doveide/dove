@@ -570,8 +570,17 @@ struct Seats {
 
 #[derive(Default)]
 struct SeatsTaken {
+    next_id: u64,
     total: usize,
     by_node: HashMap<NodePath, usize>,
+    /// Live admissions by id: whether each currently counts against `total`
+    /// and `by_node`, and how many concurrent yields are parked on it.
+    entries: HashMap<u64, SeatEntry>,
+}
+
+struct SeatEntry {
+    held: bool,
+    parked: usize,
 }
 
 impl Default for Gates {
@@ -599,9 +608,12 @@ impl Gates {
         loop {
             let of_node = taken.by_node.get(node).copied().unwrap_or(0);
             if of_node < copies && taken.total < seats.max_agents {
+                taken.next_id += 1;
+                let id = taken.next_id;
                 taken.total += 1;
                 *taken.by_node.entry(node.clone()).or_default() += 1;
-                return Some(Admission { seats: self.0.clone(), node: node.clone() });
+                taken.entries.insert(id, SeatEntry { held: true, parked: 0 });
+                return Some(Admission { seats: self.0.clone(), node: node.clone(), id, abort: abort.clone() });
             }
             if abort.is_aborted() {
                 return None;
@@ -621,17 +633,141 @@ impl Gates {
 pub(crate) struct Admission {
     seats: Arc<Seats>,
     node: NodePath,
+    id: u64,
+    abort: AbortSignal,
+}
+
+impl Admission {
+    /// A cloneable handle that can temporarily yield this seat while the
+    /// owning agent is parked waiting on children or peers, without extending
+    /// the admission's lifetime.
+    pub fn handle(&self) -> SeatHandle {
+        SeatHandle { seats: self.seats.clone(), node: self.node.clone(), id: self.id, agent_abort: self.abort.clone() }
+    }
+
+    /// Yield this seat for the lifetime of the returned guard: releases both
+    /// the global `max_agents` seat and the node's `copies` seat immediately,
+    /// then re-acquires them (honoring `abort`) when the guard drops.
+    pub fn yield_seat(&self, abort: &AbortSignal) -> SeatYield {
+        self.handle().yield_seat(abort)
+    }
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
         let mut taken = self.seats.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        taken.total = taken.total.saturating_sub(1);
-        if let Some(count) = taken.by_node.get_mut(&self.node) {
-            *count = count.saturating_sub(1);
+        if let Some(entry) = taken.entries.remove(&self.id) {
+            if entry.held {
+                taken.total = taken.total.saturating_sub(1);
+                if let Some(count) = taken.by_node.get_mut(&self.node) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            drop(taken);
+            self.seats.freed.notify_all();
+        }
+    }
+}
+
+/// Cloneable handle to a live [`Admission`] for yielding its seat while
+/// parked waiting on nested tasks, `wait_agents`, `ask_agent`, or `inbox`.
+/// Dropping a handle never frees the admission, and holding one never delays
+/// [`Admission::drop`].
+#[derive(Clone)]
+pub(crate) struct SeatHandle {
+    seats: Arc<Seats>,
+    node: NodePath,
+    id: u64,
+    agent_abort: AbortSignal,
+}
+
+impl SeatHandle {
+    /// Temporarily release the seat while parked waiting on children or peers.
+    /// Nested/concurrent parks on the same admission are ref-counted so the
+    /// underlying seat is released once and cannot underflow.
+    pub fn park(&self) {
+        let mut taken = self.seats.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = taken.entries.get_mut(&self.id) else { return };
+        entry.parked += 1;
+        let wake = entry.held || entry.parked == 1;
+        if entry.held {
+            entry.held = false;
+            taken.total = taken.total.saturating_sub(1);
+            if let Some(count) = taken.by_node.get_mut(&self.node) {
+                *count = count.saturating_sub(1);
+            }
         }
         drop(taken);
-        self.seats.freed.notify_all();
+        if wake {
+            self.seats.freed.notify_all();
+        }
+    }
+
+    /// Re-acquire the seat after [`Self::park`], once no other concurrent
+    /// yield on the same admission is still parked. Honors both the call's
+    /// `abort` and the admission's own abort signal.
+    pub fn unpark(&self, abort: &AbortSignal) -> bool {
+        let mut taken = self.seats.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = taken.entries.get_mut(&self.id) else { return false };
+        entry.parked = entry.parked.saturating_sub(1);
+        if entry.parked > 0 || entry.held {
+            return true;
+        }
+        self.acquire_locked(taken, abort)
+    }
+
+    /// Ensure the seat is held if the admission is still alive and unparked
+    /// (e.g. after a single cancelled tool call returned without re-acquiring
+    /// while the owning agent continues).
+    pub fn ensure_held(&self, abort: &AbortSignal) -> bool {
+        let taken = self.seats.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = taken.entries.get(&self.id) else { return false };
+        if entry.parked > 0 || entry.held {
+            return true;
+        }
+        self.acquire_locked(taken, abort)
+    }
+
+    fn acquire_locked(&self, mut taken: MutexGuard<'_, SeatsTaken>, abort: &AbortSignal) -> bool {
+        let copies = self.seats.copies.get(&self.node).copied().unwrap_or(usize::MAX);
+        loop {
+            let Some(entry) = taken.entries.get(&self.id) else { return false };
+            if entry.parked > 0 || entry.held {
+                return true;
+            }
+            let of_node = taken.by_node.get(&self.node).copied().unwrap_or(0);
+            if of_node < copies && taken.total < self.seats.max_agents {
+                taken.total += 1;
+                *taken.by_node.entry(self.node.clone()).or_default() += 1;
+                if let Some(entry) = taken.entries.get_mut(&self.id) {
+                    entry.held = true;
+                }
+                return true;
+            }
+            if abort.is_aborted() || self.agent_abort.is_aborted() {
+                return false;
+            }
+            taken = self.seats.freed.wait_timeout(taken, POLL).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Yield the seat for the lifetime of the returned RAII guard.
+    pub fn yield_seat(&self, abort: &AbortSignal) -> SeatYield {
+        self.park();
+        SeatYield { handle: self.clone(), abort: abort.clone() }
+    }
+}
+
+/// RAII guard returned by [`Admission::yield_seat`] / [`SeatHandle::yield_seat`]:
+/// keeps the seat yielded until dropped, then re-acquires it (panic-safe).
+pub(crate) struct SeatYield {
+    handle: SeatHandle,
+    abort: AbortSignal,
+}
+
+impl Drop for SeatYield {
+    fn drop(&mut self) {
+        self.handle.unpark(&self.abort);
     }
 }
 

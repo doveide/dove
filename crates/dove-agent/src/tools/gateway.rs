@@ -607,7 +607,7 @@ mod tests {
         let hub = crate::subagent::bus::Hub::new();
         let root = hub.join_root(None, None, Arc::new(|_| {}));
         let mut lead_own = builtin_tools();
-        lead_own.extend(crate::tools::message::flock_tools(&root));
+        lead_own.extend(crate::tools::message::flock_tools(&root, None));
         let mut session_listed: Vec<ToolSpec> =
             CORE.iter().filter_map(|name| lead_own.iter().find(|tool| tool.spec().name == *name)).map(|tool| tool.spec()).collect();
         for name in crate::tools::message::LISTED {
@@ -633,7 +633,8 @@ mod tests {
         let worker_seat = root.join_child("Worker1", "worker", "fake/m1", None);
         let mut worker_own: Vec<Arc<dyn Tool>> =
             builtin_tools().into_iter().filter(|tool| ["read", "search", "files"].contains(&tool.spec().name.as_str())).collect();
-        worker_own.extend(crate::tools::message::flock_tools(&worker_seat).into_iter().filter(|tool| tool.spec().name != "wait_agents"));
+        worker_own
+            .extend(crate::tools::message::flock_tools(&worker_seat, None).into_iter().filter(|tool| tool.spec().name != "wait_agents"));
         let (worker_direct, worker_gateway) =
             layout(&session_listed, worker_own, Some(Arc::new(crate::tools::yield_::YieldTool::new(None))));
         let specs = |tools: &[Arc<dyn Tool>]| tools.iter().map(|tool| tool.spec()).collect::<Vec<_>>();

@@ -1387,3 +1387,129 @@ fn join_child_sanitizes_traversal_names() {
     drop(dots);
     drop(lead);
 }
+
+#[test]
+fn simultaneous_mutual_asks_break_immediately_with_a_cycle_error() {
+    let t = team();
+    let w1 = t.workers[0].clone();
+    let w2 = t.workers[1].clone();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+
+    let started = Instant::now();
+    let run_side = |me: Arc<Member>, peer: &'static str, barrier: Arc<std::sync::Barrier>| {
+        thread::spawn(move || {
+            barrier.wait();
+            let abort = AbortSignal::default();
+            let res = me.ask(peer, &format!("question from @{}", me.name()), Duration::from_secs(30), &abort);
+            if let Err(ref err) = res
+                && err.contains("(cycle)")
+            {
+                // The peer acquired first and posted its question before releasing
+                // the hub lock; answer it now so the peer unblocks immediately.
+                let inbox = me.inbox(true, 10, Duration::from_secs(2), &abort).unwrap();
+                let q = inbox.iter().find(|row| row.kind == MessageKind::Question).expect("peer question queued");
+                me.answer(q.id, "unblocked").unwrap();
+            }
+            res
+        })
+    };
+
+    let h1 = run_side(w1.clone(), "Worker2", barrier.clone());
+    let h2 = run_side(w2.clone(), "Worker1", barrier);
+    let r1 = h1.join().unwrap();
+    let r2 = h2.join().unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(elapsed < Duration::from_secs(1), "mutual ask stalled for {elapsed:?}");
+    let (answered, rejected) = match (r1, r2) {
+        (Ok(a), Err(e)) | (Err(e), Ok(a)) => (a, e),
+        other => panic!("expected one answered and one cycle error, got {other:?}"),
+    };
+    assert!(
+        matches!(answered, Asked::Answered { ref answer, .. } if answer.body == "unblocked"),
+        "expected answered result, got {answered:?}"
+    );
+    assert!(
+        rejected.contains("already waiting for an answer from you (cycle)") && rejected.contains("Answer their pending question first"),
+        "unexpected cycle error: {rejected}"
+    );
+
+    // Wait edge was cleaned up: either side can ask the other now without a false cycle.
+    let w1_answerer = w1.clone();
+    let answerer = thread::spawn(move || {
+        let inbox = w1_answerer.inbox(true, 10, Duration::from_secs(5), &AbortSignal::default()).unwrap();
+        let q = inbox.iter().find(|row| row.kind == MessageKind::Question).unwrap();
+        w1_answerer.answer(q.id, "after cleanup").unwrap();
+    });
+    let follow_up = w2.ask("Worker1", "follow-up?", Duration::from_secs(5), &AbortSignal::default()).unwrap();
+    answerer.join().unwrap();
+    assert!(matches!(follow_up, Asked::Answered { ref answer, .. } if answer.body == "after cleanup"), "{follow_up:?}");
+}
+
+#[test]
+fn three_agent_ask_cycle_breaks_immediately_and_cleans_up_on_abort() {
+    let t = team();
+    let w1 = t.workers[0].clone();
+    let w2 = t.workers[1].clone();
+    let w3 = t.workers[2].clone();
+
+    // A -> B
+    let w1_ask = w1.clone();
+    let t1 = thread::spawn(move || w1_ask.ask("Worker2", "q from 1", Duration::from_secs(30), &AbortSignal::default()));
+    let q1 = w2
+        .inbox(true, 10, Duration::from_secs(5), &AbortSignal::default())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.kind == MessageKind::Question)
+        .unwrap();
+
+    // B -> C
+    let w2_ask = w2.clone();
+    let t2 = thread::spawn(move || w2_ask.ask("Worker3", "q from 2", Duration::from_secs(30), &AbortSignal::default()));
+    let q2 = w3
+        .inbox(true, 10, Duration::from_secs(5), &AbortSignal::default())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.kind == MessageKind::Question)
+        .unwrap();
+
+    // C -> A completes the 3-cycle A -> B -> C -> A and must fail immediately.
+    let started = Instant::now();
+    let err = w3.ask("Worker1", "q from 3", Duration::from_secs(30), &AbortSignal::default()).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(1), "3-cycle stalled for {:?}", started.elapsed());
+    assert!(
+        err.contains("Cannot ask @Worker1: @Worker1 is already waiting for an answer from you (cycle)."),
+        "unexpected 3-cycle error: {err}"
+    );
+
+    // Unwind the chain cleanly: C answers B, then B answers A.
+    w3.answer(q2.id, "from 3").unwrap();
+    let r2 = t2.join().unwrap().unwrap();
+    assert!(matches!(r2, Asked::Answered { ref answer, .. } if answer.body == "from 3"), "{r2:?}");
+    w2.answer(q1.id, "from 2").unwrap();
+    let r1 = t1.join().unwrap().unwrap();
+    assert!(matches!(r1, Asked::Answered { ref answer, .. } if answer.body == "from 2"), "{r1:?}");
+
+    // Aborting an in-flight ask cleans up its waiting_on edge so the reverse ask succeeds.
+    let abort = AbortSignal::default();
+    let trigger = abort.clone();
+    let w1_abort = w1.clone();
+    let t_abort = thread::spawn(move || w1_abort.ask("Worker2", "will abort", Duration::from_secs(30), &abort));
+    let _ = w2.inbox(true, 10, Duration::from_secs(5), &AbortSignal::default()).unwrap();
+    trigger.abort();
+    assert_eq!(t_abort.join().unwrap().unwrap_err(), "Aborted.");
+
+    let w1_reply = w1.clone();
+    let t_reply = thread::spawn(move || {
+        let q = w1_reply
+            .inbox(true, 10, Duration::from_secs(5), &AbortSignal::default())
+            .unwrap()
+            .into_iter()
+            .find(|row| row.kind == MessageKind::Question)
+            .unwrap();
+        w1_reply.answer(q.id, "clean").unwrap();
+    });
+    let ok = w2.ask("Worker1", "reverse after abort", Duration::from_secs(5), &AbortSignal::default()).unwrap();
+    t_reply.join().unwrap();
+    assert!(matches!(ok, Asked::Answered { ref answer, .. } if answer.body == "clean"), "{ok:?}");
+}

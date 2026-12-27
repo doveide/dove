@@ -27,7 +27,7 @@ use dove_agent_model::{BudgetState, Event, FlowEvent, NodeState, Pulse, RunOutco
 use dove_flow::{Graph, Node, NodeKind, WireKind};
 use dove_llm::{AbortSignal, Json};
 
-use super::{Admission, Budget, Compiled, Gates, NodePath, RunId, RunMode, control, report, tool_nodes};
+use super::{Admission, Budget, Compiled, Gates, NodePath, RunId, RunMode, SeatHandle, control, report, tool_nodes};
 use crate::{
     agent_loop::{Emit, now_ms},
     runtime::Shared,
@@ -110,6 +110,8 @@ pub(crate) struct CopyRun<'a> {
     pub flow_copy: bool,
     /// Asked back over a `both_ways` "can ask" wire by a delegated child.
     pub ask_back: bool,
+    /// Handle to the copy's held flow seat, yielded while waiting on a sibling.
+    pub seat: Option<&'a SeatHandle>,
     /// Run the same copy again on its seat, its transcript kept, with this
     /// instruction (no continuation, merge or finish); its new result.
     pub rerun: &'a dyn Fn(&str) -> TaskResult,
@@ -793,6 +795,7 @@ impl FlowRun {
                                 spawner.policy = cont.spawner.policy.in_copy_of(&cont.spawner.cwd);
                                 spawner.cwd = cont.copy.cwd.to_path_buf();
                             }
+                            let _yielded = cont.copy.seat.map(|seat| seat.yield_seat(cont.copy.abort));
                             let result = spawner.run_node(&hop.to, task, "", cont.copy.abort);
                             cont.siblings.push(result);
                         }

@@ -41,7 +41,7 @@
 //! of every run involved.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
@@ -1209,6 +1209,10 @@ struct State {
     /// Questions an `ask_agent` is waiting on (by store and message id, as
     /// ids are per database) → the answer, once given.
     asks: HashMap<(usize, i64), Option<i64>>,
+    /// Active `ask_agent` wait edges keyed by `(asker_run, asker_lower_name)`
+    /// to `(ask_slot, (target_run, target_lower_name))`. Checked before
+    /// blocking so cyclic asks (`A ↔ B`, `A → B → C → A`) fail immediately.
+    waiting_on: HashMap<(u64, String), Vec<((usize, i64), (u64, String))>>,
     /// Bumped by every message, answer and departure: waits look again.
     version: u64,
     /// Bumped whenever a local agent joins, leaves or changes what it does:
@@ -1637,6 +1641,44 @@ enum Waited<T> {
     Aborted,
 }
 
+/// Cleans up an active `ask_agent` wait (both `asks` and `waiting_on`) on
+/// every exit path, including normal completion, timeout, abort, and panic.
+struct AskGuard {
+    hub: Arc<Hub>,
+    slot: (usize, i64),
+    asker: (u64, String),
+    active: bool,
+}
+
+impl AskGuard {
+    fn finish(&mut self, st: &mut State) {
+        if self.active {
+            self.active = false;
+            Self::remove(st, self.slot, &self.asker);
+        }
+    }
+
+    fn remove(st: &mut State, slot: (usize, i64), asker: &(u64, String)) {
+        st.asks.remove(&slot);
+        if let Some(edges) = st.waiting_on.get_mut(asker) {
+            edges.retain(|(edge_slot, _)| *edge_slot != slot);
+            if edges.is_empty() {
+                st.waiting_on.remove(asker);
+            }
+        }
+    }
+}
+
+impl Drop for AskGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut st = self.hub.lock();
+            Self::remove(&mut st, self.slot, &self.asker);
+        }
+    }
+}
+
 fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &str) -> Seat {
     Seat {
         run,
@@ -1769,6 +1811,47 @@ fn answers_to(seat: &Seat, written: &str) -> bool {
 impl State {
     fn seat(&self, key: u64) -> Option<&Seat> {
         self.seats.get(&key)
+    }
+
+    /// Canonical wait-graph vertex for `key`: `(run, lowercased name)` so
+    /// aliases, case differences, cross-run asks and revivals resolve to one
+    /// stable node and remain unaffected by `set_session`.
+    fn wait_node(&self, key: u64) -> Option<(u64, String)> {
+        let seat = self.seats.get(&key)?;
+        Some((seat.run, seat.name.to_ascii_lowercase()))
+    }
+
+    /// Whether adding `asker -> target` to `waiting_on` would create a cycle
+    /// (2-cycle `A ↔ B` or N-cycle `A → B → … → A`).
+    fn would_cycle(&self, asker: &(u64, String), target: &(u64, String)) -> bool {
+        let mut stack = vec![target];
+        let mut visited = HashSet::new();
+        while let Some(node) = stack.pop() {
+            if node == asker {
+                return true;
+            }
+            if !visited.insert(node) {
+                continue;
+            }
+            if let Some(edges) = self.waiting_on.get(node) {
+                stack.extend(edges.iter().map(|(_, next)| next));
+            }
+        }
+        false
+    }
+
+    /// Remove the `waiting_on` edge for `slot`, if still present.
+    fn clear_wait_edge(&mut self, slot: (usize, i64)) {
+        let mut empty = Vec::new();
+        for (asker, edges) in &mut self.waiting_on {
+            edges.retain(|(edge_slot, _)| *edge_slot != slot);
+            if edges.is_empty() {
+                empty.push(asker.clone());
+            }
+        }
+        for asker in empty {
+            self.waiting_on.remove(&asker);
+        }
     }
 
     fn run_of(&self, key: u64) -> Result<(&Seat, &Run), String> {
@@ -3484,7 +3567,7 @@ impl Member {
         if question.trim().is_empty() {
             return Err("The question is empty.".into());
         }
-        let (slot, target, revive) = {
+        let (slot, target, target_name, revive, mut guard) = {
             let mut st = self.hub.lock();
             let (target, revive) = match st.finished_peer(self.key, to) {
                 Some((key, reviver, revive)) => (key, Some((reviver, revive))),
@@ -3493,6 +3576,16 @@ impl Member {
                     _ => return Err("Ask one agent (a name or @parent); for many, `message` a channel instead.".into()),
                 },
             };
+            let asker_node = st.wait_node(self.key).ok_or("You have left the Flock.")?;
+            let target_seat = st.seat(target).ok_or("No such agent.")?;
+            let target_name = target_seat.name.clone();
+            let target_node = (target_seat.run, target_name.to_ascii_lowercase());
+            if st.would_cycle(&asker_node, &target_node) {
+                return Err(format!(
+                    "Cannot ask @{target_name}: @{target_name} is already waiting for an answer from you (cycle). \
+                     Answer their pending question first, or send a `message` instead."
+                ));
+            }
             st.count_ask(self.key, target)?;
             // A finished agent's mailbox is gone: the question is kept (and
             // shown) and goes to it as its instruction.
@@ -3500,10 +3593,11 @@ impl Member {
             let sent = self.post_with(&mut st, Target::Direct(vec![target]), MessageKind::Question, question, None, false, quiet)?;
             let slot = (store_key(st.run_of(self.key)?.1), sent.id);
             st.asks.insert(slot, None);
-            (slot, target, revive)
+            st.waiting_on.entry(asker_node.clone()).or_default().push((slot, target_node));
+            let guard = AskGuard { hub: self.hub.clone(), slot, asker: asker_node, active: true };
+            (slot, target, target_name, revive, guard)
         };
         let qid = slot.1;
-        let target_name = self.hub.lock().seat(target).map_or_else(|| Arc::from("?"), |seat| seat.name.clone());
         let mut revived =
             revive.map(|(reviver, revive)| self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }));
         let deadline = Instant::now() + timeout;
@@ -3524,7 +3618,7 @@ impl Member {
             break waited;
         };
         let mut st = self.hub.lock();
-        st.asks.remove(&slot);
+        guard.finish(&mut st);
         match waited {
             Waited::Got(Ok(answer)) => {
                 let (_, run) = st.run_of(self.key)?;
@@ -3610,6 +3704,9 @@ impl Member {
         let sent = self.post(&mut st, asker, MessageKind::Answer, text, Some(question), false)?;
         if let Some(answer) = st.asks.get_mut(&slot) {
             *answer = Some(sent.id);
+            // Clear the wait edge immediately so the answerer can ask the
+            // original asker right away without racing the asker's wakeup.
+            st.clear_wait_edge(slot);
         }
         posted(&sent);
         Ok(sent)
