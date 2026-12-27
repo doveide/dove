@@ -63,6 +63,7 @@ fn work(files: Vec<FileChange>) -> WorkState {
         files,
         truncated: false,
         at_ms: 0,
+        seq: 0,
     }
 }
 

@@ -407,6 +407,7 @@ mod tests {
                 files: vec![change],
                 truncated: false,
                 at_ms: 0,
+                seq: 0,
             },
         );
         let found = team.overlaps("bom.txt", previews[0].current.as_deref(), previews[0].planned.as_deref());

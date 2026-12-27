@@ -48,6 +48,9 @@ pub struct WorkState {
     pub truncated: bool,
     /// When this was collected (Unix ms).
     pub at_ms: u64,
+    /// Per-sender monotonic sequence number (0 when omitted by an older peer).
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// The most files a [`WorkState`] lists.
@@ -62,6 +65,16 @@ impl WorkState {
     /// old path.
     pub fn file(&self, path: &str) -> Option<&FileChange> {
         self.files.iter().find(|file| file.path == path || file.old_path.as_deref() == Some(path))
+    }
+
+    /// Whether `self` is older than `current` from the same peer and should be
+    /// discarded when bulk snapshots arrive out of order.
+    pub fn is_older_than(&self, current: &WorkState) -> bool {
+        if self.seq > 0 && current.seq > 0 {
+            (self.seq, self.at_ms) < (current.seq, current.at_ms)
+        } else {
+            (self.at_ms, self.seq) < (current.at_ms, current.seq)
+        }
     }
 }
 
@@ -233,5 +246,48 @@ mod tests {
         assert_ne!(text.hash, FileText::new(b"a\nb\n").hash, "the hash is of the bytes as they are");
         assert_eq!(FileText::new("\u{feff}a\r\n".as_bytes()).text.as_deref(), Some("a\n"));
         assert_eq!(FileText::new(b"\0\x01").text, None);
+    }
+
+    #[test]
+    fn work_state_ordering_uses_seq_and_falls_back_to_timestamp() {
+        let base = WorkState {
+            repo: RepoIdentity::default(),
+            branch: None,
+            head: "h".into(),
+            default_ref: None,
+            base: None,
+            ahead: 0,
+            behind: 0,
+            files: Vec::new(),
+            truncated: false,
+            at_ms: 1000,
+            seq: 0,
+        };
+        let s1 = WorkState { seq: 1, at_ms: 1000, ..base.clone() };
+        let s2_same_ms = WorkState { seq: 2, at_ms: 1000, ..base.clone() };
+        let s2_clock_back = WorkState { seq: 2, at_ms: 900, ..base.clone() };
+        assert!(s1.is_older_than(&s2_same_ms));
+        assert!(!s2_same_ms.is_older_than(&s1));
+        assert!(s1.is_older_than(&s2_clock_back));
+        assert!(!s2_clock_back.is_older_than(&s1));
+
+        // Legacy peers omitting `seq` deserialize with `seq == 0` and order by `at_ms`.
+        let legacy_json = serde_json::json!({
+            "repo": { "remotes": [], "root": null },
+            "branch": null,
+            "head": "h",
+            "default_ref": null,
+            "base": null,
+            "ahead": 0,
+            "behind": 0,
+            "files": [],
+            "truncated": false,
+            "at_ms": 2000
+        });
+        let legacy: WorkState = serde_json::from_value(legacy_json).expect("legacy work state");
+        assert_eq!(legacy.seq, 0);
+        assert!(base.is_older_than(&legacy));
+        assert!(!legacy.is_older_than(&base));
+        assert!(!base.is_older_than(&base));
     }
 }

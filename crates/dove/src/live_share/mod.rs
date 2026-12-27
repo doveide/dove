@@ -26,7 +26,10 @@ mod work;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -109,6 +112,8 @@ pub(crate) struct Live {
     asking: Option<Asking>,
     /// Work that came before its sender was announced.
     early_work: HashMap<String, WorkState>,
+    /// Monotonic per-session sequence counter stamped onto outgoing work snapshots.
+    work_seq: Arc<AtomicU64>,
     collecting: bool,
     collect_again: bool,
     /// Why this dove's work can't be collected.
@@ -713,6 +718,12 @@ impl Live {
             requests: VecDeque::new(),
             asking: None,
             early_work: HashMap::new(),
+            // Seed from wall-clock microseconds so a guest that crashes/restarts and
+            // rejoins within the 65 s reconnect window starts strictly ahead of its
+            // pre-restart sequence numbers rather than having updates dropped as stale.
+            work_seq: Arc::new(AtomicU64::new(
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_micros() as u64),
+            )),
             collecting: false,
             collect_again: false,
             work_error: None,
@@ -926,9 +937,7 @@ impl Live {
                 Some(team) if self.persons.contains_key(from) => team.set_work(from, work),
                 // Work goes on a stream of its own and can overtake the
                 // news of who sent it.
-                _ => {
-                    self.early_work.insert(from.to_owned(), work);
-                }
+                _ => store_early_work(&mut self.early_work, from, work),
             },
             payload => {
                 if let Some(bridge) = &self.bridge {
@@ -956,12 +965,13 @@ impl Live {
         }
         self.collecting = true;
         self.collect_again = false;
-        let (root, session, generation) = (self.root.clone(), self.session.clone(), self.generation);
+        let (root, session, generation, work_seq) = (self.root.clone(), self.session.clone(), self.generation, self.work_seq.clone());
         let task = cx.background_spawn(async move {
-            let state = work::collect(&root)?;
+            let mut state = work::collect(&root)?;
             if team.mine().is_some_and(|mine| work::same_work(&mine, &state)) {
                 return Ok(());
             }
+            state.seq = work_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let value = work::work_value(&state);
             team.set_mine(state);
             session.send_bulk(None, value);
@@ -1093,5 +1103,50 @@ impl Live {
             notify(level, health::toast(&joined, both, self.conflicts.len()), cx);
             self.joined.clear();
         }
+    }
+}
+
+/// Buffers a `WorkState` that arrived before `PeerJoined`, keeping the newest
+/// snapshot when bulk frames arrive out of order.
+fn store_early_work(early: &mut HashMap<String, WorkState>, from: &str, work: WorkState) {
+    if early.get(from).is_some_and(|current| work.is_older_than(current)) {
+        return;
+    }
+    early.insert(from.to_owned(), work);
+}
+
+#[cfg(test)]
+mod tests {
+    use dove_agent::team::wire::RepoIdentity;
+
+    use super::*;
+    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are plain tests.
+    use std::prelude::rust_2024::test;
+
+    fn snapshot(seq: u64, at_ms: u64, head: &str) -> WorkState {
+        WorkState {
+            repo: RepoIdentity::default(),
+            branch: None,
+            head: head.into(),
+            default_ref: None,
+            base: None,
+            ahead: 0,
+            behind: 0,
+            files: Vec::new(),
+            truncated: false,
+            at_ms,
+            seq,
+        }
+    }
+
+    #[test]
+    fn early_work_keeps_newest_snapshot() {
+        let mut early = HashMap::new();
+        store_early_work(&mut early, "peer-a", snapshot(2, 2000, "v2"));
+        store_early_work(&mut early, "peer-a", snapshot(1, 1000, "v1"));
+        assert_eq!(early["peer-a"].head, "v2");
+
+        store_early_work(&mut early, "peer-a", snapshot(3, 1500, "v3"));
+        assert_eq!(early["peer-a"].head, "v3");
     }
 }
