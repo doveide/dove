@@ -98,6 +98,17 @@ from that run's builds, smoke-tests the signed setup, and publishes all packages
 checksums in one GitHub Release: the macOS `.dmg`, `.zip` and `.dSYM.zip`, the Linux tarballs and
 AppImages as main built them, and the Windows setup, `.zip` and `.pdb.zip`.
 
+Without the signing secrets a tag still publishes, unsigned. The run then ends with a warning and a
+summary for each unsigned system, and the release's notes open with a line naming those systems and
+give, below GitHub's list of changes, what each will say and the steps to open dove.
+`macos/signed-state.sh` and `windows/signed-state.ps1` read this from the finished packages, so once
+they are signed all of it goes away by itself. The text is in `release-notes.sh`;
+`release-notes-test.sh` checks it, and this prints it:
+
+```sh
+echo 'The changes' | tools/release/release-notes.sh notes 0.2.0 unsigned signed   # macOS, then Windows
+```
+
 Homebrew follows on its own. [doveide/homebrew-tap](https://github.com/doveide/homebrew-tap) keeps
 `Casks/dove.rb`: every ten minutes its `update-cask.yml` workflow writes the latest stable
 release's version and the checksum of its `.dmg` there. A stable tag's run waits for that as its
@@ -124,6 +135,21 @@ Pull requests that change the packaging (`release.yml`, `tools/release`, `.cargo
 packages on Windows Server 2022. The packages are workflow artifacts only (`release-linux-x86_64`,
 `release-windows`), there to download and try; pull requests do not publish releases and are
 never signed.
+
+## Checking a download
+
+The tag's run makes a [GitHub artifact attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
+for every file of the release, `SHA256SUMS` included. With the [GitHub CLI](https://cli.github.com)
+2.68 or newer, signed in, anyone can check that a file came from that run:
+
+```sh
+gh attestation verify dove-0.2.0-arm64.dmg --repo doveide/dove \
+  --signer-workflow doveide/dove/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
+```
+
+It fails for a file that was changed, came from elsewhere, or belongs to another version. It says
+where a file came from; macOS and Windows don't look at it, so it doesn't replace signing. Releases
+up to 0.1.7 have no attestations.
 
 ## Secrets
 
