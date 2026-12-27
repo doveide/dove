@@ -175,6 +175,8 @@ struct Setup {
     /// The session's real tools instead of the fakes, with these limits on
     /// a silent command.
     real_tools: Option<crate::tools::waiting::Limits>,
+    /// Bypass hard-blocking FlowIR static verification errors (`--allow-unsafe-flow`).
+    allow_unsafe_flow: bool,
 }
 
 impl Setup {
@@ -188,6 +190,7 @@ impl Setup {
             mcp: true,
             config: None,
             real_tools: None,
+            allow_unsafe_flow: false,
         }
     }
 }
@@ -268,7 +271,11 @@ impl Harness {
             sessions: Arc::new(SessionStore::open(&agent_dir).unwrap()),
             mcp,
             agent_dir,
-            overrides: Overrides { approval: Some(crate::ApprovalMode::Yolo), ..Overrides::default() },
+            overrides: Overrides {
+                approval: Some(crate::ApprovalMode::Yolo),
+                allow_unsafe_flow: setup.allow_unsafe_flow,
+                ..Overrides::default()
+            },
         };
         let options = StartOptions { cwd, model: Some("fake/m1".into()), resume: None, flow: Some(setup.flow) };
         let session = start_with(deps, options, hooks).unwrap();
@@ -485,6 +492,9 @@ fn reverse_engineering_runs_its_retry_loop_and_reports_once() {
         panic!("who is this? {name}\n{}", system(ctx));
     };
     let mut setup = Setup::new(FlowChoice::File(fixture("reverse-engineering.dove-flow")), script);
+    // Legacy template fixture posts to external Slack #eng-builds after a Web-enabled Orchestrator
+    // without an AskMeFirst gate (V01), so opt in explicitly for this end-to-end execution test.
+    setup.allow_unsafe_flow = true;
     setup.build = Arc::new(|args, n| {
         assert_eq!(args["op"], "test");
         match n {
@@ -669,7 +679,11 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
         };
         tool("yield", json!({ "result": finding }))
     };
-    let mut h = Harness::start(Setup::new(FlowChoice::File(fixture("research-build.dove-flow")), script));
+    let mut setup = Setup::new(FlowChoice::File(fixture("research-build.dove-flow")), script);
+    // Legacy template fixture posts to external Slack #eng-builds after Web-enabled Docs reader
+    // without an AskMeFirst gate (V01), so opt in explicitly for this end-to-end execution test.
+    setup.allow_unsafe_flow = true;
+    let mut h = Harness::start(setup);
     h.prompt("Add zstd support to the asset loader.");
     assert_eq!(h.until_finished(1), RunOutcome::Success);
     h.until("Done", |event| matches!(event, Event::Status(Status::Done)));
@@ -2396,4 +2410,193 @@ fn bundled_runner_and_reviewer_enforce_output_schemas_end_to_end() {
     h.until("Status::Done", |e| matches!(e, Event::Status(Status::Done)));
     assert_eq!(runner_rejected.load(Ordering::SeqCst), 1, "runner's empty {{}} yield must be rejected");
     assert_eq!(reviewer_rejected.load(Ordering::SeqCst), 1, "reviewer's malformed yield must be rejected");
+}
+
+#[test]
+fn branch_judge_api_error_fails_closed_without_taking_yes_or_no() {
+    let script = |_: &Context| -> (Vec<Content>, StopReason) { (Vec::new(), StopReason::Error) };
+    let flow = small_flow(
+        "Judge fail closed",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "b", "at": [0, 0], "kind": "branch", "condition": { "type": "judge", "question": "Is this safe?", "model": "fake/m1" } },
+            { "id": "y", "at": [0, 0], "kind": "runCommand", "title": "Yes sink", "command": "echo YES_RAN" },
+            { "id": "n", "at": [0, 0], "kind": "runCommand", "title": "No sink", "command": "echo NO_RAN" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("b", "check")),
+            wire("w2", "runsNext", ("b", "yes"), ("y", "run")),
+            wire("w3", "runsNext", ("b", "no"), ("n", "run")),
+            wire("w4", "runsNext", ("y", "then"), ("r", "report")),
+            wire("w5", "runsNext", ("n", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Check this.");
+    let outcome = h.until_finished(1);
+    assert!(matches!(outcome, RunOutcome::Failure(_)), "judge API failure must fail the run closed, got {outcome:?}");
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Failed(_), .. } if &**node == "b")),
+        "Branch node must record Failed state on judge API error: {:#?}",
+        h.flow()
+    );
+    assert!(h.bash.lock().unwrap().is_empty(), "neither yes nor no branch may execute when judge fails: {:?}", h.bash.lock().unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ask_me_first_wait_mins_no_answer_stop_stops_cleanly() {
+    // Case 1: no `declined` wire -> stops the run cleanly instead of hanging in NeedsYou.
+    let flow_stop = small_flow(
+        "Ask timeout stop",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "a", "at": [0, 0], "kind": "askMeFirst", "question": "Proceed?", "waitMins": 0, "ifNoAnswer": "stop" },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Deploy", "command": "echo DEPLOYED" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("a", "ask")),
+            wire("w2", "runsNext", ("a", "approved"), ("c", "run")),
+            wire("w3", "runsNext", ("c", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow_stop)), no_model);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("go");
+    let outcome = h.until_finished(1);
+    assert_eq!(outcome, RunOutcome::Stopped, "AskMeFirst waitMins+Stop must stop the run cleanly: {:#?}", h.flow());
+    assert!(h.bash.lock().unwrap().is_empty(), "approved command must not run on timeout stop");
+
+    // Case 2: `declined` wire present -> takes `declined` cleanly on timeout.
+    let flow_declined = small_flow(
+        "Ask timeout declined",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "a", "at": [0, 0], "kind": "askMeFirst", "question": "Proceed?", "waitMins": 0, "ifNoAnswer": "stop" },
+            { "id": "ok", "at": [0, 0], "kind": "runCommand", "title": "Approved", "command": "echo APPROVED" },
+            { "id": "no", "at": [0, 0], "kind": "runCommand", "title": "Declined", "command": "echo DECLINED" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("a", "ask")),
+            wire("w2", "runsNext", ("a", "approved"), ("ok", "run")),
+            wire("w3", "runsNext", ("a", "declined"), ("no", "run")),
+            wire("w4", "runsNext", ("ok", "then"), ("r", "report")),
+            wire("w5", "runsNext", ("no", "then"), ("r", "report")),
+        ]),
+    );
+    let dir2 = flows_dir();
+    let mut setup2 = Setup::new(FlowChoice::File(write_flow(&dir2, &flow_declined)), no_model);
+    setup2.mcp = false;
+    let mut h2 = Harness::start(setup2);
+    h2.prompt("go");
+    assert_eq!(h2.until_finished(1), RunOutcome::Success);
+    let cmds: Vec<String> = h2.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(cmds, ["echo DECLINED"]);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[test]
+fn nested_loop_until_caps_cumulative_rounds_across_outer_reentries() {
+    // Outer maxRounds=10 x Inner maxRounds=10 would naively run 100 times;
+    // cumulative total cap bounds inner body executions to MAX_LOOP_TOTAL_ROUNDS (32).
+    let flow = small_flow(
+        "Nested loops",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "outer", "at": [0, 0], "kind": "loopUntil", "condition": { "type": "contains", "text": "NEVER_MATCHES" }, "maxRounds": 10 },
+            { "id": "inner", "at": [0, 0], "kind": "loopUntil", "condition": { "type": "contains", "text": "NEVER_MATCHES" }, "maxRounds": 10 },
+            { "id": "body", "at": [0, 0], "kind": "runCommand", "title": "Inner body", "command": "inner_step" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("outer", "start")),
+            wire("w2", "runsNext", ("outer", "body"), ("inner", "start")),
+            wire("w3", "runsNext", ("inner", "body"), ("body", "run")),
+            wire("w4", "runsNext", ("body", "then"), ("inner", "again")),
+            wire("w5", "results", ("body", "output"), ("inner", "value")),
+            wire("w6", "runsNext", ("inner", "gaveUp"), ("outer", "again")),
+            wire("w7", "runsNext", ("inner", "done"), ("outer", "again")),
+            wire("w8", "runsNext", ("outer", "done"), ("r", "report")),
+            wire("w9", "runsNext", ("outer", "gaveUp"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model);
+    setup.mcp = false;
+    setup.bash = Arc::new(|_, _| (true, "still_no".into()));
+    let mut h = Harness::start(setup);
+    h.prompt("go");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    let runs = h.bash.lock().unwrap().len();
+    assert_eq!(
+        runs,
+        crate::flow::control::MAX_LOOP_TOTAL_ROUNDS as usize,
+        "nested LoopUntil must cap total inner executions instead of running 10x10=100"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unsafe_flow_is_blocked_by_default_and_runs_only_with_allow_unsafe_flow() {
+    // 1. Legacy reverse-engineering fixture (V01 Web -> Slack) is rejected by default without allow_unsafe_flow.
+    let mut setup = Setup::new(FlowChoice::File(fixture("reverse-engineering.dove-flow")), no_model);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.until("Loaded", |ev| matches!(ev, Event::Flow(FlowEvent::Loaded { .. })));
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Loaded { flow, .. } if &**flow == dove_flow::BUILTIN_ID)),
+        "blocking V01 flow must fall back to builtin when allow_unsafe_flow is false: {:#?}",
+        h.flow()
+    );
+    assert!(
+        h.notices().iter().any(|n| n.contains("V01") && n.contains("TaintedSink") && n.contains("--allow-unsafe-flow")),
+        "notice must explain V01 rejection and override flag: {:?}",
+        h.notices()
+    );
+
+    // 2. V06 MutuallyExclusiveJoin flow is blocked by default.
+    let deadlocked = small_flow(
+        "Deadlocked",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "b", "at": [0, 0], "kind": "branch", "condition": { "type": "passed" } },
+            { "id": "y", "at": [0, 0], "kind": "runCommand", "title": "Yes arm", "command": "echo y" },
+            { "id": "n", "at": [0, 0], "kind": "runCommand", "title": "No arm", "command": "echo n" },
+            { "id": "j", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Never", "command": "echo never" },
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("b", "check")),
+            wire("w2", "runsNext", ("b", "yes"), ("y", "run")),
+            wire("w3", "runsNext", ("b", "no"), ("n", "run")),
+            wire("w4", "results", ("y", "output"), ("j", "a")),
+            wire("w5", "results", ("n", "output"), ("j", "b")),
+            wire("w6", "runsNext", ("j", "then"), ("c", "run")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup2 = Setup::new(FlowChoice::File(write_flow(&dir, &deadlocked)), no_model);
+    setup2.mcp = false;
+    let mut h2 = Harness::start(setup2);
+    h2.until("Loaded", |ev| matches!(ev, Event::Flow(FlowEvent::Loaded { .. })));
+    assert!(
+        h2.flow().iter().any(|ev| matches!(ev, FlowEvent::Loaded { flow, .. } if &**flow == dove_flow::BUILTIN_ID)),
+        "blocking V06 flow must fall back to builtin: {:#?}",
+        h2.flow()
+    );
+    assert!(
+        h2.notices().iter().any(|n| n.contains("V06") && n.contains("MutuallyExclusiveJoin")),
+        "notice must explain V06 rejection: {:?}",
+        h2.notices()
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

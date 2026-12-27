@@ -15,8 +15,9 @@ use std::{
 };
 
 use dove_flow::{
-    AgentNode, Builtin, Definition, Flow, FlowLimits, Graph, McpGrant, McpGrants, NodeKind, Problem, Severity, TalkMode, ToolGrants,
-    WireKind,
+    AgentNode, Builtin, Definition, Flow, FlowLimits, Graph, McpGrant, McpGrants, NodeId, NodeKind, Problem, Severity, SwarmId, TalkMode,
+    Target, ToolGrants, WireKind,
+    verify::{ProofReport, VerifyPolicy, Violation, ViolationTier, verify_flow},
 };
 
 use super::{NodePath, TalkPolicy};
@@ -52,6 +53,19 @@ pub(crate) struct Compiled {
     /// wire lets `caller` ask its parent `asked` back (with no forward `hands`
     /// wire from `caller` to `asked`).
     pub ask_backs: HashSet<(NodePath, NodePath)>,
+    /// Static FlowIR verification report computed when this flow was compiled.
+    pub verification: ProofReport,
+    /// True when compiled with `--allow-unsafe-flow` / [`CompileOptions::allow_unsafe`].
+    pub allow_unsafe: bool,
+}
+
+/// Options controlling static safety verification during flow compilation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompileOptions {
+    /// Allow compilation even when static FlowIR verification reports hard-blocking
+    /// errors (V01 tainted sink, V03 shared-worktree writers, V06 provable deadlock).
+    /// Structural validation errors still fail compilation.
+    pub allow_unsafe: bool,
 }
 
 /// One agent node as the spawner runs its copies.
@@ -173,27 +187,93 @@ pub(crate) fn definition(def: &AgentDef) -> Definition {
     }
 }
 
+/// Convert static FlowIR verification findings into [`Problem`] entries using the
+/// tiered enforcement policy: hard-blocking violations (V01, V03, V06) are `Error`
+/// unless `allow_unsafe` is set; advisory diagnostics are always `Warning`.
+pub(crate) fn verify_problems(flow: &Flow, allow_unsafe: bool) -> (ProofReport, Vec<Problem>) {
+    let report = verify_flow(flow, VerifyPolicy::default());
+    let problems = report
+        .violations
+        .iter()
+        .map(|violation| {
+            let blocking = violation.tier(flow) == ViolationTier::Blocking;
+            let severity = if blocking && !allow_unsafe { Severity::Error } else { Severity::Warning };
+            let target = |id: &NodeId| -> Target {
+                if let Some((prefix, inner)) = id.as_str().rsplit_once('/') {
+                    let scope = flow.swarms.contains_key(&SwarmId::new(prefix)).then(|| SwarmId::new(prefix));
+                    Target::Node { scope, node: NodeId::new(inner) }
+                } else {
+                    Target::Node { scope: None, node: id.clone() }
+                }
+            };
+            let at = match violation {
+                Violation::TaintedSink { sink, .. }
+                | Violation::MissingApprovalDominance { sink, .. }
+                | Violation::StaleTestWitness { sink, .. } => vec![target(sink)],
+                Violation::ApprovalReplay { gate, .. } => vec![target(gate)],
+                Violation::AliasedWorktree { parallel, .. } => vec![target(parallel)],
+                Violation::MutuallyExclusiveJoin { join, .. } => vec![target(join)],
+                Violation::HeadlessBudgetPause { trigger, .. } => vec![target(trigger)],
+            };
+            let message = if blocking {
+                let prefix = if allow_unsafe { "Flow verification override" } else { "Flow verification failed" };
+                let hint = if allow_unsafe { "" } else { " Pass --allow-unsafe-flow to override." };
+                format!("{prefix} [{}] ({violation}).{hint}", violation.code())
+            } else {
+                format!("Flow verification advisory [{}] ({violation}).", violation.code())
+            };
+            Problem { code: violation.code(), severity, at, message }
+        })
+        .collect();
+    (report, problems)
+}
+
 /// Compile `flow` against the discovered agent definitions (nodes based on
 /// one take its prompt, tools, schema and MCP flag when they leave them
-/// blank) and the routing; the structural errors when it can't run.
+/// blank) and the routing; the structural and hard-blocking verification
+/// errors when it can't run.
+#[allow(dead_code)] // Convenience default-strict entry point used by unit tests and callers.
 pub(crate) fn compile(flow: &Flow, definitions: &[AgentDef], routing: Routing) -> Result<Compiled, Vec<Problem>> {
+    compile_with(flow, definitions, routing, CompileOptions::default())
+}
+
+/// Compile `flow` with explicit [`CompileOptions`] (e.g. `allow_unsafe`).
+pub(crate) fn compile_with(
+    flow: &Flow,
+    definitions: &[AgentDef],
+    routing: Routing,
+    options: CompileOptions,
+) -> Result<Compiled, Vec<Problem>> {
     let errors: Vec<Problem> = dove_flow::validate(flow).into_iter().filter(|problem| problem.severity == Severity::Error).collect();
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(build(flow, definitions, routing, false))
+    let (verification, verify_issues) = verify_problems(flow, options.allow_unsafe);
+    let blocking: Vec<Problem> = verify_issues.into_iter().filter(|problem| problem.severity == Severity::Error).collect();
+    if !blocking.is_empty() {
+        return Err(blocking);
+    }
+    Ok(build(flow, definitions, routing, false, verification, options.allow_unsafe))
 }
 
 /// The built-in flow for this session's definitions, compiled: today's Flock.
 pub(crate) fn builtin(definitions: &[AgentDef], routing: Routing) -> Compiled {
     let defs: Vec<Definition> = definitions.iter().map(definition).collect();
     let flow = dove_flow::default_flow(&defs, routing == Routing::Mixed);
-    build(&flow, definitions, routing, true)
+    let verification = ProofReport { violations: Vec::new(), tainted_nodes: BTreeMap::new(), dominators: BTreeMap::new() };
+    build(&flow, definitions, routing, true, verification, false)
 }
 
 /// `verbatim`: every node based on a definition runs it unchanged (the
 /// built-in flow, generated from them).
-fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: bool) -> Compiled {
+fn build(
+    flow: &Flow,
+    definitions: &[AgentDef],
+    _routing: Routing,
+    verbatim: bool,
+    verification: ProofReport,
+    allow_unsafe: bool,
+) -> Compiled {
     let mut scopes = Vec::new();
     collect_scopes(flow, &flow.graph, "", &mut scopes, 0);
     let (mode, entry) = entry_of(flow);
@@ -272,7 +352,7 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
     }
     ask_backs.retain(|pair| !forward_hands.contains(pair));
     let talk = (flow.talk == TalkMode::Wired).then(|| Arc::new(talk));
-    Compiled { flow: Arc::new(flow.clone()), mode, entry, agents, limits: flow.limits.clone(), talk, ask_backs }
+    Compiled { flow: Arc::new(flow.clone()), mode, entry, agents, limits: flow.limits.clone(), talk, ask_backs, verification, allow_unsafe }
 }
 
 /// Every graph of the flow with its path prefix (`""`, `"s1/"`, …): the top

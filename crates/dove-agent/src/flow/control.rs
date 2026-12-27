@@ -19,6 +19,9 @@ use crate::agent_loop::Inbox;
 
 /// How often a wait for the user looks at its abort signal.
 const POLL: Duration = Duration::from_millis(100);
+/// Maximum cumulative executions of any single `LoopUntil` node across outer
+/// loop re-entries (guards against exponential blowup in nested loops).
+pub(super) const MAX_LOOP_TOTAL_ROUNDS: u32 = 32;
 /// Ask me first shows this much of its context.
 const CONTEXT_CHARS: usize = 1500;
 const APPROVE: &str = "approve";
@@ -28,6 +31,12 @@ const CHANGE: &str = "change";
 /// A choice: `choice:<index>`.
 const CHOICE: &str = "choice:";
 const TYPED: &str = "typed";
+
+fn fail_judge(run: &FlowRun, path: &NodePath, error: &str) {
+    run.set_node(path, NodeState::Failed(error.into()), None);
+    run.record(Ev::Node { node: path.to_string(), mark: Mark::Failed, detail: Some(error.to_owned()) });
+    run.fail(format!("{}: {error}", run.title(path)));
+}
 
 /// Branch: `yes` or `no` by `condition` on its `value` (else the token).
 pub(super) fn branch(
@@ -39,7 +48,13 @@ pub(super) fn branch(
 ) -> Vec<(String, Payload)> {
     run.set_node(path, NodeState::Running, None);
     let value = value_of(run, path, token);
-    let (yes, reason) = verdict(run, condition, &value, abort);
+    let (yes, reason) = match verdict(run, condition, &value, abort) {
+        Ok(result) => result,
+        Err(error) => {
+            fail_judge(run, path, &error);
+            return Vec::new();
+        }
+    };
     run.set_node(path, NodeState::Done, Some(if yes { "yes".into() } else { "no".into() }));
     let out = if yes { "yes" } else { "no" };
     // The record keeps why (a replay's "Enough? said no · the table isn't explained").
@@ -55,7 +70,8 @@ pub(super) fn branch(
 }
 
 /// Loop until: `start` begins round 1 (`body`); each `again` checks the
-/// condition: `done`, another round, or `gaveUp` after `max_rounds`.
+/// condition: `done`, another round, or `gaveUp` after `max_rounds` (or
+/// once cumulative executions across nested outer loops hit the cap).
 pub(super) fn loop_until(
     run: &FlowRun,
     path: &NodePath,
@@ -66,14 +82,27 @@ pub(super) fn loop_until(
     abort: &AbortSignal,
 ) -> Vec<(String, Payload)> {
     let max = max_rounds.max(1);
+    let max_total = MAX_LOOP_TOTAL_ROUNDS.max(u32::from(max));
     let out = |port: &str, payload: Payload| vec![(port.to_owned(), Payload { from: Some(path.clone()), ..payload })];
     if port != "again" {
+        let total = run.bump_loop_total(path);
+        if total > max_total {
+            run.set_node(path, NodeState::Done, Some(format!("gave up after {max_total} total rounds across nested loops")));
+            return out("gaveUp", token.clone());
+        }
         run.round(path, Some(1));
         run.set_node(path, NodeState::Running, Some(format!("round 1 of {max}")));
         return out("body", token.clone());
     }
     let value = value_of(run, path, token);
-    if holds(run, condition, &value, abort) {
+    let passed = match holds(run, condition, &value, abort) {
+        Ok(passed) => passed,
+        Err(error) => {
+            fail_judge(run, path, &error);
+            return Vec::new();
+        }
+    };
+    if passed {
         let round = run.round(path, None);
         run.set_node(path, NodeState::Done, Some(format!("done in round {round} of {max}")));
         return out("done", value);
@@ -81,6 +110,11 @@ pub(super) fn loop_until(
     let round = run.round(path, None);
     if round >= max {
         run.set_node(path, NodeState::Done, Some(format!("gave up after {max} rounds")));
+        return out("gaveUp", value);
+    }
+    let total = run.bump_loop_total(path);
+    if total > max_total {
+        run.set_node(path, NodeState::Done, Some(format!("gave up after {max_total} total rounds across nested loops")));
         return out("gaveUp", value);
     }
     run.round(path, Some(round + 1));
@@ -93,9 +127,8 @@ pub(super) fn loop_until(
 /// typed answer) goes on through `approved`; Change… sends one step back
 /// with your note, which runs it again and so reaches this node again; Stop
 /// goes through `declined` when it is wired, else stops the run (what was
-/// done is kept). Past `wait_mins` it either goes on as approved or pauses
-/// ("Stopped: no answer in 1 hour") and still takes an answer. Without
-/// anyone to ask, it stops.
+/// done is kept). Past `wait_mins` it either goes on as approved or stops
+/// cleanly ("no answer in 1 hour"). Without anyone to ask, it stops.
 pub(super) fn ask_me_first(
     run: &FlowRun,
     path: &NodePath,
@@ -220,7 +253,8 @@ pub(super) fn ask_me_first(
 }
 
 /// [`ask`], for an Ask me node that waits at most `wait`: then it goes on
-/// as approved, or says it stopped waiting and keeps the question open.
+/// as approved (`NoAnswer::Approve`), or withdraws the question and stops
+/// cleanly (`NoAnswer::Stop`).
 fn ask_for(
     run: &FlowRun,
     approval: Approval,
@@ -235,9 +269,10 @@ fn ask_for(
     let (reply, answers) = mpsc::channel::<Inbox>();
     desk.request(approval, reply);
     let deadline = Instant::now() + wait;
-    let mut timed_out = false;
     loop {
-        match answers.recv_timeout(POLL) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = remaining.min(POLL);
+        match answers.recv_timeout(timeout) {
             Ok(Inbox::Ui(Command::Respond { approval, option })) if approval == id => return Some(option.to_string()),
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -245,15 +280,18 @@ fn ask_for(
                     desk.withdraw(&id);
                     return None;
                 }
-                if !timed_out && Instant::now() >= deadline {
-                    timed_out = true;
+                if Instant::now() >= deadline {
+                    desk.withdraw(&id);
                     if no_answer == NoAnswer::Approve {
-                        desk.withdraw(&id);
                         return Some(APPROVE.to_owned());
                     }
-                    let why = format!("no answer in {}", runs::took(wait.as_millis() as u64, true).replace('m', " min"));
-                    run.record(Ev::Paused { node: path.to_string(), reason: why.clone(), detail: String::new() });
-                    run.set_node(path, NodeState::NeedsYou, Some(why));
+                    let why = if wait.is_zero() {
+                        "no answer (timed out)".to_owned()
+                    } else {
+                        format!("no answer in {}", runs::took(wait.as_millis() as u64, true).replace('m', " min"))
+                    };
+                    run.record(Ev::Paused { node: path.to_string(), reason: why, detail: String::new() });
+                    return None;
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
@@ -288,20 +326,20 @@ fn value_of(run: &FlowRun, path: &NodePath, token: &Payload) -> Payload {
     run.latest(path, "value").unwrap_or_else(|| token.clone())
 }
 
-/// Whether `condition` holds for `value`.
-pub(super) fn holds(run: &FlowRun, condition: &Condition, value: &Payload, abort: &AbortSignal) -> bool {
-    verdict(run, condition, value, abort).0
+/// Whether `condition` holds for `value`; returns `Err` when an LLM judge fails.
+pub(super) fn holds(run: &FlowRun, condition: &Condition, value: &Payload, abort: &AbortSignal) -> Result<bool, String> {
+    verdict(run, condition, value, abort).map(|(yes, _)| yes)
 }
 
-/// Whether `condition` holds, and why when a model judged it.
-fn verdict(run: &FlowRun, condition: &Condition, value: &Payload, abort: &AbortSignal) -> (bool, Option<String>) {
+/// Whether `condition` holds, and why when a model judged it; fails closed on judge errors.
+fn verdict(run: &FlowRun, condition: &Condition, value: &Payload, abort: &AbortSignal) -> Result<(bool, Option<String>), String> {
     match condition {
-        Condition::Passed => (value.ok.unwrap_or(true), None),
-        Condition::Contains { text } => (value.text.to_lowercase().contains(&text.to_lowercase()), None),
-        Condition::Field { path, equals } => (field(value, path).is_some_and(|found| same(&found, equals)), None),
+        Condition::Passed => Ok((value.ok.unwrap_or(true), None)),
+        Condition::Contains { text } => Ok((value.text.to_lowercase().contains(&text.to_lowercase()), None)),
+        Condition::Field { path, equals } => Ok((field(value, path).is_some_and(|found| same(&found, equals)), None)),
         Condition::Judge { question, model } => {
-            let (yes, reason) = judge(run, question, model, value, abort);
-            (yes, Some(reason))
+            let (yes, reason) = judge(run, question, model, value, abort)?;
+            Ok((yes, Some(reason)))
         }
     }
 }
@@ -338,16 +376,17 @@ fn same(found: &Json, wanted: &Json) -> bool {
 }
 
 /// The light model answers `question` about the value, yes or no; its cost
-/// is the run's. A request that fails counts as no.
-fn judge(run: &FlowRun, question: &str, model: &str, value: &Payload, abort: &AbortSignal) -> (bool, String) {
+/// is the run's. A request that fails returns `Err` so the caller fails closed
+/// rather than taking `yes` or `no`.
+fn judge(run: &FlowRun, question: &str, model: &str, value: &Payload, abort: &AbortSignal) -> Result<(bool, String), String> {
     let system = "You check one thing in an automated flow. Read the question and the value, then answer yes or no as \
                   the first word, then one short sentence saying why (what is missing or wrong when no).";
     let user = format!("Question: {question}\n\nValue:\n{}", tail(value.text.trim(), 20_000));
     match report::light_as(run, model, system, &user, abort) {
-        Ok(answer) => parse_verdict(&answer),
+        Ok(answer) => Ok(parse_verdict(&answer)),
         Err(error) => {
             log::warn!("flow judge failed: {error}");
-            (false, format!("The check couldn't run: {error}"))
+            Err(format!("The check couldn't run: {error}"))
         }
     }
 }

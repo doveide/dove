@@ -191,6 +191,8 @@ struct State {
     joins: HashMap<NodePath, BTreeMap<String, Payload>>,
     /// Loop until: the round each loop is in.
     rounds: HashMap<NodePath, u8>,
+    /// Loop until: cumulative total executions per loop node across outer re-entries.
+    loop_totals: HashMap<NodePath, u32>,
     /// Retries taken on back-edges outside a continuation.
     retries: HashMap<Arc<str>, u8>,
     /// Steps whose paused copy you sent back to the step before it ("Have
@@ -412,6 +414,14 @@ impl FlowRun {
             budget_usd: self.budget.limit(),
         });
         let trigger = self.trigger.clone();
+        if let Some(reason) = self.verification_block_reason() {
+            self.enter(&trigger);
+            self.lock().reached.insert(trigger.clone());
+            self.set_node(&trigger, NodeState::Failed(reason.as_str().into()), None);
+            self.fail(reason);
+            self.leave(&trigger);
+            return;
+        }
         self.enter(&trigger);
         self.lock().reached.insert(trigger.clone());
         self.set_node(&trigger, NodeState::Done, None);
@@ -1838,6 +1848,31 @@ impl FlowRun {
             *round = set;
         }
         *round
+    }
+
+    /// Loop until: increment and return cumulative total executions of `node`
+    /// across nested outer loop re-entries.
+    pub(super) fn bump_loop_total(&self, node: &NodePath) -> u32 {
+        let mut state = self.lock();
+        let total = state.loop_totals.entry(node.clone()).or_insert(0);
+        *total = total.saturating_add(1);
+        *total
+    }
+
+    /// Defense-in-depth runtime check: if a compiled non-builtin flow still carries
+    /// hard-blocking static verification violations without `allow_unsafe`, refuse
+    /// to fire its trigger tokens.
+    fn verification_block_reason(&self) -> Option<String> {
+        if self.compiled.is_builtin() || self.compiled.allow_unsafe {
+            return None;
+        }
+        if !self.compiled.verification.has_blocking_violations(&self.compiled.flow) {
+            return None;
+        }
+        let (_, problems) = super::compile::verify_problems(&self.compiled.flow, false);
+        let msg =
+            problems.iter().filter(|p| p.severity == dove_flow::Severity::Error).map(|p| p.message.as_str()).collect::<Vec<_>>().join(" ");
+        Some(if msg.is_empty() { "Flow verification failed: blocking safety violation detected.".to_owned() } else { msg })
     }
 
     /// An activation failed with nothing wired to take the failure.

@@ -453,3 +453,23 @@ fn self_delegation_nested_yields_abort_and_panic_are_safe() {
     drop(other);
     assert_eq!(gates.running(&worker), (0, 0));
 }
+
+/// When `OnBudget::Pause` (the default) hits its limit with `desk == None`
+/// (headless / background execution with no interactive UI), the run must
+/// stop cleanly with a clear error instead of deadlocking forever in `wait()`.
+#[test]
+fn headless_on_budget_pause_stops_cleanly_instead_of_deadlocking() {
+    let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+    let sink = events.clone();
+    let emit: Emit = Arc::new(move |event| sink.lock().unwrap().push(event));
+    // Default OnBudget::Pause (do NOT call stop_at_limit()) and desk == None.
+    let budget = Arc::new(Budget::new("run-headless".into(), "Headless flow".into(), Some(1.0), emit, None));
+    assert_eq!(budget.charge(Some(&"n1".into()), 1.25), BudgetState::Paused);
+    assert!(budget.stopped(), "headless OnBudget::Pause must stop when budget is exceeded");
+    assert!(!budget.paused(), "headless OnBudget::Pause must not stay paused waiting for a nonexistent desk");
+    assert!(!budget.stopped_by_you());
+    let Admit::Stop(why) = budget.try_reserve(0.1) else { panic!("expected Admit::Stop when headless budget exhausted") };
+    assert!(why.contains("budget") && why.contains("no interactive UI"), "unexpected stop message: {why}");
+    let wait_err = budget.wait(&AbortSignal::default()).expect_err("wait() must return Err immediately rather than deadlocking");
+    assert_eq!(wait_err, why);
+}
