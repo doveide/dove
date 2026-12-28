@@ -780,9 +780,10 @@ pub fn failure(status: &Status, agents: &[Subagent]) -> Option<Failure> {
 /// stopped (Stop, "Stop, keep changes") while it ran.
 const ABORTED: &str = "Aborted.";
 
-/// Whether an agent with `status` was cut off by its task's stop.
+/// Whether an agent with `status` was stopped (by the user's Stop on the
+/// agent or its task, or settled after dove closed).
 pub fn aborted(status: &Status) -> bool {
-    matches!(status, Status::Failed(error) if &**error == ABORTED)
+    matches!(status, Status::Idle) || matches!(status, Status::Failed(error) if &**error == ABORTED)
 }
 
 /// A subagent's role, by the agent definition it runs.
@@ -806,14 +807,64 @@ pub struct PlanRow {
     pub agent: Option<usize>,
     /// The role the step names, when it leads with one.
     pub role: Option<Role>,
+    /// Nesting depth under the lead: 0 for lead steps and direct children,
+    /// 1 for grandchildren, and so on.
+    pub depth: usize,
+}
+
+fn agent_plan_status(status: &Status) -> PlanStatus {
+    match status {
+        Status::Done | Status::Exited => PlanStatus::Done,
+        Status::Working | Status::NeedsYou | Status::Starting => PlanStatus::InProgress,
+        _ => PlanStatus::Pending,
+    }
+}
+
+fn push_descendants(
+    parent: usize,
+    depth: usize,
+    agents: &[Subagent],
+    children: &[Vec<usize>],
+    taken: &mut [bool],
+    rows: &mut Vec<PlanRow>,
+) {
+    for &child in &children[parent] {
+        if taken[child] {
+            continue;
+        }
+        taken[child] = true;
+        let agent = &agents[child];
+        rows.push(PlanRow {
+            text: first_line(&agent.task),
+            status: agent_plan_status(&agent.status),
+            agent: Some(child),
+            role: None,
+            depth,
+        });
+        push_descendants(child, depth + 1, agents, children, taken, rows);
+    }
 }
 
 /// The plan's steps with their agents: the latest plan in the transcript,
-/// each step matched to the agent started for it (a step that leads with
-/// its role, "Reviewer: check the fallback order", or one whose text is
-/// the agent's task), then the lead's direct agents no step names, each as
-/// a step of its own.
+/// each step matched to the direct agent started for it (a step that leads
+/// with its role, "Reviewer: check the fallback order", or one whose text is
+/// the agent's task), then any remaining direct agents, with each agent's
+/// nested descendants flattened immediately beneath it at increasing `depth`.
 pub fn plan_rows(items: &[Item], agents: &[Subagent]) -> Vec<PlanRow> {
+    let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(agents.len());
+    for (ix, agent) in agents.iter().enumerate() {
+        by_name.entry(agent.id.as_ref()).or_insert(ix);
+        by_name.entry(agent.name.as_str()).or_insert(ix);
+    }
+    let mut parent_ix: Vec<Option<usize>> = vec![None; agents.len()];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); agents.len()];
+    for (ix, agent) in agents.iter().enumerate() {
+        if let Some(parent) = agent.parent.as_deref().and_then(|name| by_name.get(name).copied()).filter(|&parent| parent != ix) {
+            parent_ix[ix] = Some(parent);
+            children[parent].push(ix);
+        }
+    }
+
     let mut taken = vec![false; agents.len()];
     // Each agent's task as `same_task` compares it, made once: a long plan
     // compares every step with every agent.
@@ -822,31 +873,53 @@ pub fn plan_rows(items: &[Item], agents: &[Subagent]) -> Vec<PlanRow> {
     for entry in latest_plan(items) {
         let (text, agent, role) = match role_prefix(&entry.text) {
             Some((role, rest)) => {
-                let agent = (0..agents.len()).find(|&ix| !taken[ix] && agent_role(&agents[ix]) == role);
+                let agent = (0..agents.len()).find(|&ix| !taken[ix] && parent_ix[ix].is_none() && agent_role(&agents[ix]) == role);
                 (rest.to_string(), agent, Some(role))
             }
             None => {
                 let step = plain_line(&entry.text);
-                let agent = (0..agents.len())
-                    .find(|&ix| !taken[ix] && same_task(&step, asked[ix].get_or_insert_with(|| plain_line(&agents[ix].task))));
+                let agent = (0..agents.len()).find(|&ix| {
+                    !taken[ix] && parent_ix[ix].is_none() && same_task(&step, asked[ix].get_or_insert_with(|| plain_line(&agents[ix].task)))
+                });
                 (entry.text.trim().to_string(), agent, None)
             }
         };
         if let Some(ix) = agent {
             taken[ix] = true;
         }
-        rows.push(PlanRow { text, status: entry.status, agent, role });
+        rows.push(PlanRow { text, status: entry.status, agent, role, depth: 0 });
+        if let Some(ix) = agent {
+            push_descendants(ix, 1, agents, &children, &mut taken, &mut rows);
+        }
     }
     for (ix, agent) in agents.iter().enumerate() {
-        if taken[ix] || agent.parent.is_some() {
+        if taken[ix] || parent_ix[ix].is_some() {
             continue;
         }
-        let status = match agent.status {
-            Status::Done | Status::Exited => PlanStatus::Done,
-            Status::Working | Status::NeedsYou | Status::Starting => PlanStatus::InProgress,
-            _ => PlanStatus::Pending,
-        };
-        rows.push(PlanRow { text: first_line(&agent.task), status, agent: Some(ix), role: None });
+        taken[ix] = true;
+        rows.push(PlanRow {
+            text: first_line(&agent.task),
+            status: agent_plan_status(&agent.status),
+            agent: Some(ix),
+            role: None,
+            depth: 0,
+        });
+        push_descendants(ix, 1, agents, &children, &mut taken, &mut rows);
+    }
+    // Any remaining agents belong to a parent cycle: emit them cleanly without losing them.
+    for (ix, agent) in agents.iter().enumerate() {
+        if taken[ix] {
+            continue;
+        }
+        taken[ix] = true;
+        rows.push(PlanRow {
+            text: first_line(&agent.task),
+            status: agent_plan_status(&agent.status),
+            agent: Some(ix),
+            role: None,
+            depth: 0,
+        });
+        push_descendants(ix, 1, agents, &children, &mut taken, &mut rows);
     }
     rows
 }
@@ -2517,7 +2590,7 @@ mod tests {
             ("Tester: Try it on a big file", PlanStatus::Pending),
         ])];
         let rows = plan_rows(&items, &agents);
-        let row = |text: &str, status, agent, role| PlanRow { text: text.into(), status, agent, role };
+        let row = |text: &str, status, agent, role| PlanRow { text: text.into(), status, agent, role, depth: 0 };
         assert_eq!(
             rows,
             [
@@ -2572,6 +2645,40 @@ mod tests {
         let rows = plan_rows(&[plan(&[("Fix", PlanStatus::Pending)])], &agents);
         assert_eq!(rows[0].agent, None);
         assert_eq!(rows[1].agent, Some(0));
+    }
+
+    #[test]
+    fn plan_rows_flatten_grandchildren_indented_under_their_parent() {
+        let mut child1 = agent("Sub1", "worker", "Parse tokens", Status::Working);
+        child1.parent = Some("Worker1".into());
+        let mut grandchild = agent("Leaf1", "runner", "Run parser tests", Status::Starting);
+        grandchild.parent = Some("Sub1".into());
+        let mut child2 = agent("Sub2", "reviewer", "Check edge cases", Status::Done);
+        child2.parent = Some("Worker1".into());
+        let agents = [
+            agent("Worker1", "worker", "Build parser", Status::Done),
+            child1,
+            agent("Worker2", "worker", "Build lexer", Status::Working),
+            grandchild,
+            child2,
+        ];
+        // Lead plan entries match direct children, not grandchildren spawned by Worker1.
+        let items = [plan(&[("Worker: Build parser", PlanStatus::Done), ("Worker: Build lexer", PlanStatus::InProgress)])];
+        let rows = plan_rows(&items, &agents);
+        let summary: Vec<(&str, usize)> = rows.iter().map(|r| (agents[r.agent.unwrap()].name.as_str(), r.depth)).collect();
+        assert_eq!(summary, [("Worker1", 0), ("Sub1", 1), ("Leaf1", 2), ("Sub2", 1), ("Worker2", 0)]);
+
+        // Without a plan, direct children and their descendants flatten the same way.
+        let without_plan = plan_rows(&[], &agents);
+        let summary: Vec<(&str, usize)> = without_plan.iter().map(|r| (agents[r.agent.unwrap()].name.as_str(), r.depth)).collect();
+        assert_eq!(summary, [("Worker1", 0), ("Sub1", 1), ("Leaf1", 2), ("Sub2", 1), ("Worker2", 0)]);
+
+        // An orphan whose parent isn't listed is still shown rather than dropped.
+        let mut orphan = agent("Orphan", "worker", "Leftover work", Status::Working);
+        orphan.parent = Some("Missing".into());
+        let rows = plan_rows(&[], &[orphan]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].agent, rows[0].depth), (Some(0), 0));
     }
 
     #[test]
@@ -2734,6 +2841,9 @@ mod tests {
         assert_eq!(Outcome::Stopped { files: 0 }.label(), "Stopped");
         assert_eq!(Outcome::Stopped { files: 8 }.label(), "Stopped · 8 files");
         assert!(aborted(&Status::Failed("Aborted.".into())));
+        assert!(aborted(&Status::Idle));
+        assert!(!aborted(&Status::Starting));
+        assert!(!aborted(&Status::Done));
         assert!(!aborted(&Status::Failed("tests fail".into())));
     }
 

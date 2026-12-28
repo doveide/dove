@@ -368,9 +368,12 @@ pub(super) fn is_work(call: &ToolCall) -> bool {
     !hands_out(call) && !hands_in(call) && call.kind != ToolKind::Think && crate::approvals::outcome(call).is_none()
 }
 
-/// Whether a call hands work to agents: a task, or a message to one.
+/// Whether a call hands work to agents: a task, or a message to one. A
+/// failed call stays in the log so the user sees why it failed.
 pub(super) fn hands_out(call: &ToolCall) -> bool {
-    call.kind == ToolKind::Task || (call.kind == ToolKind::Other && (call.title == "message" || call.title.starts_with("message:")))
+    call.status != ToolStatus::Failed
+        && (call.kind == ToolKind::Task
+            || (call.kind == ToolKind::Other && (call.title == "message" || call.title.starts_with("message:"))))
 }
 
 /// Whether a call handed an agent's work back: a `yield` that took (one
@@ -954,5 +957,54 @@ mod tests {
         // Failed shell command keeps its always-shown error body without a redundant chevron.
         assert!(built[5].shows_body, "failed console command still shows body directly");
         assert!(!built[5].opens, "failed console command does not need a redundant toggle");
+    }
+
+    #[test]
+    fn failed_task_and_message_calls_stay_visible_in_work_logs() {
+        let failed_task = failed_call("t1", ToolKind::Task, "task", "Nothing started: solo mode declines spawning workers.");
+        let failed_message = failed_call("m1", ToolKind::Other, "message: Worker1", "@Worker1 is not reachable.");
+        let running_task = Item::Tool(ToolCall {
+            id: ItemId::from("t2"),
+            kind: ToolKind::Task,
+            title: "task".into(),
+            status: ToolStatus::Running,
+            output: String::new(),
+            diff: None,
+            locations: Vec::new(),
+            duration: None,
+            exit: None,
+            input: None,
+            card: None,
+        });
+        let done_message = Item::Tool(ToolCall {
+            id: ItemId::from("m2"),
+            kind: ToolKind::Other,
+            title: "message: Worker1".into(),
+            status: ToolStatus::Done,
+            output: "Sent #1".into(),
+            diff: None,
+            locations: Vec::new(),
+            duration: None,
+            exit: None,
+            input: None,
+            card: None,
+        });
+        let Item::Tool(ref ft) = failed_task else { unreachable!() };
+        let Item::Tool(ref fm) = failed_message else { unreachable!() };
+        let Item::Tool(ref rt) = running_task else { unreachable!() };
+        let Item::Tool(ref dm) = done_message else { unreachable!() };
+        assert!(!super::hands_out(ft), "failed task call must not be hidden");
+        assert!(!super::hands_out(fm), "failed message call must not be hidden");
+        assert!(super::hands_out(rt), "running task call is handed off to the team card");
+        assert!(super::hands_out(dm), "succeeded message call stays hidden from the work log");
+
+        let items = vec![failed_task, failed_message, running_task, done_message];
+        let ended = |_: &ItemId| None;
+        let began = |_: &ItemId| None;
+        let facts = Facts { items: &items, times: &[], working: false, waiting: &[], ended: &ended, began: &began };
+        let built = steps(0..items.len(), &facts);
+        assert_eq!(built.len(), 2, "only the two failed calls should appear as work log steps");
+        assert!(matches!(built[0].end, End::Failed(_)) && built[0].opens);
+        assert!(matches!(built[1].end, End::Failed(_)) && built[1].opens);
     }
 }

@@ -1680,10 +1680,17 @@ impl Hub {
             let name = seat.name.clone();
             let parent = seat.parent;
             let told_to_stop = seat.told_to_stop.load(Ordering::SeqCst);
-            // The parent re-checks what it is waiting on (it may be idle
-            // with nothing left running).
-            if let Some(notify) = parent.and_then(|parent| st.seats.get(&parent)).and_then(|seat| seat.notify.clone()) {
-                notify();
+            // The nearest live ancestor re-checks what it is waiting on (it may
+            // be idle with nothing left running; e.g. the lead when a revived
+            // grandchild finishes after its direct parent had already ended).
+            let mut cursor = parent;
+            while let Some(ancestor) = cursor {
+                let Some(seat) = st.seats.get(&ancestor) else { break };
+                if let Some(notify) = seat.notify.clone() {
+                    notify();
+                    break;
+                }
+                cursor = seat.parent;
             }
             // Work it held goes back on the board.
             if let Some(run_state) = st.runs.get(&run) {
@@ -3077,8 +3084,44 @@ impl Member {
 
     /// A revived worker of this agent rejoins under its saved `name`, failing
     /// if a live seat with that name is already running in the run.
+    #[cfg(test)]
     pub fn try_join_revived(&self, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Result<Arc<Member>, String> {
-        self.hub.try_join_revived(self.key, name, role.trim().trim_start_matches('@'), model, node)
+        self.try_join_revived_under(None, name, role, model, node)
+    }
+
+    /// Like [`Self::try_join_revived`], seating the revived worker under
+    /// `parent_name` in the same run when given (used when reviving an ended
+    /// grandchild from the lead so it keeps its original parent seat on the
+    /// bus). Falls back to `self` when `parent_name` is `None` or has no seat
+    /// in this run.
+    pub fn try_join_revived_under(
+        &self,
+        parent_name: Option<&str>,
+        name: &str,
+        role: &str,
+        model: &str,
+        node: Option<NodePath>,
+    ) -> Result<Arc<Member>, String> {
+        let parent_key = match parent_name {
+            None => self.key,
+            Some(parent_name) => {
+                let st = self.hub.lock();
+                st.seats
+                    .get(&self.key)
+                    .map(|seat| seat.run)
+                    .and_then(|run| {
+                        let members = st.members(run);
+                        members
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|key| st.live(*key) && same_name(&st.seats[key].name, parent_name))
+                            .or_else(|| members.iter().rev().copied().find(|key| same_name(&st.seats[key].name, parent_name)))
+                    })
+                    .unwrap_or(self.key)
+            }
+        };
+        self.hub.try_join_revived(parent_key, name, role.trim().trim_start_matches('@'), model, node)
     }
 
     /// This root's Flock flow: the node it is (the entry agent's; `None`:
@@ -3200,7 +3243,18 @@ impl Member {
     fn finish_now(&self, envelope: &str, quiet: bool, end: End) {
         let relays = if !self.left.load(Ordering::SeqCst) {
             let mut st = self.hub.lock();
-            let parent = st.seat(self.key).and_then(|seat| seat.parent).filter(|parent| st.live(*parent));
+            // Deliver to the nearest live ancestor: its direct parent while
+            // running, else an ancestor still live (e.g., the root lead when
+            // the user revived a grandchild after its parent had finished).
+            let mut cursor = st.seat(self.key).and_then(|seat| seat.parent);
+            let mut parent = None;
+            while let Some(ancestor) = cursor {
+                if st.live(ancestor) {
+                    parent = Some(ancestor);
+                    break;
+                }
+                cursor = st.seat(ancestor).and_then(|seat| seat.parent);
+            }
             match parent {
                 Some(parent) => {
                     match self.post_with(&mut st, Target::Direct(vec![parent]), MessageKind::Result, envelope, None, false, quiet, &[]) {
@@ -3352,17 +3406,25 @@ impl Member {
 
     /// This agent started (or was revived) on `task` as `agent`.
     pub fn record_start(&self, agent: &str, role: Option<&str>, task: &str) {
+        self.record_start_under(agent, role, task, None);
+    }
+
+    /// Like [`Self::record_start`], preserving `parent_override` when given
+    /// (for a revived grandchild whose original parent has no bus seat in a
+    /// reopened session).
+    pub fn record_start_under(&self, agent: &str, role: Option<&str>, task: &str, parent_override: Option<&str>) {
         let recorded = (|| {
             let (store, session, parent, node) = {
                 let st = self.hub.lock();
                 let (_, run) = st.run_of(self.key)?;
                 let seat = st.seat(self.key);
                 // The lead's own agents have no parent to name.
-                let parent = seat
+                let seat_parent = seat
                     .and_then(|seat| seat.parent)
                     .and_then(|parent| st.seat(parent))
                     .filter(|parent| parent.parent.is_some())
                     .map(|parent| parent.name.clone());
+                let parent = parent_override.map(Arc::from).or(seat_parent);
                 let node = seat.and_then(|seat| seat.node.clone());
                 (run.store.clone(), run.session.clone(), parent, node)
             };

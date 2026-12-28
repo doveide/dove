@@ -166,12 +166,33 @@ impl Desk {
     }
 }
 
+/// A user `Command::Message` queued while a worker is stopping so it runs via
+/// [`Spawner::send_on`] as soon as the worker finishes unwinding and leaves its
+/// bus seat.
+pub(crate) struct PendingSendOn {
+    spawner: Arc<Spawner>,
+    node: Option<NodePath>,
+    body: String,
+}
+
+#[derive(Default)]
+struct RunControl {
+    /// Running workers' inboxes (keyed by canonical id).
+    inboxes: HashMap<Arc<str>, mpsc::Sender<Inbox>>,
+    /// Workers told to stop via [`Command::StopWorker`] whose `run_one` has not
+    /// yet finished cleanup. Holds any user message that arrived meanwhile.
+    stopping: HashMap<Arc<str>, Option<PendingSendOn>>,
+    /// Stop reasons for workers stopped while still [`Status::Starting`], before
+    /// they registered an inbox in `inboxes`.
+    early_stops: HashMap<Arc<str>, String>,
+}
+
 /// Every subagent the session started, for `Event::Subagents`, and the
 /// inboxes of those running (to stop one's turn).
 pub(crate) struct Registry {
     emit: Emit,
     list: Mutex<Vec<Subagent>>,
-    running: Mutex<HashMap<Arc<str>, mpsc::Sender<Inbox>>>,
+    control: Mutex<RunControl>,
     /// Effective `(primary, narrow)` ownership scopes of currently active
     /// non-isolated workers, keyed by worker id, so later `task` calls
     /// overlapping a running worker auto-isolate too.
@@ -180,7 +201,7 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub fn new(emit: Emit) -> Arc<Self> {
-        Arc::new(Self { emit, list: Mutex::new(Vec::new()), running: Mutex::default(), active_owns: Mutex::default() })
+        Arc::new(Self { emit, list: Mutex::new(Vec::new()), control: Mutex::default(), active_owns: Mutex::default() })
     }
 
     fn set_active_owns(&self, id: &Arc<str>, primary: Vec<String>, narrow: Vec<String>) {
@@ -199,11 +220,102 @@ impl Registry {
         active.iter().filter(|(id, _)| !exclude.iter().any(|skip| skip == *id)).map(|(_, scope)| scope.clone()).collect()
     }
 
+    /// Register `id`'s live inbox once its child loop begins. Delivers any
+    /// [`Command::StopWorker`] that arrived while `id` was still starting.
+    fn register_running(&self, id: Arc<str>, inbox: mpsc::Sender<Inbox>) {
+        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(reason) = control.early_stops.remove(&id) {
+            let _ = inbox.send(Inbox::Ui(Command::StopWorker { name: id.clone(), reason }));
+        }
+        control.inboxes.insert(id, inbox);
+    }
+
+    fn unregister_running(&self, id: &str) {
+        self.control.lock().unwrap_or_else(PoisonError::into_inner).inboxes.remove(id);
+    }
+
     /// The user stops running agent `id`'s turn ([`Command::StopWorker`]),
-    /// `reason` being its result. False when no such agent runs.
+    /// `reason` being its result. False when no such agent is active.
     pub fn stop_turn(&self, id: &str, reason: String) -> bool {
-        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        running.get(id).is_some_and(|inbox| inbox.send(Inbox::Ui(Command::StopWorker { name: id.into(), reason })).is_ok())
+        let bare = id.trim_start_matches('@');
+        let known = self.get(bare);
+        let canonical = known.as_ref().map_or_else(|| Arc::<str>::from(bare), |agent| agent.id.clone());
+        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(inbox) = control.inboxes.get(&canonical)
+            && inbox.send(Inbox::Ui(Command::StopWorker { name: canonical.clone(), reason: reason.clone() })).is_ok()
+        {
+            control.stopping.entry(canonical).or_insert(None);
+            return true;
+        }
+        if known.is_some_and(|agent| matches!(agent.status, Status::Starting)) {
+            control.early_stops.insert(canonical.clone(), reason);
+            control.stopping.entry(canonical).or_insert(None);
+            return true;
+        }
+        false
+    }
+
+    /// Whether `id` was told to stop and has not yet finished unwinding.
+    pub fn is_stopping(&self, id: &str) -> bool {
+        self.control.lock().unwrap_or_else(PoisonError::into_inner).stopping.contains_key(id)
+    }
+
+    /// Queue `send_on` for `id` while it finishes stopping. Returns `Err(body)`
+    /// if `id` already finished stopping before the lock was acquired.
+    pub fn defer_after_stop(&self, id: &str, spawner: Arc<Spawner>, node: Option<NodePath>, body: String) -> Result<(), String> {
+        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(slot) = control.stopping.get_mut(id) else {
+            return Err(body);
+        };
+        match slot {
+            Some(prev) => {
+                if prev.body != body {
+                    prev.body = format!("{}\n\n{body}", prev.body);
+                }
+                prev.spawner = spawner;
+                prev.node = node;
+            }
+            None => *slot = Some(PendingSendOn { spawner, node, body }),
+        }
+        Ok(())
+    }
+
+    fn has_pending_after_stop(&self, id: &str) -> bool {
+        self.control.lock().unwrap_or_else(PoisonError::into_inner).stopping.get(id).is_some_and(Option::is_some)
+    }
+
+    fn finish_stopping(&self, id: &str) -> Option<PendingSendOn> {
+        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        control.early_stops.remove(id);
+        control.stopping.remove(id).flatten()
+    }
+
+    fn clear_stopping(&self, id: &str) {
+        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        control.early_stops.remove(id);
+        control.stopping.remove(id);
+    }
+
+    /// Nesting depth of `id` under the root session (1 for a direct child, 2
+    /// for a grandchild, ...).
+    fn depth_of(&self, id: &str) -> usize {
+        let list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut depth = 1usize;
+        let mut cursor = list
+            .iter()
+            .find(|agent| agent.id.eq_ignore_ascii_case(id) || agent.name.eq_ignore_ascii_case(id))
+            .and_then(|agent| agent.parent.as_deref());
+        while let Some(parent) = cursor {
+            if depth >= 64 {
+                break;
+            }
+            depth += 1;
+            cursor = list
+                .iter()
+                .find(|agent| agent.id.eq_ignore_ascii_case(parent) || agent.name.eq_ignore_ascii_case(parent))
+                .and_then(|agent| agent.parent.as_deref());
+        }
+        depth
     }
 
     /// A resumed session's earlier agents, as the bus saved them, listed
@@ -358,6 +470,7 @@ impl Registry {
     /// Forget `id` (an agent that leaves no trace) and publish.
     fn remove(&self, id: &str) {
         self.clear_active_owns(id);
+        self.clear_stopping(id);
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         list.retain(|subagent| &*subagent.id != id);
         (self.emit)(Event::Subagents(list.clone()));
@@ -432,6 +545,9 @@ struct Job {
     spec: TaskSpec,
     plan: Result<Plan, String>,
     seat: Option<Arc<Member>>,
+    /// Nesting depth under the root session (1 for a direct child, 2 for a
+    /// grandchild, ...).
+    depth: usize,
     /// What a revived agent continues from.
     revival: Option<Revival>,
     /// Brought back to answer this question (its id): no continuation, and
@@ -951,6 +1067,7 @@ impl Spawner {
             .enumerate()
             .map(|(index, (mut spec, cut_off))| {
                 let mut revival = None;
+                let mut revived_parent: Option<Arc<str>> = None;
                 let mut peers = None;
                 let mut failure = None;
                 if let Some(name) = spec.resume.clone() {
@@ -961,6 +1078,8 @@ impl Spawner {
                                 spec.role = saved.role;
                             }
                             spec.name = Some(saved.name);
+                            revived_parent =
+                                saved.parent.map(Into::into).or_else(|| self.registry.get(&name).and_then(|agent| agent.parent));
                             match saved.spec.as_deref().map(serde_json::from_str::<StartedAs>) {
                                 Some(Ok(how)) => how.fill(&mut spec),
                                 Some(Err(error)) => log::warn!("flock: how @{name} was started is unreadable: {error}"),
@@ -1002,13 +1121,25 @@ impl Spawner {
                     (Some(error), _) | (None, Err(error)) => Err(error),
                     (None, Ok(agent)) => self.plan(&flow, fixed, &agent, &spec),
                 };
+                let effective_parent = revived_parent.as_ref().or(self.parent.as_ref());
+                let under = revived_parent.as_deref().filter(|_| revived_parent.as_deref() != self.parent.as_deref());
+                let depth = match under {
+                    Some(parent_name) => self.registry.depth_of(parent_name) + 1,
+                    None => self.depth + 1,
+                };
                 let (id, seat) = if spec.resume.is_some() {
                     // Never mutate the Registry when a resume fails (live
                     // workers would be clobbered, typos would add phantoms).
                     match (&self.flock, &plan) {
                         (Some(parent), Ok(planned)) => {
                             let bus_role = planned.role.as_deref().or(planned.def.role.as_deref()).unwrap_or(&planned.def.name);
-                            match parent.try_join_revived(&name, bus_role, &model_id(&planned.model), Some(planned.node.clone())) {
+                            match parent.try_join_revived_under(
+                                under,
+                                &name,
+                                bus_role,
+                                &model_id(&planned.model),
+                                Some(planned.node.clone()),
+                            ) {
                                 Ok(seat) => {
                                     let id = self.registry.revive(
                                         seat.name(),
@@ -1016,7 +1147,7 @@ impl Spawner {
                                         &spec.task,
                                         planned.role.as_deref(),
                                         Some(&planned.model),
-                                        self.parent.as_ref(),
+                                        effective_parent,
                                         Some(&planned.node),
                                     );
                                     (id, Some(seat))
@@ -1064,7 +1195,12 @@ impl Spawner {
                     if revival.is_some() {
                         seat.goes_on();
                     }
-                    seat.record_start(&planned.def.name, planned.role.as_deref(), &spec.task);
+                    match under {
+                        Some(parent_name) => {
+                            seat.record_start_under(&planned.def.name, planned.role.as_deref(), &spec.task, Some(parent_name))
+                        }
+                        None => seat.record_start(&planned.def.name, planned.role.as_deref(), &spec.task),
+                    }
                     match serde_json::to_string(&StartedAs::of(&spec, planned.def.isolated, self.merge_mode(&spec, planned))) {
                         Ok(how) => seat.record_spec(&how),
                         Err(error) => log::warn!("flock: can't save how @{id} was started: {error}"),
@@ -1092,6 +1228,7 @@ impl Spawner {
                     spec,
                     plan,
                     seat,
+                    depth,
                     revival,
                     answers: None,
                     flow_copy: false,
@@ -1299,6 +1436,7 @@ impl Spawner {
             usage: Usage::default(),
             duration: Duration::ZERO,
         };
+        self.registry.clear_stopping(&job.id);
         self.registry.update(&job.id, |subagent| subagent.status = Status::Failed(result.output.as_str().into()));
         if let Some(run) = &self.run {
             run.copy_state(&plan.node, &job.id, NodeState::Failed(result.output.as_str().into()));
@@ -1387,7 +1525,7 @@ impl Spawner {
     /// copy's continuation (tests, retries, a sibling) runs before its
     /// parent reads the result.
     fn run_one(&self, job: &Job, context: &str, shared_tree: bool, abort: &AbortSignal, quiet: bool, seat_guard: SeatGuard) -> TaskResult {
-        let Job { id, spec, plan, seat, revival, answers, flow_copy, merge_ticket, owns_guard } = job;
+        let Job { id, spec, plan, seat, depth, revival, answers, flow_copy, merge_ticket, owns_guard } = job;
         // Take ownership of the lane merge ticket and active-owns guard on the
         // stack so any early return, abort, error, or panic releases them.
         let mut merge_ticket = merge_ticket.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1398,6 +1536,7 @@ impl Spawner {
         let plan = match plan {
             Ok(plan) => plan,
             Err(error) => {
+                self.registry.clear_stopping(id);
                 return TaskResult {
                     id: id.to_string(),
                     agent: agent_name,
@@ -1440,6 +1579,7 @@ impl Spawner {
                 usage: Usage::default(),
                 duration: started.elapsed(),
             };
+            self.registry.clear_stopping(id);
             self.registry.update(id, |subagent| subagent.status = Status::Failed(result.output.as_str().into()));
             copy_ended(&result);
             if let Some(seat) = seat {
@@ -1450,7 +1590,7 @@ impl Spawner {
         let def = &plan.def;
         let node = plan.flow.agent(&plan.node);
         let schema = spec.output_schema.clone().or_else(|| def.output.clone());
-        let tools = self.child_tools(plan, schema.clone());
+        let tools = self.child_tools(plan, schema.clone(), *depth);
         // A revived agent runs with the preamble it had: its system prompt
         // is unchanged, so the provider's cache still holds its transcript.
         let role = match revival.as_ref().and_then(|revival| revival.preamble.as_deref()) {
@@ -1504,6 +1644,7 @@ impl Spawner {
                             text: result.output.clone(),
                         }));
                     }
+                    self.registry.clear_stopping(id);
                     self.registry.update(id, |subagent| subagent.status = Status::Failed(result.output.as_str().into()));
                     copy_ended(&result);
                     if let Some(seat) = seat {
@@ -1650,7 +1791,7 @@ impl Spawner {
                     role: role.clone(),
                     // A worker in its own copy reads the project's rules where its lead does.
                     policy: if isolation.is_some() { self.policy.in_copy_of(&self.cwd) } else { self.policy.clone() },
-                    depth: self.depth + 1,
+                    depth: *depth,
                     abort: abort.clone(),
                     parent_abort: self.background_abort.clone(),
                     emit: emit.clone(),
@@ -1676,9 +1817,9 @@ impl Spawner {
                     owns_narrow: owns_narrow.clone(),
                 },
             );
-            self.registry.running.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), child.inbox());
+            self.registry.register_running(id.clone(), child.inbox());
             let outcome = child.run_child(prompt, below);
-            self.registry.running.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+            self.registry.unregister_running(id);
             outcome
         };
         // The cut-off agents under it, which it brings back as it goes on.
@@ -1940,14 +2081,27 @@ impl Spawner {
         {
             result.output = format!("{}\n\n{note}", result.output.trim_end());
         }
+        let restarting = self.registry.has_pending_after_stop(id);
         if let Some(seat) = seat {
             let end = if stopped_by_user { End::Stopped } else { outcome_end(result.exit_code, aborted) };
             if stopped_by_user {
                 seat.stopping();
             }
             // An agent stopped by its parent's cancel tells nobody to wake;
-            // one the user stopped tells its parent.
-            seat.finish(&result_envelope(&result), quiet || (end == End::Stopped && !stopped_by_user), end);
+            // one the user stopped tells its parent, unless a user restart
+            // message is already queued right behind it.
+            seat.finish(&result_envelope(&result), quiet || restarting || (end == End::Stopped && !stopped_by_user), end);
+        }
+        if let Some(pending) = self.registry.finish_stopping(id)
+            && !self.background_abort.is_aborted()
+            && !abort.is_aborted()
+            && let Some(error) = pending.spawner.send_on(id, pending.node.as_ref(), pending.body).error
+        {
+            self.registry.forward(Event::ItemAdded(Item::Notice {
+                id: format!("notice-{}", uuid::Uuid::now_v7()).into(),
+                level: NoticeLevel::Warning,
+                text: format!("@{id} could not be started again: {error}"),
+            }));
         }
         result
     }
@@ -1995,8 +2149,8 @@ impl Spawner {
     /// none), `task` listing its own children unless it is as deep as the
     /// flow goes, its host tools (`debug`), plus `yield`. MCP tools come
     /// from its view of the session's frozen set.
-    fn child_tools(&self, plan: &Plan, schema: Option<Json>) -> Vec<Arc<dyn Tool>> {
-        let mut tools = self.shared.agent_tools(&plan.flow, Some(&plan.node), self.depth + 1);
+    fn child_tools(&self, plan: &Plan, schema: Option<Json>, depth: usize) -> Vec<Arc<dyn Tool>> {
+        let mut tools = self.shared.agent_tools(&plan.flow, Some(&plan.node), depth);
         if let Some(node) = plan.flow.agent(&plan.node) {
             let hosted = self.shared.host_tools.iter().filter(|tool| node.host_tools.contains(&tool.name()));
             tools.extend(hosted.map(|tool| Arc::new(Hosted(tool.clone())) as Arc<dyn Tool>));

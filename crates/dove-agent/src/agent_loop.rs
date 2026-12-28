@@ -5971,21 +5971,34 @@ impl Agent {
                 Some(id) => flock.answer(id, &bus_body(&text, &attachments)).map(drop),
                 None => Err(format!("`{question}` isn't a message id.")),
             },
-            Command::Message { to, text, attachments } => match self.ended_child(&to) {
-                // Its turn is over, so nothing would read the message: it
-                // goes on with it instead.
-                Some((id, node)) => match self.spawner() {
-                    Some(spawner) => match spawner.send_on(&id, node.as_ref(), bus_body(&text, &attachments)).error {
-                        Some(error) => Err(format!("@{id} could not be started again: {error}")),
-                        None => {
-                            revived = true;
-                            Ok(())
-                        }
-                    },
-                    None => Err(format!("@{id} has finished and can't be started again here.")),
-                },
-                None => flock.send_as_user(&to, &bus_body(&text, &attachments)).map(drop),
-            },
+            Command::Message { to, text, attachments } => {
+                let mut body = bus_body(&text, &attachments);
+                // If StopWorker was just sent for this descendant and its turn
+                // is still unwinding, queue send_on to fire right after its
+                // seat closes so the message isn't dropped into the stopping
+                // worker.
+                let outcome = if let Some((id, node)) = self.stopping_descendant(&to) {
+                    match self.spawner() {
+                        Some(spawner) => match self.registry.defer_after_stop(&id, spawner, node, body) {
+                            Ok(()) => Ok(true),
+                            Err(returned) => {
+                                body = returned;
+                                self.send_message_now(&flock, &to, body)
+                            }
+                        },
+                        None => Err(format!("@{id} has finished and can't be started again here.")),
+                    }
+                } else {
+                    self.send_message_now(&flock, &to, body)
+                };
+                match outcome {
+                    Ok(was_revived) => {
+                        revived = was_revived;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             _ => return,
         };
         if let Err(error) = result {
@@ -5999,12 +6012,51 @@ impl Agent {
         }
     }
 
-    /// `name`'s canonical id and flow node when it is an agent this one started
-    /// whose turn is over (it finished, failed or was stopped).
+    fn send_message_now(&self, flock: &Arc<Member>, to: &str, body: String) -> Result<bool, String> {
+        match self.ended_child(to) {
+            // Its turn is over, so nothing would read the message: it
+            // goes on with it instead.
+            Some((id, node)) => match self.spawner() {
+                Some(spawner) => match spawner.send_on(&id, node.as_ref(), body).error {
+                    Some(error) => Err(format!("@{id} could not be started again: {error}")),
+                    None => Ok(true),
+                },
+                None => Err(format!("@{id} has finished and can't be started again here.")),
+            },
+            None => flock.send_as_user(to, &body).map(|_| false),
+        }
+    }
+
+    /// Whether `agent` descends from this agent in the session's subagent tree
+    /// (every registered subagent descends from the root session).
+    fn is_descendant(&self, agent: &dove_agent_model::Subagent) -> bool {
+        let Some(me) = self.agent_name.as_deref() else {
+            return true;
+        };
+        let mut cursor = agent.parent.clone();
+        for _ in 0..64 {
+            let Some(parent) = cursor else { return false };
+            if parent.eq_ignore_ascii_case(me) {
+                return true;
+            }
+            cursor = self.registry.get(&parent).and_then(|found| found.parent);
+        }
+        false
+    }
+
+    /// `name`'s canonical id and flow node when it is a descendant whose turn
+    /// was told to stop and is still unwinding.
+    fn stopping_descendant(&self, name: &str) -> Option<(Arc<str>, Option<NodePath>)> {
+        let agent = self.registry.get(name.trim_start_matches('@'))?;
+        (self.is_descendant(&agent) && self.registry.is_stopping(&agent.id)).then_some((agent.id, agent.node))
+    }
+
+    /// `name`'s canonical id and flow node when it is a descendant of this
+    /// agent whose turn is over (it finished, failed or was stopped).
     fn ended_child(&self, name: &str) -> Option<(Arc<str>, Option<NodePath>)> {
         let agent = self.registry.get(name.trim_start_matches('@'))?;
-        let ended = matches!(agent.status, Status::Done | Status::Failed(_) | Status::Idle);
-        (ended && agent.parent.as_deref() == self.agent_name.as_deref()).then_some((agent.id, agent.node))
+        let ended = matches!(agent.status, Status::Done | Status::Failed(_) | Status::Idle | Status::Exited);
+        (ended && self.is_descendant(&agent)).then_some((agent.id, agent.node))
     }
 
     /// Paused by the user ([`Command::Hold`]): wait here, before the next
