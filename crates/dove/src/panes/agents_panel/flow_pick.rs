@@ -13,7 +13,7 @@ use std::{
 };
 
 use dove_agents::FlowChoice;
-use dove_flow::BUILTIN_ID;
+use dove_flow::{BUILTIN_ID, OFF_ID};
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
@@ -23,6 +23,8 @@ use crate::{
     pages::flows::default_team,
 };
 
+/// The "No flow" choice's name in menus and on the Agents tab's flow chip.
+pub(super) const NO_FLOW: &str = dove_flow::default::OFF_NAME;
 /// The built-in flow's name in the menu and on the Agents tab's flow chip.
 const DEFAULT: &str = "Default team";
 /// The new-task box's row for "whatever the project runs": its default, not
@@ -50,10 +52,13 @@ impl Choice {
     }
 }
 
-/// The default flow, then the project's own (`.dove/flows`), then the
-/// user's saved ones, as the library lists them.
+/// "No flow" (single solo agent), then the default flow, then the project's
+/// own (`.dove/flows`), then the user's saved ones, as the library lists them.
 fn choices(library: &[LibraryFlow], own: &[LibraryFlow]) -> Vec<Choice> {
-    let mut out = vec![Choice { id: BUILTIN_ID.into(), flow_id: None, name: DEFAULT.into(), refused: None }];
+    let mut out = vec![
+        Choice { id: OFF_ID.into(), flow_id: None, name: NO_FLOW.into(), refused: None },
+        Choice { id: BUILTIN_ID.into(), flow_id: None, name: DEFAULT.into(), refused: None },
+    ];
     out.extend(own.iter().chain(library).map(|saved| Choice {
         id: saved.id.as_str().into(),
         flow_id: saved.flow.as_ref().map(|flow| flow.id.as_str().into()),
@@ -83,6 +88,7 @@ fn refusal(saved: &LibraryFlow) -> Option<String> {
 fn choice_of(id: &str, root: Option<&Path>) -> FlowChoice {
     let slug = dove_flow::project::referenced(&dove_flow::model::FlowId::new(id)).map(str::to_owned);
     match (slug, root) {
+        _ if id == OFF_ID => FlowChoice::Off,
         _ if id == BUILTIN_ID => FlowChoice::Builtin,
         (Some(slug), Some(root)) => {
             FlowChoice::File(dove_flow::project::dir(root).join(format!("{slug}.{}", dove_flow::project::EXTENSION)))
@@ -96,6 +102,7 @@ fn choice_of(id: &str, root: Option<&Path>) -> FlowChoice {
 /// menu doesn't list).
 pub(super) fn id_of(choice: &FlowChoice) -> Option<String> {
     match choice {
+        FlowChoice::Off => Some(OFF_ID.to_owned()),
         FlowChoice::Builtin => Some(BUILTIN_ID.to_owned()),
         FlowChoice::Saved(id) => Some(id.to_string()),
         FlowChoice::File(path) if dove_flow::project::is_flow_file(path) => Some(dove_flow::project::reference(path).to_string()),
@@ -166,7 +173,9 @@ fn promotable_default(
     root: Option<&Path>,
 ) -> Option<(dove_flow::FlowId, String)> {
     let picked_id = picked?;
-    let canonical = if picked_id == BUILTIN_ID {
+    let canonical = if picked_id == OFF_ID {
+        dove_flow::FlowId::new(OFF_ID)
+    } else if picked_id == BUILTIN_ID {
         dove_flow::FlowId::new(BUILTIN_ID)
     } else {
         let saved = own
@@ -264,7 +273,11 @@ fn rows(choices: Vec<Choice>, current: Option<&str>, pending: Option<&str>, proj
     let saved = choices.into_iter().map(|choice| {
         let checked = current.is_some_and(|id| choice.matches(id));
         let queued = !checked && pending.is_some_and(|id| choice.matches(id));
-        let detail = choice.refused.clone().or_else(|| queued.then(|| "after this turn".into()));
+        let detail = choice
+            .refused
+            .clone()
+            .or_else(|| queued.then(|| "after this turn".into()))
+            .or_else(|| (&*choice.id == OFF_ID).then(|| "single agent".into()));
         Row { checked, refused: choice.refused.is_some(), detail, id: Some(choice.id), name: choice.name }
     });
     project.into_iter().chain(saved).collect()
@@ -303,6 +316,14 @@ pub(super) fn flow_items(
     items
 }
 
+/// Whether a task started in `cwd` with `picked` will run with flow turned off.
+pub(super) fn is_flow_off(picked: Option<&FlowChoice>, cwd: &Path, cx: &App) -> bool {
+    match picked {
+        Some(choice) => id_of(choice).as_deref() == Some(OFF_ID),
+        None => FlowLibrary::global(cx).and_then(|library| library.read(cx).resolved(cwd).cloned()).is_some_and(|id| id.as_str() == OFF_ID),
+    }
+}
+
 /// The name of the flow a task started in `cwd` runs: the picked one, else
 /// the one the project resolves to (its mapping, else the default), else
 /// the built-in "Default team".
@@ -337,6 +358,7 @@ fn named_with_disk(
 ) -> String {
     match id {
         None => DEFAULT.into(),
+        Some(id) if id == OFF_ID => NO_FLOW.into(),
         Some(id) if id == BUILTIN_ID => DEFAULT.into(),
         Some(id) => {
             if let Some(saved) = own.iter().chain(library).find(|saved| saved.id.as_str() == id) {
@@ -392,6 +414,7 @@ mod tests {
         assert_eq!(
             got,
             [
+                (OFF_ID, None),
                 (BUILTIN_ID, None),
                 ("review", None),
                 ("nightly", Some("no On prompt")),
@@ -399,6 +422,8 @@ mod tests {
                 ("gone", Some("couldn't open"))
             ]
         );
+        assert_eq!(choice_of(OFF_ID, None), FlowChoice::Off);
+        assert_eq!(id_of(&FlowChoice::Off).as_deref(), Some(OFF_ID));
         assert_eq!(choice_of(BUILTIN_ID, None), FlowChoice::Builtin);
         assert_eq!(choice_of("review", None), FlowChoice::Saved("review".into()));
     }
@@ -410,7 +435,7 @@ mod tests {
         let own = [saved("project:triage", "Triage new issues", true, 0, true)];
         let library = [saved("review", "Review first", true, 0, true)];
         let ids: Vec<String> = choices(&library, &own).iter().map(|choice| choice.id.to_string()).collect();
-        assert_eq!(ids, [BUILTIN_ID, "project:triage", "review"]);
+        assert_eq!(ids, [OFF_ID, BUILTIN_ID, "project:triage", "review"]);
         let root = Path::new("work");
         let choice = choice_of("project:triage", Some(root));
         assert_eq!(choice, FlowChoice::File(root.join(".dove").join("flows").join("triage.json")));
@@ -418,12 +443,13 @@ mod tests {
         assert_eq!(named(Some("project:triage"), &own, &library), "Triage new issues");
     }
 
-    /// The chip names the built-in "Default team", a saved flow by its
-    /// name, and one deleted since by its id rather than as the default.
+    /// The chip names the built-in "Default team", "No flow", a saved flow by
+    /// its name, and one deleted since by its id rather than as the default.
     #[test]
     fn chip_names_the_flow() {
         let library = [saved("review", "Review first", true, 0, true)];
         assert_eq!(named(None, &[], &library), DEFAULT);
+        assert_eq!(named(Some(OFF_ID), &[], &library), NO_FLOW);
         assert_eq!(named(Some(BUILTIN_ID), &[], &library), DEFAULT);
         assert_eq!(named(Some("review"), &[], &library), "Review first");
         assert_eq!(named(Some("gone"), &[], &library), "gone");
@@ -444,6 +470,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(checked(None), [(PROJECT.to_string(), Some(DEFAULT.to_string()))]);
+        assert_eq!(checked(Some(OFF_ID)), [(NO_FLOW.to_string(), Some("single agent".to_string()))]);
         assert_eq!(checked(Some(BUILTIN_ID)), [(DEFAULT.to_string(), None)]);
         assert_eq!(checked(Some("review")), [("Review first".to_string(), None)]);
         // A task's own box lists no project row.
@@ -478,6 +505,9 @@ mod tests {
         let list = choices(&library, &own);
 
         assert_eq!(row_detail(&list, Some(BUILTIN_ID), Some("review"), None), Some("Default team → Review first".into()));
+        assert_eq!(row_detail(&list, Some(BUILTIN_ID), Some(OFF_ID), None), Some("Default team → No flow".into()));
+        assert_eq!(row_detail(&list, Some(OFF_ID), Some(BUILTIN_ID), None), Some("No flow → Default team".into()));
+        assert_eq!(row_detail(&list, Some(OFF_ID), None, None), Some("No flow".into()));
         assert_eq!(row_detail(&list, Some(BUILTIN_ID), Some(BUILTIN_ID), None), Some("Default team".into()));
         assert_eq!(row_detail(&list, Some(&project_uuid), Some("project:triage"), None), Some("Triage new issues".into()));
         assert_eq!(row_detail(&list, Some(&project_uuid), Some("review"), None), Some("Triage new issues → Review first".into()));
@@ -487,8 +517,16 @@ mod tests {
             menu.iter().map(|row| (row.name.as_str(), row.checked, row.detail.as_deref())).collect();
         assert_eq!(
             summary,
-            [("Default team", true, None), ("Triage new issues", false, None), ("Review first", false, Some("after this turn")),]
+            [
+                ("No flow", false, Some("single agent")),
+                ("Default team", true, None),
+                ("Triage new issues", false, None),
+                ("Review first", false, Some("after this turn")),
+            ]
         );
+
+        let pending_off = rows(choices(&library, &own), Some(BUILTIN_ID), Some(OFF_ID), None);
+        assert_eq!(pending_off[0].detail.as_deref(), Some("after this turn"), "pending No flow replaces 'single agent'");
     }
 
     #[test]
@@ -497,6 +535,7 @@ mod tests {
         let project_uuid = own[0].flow.as_ref().unwrap().id.as_str().to_string();
         let flows = [saved("review", "Review first", true, 0, true)];
         let builtin = dove_flow::FlowId::new(BUILTIN_ID);
+        let off = dove_flow::FlowId::new(OFF_ID);
         let project_ref = dove_flow::FlowId::new("project:triage");
 
         // NewTask passes `project:triage`; TaskView passes the file's internal UUID.
@@ -511,8 +550,10 @@ mod tests {
         // Once active as project:triage, neither the ref nor the raw UUID offers promotion.
         assert_eq!(promotable_default(Some("project:triage"), &project_ref, &own, &flows, None), None);
         assert_eq!(promotable_default(Some(&project_uuid), &project_ref, &own, &flows, None), None);
-        // Non-chat flows are refused, while built-in and user flows work.
+        // Non-chat flows are refused, while No flow, built-in and user flows work.
         assert_eq!(promotable_default(Some("project:nightly"), &builtin, &own, &flows, None), None);
+        assert_eq!(promotable_default(Some(OFF_ID), &builtin, &own, &flows, None), Some((off.clone(), NO_FLOW.into())));
+        assert_eq!(promotable_default(Some(OFF_ID), &off, &own, &flows, None), None);
         assert_eq!(promotable_default(Some(BUILTIN_ID), &project_ref, &own, &flows, None), Some((builtin.clone(), DEFAULT.into())));
         assert_eq!(
             promotable_default(Some("review"), &builtin, &own, &flows, None),

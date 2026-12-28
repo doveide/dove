@@ -761,7 +761,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   the first request by part and exits; a prompt with `--stats` is refused (exit 2) rather than
   skipped. `--flow` runs a Flock flow instead of the project's: a
   `.dove-flow` file, a saved flow's id or name, a flow in the project's `.dove/flows` (by name or
-  file name), or the built-in (`flock`, or "Default team" as the Flows page calls it); a name it
+  file name), `off` / `none` / `solo` ("No flow") to run as a single solo agent without a flow, or
+  the built-in (`flock`, or "Default team" as the Flows page calls it); a name it
   doesn't know lists the flows it does and where it looked (another project's flow is passed as
   its file). The transcript
   shows its nodes, reports and outcome, `--json` prints its events as `{"flow": …}` lines, and
@@ -792,13 +793,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   them also waits for another step. Other triggers fire runs with `Command::Fire` (queued
   behind a running one). The run's live state goes out as `Event::Flow` and its nodes' last
   states are kept with the chat, so a resumed chat draws its last run. **Flow per task**: the chat box's "+" menu ends
-  with a Flow row (its detail names the flow in use) whose submenu lists the default flow and
+  with a Flow row (its detail names the flow in use; hidden for worker chats, external ACP CLI sessions, and unpromoted `/btw` side threads) whose submenu lists **No flow** ("single agent" — runs strictly as one solo agent with the task's selected model and full reasoning effort, no flow runs, delegation, Flock bus tools, or automatic review), the default flow, and
   the saved ones, a flow a chat can't run greyed with why ("no On prompt", "2 problems",
-  "couldn't open"). In the new-task box it picks the flow the task starts on (first row "The
+  "couldn't open"). When flow is turned off on a task, a muted clickable "No flow" pill appears in the context row to show it at a glance and open the flow picker in one click. In the new-task box it picks the flow the task starts on (first row "The
   default flow", Settings' mapping); in a task's chat the task runs on the pick from its
   next prompt, keeping its history. Both the new-task flow chip and the Flow submenu also let you
   switch the default flow (Default for this project, Default for all projects, or Use as default
-  for this project, which promotes the currently picked flow in one click). Picking a different flow while a turn or flow run is active
+  for this project, which promotes the currently picked flow in one click). Picking a different flow (including turning the flow off) while a turn or flow run is active
   queues the switch (shown on the Flow row and its submenu) and applies it automatically once
   the turn settles, before any queued follow-up prompt or trigger runs.
 - **An agent's own chat** — clicking an agent in a task's team card or plan shows its own
@@ -1109,7 +1110,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     deleting and pushing or publishing ask to confirm; dove 0.1.2's "Ask", which asked before edits
     too, becomes Edit files: Ask), allowed commands (`cargo test *`, the command as written: one
     with `$(…)` or backticks in it asks), the default flow for new tasks (the built-in Default team
-    initially, switchable per project or across all projects, with a shortcut to Manage flows), the
+    initially, switchable to No flow or any runnable flow per project or across all projects, with a shortcut to Manage flows), the
     team's model per role and roles of your own, context warning level, tasks at once (more wait for a
     free slot: on the board under Working, in a "Waiting for a free slot" group that Working's
     count leaves out, and in their chat, each with Start now, which starts it past the limit,

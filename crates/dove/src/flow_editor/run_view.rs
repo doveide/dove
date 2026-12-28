@@ -420,8 +420,20 @@ impl Panel for FlowRunPanel {
                     Some(_) => "finished",
                     None => "ready",
                 };
-                let whose = if flow.is_builtin() { "built in" } else { "your flow" };
-                let name = if flow.is_builtin() || flow.name.is_empty() { "Flock (default)".to_string() } else { flow.name.clone() };
+                let whose = if flow.is_off() {
+                    "single agent"
+                } else if flow.is_builtin() {
+                    "built in"
+                } else {
+                    "your flow"
+                };
+                let name = if flow.is_off() {
+                    dove_flow::default::OFF_NAME.to_string()
+                } else if flow.is_builtin() || flow.name.is_empty() {
+                    "Flock (default)".to_string()
+                } else {
+                    flow.name.clone()
+                };
                 (name, format!("{whose} · {state}"))
             })
         }) {

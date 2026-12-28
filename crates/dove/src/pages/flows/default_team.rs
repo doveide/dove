@@ -13,7 +13,7 @@ use std::{
 };
 
 use dove_flow::{
-    BUILTIN_ID, Flow, FlowId,
+    BUILTIN_ID, Flow, FlowId, OFF_ID,
     store::{FlowStore, Index, project_key},
 };
 use gpui_kit::assets::IconName;
@@ -30,6 +30,9 @@ use crate::{
 /// Callback invoked after a default-flow write succeeds (e.g. clearing a
 /// temporary per-task flow override in the new-task composer).
 pub type OnChanged = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// "No flow" display label in default-flow pickers and badges.
+pub const NO_FLOW: &str = dove_flow::default::OFF_NAME;
 
 /// The default flow of the open project, and that of every project without
 /// one of its own: the same words in every menu, badge and button. They say
@@ -168,10 +171,13 @@ pub fn library_refusal(saved: &LibraryFlow) -> Option<String> {
     }
 }
 
-/// All candidate default flows in display order: built-in `Default team`,
+/// All candidate default flows in display order: `No flow`, built-in `Default team`,
 /// optionally the open project's `.dove/flows`, then the user's saved flows.
 pub fn options(own: &[LibraryFlow], library: &[LibraryFlow], include_project: bool) -> Vec<DefaultOption> {
-    let mut out = vec![DefaultOption { id: FlowId::new(BUILTIN_ID), name: DEFAULT_TEAM.into(), project_only: false, refused: None }];
+    let mut out = vec![
+        DefaultOption { id: FlowId::new(OFF_ID), name: NO_FLOW.into(), project_only: false, refused: None },
+        DefaultOption { id: FlowId::new(BUILTIN_ID), name: DEFAULT_TEAM.into(), project_only: false, refused: None },
+    ];
     if include_project {
         out.extend(own.iter().map(|saved| DefaultOption {
             id: saved.id.clone(),
@@ -191,6 +197,9 @@ pub fn options(own: &[LibraryFlow], library: &[LibraryFlow], include_project: bo
 
 /// Human-readable display name for flow `id`.
 pub fn resolve_name(id: &FlowId, own: &[LibraryFlow], library: &[LibraryFlow], root: Option<&Path>) -> String {
+    if id.as_str() == OFF_ID {
+        return NO_FLOW.into();
+    }
     if id.as_str() == BUILTIN_ID {
         return DEFAULT_TEAM.into();
     }
@@ -329,7 +338,9 @@ pub fn project_menu_items(root: Option<PathBuf>, on_changed: Option<OnChanged>, 
         if let Some(reason) = opt.refused {
             item = item.detail(reason).disabled(true);
         } else {
-            if opt.project_only {
+            if opt.id.as_str() == OFF_ID {
+                item = item.detail("single agent");
+            } else if opt.project_only {
                 item = item.detail("this project");
             }
             if !checked {
@@ -361,16 +372,21 @@ pub fn global_menu_items(on_changed: Option<OnChanged>, cx: &App) -> Vec<MenuIte
         let mut item = MenuItem::new(opt.name).check_icon(checked);
         if let Some(reason) = opt.refused {
             item = item.detail(reason).disabled(true);
-        } else if !checked {
-            let id = opt.id;
-            let on_changed = on_changed.clone();
-            item = item.on_select(move |window, cx| {
-                if set_global_default(&id, window, cx)
-                    && let Some(cb) = &on_changed
-                {
-                    cb(window, cx);
-                }
-            });
+        } else {
+            if opt.id.as_str() == OFF_ID {
+                item = item.detail("single agent");
+            }
+            if !checked {
+                let id = opt.id;
+                let on_changed = on_changed.clone();
+                item = item.on_select(move |window, cx| {
+                    if set_global_default(&id, window, cx)
+                        && let Some(cb) = &on_changed
+                    {
+                        cb(window, cx);
+                    }
+                });
+            }
         }
         items.push(item);
     }
@@ -656,6 +672,7 @@ mod tests {
         assert_eq!(
             summary,
             [
+                (OFF_ID, NO_FLOW, false, None),
                 (BUILTIN_ID, DEFAULT_TEAM, false, None),
                 ("project:web", "Web team", true, None),
                 ("project:nightly", "Nightly", true, Some("no On prompt")),
@@ -664,10 +681,11 @@ mod tests {
                 ("bad", "Bad", false, Some("couldn't open")),
             ]
         );
+        assert_eq!(resolve_name(&FlowId::new(OFF_ID), &own, &user, None), NO_FLOW);
 
         let global_only = options(&own, &user, false);
         assert!(global_only.iter().all(|o| !o.project_only));
-        assert_eq!(global_only.len(), 4);
+        assert_eq!(global_only.len(), 5);
     }
 
     #[test]

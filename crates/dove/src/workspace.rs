@@ -1952,7 +1952,7 @@ impl Workspace {
         let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
         let store = FlowStore::open(&agent_dir);
         let root = self.root(cx);
-        let id = match store.resolve(&root).0.filter(|id| id.as_str() != dove_flow::BUILTIN_ID) {
+        let id = match store.resolve(&root).0.filter(|id| id.as_str() != dove_flow::BUILTIN_ID && id.as_str() != dove_flow::OFF_ID) {
             Some(id) => id,
             None => {
                 let Some(mut flow) = dove_flow::templates::template("flock") else { return };
@@ -2079,7 +2079,7 @@ impl Workspace {
         let deps = self.deps();
         let lead = cx.new(|cx| LeadPanel::new(deps.clone(), Some(orchestration.clone()), window, cx));
         let needs = cx.new(|cx| NeedsPanel::new(deps.clone(), Some(orchestration.clone()), window, cx));
-        let own_flow = session.read(cx).flow().is_some_and(|flow| !flow.is_builtin());
+        let own_flow = session.read(cx).flow().is_some_and(|flow| flow.is_custom());
         let layout = if own_flow {
             let run = cx.new(|cx| crate::flow_editor::run_view::FlowRunPanel::new(deps, Some(orchestration), window, cx));
             DockLayout::h_split()

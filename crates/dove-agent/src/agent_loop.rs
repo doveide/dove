@@ -947,6 +947,38 @@ impl Agent {
     /// flow's talk rules. Its next request rebuilds the prompt.
     pub(crate) fn apply_flow(&mut self) {
         let compiled = self.shared.flow();
+        if compiled.is_off() {
+            let mut tools = self.shared.solo_tools();
+            if self.shared.settings.read_only {
+                self.local_tools = tools;
+                self.mcp = McpAllow::None;
+                self.role = Some(
+                    "You are running in read-only mode. \
+                     Answer concisely using read-only inspection only; do not attempt to edit files, run commands, or spawn subagents."
+                        .into(),
+                );
+                self.node = None;
+                self.owns = Arc::from([]);
+                self.tools_dirty = true;
+                return;
+            }
+            if let Some(flock) = &self.flock {
+                flock.set_flow(None, None, None);
+            }
+            tools.extend(self.shared.host_tools.iter().map(|tool| Arc::new(Hosted(tool.clone())) as Arc<dyn Tool>));
+            self.local_tools = tools;
+            self.install_plan();
+            self.mcp = McpAllow::All;
+            self.role = None;
+            self.node = None;
+            self.owns = Arc::from([]);
+            self.leads = true;
+            self.flock_effort = None;
+            self.tools_dirty = true;
+            let problems = self.init_guards();
+            self.guard_problems.extend(problems);
+            return;
+        }
         let node = compiled.entry.clone().filter(|_| compiled.mode == RunMode::Entry);
         let agent = node.as_ref().and_then(|node| compiled.agent(node));
         let mut tools = self.shared.agent_tools(&compiled, node.as_ref(), self.depth);
@@ -966,7 +998,7 @@ impl Agent {
             let can_spawn = tools.iter().any(|tool| tool.spec().name == "task");
             tools.extend(flock_tools(flock, self.seat.clone()).into_iter().filter(|tool| can_spawn || tool.spec().name != "wait_agents"));
             // A user's flow names its entry agent as its node's copies would be.
-            let alias = agent.filter(|_| !compiled.is_builtin()).map(|agent| default_name(&agent.def.name, 0));
+            let alias = agent.filter(|_| compiled.is_custom()).map(|agent| default_name(&agent.def.name, 0));
             flock.set_flow(node.clone(), alias, compiled.talk.clone());
         }
         // The app's tools are the lead's; `debug` only where the flow grants it.
@@ -979,12 +1011,12 @@ impl Agent {
         self.role = agent.and_then(|agent| {
             let body = if !agent.instructions.is_empty() {
                 agent.instructions.as_str()
-            } else if !compiled.is_builtin() {
+            } else if compiled.is_custom() {
                 agent.def.description.as_str()
             } else {
                 ""
             };
-            let steps = !compiled.is_builtin() && compiled.steps_follow(&agent.path);
+            let steps = compiled.is_custom() && compiled.steps_follow(&agent.path);
             let body = if steps { format!("{body}\n\n{}", yield_::ENTRY_IDLE) } else { body.to_owned() };
             (!body.is_empty()).then(|| role_text(&body))
         });
@@ -996,10 +1028,10 @@ impl Agent {
     }
 
     /// The entry node's own model, when its flow pins one (the built-in
-    /// flow's lead follows `roles.lead`, as Flock always did).
+    /// flow's lead and No flow follow the session's model).
     fn entry_model(&self) -> Option<crate::roles::Resolved> {
         let compiled = self.shared.flow();
-        if compiled.is_builtin() {
+        if !compiled.is_custom() {
             return None;
         }
         let agent = compiled.agent(self.node.as_deref()?)?;
@@ -1009,7 +1041,7 @@ impl Agent {
     /// The entry node's effort, when its flow sets one.
     fn entry_thinking(&self) -> Option<Effort> {
         let compiled = self.shared.flow();
-        compiled.agent(self.node.as_deref()?)?.def.thinking.filter(|_| !compiled.is_builtin())
+        compiled.agent(self.node.as_deref()?)?.def.thinking.filter(|_| compiled.is_custom())
     }
 
     pub(crate) fn child(shared: Arc<Shared>, setup: ChildSetup) -> Self {
@@ -1174,8 +1206,8 @@ impl Agent {
             let Some(message) = self.next(None) else { break };
             match message {
                 Inbox::Ui(command) => self.idle_command(command),
-                // A conductor runs no model: mail to it wakes nothing.
-                Inbox::Flock if self.shared.flow().mode == RunMode::Conductor => {}
+                // A conductor runs no model and a flow-off solo session has no bus: mail wakes nothing.
+                Inbox::Flock if matches!(self.shared.flow().mode, RunMode::Conductor | RunMode::Off) => {}
                 Inbox::Flock => self.flock_wake(),
                 Inbox::Lapsing => self.lapse(),
                 Inbox::Flow => self.flow_wake(),
@@ -1613,7 +1645,7 @@ impl Agent {
     /// takes them up; the review runs once a run. Else the run notes why it
     /// didn't, for the reviewer's node.
     fn review_on_its_own(&mut self) {
-        if self.child.is_some() {
+        if self.child.is_some() || self.shared.flow().is_off() {
             return;
         }
         let Some(run) = self.flow_run.clone() else { return };
@@ -1822,9 +1854,12 @@ impl Agent {
 
     // ===== Flock flows =====
 
-    /// The top level's On prompt: what a chat prompt fires.
+    /// The top level's On prompt: what a chat prompt fires (`None` when flow is off).
     fn prompt_trigger(&self) -> Option<NodePath> {
         let compiled = self.shared.flow();
+        if compiled.is_off() {
+            return None;
+        }
         let node = compiled.flow.graph.nodes.iter().find(|node| matches!(node.kind, dove_flow::NodeKind::OnPrompt))?;
         Some(node.id.as_str().into())
     }
@@ -1850,6 +1885,10 @@ impl Agent {
     /// schedule), its work shown as the prompt.
     fn fire(&mut self, trigger: NodePath, payload: TriggerPayload) {
         let compiled = self.shared.flow();
+        if compiled.is_off() {
+            self.notice(NoticeLevel::Info, "Flow is turned off for this task, so triggers don't run.".into());
+            return;
+        }
         let (prefix, id) = crate::flow::run::split(&trigger);
         let known = prefix.is_empty() && compiled.flow.graph.nodes.iter().any(|node| node.id.as_str() == id && node.kind.is_trigger());
         if !known {
@@ -2136,11 +2175,16 @@ impl Agent {
     /// `Command::SetFlow` while a turn or run goes: keep `choice` and install
     /// it automatically once the turn settles.
     fn defer_flow(&mut self, choice: FlowChoice) {
+        let is_off = matches!(&choice, FlowChoice::Off) || matches!(&choice, FlowChoice::Saved(id) if &**id == dove_flow::OFF_ID);
         let name = self.shared.flow_choice_name(&choice);
         self.pending_flow = Some(choice);
-        let text = match name {
-            Some(name) => format!("Will switch to ‘{name}’ after this turn."),
-            None => "Will switch Flock flows after this turn.".into(),
+        let text = if is_off {
+            "Will turn off the flow after this turn.".into()
+        } else {
+            match name {
+                Some(name) => format!("Will switch to ‘{name}’ after this turn."),
+                None => "Will switch Flock flows after this turn.".into(),
+            }
         };
         self.notice(NoticeLevel::Info, text);
     }
@@ -2187,6 +2231,9 @@ impl Agent {
     /// `RunFinished` when it had finished (a run stopped reads stopped).
     fn flow_loaded(&mut self) {
         (self.emit)(Event::Flow(self.shared.flow_loaded()));
+        if self.shared.flow().is_off() {
+            return;
+        }
         let Some(id) = self.log.session() else { return };
         match self.shared.sessions.last_flow_run(id) {
             Ok(Some(saved)) => {
@@ -3727,6 +3774,9 @@ impl Agent {
     /// led a flock is at the look's effort already. While agents are at
     /// work there is nothing to decide: the job goes on as it is.
     fn first_look(&mut self) -> Option<(u32, Effort)> {
+        if self.shared.flow().is_off() {
+            return None;
+        }
         let effort = self.flock_level()?;
         self.ensure_tools();
         self.find_tool("task")?;
@@ -3746,6 +3796,9 @@ impl Agent {
     /// session's own agent, or a Flock flow's Team lead) whose session
     /// thinks harder than that.
     fn flock_level(&self) -> Option<Effort> {
+        if self.shared.flow().is_off() {
+            return None;
+        }
         if self.child.is_some() && !self.leads {
             return None;
         }
@@ -4714,7 +4767,7 @@ impl Agent {
             head.clone_from(lead);
         }
         system.extend(self.role.clone());
-        let flock = self.flock.as_ref().map(|flock| flock.prompt_block());
+        let flock = (!compiled.is_off()).then(|| self.flock.as_ref().map(|flock| flock.prompt_block())).flatten();
         system.push(agent_prompt(&self.cwd, flock.as_deref()));
         self.system = system;
     }
@@ -6488,7 +6541,7 @@ pub(crate) fn system_prompt(
     } else {
         Vec::new()
     };
-    let flow_children = if !flow.is_builtin() && spawns {
+    let flow_children = if flow.is_custom() && spawns {
         flow.children_of(node).into_iter().map(|child| (child.def.name.clone(), child.def.description.clone())).collect()
     } else {
         Vec::new()
@@ -6501,9 +6554,9 @@ pub(crate) fn system_prompt(
         pick_models,
         roles,
         leads: lead,
-        flow: !flow.is_builtin(),
+        flow: flow.is_custom(),
         flow_children,
-        max_agents: (!flow.is_builtin()).then_some(flow.limits.max_agents),
+        max_agents: flow.is_custom().then_some(flow.limits.max_agents),
         ..PromptInputs::discover(cwd, main, &home, &shared.agent_dir)
     };
     (build_system_prompt(&inputs), inputs.skill_warnings)

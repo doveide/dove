@@ -48,8 +48,8 @@ options:
                          off, or an effort (low, medium, high, xhigh, max); default: `ai.effort` in settings.jsonc
   --role-map R=SEL,...   assign roles for this run (lead, worker, runner, reviewer)
   --flow FLOW            the Flock flow to run: a .dove-flow file, a saved flow's id or name, a flow
-                         in this project's .dove/flows, or `flock` (\"Default team\") for the
-                         built-in (default: the project's)
+                         in this project's .dove/flows, `flock` (\"Default team\") for the built-in,
+                         or `off` / `none` (\"No flow\") to run as a single solo agent (default: the project's)
   --routing MODE         inherit (agents use the lead's model) or mixed (tiers by role)
   --approve MODE         yolo (default), write (ask before commands), ask (ask before edits and commands);
                          with no input a paused guard continues under yolo and stops the run otherwise
@@ -1205,20 +1205,29 @@ const DEFAULT_TEAM: &str = "Default team";
 
 /// `--flow`: a `.dove-flow` file, a saved flow (by id, or by name in any
 /// case), a flow of the project in `cwd` (its `.dove/flows`, by name or
-/// file name), or the built-in Flock (`flock`, `default`, or its names in
-/// the app: "Default team", "Flock (default)").
+/// file name), `off`/`none`/`solo` ("No flow") for a single solo agent, or the
+/// built-in Flock (`flock`, `default`, or its names in the app: "Default team",
+/// "Flock (default)").
 fn flow_choice(arg: &str, cwd: &Path, agent_dir: &Path) -> anyhow::Result<FlowChoice> {
     let path = Path::new(arg);
     if path.is_file() {
         return Ok(FlowChoice::File(std::path::absolute(path)?));
     }
     let name = arg.trim();
+    let off = [dove_flow::OFF_ID, "none", "solo", dove_flow::default::OFF_NAME];
+    if off.iter().any(|off| off.eq_ignore_ascii_case(name)) {
+        return Ok(FlowChoice::Off);
+    }
     let builtin = [dove_flow::BUILTIN_ID, "default", DEFAULT_TEAM, dove_flow::default::NAME];
     if builtin.iter().any(|builtin| builtin.eq_ignore_ascii_case(name)) {
         return Ok(FlowChoice::Builtin);
     }
     let store = dove_flow::FlowStore::open(agent_dir);
-    let saved: Vec<_> = store.list().into_iter().filter(|flow| flow.id.as_str() != dove_flow::BUILTIN_ID).collect();
+    let saved: Vec<_> = store
+        .list()
+        .into_iter()
+        .filter(|flow| flow.id.as_str() != dove_flow::BUILTIN_ID && flow.id.as_str() != dove_flow::OFF_ID)
+        .collect();
     if let Some(flow) = saved.iter().find(|flow| flow.id.as_str() == arg || flow.name.eq_ignore_ascii_case(name)) {
         return Ok(FlowChoice::Saved(flow.id.as_str().into()));
     }
@@ -1230,7 +1239,8 @@ fn flow_choice(arg: &str, cwd: &Path, agent_dir: &Path) -> anyhow::Result<FlowCh
     if let Some((path, _)) = project.iter().find(|(path, flow)| flow.name.eq_ignore_ascii_case(name) || stem(path)) {
         return Ok(FlowChoice::File(path.clone()));
     }
-    let names: Vec<&str> = std::iter::once(DEFAULT_TEAM)
+    let names: Vec<&str> = [dove_flow::default::OFF_NAME, DEFAULT_TEAM]
+        .into_iter()
         .chain(saved.iter().map(|flow| flow.name.as_str()))
         .chain(project.iter().map(|(_, flow)| flow.name.as_str()))
         .collect();
@@ -1377,7 +1387,7 @@ fn idle(session: &Session, pause: Duration, out: &mut Transcript) {
 /// Whether `--flow` named a flow of the user's: one that can't run is
 /// refused rather than swapped for the built-in.
 fn named_flow(options: &StartOptions) -> bool {
-    !matches!(options.flow, None | Some(FlowChoice::Builtin))
+    !matches!(options.flow, None | Some(FlowChoice::Builtin | FlowChoice::Off))
 }
 
 /// Send `prompt` (the `first` one once the session is idle), answer its
@@ -1728,7 +1738,7 @@ impl Transcript {
         match event {
             FlowEvent::Loaded { name, flow, file, .. } => {
                 self.nodes = dove_flow::parse(file).map(|flow| node_names(&flow)).unwrap_or_default();
-                if &**flow != dove_flow::BUILTIN_ID {
+                if &**flow != dove_flow::BUILTIN_ID && &**flow != dove_flow::OFF_ID {
                     self.line(&format!("Flock flow: {name}"));
                 }
             }
@@ -2458,6 +2468,14 @@ mod tests {
         let agent_dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let choice = |arg: &str| flow_choice(arg, elsewhere.path(), agent_dir.path());
+        assert_eq!(choice("off").unwrap(), FlowChoice::Off);
+        assert_eq!(choice("none").unwrap(), FlowChoice::Off);
+        assert_eq!(choice("solo").unwrap(), FlowChoice::Off);
+        assert_eq!(choice("No flow").unwrap(), FlowChoice::Off);
+        assert!(
+            !named_flow(&StartOptions { cwd: PathBuf::new(), model: None, resume: None, flow: Some(FlowChoice::Off) }),
+            "FlowChoice::Off is not a strict custom flow"
+        );
         assert_eq!(choice("flock").unwrap(), FlowChoice::Builtin);
         assert_eq!(choice("Default").unwrap(), FlowChoice::Builtin);
         // The Flows page's name for the built-in.
@@ -2470,7 +2488,7 @@ mod tests {
         let saved = dove_flow::FlowStore::open(agent_dir.path()).create(flow).unwrap();
         assert_eq!(choice(&saved.name.to_uppercase()).unwrap(), FlowChoice::Saved(saved.id.as_str().into()));
         let error = choice("Planner fan-out").unwrap_err().to_string();
-        assert!(error.contains(&format!("Flows: Default team, {}", saved.name)), "{error}");
+        assert!(error.contains(&format!("Flows: No flow, Default team, {}", saved.name)), "{error}");
         // It says where it looked, and how to run another project's flow.
         assert!(error.contains(&agent_dir.path().join("flows").display().to_string()), "{error}");
         assert!(

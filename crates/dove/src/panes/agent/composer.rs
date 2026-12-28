@@ -98,6 +98,11 @@ pub struct TaskLook {
     /// The flow the task runs ("Default team"), as a chip after the switch:
     /// the Agents tab's box only (39321).
     pub flow: Option<SharedString>,
+    /// Whether `flow` represents "No flow" (renders the flow chip muted).
+    pub flow_off: bool,
+    /// Compact clickable "No flow" pill in the context row when flow is off
+    /// (or turning off after this turn) on a composer without the bottom flow chip.
+    pub flow_off_pill: Option<SharedString>,
     /// The selected/active model is an external ACP CLI agent, which enforces
     /// its own tool policy and does not run Dove's Guards or Hold.
     pub external_cli: bool,

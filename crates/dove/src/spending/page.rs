@@ -425,6 +425,9 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
         By::Flows if line.name == super::DEFAULT_TEAM => {
             (Icon::new(IconName::Bot).size(px(14.)).text_color(t.blue).into_any_element(), line.name.clone(), None)
         }
+        By::Flows if line.name == super::NO_FLOW => {
+            (Icon::new(IconName::ListChecks).size(px(14.)).text_color(t.text_secondary).into_any_element(), line.name.clone(), None)
+        }
         By::Flows => (Icon::new(IconName::GitFork).size(px(14.)).text_color(t.orange).into_any_element(), line.name.clone(), None),
         By::Projects => {
             (Icon::new(IconName::Folder).size(px(14.)).text_color(t.text_secondary).into_any_element(), line.name.clone(), None)
@@ -433,7 +436,7 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
     let fill = if line.free { t.green } else { hue };
     let share = if line.free { 0.02 } else { (line.cost / highest).clamp(0.02, 1.) as f32 };
     let unit = match by {
-        By::Flows if line.name != super::DEFAULT_TEAM => "run",
+        By::Flows if line.name != super::DEFAULT_TEAM && line.name != super::NO_FLOW => "run",
         _ => "task",
     };
     let count = format!("{} {unit}{}", line.tasks, if line.tasks == 1 { "" } else { "s" });

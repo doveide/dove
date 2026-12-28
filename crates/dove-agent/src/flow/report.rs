@@ -329,7 +329,7 @@ pub(super) fn report(run: &FlowRun, outcome: &RunOutcome) -> RunReport {
     let reports: Vec<(NodePath, dove_flow::ReportNode)> = run.report_nodes().map(|(path, node)| (path, node.clone())).collect();
     let posts = reports.iter().any(|(_, node)| node.destinations.iter().any(|dest| dest.enabled));
     // The built-in flow reports nothing but its lead's answer: nothing to gather.
-    let quiet = run.mode() == RunMode::Entry && run.compiled.is_builtin() && !posts;
+    let quiet = (run.mode() == RunMode::Entry && !run.compiled.is_custom() && !posts) || run.mode() == RunMode::Off;
     // What the run changed, measured once, only when something reports it.
     let changes = std::cell::LazyCell::new(|| run_changes(run));
     let full = if quiet { String::new() } else { full_report(run, outcome, changes.as_deref()) };
@@ -340,7 +340,7 @@ pub(super) fn report(run: &FlowRun, outcome: &RunOutcome) -> RunReport {
     };
     let summary = match run.mode() {
         // The entry agent's answer is the summary: no extra request.
-        RunMode::Entry => run.entry_answer().unwrap_or_default(),
+        RunMode::Off | RunMode::Entry => run.entry_answer().unwrap_or_default(),
         // The conductor's answer in the chat.
         RunMode::Conductor => summarize(run, &full),
     };
@@ -364,7 +364,7 @@ pub(super) fn report(run: &FlowRun, outcome: &RunOutcome) -> RunReport {
         }
         run.set_node(path, NodeState::Running, None);
         // The built-in flow is today's Flock: its lead's answer is the whole report.
-        if node.chat && run.mode() == RunMode::Entry && !run.compiled.is_builtin() {
+        if node.chat && run.mode() == RunMode::Entry && run.compiled.is_custom() {
             let text = chat_report(run, path, outcome, changes.as_deref());
             run.ui(Event::ItemAdded(Item::Notice { id: run.item_id(), level: NoticeLevel::Info, text }));
         }

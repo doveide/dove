@@ -33,7 +33,7 @@ pub mod versions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-pub use default::{Definition, default_flow};
+pub use default::{Definition, default_flow, off_flow};
 pub use model::*;
 pub use store::{FlowStore, Index, MappedBy, project_key};
 pub use validate::{Problem, Severity, Target, validate};
@@ -47,6 +47,8 @@ pub const FORMAT: &str = "dove-flow";
 pub const VERSION: u32 = 2;
 /// The built-in "Flock (default)"'s id.
 pub const BUILTIN_ID: &str = "flock";
+/// The "No flow" mode's id: one solo agent with no flow graph.
+pub const OFF_ID: &str = "off";
 /// The file extension (`.dove-flow`).
 pub const EXTENSION: &str = "dove-flow";
 

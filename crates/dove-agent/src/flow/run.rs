@@ -2688,7 +2688,7 @@ impl FlowRun {
     /// hard-blocking static verification violations without `allow_unsafe`, refuse
     /// to fire its trigger tokens.
     fn verification_block_reason(&self) -> Option<String> {
-        if self.compiled.is_builtin() || self.compiled.allow_unsafe {
+        if !self.compiled.is_custom() || self.compiled.allow_unsafe {
             return None;
         }
         if !self.compiled.verification.has_blocking_violations(&self.compiled.flow) {

@@ -468,7 +468,7 @@ fn next_enabled_choice(key: &str, highlight: Option<usize>, disabled: &[bool]) -
 pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> AnyElement {
     use crate::kit::{self, Color, Control as _, DynamicSpacing, Popup, RadiusScale, TextScale};
     use crate::pages::{flows::default_team, settings::rows};
-    use dove_flow::{BUILTIN_ID, FlowId, store::project_key};
+    use dove_flow::{BUILTIN_ID, FlowId, OFF_ID, store::project_key};
 
     let t = tokens(cx);
     let project_scope = matches!(row.scope, Scope::Project(_));
@@ -481,18 +481,25 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
     let project_override = root.as_deref().and_then(|r| index.project_override(&project_key(r))).cloned();
     let project_override_name = project_override.as_ref().map(|id| default_team::resolve_name(id, &own, &flows, root.as_deref()));
 
+    let flow_icon = |id: &FlowId, project_only: bool| {
+        if id.as_str() == OFF_ID {
+            IconName::CircleSlash
+        } else if id.as_str() == BUILTIN_ID {
+            IconName::Bot
+        } else if project_only {
+            IconName::GitFork
+        } else {
+            IconName::Workflow
+        }
+    };
     let changed = if project_scope { project_override.is_some() } else { index.default.is_some() };
     let (face_icon, face_label, face_detail): (IconName, String, Option<String>) = if project_scope {
         match (&project_override, &project_override_name) {
-            (Some(id), Some(name)) => {
-                let icon = if id.as_str() == BUILTIN_ID { IconName::Bot } else { IconName::Workflow };
-                (icon, name.clone(), None)
-            }
+            (Some(id), Some(name)) => (flow_icon(id, false), name.clone(), None),
             _ => (IconName::Workflow, default_team::DEFAULT_ALL.into(), Some(global_name.clone())),
         }
     } else {
-        let icon = if global_id.as_str() == BUILTIN_ID { IconName::Bot } else { IconName::Workflow };
-        (icon, global_name.clone(), None)
+        (flow_icon(&global_id, false), global_name.clone(), None)
     };
 
     enum ChoiceAction {
@@ -527,17 +534,18 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
             action: ChoiceAction::FollowGlobal(proj_root.clone()),
         });
         for (ix, opt) in default_team::options(&own, &flows, true).into_iter().enumerate() {
+            let is_off = opt.id.as_str() == OFF_ID;
             let is_builtin = opt.id.as_str() == BUILTIN_ID;
             let selected = project_override.as_ref() == Some(&opt.id);
-            let description = is_builtin.then(|| SharedString::from("Built-in: Lead, Worker, Reviewer, and Tester"));
-            let detail = opt.refused.clone().or_else(|| opt.project_only.then(|| "this project".to_owned())).map(SharedString::from);
-            let icon = if is_builtin {
-                IconName::Bot
-            } else if opt.project_only {
-                IconName::GitFork
+            let description = if is_off {
+                Some(SharedString::from("Single agent: no flow, subagents, or automatic review"))
+            } else if is_builtin {
+                Some(SharedString::from("Built-in: Lead, Worker, Reviewer, and Tester"))
             } else {
-                IconName::Workflow
+                None
             };
+            let detail = opt.refused.clone().or_else(|| opt.project_only.then(|| "this project".to_owned())).map(SharedString::from);
+            let icon = flow_icon(&opt.id, opt.project_only);
             choices.push(ChoiceItem {
                 section_before: None,
                 divider_before: ix == 0,
@@ -552,14 +560,21 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
         }
     } else {
         for opt in default_team::options(&own, &flows, false) {
+            let is_off = opt.id.as_str() == OFF_ID;
             let is_builtin = opt.id.as_str() == BUILTIN_ID;
             let selected = global_id == opt.id;
-            let description = is_builtin.then(|| SharedString::from("Built-in: Lead, Worker, Reviewer, and Tester"));
+            let description = if is_off {
+                Some(SharedString::from("Single agent: no flow, subagents, or automatic review"))
+            } else if is_builtin {
+                Some(SharedString::from("Built-in: Lead, Worker, Reviewer, and Tester"))
+            } else {
+                None
+            };
             let detail = opt.refused.clone().map(SharedString::from);
             choices.push(ChoiceItem {
                 section_before: None,
                 divider_before: false,
-                icon: if is_builtin { IconName::Bot } else { IconName::Workflow },
+                icon: flow_icon(&opt.id, false),
                 label: opt.name.into(),
                 description,
                 detail,
@@ -882,6 +897,12 @@ pub fn team_default_flow(row: &RowCx, _window: &mut Window, cx: &mut App) -> Any
             )
             .into_any_element()
         }
+    } else if global_id.as_str() == OFF_ID {
+        kit::description(
+            "The default for all projects: new tasks run as a single solo agent without a flow unless the project has its own.",
+            &t,
+        )
+        .into_any_element()
     } else if global_id.as_str() == BUILTIN_ID {
         kit::description("The default for all projects: new tasks start on it. Uses the roles below.", &t).into_any_element()
     } else {
