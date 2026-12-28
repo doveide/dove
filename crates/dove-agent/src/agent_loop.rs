@@ -1933,12 +1933,7 @@ impl Agent {
     /// A chat prompt: a run of the session's flow from On prompt (the
     /// built-in flow's too: its lead is this agent).
     fn on_prompt(&mut self, input: UserInput) {
-        if !self.closed
-            && self.held.is_none()
-            && let Some(choice) = self.pending_flow.take()
-        {
-            self.set_flow(choice);
-        }
+        self.apply_pending_flow();
         match self.prompt_trigger() {
             Some(trigger) => self.run_flow(trigger, input, None, None, Vec::new()),
             // A flow without On prompt (or an unpromoted `/btw` side thread)
@@ -1988,6 +1983,9 @@ impl Agent {
         data: Option<Json>,
         mut files: Vec<String>,
     ) {
+        // Defensively stop any unsettled run before replacing it so background
+        // post-entry nodes can never be orphaned and left uncancellable.
+        self.stop_run();
         let compiled = self.shared.flow();
         let entry = compiled.mode == RunMode::Entry;
         self.stop_asked = false;
@@ -2024,6 +2022,10 @@ impl Agent {
             flock.set_flow_run(Some(run.id.clone()));
         }
         let Some(spawner) = self.spawner() else {
+            self.flow_run = None;
+            if let Some(flock) = &self.flock {
+                flock.set_flow_run(None);
+            }
             self.notice(NoticeLevel::Error, "This agent can't start agents, so it can't run a flow.".into());
             if resumed.is_some() {
                 self.interrupted = resumed;
@@ -2395,7 +2397,23 @@ impl Agent {
 
     fn idle_command(&mut self, command: Command) {
         match command {
-            Command::Prompt { text, attachments } | Command::Steer { text, attachments } => self.on_prompt(UserInput { text, attachments }),
+            Command::Prompt { text, attachments } | Command::Steer { text, attachments } => {
+                let input = UserInput { text, attachments };
+                if self.held.is_some() {
+                    // A held lead's own turn is over while its background
+                    // subagents still run inside the active flow run: take the
+                    // user's message at once without replacing the run.
+                    self.prompt(input, true);
+                } else if self.flow_busy() {
+                    // Post-entry nodes of the active flow run are still running:
+                    // queue this prompt until the run settles instead of
+                    // launching an overlapping run.
+                    (self.emit)(Event::Deferred(Deferred::NextRun { text: input.text.clone() }));
+                    self.follow_ups.push_back(input);
+                } else {
+                    self.on_prompt(input);
+                }
+            }
             Command::Compact => self.compact_now(true),
             Command::SetModel { model } => self.set_model(&model),
             Command::SetThinking { level } => self.set_thinking(level.as_deref()),
@@ -2410,8 +2428,9 @@ impl Agent {
                 self.closed = true;
                 self.stop_children();
             }
-            // Stops the background agents a finished turn left running.
+            // Stops the background agents and post-entry flow steps a finished turn left running.
             Command::Cancel => {
+                self.stop_asked = true;
                 self.flush_queues();
                 self.end_children();
                 self.stop_run();
@@ -2441,7 +2460,13 @@ impl Agent {
                     self.set_flow(flow);
                 }
             }
-            Command::Fire { trigger, payload } => self.fire(trigger, payload),
+            Command::Fire { trigger, payload } => {
+                if self.flow_busy() {
+                    self.queued_fires.push_back((trigger, payload));
+                } else {
+                    self.fire(trigger, payload);
+                }
+            }
             Command::SetRunBudget { run, limit_usd } => self.set_run_budget(&run, limit_usd),
             // A worker's guard pause (the lead's own only wait during a turn).
             Command::GuardAnswer { approval, answer } => {

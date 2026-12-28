@@ -1035,7 +1035,7 @@ impl TaskView {
         // waiting to retry a provider is still at work: Stop ends it.
         let busy = match &self.agent_session {
             Some(worker) => worker.read(cx).is_working(),
-            None => turn_runs(session),
+            None => turn_runs(session) || (!session.is_held() && session.has_live_flow_run()),
         };
         let usage = session.usage();
         // Rewound, not yet final: the share the rewind keeps (15832 state 5).
@@ -1394,7 +1394,8 @@ impl TaskView {
     }
 
     fn cancel_if_working(&mut self, cx: &mut Context<Self>) {
-        if self.session.read(cx).is_working() {
+        let session = self.session.read(cx);
+        if session.is_working() || session.has_live_flow_run() {
             self.session.update(cx, |session, cx| session.cancel(cx));
         }
     }
@@ -2324,7 +2325,10 @@ impl TaskView {
         if self.agent.is_some() {
             return None;
         }
-        let working = self.session.read(cx).is_working();
+        let working = {
+            let session = self.session.read(cx);
+            session.is_working() || session.has_live_flow_run()
+        };
         if !working && let Some(branch) = tasks::branch::unmerged(&self.session, cx) {
             let action = |id: &'static str, label: SharedString, color: Hsla, run: Box<dyn Fn(&mut Window, &mut App)>| {
                 div()
@@ -2895,8 +2899,11 @@ impl Render for TaskView {
         let paused = if self.agent.is_none() && flow.is_none() { crate::flow_runs::task::loose(&self.session, window, cx) } else { None };
         // Its steps say what each agent does: no plan card under them.
         let pinned = pinned.filter(|_| flow.is_none());
-        // Its turn runs: Enter queues, Ctrl+Enter steers (the hint under the box).
-        let busy = self.agent.is_none() && turn_runs(self.session.read(cx));
+        // Its turn or post-entry flow runs: Enter queues, Ctrl+Enter steers (the hint under the box).
+        let busy = self.agent.is_none() && {
+            let session = self.session.read(cx);
+            turn_runs(session) || (!session.is_held() && session.has_live_flow_run())
+        };
         // An agent's chat says "Steer Worker…" while it works.
         let placeholder = self.placeholder(cx);
         if placeholder != self.placeholder {
