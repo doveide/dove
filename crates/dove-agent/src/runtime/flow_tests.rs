@@ -3186,3 +3186,207 @@ fn first_turn_entry_flow_puts_pre_entry_isolated_worker_under_session_id() {
     let worker_items = crate::worker_transcript(&store, &session, "Preworker1").unwrap();
     assert!(!worker_items.is_empty(), "Preworker1 transcript should be stored under session {session}");
 }
+
+/// Start a session with a pre-compiled flow installed directly on `Shared`
+/// (bypassing static F12 validation so runtime handling of an agent node when
+/// `max_depth == 0` can be exercised directly).
+fn start_with_compiled(
+    dir: PathBuf,
+    compiled: crate::flow::Compiled,
+    script: impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static,
+) -> Harness {
+    let provider = Arc::new(FakeProvider { script: Box::new(script), requests: Mutex::new(Vec::new()), efforts: Mutex::new(Vec::new()) });
+    let mut providers = Providers::default();
+    providers.register(provider.clone());
+    let agent_dir = dir.join("agent");
+    let config = agent_dir.join("config.json");
+    if !config.exists() {
+        std::fs::write(&config, r#"{"guards":{"off":["builtin/spend-velocity"]}}"#).unwrap();
+    }
+    let deps = RuntimeDeps {
+        providers: Arc::new(providers),
+        catalog: Arc::new(Catalog::from_models(vec![model()])),
+        creds: Arc::new(FakeCreds),
+        sessions: Arc::new(SessionStore::open(&agent_dir).unwrap()),
+        mcp: None,
+        agent_dir,
+        overrides: Overrides { host_tools: vec![Arc::new(FakeDebug)], ..Overrides::default() },
+    };
+    let options = StartOptions { cwd: dir.join("project"), model: None, resume: None, flow: Some(FlowChoice::Builtin) };
+    let (shared, resume, warning) = super::prepare(deps, &options, Hooks::default()).unwrap();
+    shared.set_flow(Arc::new(compiled), dove_agent_model::ChosenBy::Chat, FlowChoice::Builtin);
+
+    let (commands_tx, commands_rx) = smol::channel::unbounded::<Command>();
+    let (events_tx, events_rx) = smol::channel::unbounded::<Event>();
+    let (inbox_tx, inbox_rx) = std::sync::mpsc::channel::<crate::agent_loop::Inbox>();
+    let forward = inbox_tx.clone();
+    std::thread::Builder::new()
+        .name("dove-agent-commands-test".into())
+        .spawn(move || {
+            while let Ok(command) = commands_rx.recv_blocking() {
+                if forward.send(crate::agent_loop::Inbox::Ui(command)).is_err() {
+                    return;
+                }
+            }
+            let _ = forward.send(crate::agent_loop::Inbox::Ui(Command::Close));
+        })
+        .unwrap();
+    let emit: crate::agent_loop::Emit = Arc::new(move |event| {
+        let _ = events_tx.try_send(event);
+    });
+    let agent = crate::agent_loop::Agent::main(shared, options, resume, inbox_tx, inbox_rx, emit);
+    std::thread::Builder::new().name("dove-agent-test".into()).spawn(move || agent.run_main(warning)).unwrap();
+    let session = Session::new(commands_tx, events_rx);
+    let events = session.events();
+    Harness { session, events, seen: Vec::new(), provider, dir }
+}
+
+/// Issue #918: if a conductor flow attempts to spawn a nested agent when
+/// `max_depth == 0` (so `Agent::spawner()` returns `None`), the run fails
+/// gracefully with a clear error, closes its turn, and leaves `flow_busy() ==
+/// false` so `Command::SetFlow` switches immediately and later prompts succeed.
+#[test]
+fn max_depth_zero_conductor_agent_spawn_fails_cleanly_without_bricking_session() {
+    let dir = scratch();
+    let nodes = vec![
+        on_prompt(),
+        agent("a1", "agent", "Alpha", "Does part one.", &[], 1, None),
+        agent("a2", "agent", "Beta", "Does part two.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("a1", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("a1", "task")),
+        wire("w3", "runsNext", ("p", "then"), ("a2", "start")),
+        wire("w4", "handsWorkTo", ("p", "task"), ("a2", "task")),
+        wire("w5", "runsNext", ("a1", "then"), ("rep", "report")),
+        wire("w6", "runsNext", ("a2", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "BlockedConductor", nodes, wires);
+    let flow = dove_flow::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut compiled = crate::flow::compile::compile(&flow, &[], crate::roles::Routing::Inherit).unwrap();
+    compiled.limits.max_depth = 0;
+
+    let mut h = start_with_compiled(dir, compiled, |ctx| {
+        if ctx.system.iter().any(|s| s.starts_with("Condense this report")) {
+            return say("Run failed summary.");
+        }
+        say("Recovered on default team.")
+    });
+    h.until("loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "BlockedConductor"));
+    h.until_idle();
+
+    h.prompt("try spawning workers");
+    let finished = h.until("failed run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    match finished {
+        Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Failure(reason), .. }) => {
+            assert!(reason.contains("max nesting depth is 0"), "expected clear max_depth error, got: {reason}");
+        }
+        other => panic!("expected RunOutcome::Failure, got: {other:?}"),
+    }
+    let status = h.until("conductor failed status", |event| matches!(event, Event::Status(Status::Failed(_))));
+    assert!(matches!(status, Event::Status(Status::Failed(ref reason)) if reason.contains("max nesting depth is 0")), "{status:?}");
+    assert!(
+        h.seen.iter().any(|event| matches!(
+            event,
+            Event::Flow(FlowEvent::Node { node, state: dove_agent_model::NodeState::Failed(reason), .. })
+                if (&**node == "a1" || &**node == "a2") && reason.contains("max nesting depth is 0")
+        )),
+        "failed agent node state must be emitted: {:#?}",
+        h.seen
+    );
+
+    // Session must not be bricked: SetFlow switches immediately without deferring.
+    h.send(Command::SetFlow { flow: FlowChoice::Builtin });
+    h.until(
+        "Default team loaded immediately",
+        |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID),
+    );
+    assert!(
+        !notices(&h).iter().any(|text| text.contains("Will switch")),
+        "SetFlow must not be deferred after failed max_depth: 0 run: {:?}",
+        notices(&h)
+    );
+
+    // Subsequent prompt succeeds on the new flow.
+    h.prompt("after switch");
+    h.until("post-switch done", |event| matches!(event, Event::Status(Status::Done)));
+    let next_finished = h.until("post-switch run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    assert!(
+        matches!(next_finished, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Success, .. })),
+        "{next_finished:?}"
+    );
+}
+
+/// Issue #918: if an entry-mode flow attempts to spawn a post-entry agent when
+/// `max_depth == 0`, the entry turn runs, the post-entry agent fails cleanly
+/// with a clear error, and the session settles so `Command::SetFlow` switches
+/// immediately and later prompts succeed.
+#[test]
+fn max_depth_zero_entry_post_agent_spawn_fails_cleanly_without_bricking_session() {
+    let dir = scratch();
+    let nodes = vec![
+        on_prompt(),
+        agent("lead", "teamLead", "Orchestrator", "Handles entry turn.", &[], 1, None),
+        agent("worker", "agent", "Worker", "Post-entry helper.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w3", "runsNext", ("lead", "then"), ("worker", "start")),
+        wire("w4", "results", ("lead", "result"), ("worker", "inputs")),
+        wire("w5", "runsNext", ("worker", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "BlockedEntryPost", nodes, wires);
+    let flow = dove_flow::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut compiled = crate::flow::compile::compile(&flow, &[], crate::roles::Routing::Inherit).unwrap();
+    compiled.limits.max_depth = 0;
+
+    let mut h = start_with_compiled(dir, compiled, |ctx| {
+        if user_texts(ctx).iter().any(|text| text.contains("after switch")) {
+            say("Recovered after entry post-step failure.")
+        } else {
+            say("Entry lead reply.")
+        }
+    });
+    h.until("loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "BlockedEntryPost"));
+    h.until_idle();
+
+    h.prompt("run entry then blocked worker");
+    let finished = h.until("failed post-entry run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    match finished {
+        Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Failure(reason), .. }) => {
+            assert!(reason.contains("max nesting depth is 0"), "expected clear max_depth error, got: {reason}");
+        }
+        other => panic!("expected RunOutcome::Failure, got: {other:?}"),
+    }
+    assert!(
+        h.seen.iter().any(|event| matches!(
+            event,
+            Event::Flow(FlowEvent::Node { node, state: dove_agent_model::NodeState::Failed(reason), .. })
+                if &**node == "worker" && reason.contains("max nesting depth is 0")
+        )),
+        "blocked worker node must be marked Failed: {:#?}",
+        h.seen
+    );
+
+    h.send(Command::SetFlow { flow: FlowChoice::Builtin });
+    h.until(
+        "Default team loaded immediately",
+        |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID),
+    );
+    assert!(
+        !notices(&h).iter().any(|text| text.contains("Will switch")),
+        "SetFlow must not be deferred after settled failed run: {:?}",
+        notices(&h)
+    );
+
+    h.prompt("after switch");
+    h.until("post-switch done", |event| matches!(event, Event::Status(Status::Done)));
+    let next_finished = h.until("post-switch run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    assert!(
+        matches!(next_finished, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Success, .. })),
+        "{next_finished:?}"
+    );
+}

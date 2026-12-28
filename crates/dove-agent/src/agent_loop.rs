@@ -2021,28 +2021,17 @@ impl Agent {
         if let Some(flock) = &self.flock {
             flock.set_flow_run(Some(run.id.clone()));
         }
-        let Some(spawner) = self.spawner() else {
-            self.flow_run = None;
-            if let Some(flock) = &self.flock {
-                flock.set_flow_run(None);
-            }
-            self.notice(NoticeLevel::Error, "This agent can't start agents, so it can't run a flow.".into());
-            if resumed.is_some() {
-                self.interrupted = resumed;
-                self.say_status();
-            }
-            return;
-        };
         self.bind_run_session(&run);
+        let spawner = self.spawner().map(|spawner| Spawner::clone(&spawner));
         self.set_status(Status::Working);
         match resumed {
             Some(_) => {
-                run.start_at_entry(Spawner::clone(&spawner));
+                run.start_at_entry(spawner);
                 if let Some(cut) = &cut {
                     self.carry_cut(&run, cut);
                 }
             }
-            None => run.start(Spawner::clone(&spawner)),
+            None => run.start(spawner),
         }
         loop {
             if entry {
@@ -2220,6 +2209,11 @@ impl Agent {
             desk: self.desk.clone(),
             post: !matches!(self.shared.flow_choice(), FlowChoice::TestRun { post: false, .. }),
             cwd: self.cwd.clone(),
+            policy: self.policy.clone(),
+            model: self.model.clone(),
+            snapshots: self.run_ctx.snapshots.clone(),
+            artifacts_dir: self.run_ctx.artifacts_dir.clone(),
+            scratch: self.run_ctx.scratch.clone(),
             wake: Arc::new(move || {
                 let _ = ping.send(Inbox::Flow);
             }),

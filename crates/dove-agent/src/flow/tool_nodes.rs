@@ -24,7 +24,7 @@ use super::{
 use crate::{
     approval::{ALLOW_ALWAYS, ALLOW_ONCE, Decision, approval_request},
     mcp::mcp_tool_name,
-    tools::{AskAnswer, AskQuestion, EditStore, Tier, Tool, ToolCx, ToolOutput, ToolTier, ToolUi},
+    tools::{AskAnswer, AskQuestion, Tier, Tool, ToolCx, ToolOutput, ToolTier, ToolUi},
 };
 
 /// What a tool node keeps of its output for the next node (the tail).
@@ -656,16 +656,6 @@ fn call(run: &FlowRun, title: &str, name: &str, args: Json, cwd: &Path, abort: &
 
 /// Run `tool` now (it was approved) with a context of the run's.
 fn run_tool(run: &FlowRun, tool: &dyn Tool, args: Json, title: &str, item: &Item, cwd: &Path, abort: &AbortSignal) -> ToolOutput {
-    let spawner = run.spawner.get();
-    let fallback_store;
-    let snapshots: &EditStore = match spawner {
-        Some(spawner) => &spawner.snapshots,
-        None => {
-            fallback_store = EditStore::new();
-            &fallback_store
-        }
-    };
-    let artifacts = spawner.map_or_else(|| run.cx.shared.agent_dir.join("artifacts"), |spawner| spawner.artifacts_dir.clone());
     let progress = |text: &str| item.progress(run, text);
     let card = |card: ToolCard| item.card(run, card);
     let checks = crate::tools::bash::CheckRuns::default();
@@ -677,13 +667,13 @@ fn run_tool(run: &FlowRun, tool: &dyn Tool, args: Json, title: &str, item: &Item
         abort,
         progress: &progress,
         card: &card,
-        snapshots,
+        snapshots: &run.cx.snapshots,
         ui: &NoUi,
         spawner: None,
-        artifacts_dir: &artifacts,
+        artifacts_dir: &run.cx.artifacts_dir,
         agent_dir: &run.cx.shared.agent_dir,
         env: &[],
-        scratch: spawner.map(|spawner| &spawner.scratch),
+        scratch: Some(&run.cx.scratch),
         after: None,
         checks: &checks,
         commit_check: None,
@@ -841,7 +831,7 @@ pub(super) fn approve(
     item: &Arc<str>,
     abort: &AbortSignal,
 ) -> Result<(), String> {
-    let policy = run.spawner.get().map_or_else(|| run.cx.shared.settings.approval.clone(), |spawner| spawner.policy.clone());
+    let policy = &run.cx.policy;
     match policy.decide_call(tool, args, tier, Some(&run.cx.cwd)) {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(reason),
