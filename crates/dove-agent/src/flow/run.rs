@@ -1228,7 +1228,7 @@ impl FlowRun {
                 return false;
             }
             match hop.kind {
-                WireKind::HandsWorkTo => !self.wired_in(&hop.to, "start"),
+                WireKind::HandsWorkTo => !self.start_wired(&hop.to),
                 WireKind::RunsNext => hop.retry.is_none(),
                 WireKind::Results | WireKind::CanTalk => false,
             }
@@ -1604,7 +1604,7 @@ impl FlowRun {
     }
 
     /// Work reaches `hop.to`'s `task`: kept, and it starts the node when its
-    /// `start` isn't wired.
+    /// `start` has no forward (non-retry) wire.
     fn give_work(&self, hop: &Hop, payload: &Payload) {
         self.give_work_with_ticket(hop, payload, None);
     }
@@ -1614,7 +1614,7 @@ impl FlowRun {
         self.lock().work.insert(hop.to.clone(), payload.clone());
         let Some(node) = self.node(&hop.to) else { return };
         let starts = matches!(node.kind, NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } | NodeKind::Parallel { .. });
-        if !starts || self.wired_in(&hop.to, "start") {
+        if !starts || self.start_wired(&hop.to) {
             return;
         }
         if Some(&hop.to) == self.compiled.entry.as_ref() {
@@ -3206,6 +3206,16 @@ impl FlowRun {
         let (prefix, id) = split(path);
         graph_at(&self.compiled.flow, prefix)
             .is_some_and(|graph| graph.wires.iter().any(|wire| wire.to.node.as_str() == id && wire.to.port.as_str() == port))
+    }
+
+    /// Whether a forward (non-retry) `RunsNext` wire is wired into `path`'s `start`.
+    fn start_wired(&self, path: &str) -> bool {
+        let (prefix, id) = split(path);
+        graph_at(&self.compiled.flow, prefix).is_some_and(|graph| {
+            graph.wires.iter().any(|wire| {
+                wire.kind == WireKind::RunsNext && wire.retry.is_none() && wire.to.node.as_str() == id && wire.to.port.as_str() == "start"
+            })
+        })
     }
 
     /// Wait for all's inputs that have a wire, in order.

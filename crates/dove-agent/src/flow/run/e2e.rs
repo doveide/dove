@@ -3967,3 +3967,151 @@ fn branch_condition_passed_with_clean_value_wire_cannot_bypass_merge_conflict() 
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Issue #909: `On task` handing work via `task` (`HandsWorkTo`) without a
+/// forward `then -> start` wire must still start the entry agent when the only
+/// wire into `start` is a retry back-edge (`retry: Some(_)`).
+#[test]
+fn task_wire_starts_entry_agent_when_only_retry_wires_start() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            let retries = user_texts(ctx).iter().filter(|text| text.contains("said no after your change")).count();
+            return answer(&format!("Lead draft {}", retries + 1));
+        }
+        let task = user_texts(ctx).first().cloned().unwrap_or_default();
+        let verdict = if task.contains("Lead draft 1") { "VERDICT: FAIL: missing check" } else { "VERDICT: PASS" };
+        tool("yield", json!({ "result": verdict }))
+    };
+    let flow = small_flow(
+        "Engineering pipeline",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Engineering lead", "model": "anthropic/claude-opus-5-5", "purpose": "Leads the task." },
+            { "id": "ver", "at": [0, 0], "kind": "agent", "role": "Verification engineer", "model": "anthropic/claude-opus-5-5", "purpose": "Verifies the lead's work." },
+            { "id": "chk", "at": [0, 0], "kind": "branch", "condition": { "type": "contains", "text": "VERDICT: PASS" } },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            // Only `p.task -> lead.task` (no `p.then -> lead.start`).
+            wire("w1", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w2", "runsNext", ("lead", "then"), ("ver", "start")),
+            wire("w3", "results", ("lead", "result"), ("ver", "inputs")),
+            wire("w4", "results", ("lead", "result"), ("r", "results")),
+            wire("w5", "runsNext", ("ver", "then"), ("chk", "check")),
+            wire("w6", "results", ("ver", "result"), ("chk", "value")),
+            wire("w7", "results", ("ver", "result"), ("r", "results")),
+            wire("w8", "runsNext", ("chk", "yes"), ("r", "report")),
+            { "id": "w9", "kind": "runsNext", "from": { "node": "chk", "port": "no" }, "to": { "node": "lead", "port": "start" }, "retry": 3 },
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Check current progress.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    let branch: Vec<Option<String>> = h
+        .flow()
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Node { node, state: NodeState::Done, detail, .. } if &**node == "chk" => Some(detail.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(branch, [Some("no".to_owned()), Some("yes".to_owned())]);
+
+    let lead_turns: Vec<Context> = h.requests().into_iter().filter(|ctx| !has_tool(ctx, "yield") && !is_summary(ctx)).collect();
+    assert_eq!(lead_turns.len(), 2, "entry lead should run initially and once on retry");
+    let retry_msg = lead_turns.last().and_then(|ctx| user_texts(ctx).last().cloned()).unwrap();
+    assert!(
+        retry_msg.contains("‘Check’ said no after your change") && retry_msg.contains("VERDICT: FAIL"),
+        "expected retry instruction, got: {retry_msg}"
+    );
+    assert!(
+        h.notices().iter().any(|notice| notice.starts_with("Report · Engineering pipeline — succeeded")),
+        "expected entry-mode success report notice: {:#?}",
+        h.notices()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #909: `Parallel` handing work via `task` (`HandsWorkTo`) to an isolated
+/// worker whose `start` pin only has a retry back-edge must activate it
+/// immediately, allocate its canonical merge ticket, retry in-worktree, and merge
+/// cleanly alongside sibling lanes.
+#[test]
+fn parallel_task_wire_starts_isolated_agent_when_only_retry_wires_start() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workera") {
+            let retried = user_texts(ctx).iter().any(|text| text.contains("said no after your change"));
+            let writes = results(ctx).iter().filter(|(tool, _)| tool == "write").count();
+            if !retried {
+                if writes == 0 {
+                    return tool("write", json!({ "path": "a.txt", "content": "DRAFT_A\n" }));
+                }
+                return tool("yield", json!({ "result": "FAIL_A" }));
+            }
+            if writes < 2 {
+                return tool("write", json!({ "path": "a.txt", "content": "A_FIXED\n", "overwrite": true }));
+            }
+            return tool("yield", json!({ "result": "PASS_A" }));
+        }
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                return tool("write", json!({ "path": "b.txt", "content": "B_OK\n" }));
+            }
+            return tool("yield", json!({ "result": "B_OK" }));
+        }
+        panic!("unexpected agent: {name}");
+    };
+    let flow = small_flow(
+        "Parallel task wire with retry back-edge",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "WorkerA", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 0 with retry." },
+            { "id": "b", "at": [0, 0], "kind": "agent", "role": "WorkerB", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["editFiles"] }, "limits": { "ownWorktree": true }, "purpose": "Lane 1." },
+            { "id": "chk", "at": [0, 0], "kind": "branch", "condition": { "type": "contains", "text": "PASS_A" } },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            // Lane 0 hands work via `task` only; `a.start` only has the retry back-edge `w6`.
+            wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+            wire("w4", "runsNext", ("a", "then"), ("chk", "check")),
+            wire("w5", "results", ("a", "result"), ("chk", "value")),
+            { "id": "w6", "kind": "runsNext", "from": { "node": "chk", "port": "no" }, "to": { "node": "a", "port": "start" }, "retry": 2 },
+            wire("w7", "runsNext", ("chk", "yes"), ("r", "report")),
+            wire("w8", "results", ("a", "result"), ("r", "results")),
+            // Lane 1 activates `b` immediately.
+            wire("w9", "handsWorkTo", ("par", "b"), ("b", "task")),
+            wire("w10", "runsNext", ("b", "then"), ("r", "report")),
+            wire("w11", "results", ("b", "result"), ("r", "results")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Write a.txt and b.txt.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    assert_eq!(std::fs::read_to_string(h.dir.join("project/a.txt")).unwrap().replace("\r\n", "\n"), "A_FIXED\n");
+    assert_eq!(std::fs::read_to_string(h.dir.join("project/b.txt")).unwrap().replace("\r\n", "\n"), "B_OK\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

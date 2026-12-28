@@ -932,7 +932,9 @@ impl<'a> FlowSim<'a> {
                         NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } | NodeKind::Parallel { .. }
                     );
                     let start_wired = self.graph_for_scope(scope).is_some_and(|g| {
-                        g.wires.iter().any(|iw| iw.to.node == w.to.node && iw.to.port.as_str() == "start" && iw.kind == WireKind::RunsNext)
+                        g.wires.iter().any(|iw| {
+                            iw.to.node == w.to.node && iw.to.port.as_str() == "start" && iw.kind == WireKind::RunsNext && iw.retry.is_none()
+                        })
                     });
                     if starts && !start_wired {
                         self.ready.push(PendingActivation {
@@ -1651,5 +1653,61 @@ mod tests {
             assert!(rep.max_concurrent_agents <= 16, "seat limit exceeded on 60-team fleet");
         }
         eprintln!("[DST 60-TEAM FLEET] 100 adversarial seeds passed in {:.2}s (0 violations, max_seats<=16)", t0.elapsed().as_secs_f64());
+    }
+
+    #[test]
+    fn sim_task_wire_starts_agent_when_only_retry_wires_start() {
+        use dove_flow::{PortId, PortRef, ReportNode, WireId};
+
+        struct FailOnceOracle {
+            checks: usize,
+        }
+        impl EffectOracle for FailOnceOracle {
+            fn handle(&mut self, effect: &FlowEffect) -> EffectOutcome {
+                match effect {
+                    FlowEffect::InvokeAgent { .. } => {
+                        EffectOutcome::AgentDone { ok: true, spend_usd: 0.01, mutated_files: false, produced_taint: false }
+                    }
+                    FlowEffect::RunCheck { .. } => {
+                        self.checks += 1;
+                        EffectOutcome::CheckResult { passed: self.checks > 1, spend_usd: 0.0 }
+                    }
+                    FlowEffect::AskApproval { .. } => EffectOutcome::ApprovalResult(ApprovalOutcome::Approved),
+                    FlowEffect::ExecuteSink { .. } => EffectOutcome::SinkDone { ok: true },
+                }
+            }
+            fn pick_index(&mut self, _len: usize) -> usize {
+                0
+            }
+        }
+
+        let mut flow = blank_flow(NodeKind::OnPrompt, Some(10.0), 4);
+        flow.name = "Task wire with retry back-edge".into();
+        flow.graph.nodes.push(Node::new(NodeId::new("lead"), [200.0, 0.0], NodeKind::TeamLead(Default::default())));
+        flow.graph.nodes.push(Node::new(
+            NodeId::new("chk"),
+            [400.0, 0.0],
+            NodeKind::Branch { condition: Condition::Contains { text: "PASS".into() } },
+        ));
+        flow.graph.nodes.push(Node::new(
+            NodeId::new("rep"),
+            [600.0, 0.0],
+            NodeKind::ReportToYou(ReportNode { chat: true, destinations: Vec::new(), when: Default::default() }),
+        ));
+
+        let pref = |n: &str, p: &str| PortRef { node: NodeId::new(n), port: PortId::new(p) };
+        flow.graph.wires.push(Wire::new(WireId::new("w1"), WireKind::HandsWorkTo, pref("n1", "task"), pref("lead", "task")));
+        flow.graph.wires.push(Wire::new(WireId::new("w2"), WireKind::RunsNext, pref("lead", "then"), pref("chk", "check")));
+        flow.graph.wires.push(Wire::new(WireId::new("w3"), WireKind::RunsNext, pref("chk", "yes"), pref("rep", "report")));
+        let mut retry_wire = Wire::new(WireId::new("w4"), WireKind::RunsNext, pref("chk", "no"), pref("lead", "start"));
+        retry_wire.retry = Some(2);
+        flow.graph.wires.push(retry_wire);
+
+        let mut oracle = FailOnceOracle { checks: 0 };
+        let report = FlowSim::new(&flow).run(1, &mut oracle, 0.25);
+        assert!(report.is_clean(), "unexpected DST violations: {:?}", report.violations);
+        assert_eq!(report.halt_reason, HaltReason::Completed);
+        assert_eq!(report.agents_invoked, 2, "agent should run initially and once on retry");
+        assert_eq!(report.retries_taken, 1);
     }
 }
