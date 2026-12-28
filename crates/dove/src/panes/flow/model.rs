@@ -618,15 +618,9 @@ pub fn failing(checks: &[Check]) -> usize {
 
 /// "3d", "5h", "12m", "now".
 pub fn age(updated: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<String> {
-    let elapsed = now.signed_duration_since(updated?);
-    let minutes = elapsed.num_minutes().max(0);
-    Some(match minutes {
-        0 => "now".into(),
-        1..=59 => format!("{minutes}m"),
-        60..=1439 => format!("{}h", minutes / 60),
-        1440..=43199 => format!("{}d", minutes / 1440),
-        _ => format!("{}mo", minutes / 43200),
-    })
+    let elapsed = now.signed_duration_since(updated?).to_std().unwrap_or_default();
+    let months = elapsed.as_secs() / (30 * 86_400);
+    Some(if months == 0 { crate::display_fmt::minute_age(elapsed) } else { format!("{months}mo") })
 }
 
 #[cfg(test)]

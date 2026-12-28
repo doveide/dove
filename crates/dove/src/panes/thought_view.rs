@@ -22,6 +22,7 @@ use gpui_kit::*;
 
 use crate::{
     agents::{AgentSession, AgentSessionEvent},
+    display_fmt::format_precise_elapsed,
     kit::{Btn, Segmented, spinner},
     panes::{
         PaneDeps,
@@ -239,24 +240,6 @@ pub(crate) fn label_of(text: &str, live: bool) -> SharedString {
     }
 }
 
-/// Format a thought's duration cleanly ("<0.1s", "0.4s", "4s", "1m 12s").
-fn format_duration(took: Duration) -> String {
-    let secs = took.as_secs_f64();
-    if took < Duration::from_millis(50) {
-        "<0.1s".to_string()
-    } else if secs < 9.95 && took.subsec_nanos() != 0 {
-        format!("{secs:.1}s")
-    } else if secs < 59.5 {
-        format!("{}s", secs.round() as u64)
-    } else {
-        let secs = secs.round() as u64;
-        match secs % 60 {
-            0 => format!("{}m", secs / 60),
-            rest => format!("{}m {rest}s", secs / 60),
-        }
-    }
-}
-
 impl EventEmitter<PanelEvent> for ThoughtPanel {}
 
 impl Focusable for ThoughtPanel {
@@ -303,7 +286,7 @@ impl Render for ThoughtPanel {
         let heading = if self.live { "Thinking…" } else { "Thought" };
         let mut meta_parts: Vec<String> = Vec::new();
         if let Some(took) = self.took {
-            meta_parts.push(format_duration(took));
+            meta_parts.push(format_precise_elapsed(took));
         }
         let stats = stats_label(&self.shown);
         if !stats.is_empty() {
@@ -402,9 +385,9 @@ mod tests {
 
     #[test]
     fn format_duration_matches_step_timings() {
-        assert_eq!(format_duration(Duration::from_millis(12)), "<0.1s");
-        assert_eq!(format_duration(Duration::from_millis(400)), "0.4s");
-        assert_eq!(format_duration(Duration::from_secs(4)), "4s");
-        assert_eq!(format_duration(Duration::from_secs(75)), "1m 15s");
+        assert_eq!(format_precise_elapsed(Duration::from_millis(12)), "<0.1s");
+        assert_eq!(format_precise_elapsed(Duration::from_millis(400)), "0.4s");
+        assert_eq!(format_precise_elapsed(Duration::from_secs(4)), "4s");
+        assert_eq!(format_precise_elapsed(Duration::from_secs(75)), "1m 15s");
     }
 }

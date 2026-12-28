@@ -188,7 +188,7 @@ pub const SETTINGS: &[Setting] = &[
         "agents.team.hold_review",
         Page::Agents,
         TEAM,
-        crate::panes::orchestration::HOLD_REVIEW,
+        crate::settings::review_hold::HOLD_REVIEW,
         Def::Null,
         Control::Custom(hold_review),
     )
@@ -259,7 +259,7 @@ pub const SETTINGS: &[Setting] = &[
 
 /// Flock's `isolation.merge` setting, kept in the agents' `config.json`.
 fn hold_review(_: &crate::settings::store::RowCx, _: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> gpui_kit::AnyElement {
-    use crate::panes::orchestration::{holding_for_review, save_hold_review};
+    use crate::settings::review_hold::{holding_for_review, save_hold_review};
     use gpui_kit::IntoElement as _;
     let t = crate::theme::tokens(cx);
     crate::kit::toggle("agents.team.hold_review", holding_for_review(), &t, |on, window, cx| {

@@ -423,36 +423,6 @@ pub fn hue(name: &str, hues: usize) -> usize {
     (hash >> 16) as usize % hues.max(1)
 }
 
-/// "just now", "5 min ago", "2 h ago", "yesterday", "3 days ago", "2 weeks
-/// ago", "4 months ago": how long ago `then` was at `now` (Unix seconds).
-pub fn ago(then: i64, now: i64) -> String {
-    let secs = (now - then).max(0);
-    const MIN: i64 = 60;
-    const HOUR: i64 = 60 * MIN;
-    const DAY: i64 = 24 * HOUR;
-    match secs {
-        s if s < MIN => "just now".into(),
-        s if s < HOUR => format!("{} min ago", s / MIN),
-        s if s < DAY => format!("{} h ago", s / HOUR),
-        s if s < 2 * DAY => "yesterday".into(),
-        s if s < 14 * DAY => format!("{} days ago", s / DAY),
-        s if s < 60 * DAY => format!("{} weeks ago", s / (7 * DAY)),
-        s => format!("{} months ago", s / (30 * DAY)),
-    }
-}
-
-/// An event's age as the All projects cards print it: "now", "8s", "2m",
-/// "3h", "2d".
-pub fn short_ago(secs: u64) -> String {
-    match secs {
-        s if s < 5 => "now".into(),
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 86_400 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
-}
-
 /// The projects open here (with their index), then those open in other
 /// windows (`elsewhere`), then the recent ones open in no window, each with
 /// when it was last opened.
@@ -1191,14 +1161,26 @@ mod tests {
     }
 
     #[test]
+    fn project_age_handles_extreme_signed_timestamps() {
+        use crate::display_fmt::{ago, seconds_since};
+
+        assert_eq!(ago(seconds_since(i64::MAX, i64::MIN)), "just now");
+        assert_eq!(ago(seconds_since(i64::MIN, i64::MAX)), "7116799411153 months ago");
+    }
+
+    #[test]
     fn ages_read_like_the_frames() {
-        assert_eq!(ago(100, 110), "just now");
-        assert_eq!(ago(0, 7_200), "2 h ago");
-        assert_eq!(ago(0, 30 * 3600), "yesterday");
-        assert_eq!(ago(0, 3 * 86_400), "3 days ago");
-        assert_eq!(short_ago(2), "now");
-        assert_eq!(short_ago(41), "41s");
-        assert_eq!(short_ago(130), "2m");
+        use std::time::Duration;
+
+        use crate::display_fmt::{ago, seconds_since, short_ago};
+
+        assert_eq!(ago(seconds_since(100, 110)), "just now");
+        assert_eq!(ago(seconds_since(0, 7_200)), "2 h ago");
+        assert_eq!(ago(seconds_since(0, 30 * 3600)), "yesterday");
+        assert_eq!(ago(seconds_since(0, 3 * 86_400)), "3 days ago");
+        assert_eq!(short_ago(Duration::from_secs(2)), "now");
+        assert_eq!(short_ago(Duration::from_secs(41)), "41s");
+        assert_eq!(short_ago(Duration::from_secs(130)), "2m");
     }
 
     #[test]

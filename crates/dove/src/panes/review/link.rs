@@ -45,7 +45,7 @@ use super::{ReviewDoc, ReviewEvent, ReviewThreads, now};
 use crate::{
     agents::{AgentSession, AgentSessionEvent, AgentStore, is_running},
     changes::Who,
-    chrome::agent_stack::is_flock,
+    kit::brand::is_flock,
 };
 
 /// How long the review bar says a message is going out before it says it

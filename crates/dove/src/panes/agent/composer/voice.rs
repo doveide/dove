@@ -4,7 +4,7 @@
 //! and the final text joins the composer. The model is downloaded on
 //! first use, with progress in the live row.
 
-use std::{collections::VecDeque, path::PathBuf, time::Duration, time::Instant};
+use std::{collections::VecDeque, path::PathBuf, time::Instant};
 
 use dove_voice::{Voice, VoiceStream};
 use gpui_kit::{App, Global, SharedString, Task};
@@ -75,12 +75,6 @@ pub(super) fn bar_height(level: f32) -> f32 {
     BAR_MIN + (BAR_MAX - BAR_MIN) * level.clamp(0., 1.).sqrt()
 }
 
-/// `0:07`, `1:42`, `12:05`.
-pub(super) fn clock(elapsed: Duration) -> SharedString {
-    let seconds = elapsed.as_secs();
-    format!("{}:{:02}", seconds / 60, seconds % 60).into()
-}
-
 /// What's typed with `said` after it, a space between unless the typed
 /// text already ends in whitespace (or is empty).
 pub(super) fn join(typed: &str, said: &str) -> String {
@@ -136,12 +130,10 @@ mod tests {
     }
 
     #[test]
-    fn sizes_bars_and_formats_the_clock() {
+    fn sizes_bars_and_formats_download_progress() {
         assert_eq!(bar_height(0.), BAR_MIN);
         assert_eq!(bar_height(1.), BAR_MAX);
         assert!(bar_height(0.25) > (BAR_MIN + BAR_MAX) / 2. - 0.01);
-        assert_eq!(clock(Duration::from_millis(7_400)), "0:07");
-        assert_eq!(clock(Duration::from_secs(102)), "1:42");
         assert_eq!(download_label(34, 100), "Downloading the speech model · 34%");
         assert_eq!(download_label(0, 0), "Downloading the speech model · 0%");
     }

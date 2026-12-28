@@ -167,13 +167,12 @@ pub(crate) fn remove_chat(chats: &mut Vec<Chat>, shown: &mut Vec<usize>, selecte
 /// ago`, `3h ago`, `yesterday`, `4d ago`, then the date (`3 Mar`, with the
 /// year when it isn't this one).
 pub(crate) fn when(updated_ms: i64, now_ms: i64) -> String {
-    let minutes = (now_ms - updated_ms).max(0) / 60_000;
-    match minutes {
-        0 => "just now".into(),
-        1..=59 => format!("{minutes}m ago"),
-        60..=1439 => format!("{}h ago", minutes / 60),
+    use crate::display_fmt::{compact_ago, millis_since};
+
+    let elapsed = millis_since(updated_ms, now_ms);
+    match elapsed.as_secs() / 60 {
         1440..=2879 => "yesterday".into(),
-        2880..=10079 => format!("{}d ago", minutes / 1440),
+        ..10080 => compact_ago(elapsed),
         _ => {
             let (Some(then), Some(now)) = (Local.timestamp_millis_opt(updated_ms).single(), Local.timestamp_millis_opt(now_ms).single())
             else {

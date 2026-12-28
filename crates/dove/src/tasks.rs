@@ -1386,7 +1386,7 @@ pub fn spent(elapsed: Duration, cost: Option<f64>) -> String {
     let time = age(elapsed, false);
     let time = if time == "now" { "<1m".to_string() } else { time };
     match cost {
-        Some(cost) => format!("{time} · ${cost:.2}"),
+        Some(cost) => format!("{time} · {}", crate::display_fmt::Cost(cost)),
         None => time,
     }
 }
@@ -2634,6 +2634,8 @@ mod tests {
     fn time_and_cost_read_like_the_plan_card() {
         assert_eq!(spent(Duration::from_secs(6 * 60 + 5), Some(0.4061)), "6m · $0.41");
         assert_eq!(spent(Duration::from_secs(10), None), "<1m");
+        assert_eq!(spent(Duration::from_secs(3659), Some(0.125)), "1h · $0.13");
+        assert_eq!(spent(Duration::from_secs(90 * 60), None), "1h 30m");
     }
 
     #[test]

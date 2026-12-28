@@ -11,6 +11,7 @@ pub mod agent;
 pub mod agents_panel;
 pub mod build;
 pub mod changes_view;
+pub(crate) mod common;
 pub mod debug;
 pub mod diff_surface;
 pub mod disasm;

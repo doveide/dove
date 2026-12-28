@@ -174,8 +174,9 @@ fn tell(root: &Path, pr: &PrSummary, news: News, who: Option<String>, cx: &mut A
     let open = {
         let root = root.to_path_buf();
         move |window: &mut Window, cx: &mut App| {
-            crate::projects::open_project(root.clone(), window, cx);
-            window.defer(cx, move |window, cx| window.dispatch_action(Box::new(github::OpenPullRequest { number, review: false }), cx));
+            crate::projects::open_project_content(root.clone(), window, cx, move |workspace, window, cx| {
+                workspace.open_pull_request(number, false, window, cx);
+            });
         }
     };
     let mut notice = Notice::new(Kind::PullRequest, format!("pr:{}:{number}", root.display()), title(news, number, who.as_deref()))
@@ -187,8 +188,9 @@ fn tell(root: &Path, pr: &PrSummary, news: News, who: Option<String>, cx: &mut A
     if news != News::Approved {
         let root = root.to_path_buf();
         notice = notice.action("Fix with agents", move |window, cx| {
-            crate::projects::open_project(root.clone(), window, cx);
-            window.defer(cx, move |window, cx| window.dispatch_action(Box::new(github::AskFlock { number }), cx));
+            crate::projects::open_project_content(root.clone(), window, cx, move |workspace, window, cx| {
+                workspace.address_review(number, window, cx);
+            });
         });
     }
     super::post(notice, cx);

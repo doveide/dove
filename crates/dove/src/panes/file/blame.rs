@@ -286,7 +286,7 @@ impl FilePanel {
                 Some(SharedString::from(format!(
                     "{}, {} \u{b7} {}",
                     who.short(),
-                    gitkit::long_ago(gitkit::now_unix() - commit.time),
+                    gitkit::long_ago(gitkit::now_unix().saturating_sub(commit.time)),
                     commit.summary
                 )))
             });
@@ -637,7 +637,7 @@ impl FilePanel {
                             .flex_none()
                             .text_size(px(11.5))
                             .text_color(t.text_muted)
-                            .child(gitkit::long_ago(gitkit::now_unix() - commit.time)),
+                            .child(gitkit::long_ago(gitkit::now_unix().saturating_sub(commit.time))),
                     ),
             )
             .child(
@@ -799,7 +799,7 @@ impl FilePanel {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.text_muted)
-                                        .child(crate::pages::changes::model::ago(now - version.commit.time)),
+                                        .child(crate::pages::changes::model::ago(now.saturating_sub(version.commit.time))),
                                 ),
                         );
                     // An empty side would still highlight as one blank line.
@@ -863,7 +863,7 @@ fn column_renderer(
                 let (name, summary, age) = if commit.is_uncommitted() {
                     ("you".to_owned(), "Not committed yet".to_owned(), "now".to_owned())
                 } else {
-                    (who.short(), commit.summary.clone(), gitkit::short_age(now - commit.time))
+                    (who.short(), commit.summary.clone(), gitkit::short_age(now.saturating_sub(commit.time)))
                 };
                 // The top line partly scrolled away (the column is clipped at
                 // the code's top, the code itself a little higher) keeps its
@@ -966,7 +966,7 @@ fn history_row(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(t.text_faint)
-                                .child(gitkit::short_age(now - commit.time).replace(" h", "h")),
+                                .child(gitkit::short_age(now.saturating_sub(commit.time)).replace(" h", "h")),
                         )
                         .when_some(task, |this, task| {
                             this.child(

@@ -17,6 +17,7 @@ use serde_json::json;
 
 use super::{By, Line, Price, ids};
 use crate::{
+    display_fmt::format_cost,
     kit,
     kit::{Btn, Control as _},
     settings::store::{self, RowCx, Scope},
@@ -139,7 +140,9 @@ fn stat_card(label: impl Into<SharedString>, amount: f64, below: impl IntoElemen
         .border_color(t.border_subtle)
         .bg(t.card_bg)
         .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(label.into()))
-        .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(super::usd(amount)))
+        .child(
+            div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format_cost(amount)),
+        )
         .child(below)
 }
 
@@ -206,7 +209,7 @@ pub fn summary(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .child(stat_card(
             format!("{} so far", now.format("%B")),
             month,
-            small(format!("{} was {}", previous.format("%B"), super::usd(last_month))),
+            small(format!("{} was {}", previous.format("%B"), format_cost(last_month))),
             &t,
         ))
         .into_any_element()
@@ -410,6 +413,10 @@ pub fn breakdown(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
+pub(super) fn breakdown_cost(line: &Line) -> SharedString {
+    if line.free { SharedString::new_static("free") } else { format_cost(line.cost).into() }
+}
+
 #[allow(clippy::too_many_arguments)] // one row's parts, all needed to draw it
 fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(String, String)], t: &Tokens, cx: &App) -> AnyElement {
     let (icon, name, provider_name): (AnyElement, String, Option<String>) = match by {
@@ -440,7 +447,7 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
         _ => "task",
     };
     let count = format!("{} {unit}{}", line.tasks, if line.tasks == 1 { "" } else { "s" });
-    let each = (line.tasks > 0 && !line.free).then(|| format!("{} each", super::usd(line.cost / line.tasks as f64)));
+    let each = (line.tasks > 0 && !line.free).then(|| format!("{} each", format_cost(line.cost / line.tasks as f64)));
     div()
         .id(("spend-line", ix))
         .flex()
@@ -483,11 +490,14 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
                 .bg(t.surface_active)
                 .child(div().h_full().w(relative(share)).rounded(px(3.)).bg(fill)),
         )
-        .child(div().flex().flex_none().min_w(px(52.)).justify_end().child(if line.free {
-            div().text_size(px(12.5)).text_color(t.green).child("free")
-        } else {
-            div().text_size(px(12.5)).text_color(t.text).child(super::usd(line.cost))
-        }))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .min_w(px(52.))
+                .justify_end()
+                .child(div().text_size(px(12.5)).text_color(if line.free { t.green } else { t.text }).child(breakdown_cost(line))),
+        )
         .into_any_element()
 }
 

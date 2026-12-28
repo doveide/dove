@@ -73,7 +73,7 @@ pub fn init(cx: &mut App) {
     // events catch the moment it changes.
     let store = AgentStore::global(cx);
     let subscription = cx.subscribe(&store, |_, event: &AgentStoreEvent, cx| {
-        if !matches!(event, AgentStoreEvent::Activity(_) | AgentStoreEvent::Changed) {
+        if !matches!(event, AgentStoreEvent::Activity | AgentStoreEvent::Changed) {
             return;
         }
         let watch = cx.global_mut::<Watch>();
@@ -148,6 +148,23 @@ fn project(task: &TaskSummary, cx: &App) -> Option<SharedString> {
     cwd.file_name().map(|name| SharedString::from(name.to_string_lossy().to_string()))
 }
 
+/// Reveal the task in the project that owns it, not whichever panel last had focus.
+fn open_task(session: Entity<AgentSession>, approval: Option<Arc<str>>, window: &mut Window, cx: &mut App) {
+    let root = crate::projects::ownership::root_of(session.read(cx).cwd(), cx);
+    let run = move |workspace: &mut crate::workspace::Workspace, window: &mut Window, cx: &mut Context<crate::workspace::Workspace>| {
+        if let Some(panel) = workspace.reveal_agents_panel(window, cx) {
+            let view = panel.update(cx, |panel, cx| panel.open(session, window, cx));
+            if let Some(approval) = approval {
+                view.update(cx, |view, cx| view.show_request(&approval, cx));
+            }
+        }
+    };
+    match root {
+        Some(root) => crate::projects::open_project_content(root, window, cx, run),
+        None => crate::projects::with_shown_workspace(window, cx, run),
+    }
+}
+
 /// "Reviewer wants to run cargo test -p dove-git gutter::", under it the
 /// task; Deny and Allow, a pause's own answers, or Open.
 fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App) -> Notice {
@@ -164,7 +181,7 @@ fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App
     let open = {
         let session = session.clone();
         let approval: Arc<str> = request.id.clone();
-        move |window: &mut Window, cx: &mut App| crate::panes::agents_panel::show_request(session.clone(), approval.clone(), window, cx)
+        move |window: &mut Window, cx: &mut App| open_task(session.clone(), Some(approval.clone()), window, cx)
     };
     let mut notice = Notice::new(Kind::NeedsYou, key, title.trim_end().to_string()).detail(task.title.clone()).open(open.clone());
     let project = project(task, cx);
@@ -229,7 +246,7 @@ fn task_source(task: &TaskSummary, cx: &App) -> Option<(String, SharedString)> {
 
 fn ready(task: &TaskSummary, cx: &App) -> Notice {
     let session = task.session.clone();
-    let open = move |window: &mut Window, cx: &mut App| crate::panes::agents_panel::open_task(session.clone(), window, cx);
+    let open = move |window: &mut Window, cx: &mut App| open_task(session.clone(), None, window, cx);
     let notice = Notice::new(Kind::Ready, format!("ready:{}", task.session.entity_id()), format!("{} is ready to review", task.title))
         .detail(files(task))
         .open(open.clone())
@@ -242,7 +259,7 @@ fn ready(task: &TaskSummary, cx: &App) -> Notice {
 
 fn failed(task: &TaskSummary, cx: &App) -> Notice {
     let session = task.session.clone();
-    let open = move |window: &mut Window, cx: &mut App| crate::panes::agents_panel::open_task(session.clone(), window, cx);
+    let open = move |window: &mut Window, cx: &mut App| open_task(session.clone(), None, window, cx);
     let error = task.failure.as_ref().map(|failure| failure.error.to_string()).unwrap_or_default();
     let error = error.lines().next().unwrap_or_default().to_string();
     let notice = Notice::new(Kind::Failed, format!("failed:{}", task.session.entity_id()), format!("{} failed", task.title))

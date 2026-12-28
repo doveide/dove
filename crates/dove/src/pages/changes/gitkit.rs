@@ -30,8 +30,7 @@ pub fn days_back(seconds: i64) -> i64 {
 
 /// [`days_back`] counted from `now` rather than the clock.
 pub fn days_back_from<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, seconds: i64) -> i64 {
-    let then = now.clone() - chrono::Duration::seconds(seconds.max(0));
-    (now.date_naive() - then.date_naive()).num_days()
+    crate::display_fmt::calendar_days_ago(now, std::time::Duration::from_secs(seconds.max(0) as u64))
 }
 
 /// A change's age where room is short (the blame column, history rows):
@@ -252,6 +251,9 @@ mod tests {
         assert_eq!(days_back_from(&wednesday_9, 47 * HOUR), 2);
         assert_eq!(days_back_from(&wednesday_9, 10 * HOUR), 1);
         assert_eq!(days_back_from(&wednesday_9, 8 * HOUR), 0);
+        assert_eq!(days_back_from(&wednesday_9, i64::MIN), 0);
+        let before_epoch = chrono::Utc.with_ymd_and_hms(1969, 12, 31, 0, 1, 0).unwrap();
+        assert_eq!(days_back_from(&before_epoch, i64::MAX), 96_465_291);
         assert_eq!(long_ago(400 * DAY), "last year");
         assert_eq!(long_ago(800 * DAY), "2 years ago");
     }

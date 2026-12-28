@@ -18,11 +18,12 @@ use gpui_kit::*;
 
 use super::{
     BottomTab, OutputSource, RunPage, TestFilter,
-    background::{self, Process},
+    background::Process,
     listen,
     program::{self, Phase as ProgramPhase},
 };
 use crate::{
+    display_fmt::coarse_elapsed,
     kit::{Btn, Control as _, MenuItem, Role, role_icon, skeleton, spinner},
     panes::{
         build,
@@ -412,11 +413,11 @@ impl RunPage {
                     ("exited", t.text_muted, t.surface_step(0.0))
                 };
                 let line = match *ended {
-                    _ if *stopped => format!("Stopped after {}", long_age(*after)),
-                    dove_os::process::Ended::Code(code) => format!("Exited with code {code} after {}", long_age(*after)),
+                    _ if *stopped => format!("Stopped after {}", coarse_elapsed(*after)),
+                    dove_os::process::Ended::Code(code) => format!("Exited with code {code} after {}", coarse_elapsed(*after)),
                     ended => match program::ended_words(ended) {
-                        Some(words) => format!("Ended after {} ({words})", long_age(*after)),
-                        None => format!("Ended after {}", long_age(*after)),
+                        Some(words) => format!("Ended after {} ({words})", coarse_elapsed(*after)),
+                        None => format!("Ended after {}", coarse_elapsed(*after)),
                     },
                 };
                 let mut actions = vec![restart()];
@@ -1213,8 +1214,7 @@ impl RunPage {
         if let Some((port, owner)) = &process.port_taken {
             let says = match owner {
                 Some(owner) => {
-                    let since =
-                        owner.running_for.map(|running| format!(", started {} ago", background::coarse(running))).unwrap_or_default();
+                    let since = owner.running_for.map(|running| format!(", started {} ago", coarse_elapsed(running))).unwrap_or_default();
                     format!("Port {port} is in use by {} (pid {}){since}.", owner.name, owner.pid)
                 }
                 None => format!("Port {port} is in use."),
@@ -1697,11 +1697,6 @@ pub(crate) fn short_age(elapsed: std::time::Duration) -> String {
     }
 }
 
-/// "2 min", "40 s", "1 h": how long something ran.
-pub(crate) fn long_age(elapsed: std::time::Duration) -> String {
-    background::coarse(elapsed)
-}
-
 /// "Data breakpoint" from "data breakpoint".
 fn sentence(word: &str) -> String {
     let mut chars = word.chars();
@@ -1756,7 +1751,7 @@ mod tests {
     fn ages_read_short_and_long() {
         assert_eq!(short_age(std::time::Duration::from_secs(134)), "2m");
         assert_eq!(short_age(std::time::Duration::from_secs(8)), "8s");
-        assert_eq!(long_age(std::time::Duration::from_secs(125)), "2 min");
+        assert_eq!(coarse_elapsed(std::time::Duration::from_secs(125)), "2 min");
         assert_eq!(sentence("data breakpoint"), "Data breakpoint");
     }
 }

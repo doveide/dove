@@ -17,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use dove_agent::guards::{Guard, Sample, TestOutcome, backtest::Backtest};
@@ -1596,14 +1596,8 @@ fn recent_firings(cx: &App) -> Vec<(GuardFiring, SharedString)> {
 
 /// "just now", "4m ago", "2h ago", "3d ago".
 fn ago(at: i64) -> String {
-    let then = UNIX_EPOCH + Duration::from_millis(at.max(0) as u64);
-    let secs = SystemTime::now().duration_since(then).unwrap_or_default().as_secs();
-    match secs {
-        0..60 => "just now".into(),
-        60..3600 => format!("{}m ago", secs / 60),
-        3600..86400 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86400),
-    }
+    let now = UNIX_EPOCH.elapsed().unwrap_or_default();
+    crate::display_fmt::compact_ago(now.saturating_sub(Duration::from_millis(at.max(0) as u64)))
 }
 
 impl Render for GuardsPage {

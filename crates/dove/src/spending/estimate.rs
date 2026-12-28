@@ -16,9 +16,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
-use super::{Use, usd, usd_short};
+use super::{Use, usd_short};
 use crate::{
     agents::{AgentSession, AgentStore},
+    display_fmt::format_cost,
     kit::{Btn, Control as _},
     theme::tokens,
 };
@@ -162,7 +163,7 @@ pub fn words_of(prompt: &str, files: Option<usize>, estimate: Estimate, usual: f
     let line = prompt.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
     let quote: String =
         if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>().trim_end()) } else { line.to_owned() };
-    let range = format!("{} to {}", usd(estimate.low), usd(estimate.high));
+    let range = format!("{} to {}", format_cost(estimate.low), format_cost(estimate.high));
     let limit = format!("Your per-task limit is {}.", usd_short(usual));
     match files {
         Some(1) => format!("\u{201c}{quote}\u{201d} touches 1 file. Similar tasks cost {range}. {limit}"),
@@ -254,8 +255,8 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
     let t = tokens(cx);
     let today = super::today(cx);
     let used = match super::daily_limit(cx) {
-        Some(limit) => format!("Today: {} of {} used", usd(today), usd_short(limit)),
-        None => format!("Today: {} used", usd(today)),
+        Some(limit) => format!("Today: {} of {} used", format_cost(today), usd_short(limit)),
+        None => format!("Today: {} used", format_cost(today)),
     };
     let (limit, usual) = (pending.limit, pending.usual);
     let stepper_button = |id: &'static str, icon: IconName, size: f32, by: f64| {
@@ -326,7 +327,7 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text)
-                        .child(format!("This task may cost about {}", usd(pending.about))),
+                        .child(format!("This task may cost about {}", format_cost(pending.about))),
                 )
                 .child(div().flex_1())
                 .child(

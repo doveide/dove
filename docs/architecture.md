@@ -14,8 +14,8 @@ crates/
     settings/      every setting the Settings page shows (registry.rs), their layered values from
                    settings.json and .dove/settings.json with background writes (store.rs), and
                    ephemeral UI/session state in <data>/dove/state.json (state.rs)
-    shell/         the window's frame: the top bar above every view (top_bar.rs), the status
-                   bar below it (status_bar.rs) and the popups their items open (popups/)
+    shell/         the top bar above every view and the All Projects dashboard, the status
+                   bar below them, their popups and the native window controls
     pages/         the Agents, Changes, Run and Settings views, each one page that fills its
                    view's dock; flows/ is the Flows page
     kit/           canonical UI design system: semantic tokens (`Color`, `ElevationIndex`,
@@ -24,13 +24,11 @@ crates/
                    `TextField`, `ChipsField`, `Card`, `Section`, `SettingRow`, `Dialog`, `Banner`,
                    `Link`, `Tabs`, `Menu`, badges, rings, spinners, surfaces), and the in-app
                    Component Preview (`preview.rs`)
-    chrome/        navigation chrome, fed plain data + actions:
-      top_strip.rs     window dragging and caption buttons, which the top bar uses
-      flight_bar.rs    All projects' floating bar: block chips, the agent stack and Ctrl K's input
+    display_fmt.rs  shared time, duration and cost labels
+    chrome/        window overlays and editor popovers:
       quick_fix.rs     the quick-fix popover under a squiggle: server fixes, explain with the agent
-      nest.rs          the nest overview of every block as cards
-      agent_stack.rs   a stack of running agents' logos (shared agent UI helpers)
-      agents_manager.rs  the agents manager sheet: the session tree and the selected agent's details
+      nest.rs          the panes overview, opened on demand
+      agents_manager.rs  the agents manager sheet, opened on demand
     projects/      several projects per window: the window's shell keeping a workspace per open
                    project (mod.rs), the project picker under the top bar's project chip
                    (picker.rs), toasts (toasts.rs), All projects (dashboard.rs), live statuses
@@ -44,7 +42,10 @@ crates/
                    pane, debug console, toolbar, breakpoint gutter and inline values),
                    changes_view (the Changes pane) on diff_surface (the complete diff as rows:
                    the row model, the element that draws it, headers and fold rows);
-                   skin.rs draws them as islands with dove's headers, tabs and dividers
+                   skin.rs draws them as islands with dove's headers, tabs and dividers.
+                   Git, Changes and Pull Requests panes build on open or when restored.
+                   Flow Board and Orchestration build only on open; their old tool panes
+                   are skipped while restoring the Code layout.
     pr_flock/      Flock on pull requests: the Open pull request sheet (sheet.rs), the
                    description written from a run (describe.rs), and addressing a review
                    (jobs.rs: threads as jobs, the brief, commit, push then reply; run.rs: the

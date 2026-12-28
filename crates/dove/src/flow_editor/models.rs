@@ -226,7 +226,7 @@ pub fn run_cost(flow: &Flow) -> f64 {
 /// "$0.40", "$0.08", "$1.20".
 pub fn money(usd: f64) -> String {
     let usd = if !usd.is_finite() || usd < 0.005 { 0.0 } else { usd };
-    format!("${usd:.2}")
+    crate::display_fmt::format_cost(usd)
 }
 
 /// A provider's name as people say it.

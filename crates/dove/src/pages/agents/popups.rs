@@ -334,7 +334,7 @@ impl AgentsPage {
             foot.push(format!("{minutes} min"));
         }
         if let Some(cost) = cost {
-            foot.push(format!("${cost:.2}"));
+            foot.push(crate::display_fmt::format_cost(cost));
         }
         let pause = session.clone();
         let chat = session.clone();

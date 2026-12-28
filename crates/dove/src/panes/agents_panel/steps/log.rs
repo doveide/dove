@@ -22,10 +22,11 @@ use gpui_kit::*;
 
 use super::{
     At, Badge, Body, End, Facts, GroupLine, LONG, Object, Step, Tone, agents, console, group_line, groups, guard, header, icon_size, kind,
-    paused_header, span_until, steps, thought, took_label, waiting_for_reply,
+    paused_header, span_until, steps, thought, waiting_for_reply,
 };
 use crate::{
     agents::AgentSession,
+    display_fmt::format_precise_elapsed,
     kit::{Btn, Control as _, role_icon},
     panes::{
         PaneDeps,
@@ -1322,7 +1323,7 @@ fn step_line(
         // what failed.
         .children(step.time.filter(|_| running).map(|time| time_view(super::clock(time), t)))
         .children(end_view(&step.end, t))
-        .children(step.time.filter(|_| !running).map(|time| time_view(took_label(time), t)))
+        .children(step.time.filter(|_| !running).map(|time| time_view(format_precise_elapsed(time), t)))
 }
 
 /// "12s" beside a step's end.
@@ -1691,7 +1692,7 @@ fn end_view(end: &End, t: &Tokens) -> Option<AnyElement> {
     Some(match end {
         End::Running => div().flex_none().child(crate::kit::spinner(13., t.blue)).into_any_element(),
         End::Took(Some(took)) => {
-            div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(SharedString::from(took_label(*took))).into_any_element()
+            div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(format_precise_elapsed(*took)).into_any_element()
         }
         End::Took(None) => return None,
         End::Failed(label) => pill(label.clone().unwrap_or_else(|| "failed".into()), Tone::Bad, t),

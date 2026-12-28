@@ -483,7 +483,7 @@ fn run_status_strip(run: Option<&RunOverlay>, path: &str, is_trigger: bool) -> O
         NodeState::Waiting => Some("Waiting for inputs".to_owned()),
         _ => None,
     })?;
-    let right = node.metrics.clone().or_else(|| node.spend.filter(|&usd| usd > 0.).map(|usd| format!("${usd:.2}")));
+    let right = node.metrics.clone().or_else(|| node.spend.filter(|&usd| usd > 0.).map(crate::display_fmt::format_cost));
     Some((left, right, tone))
 }
 

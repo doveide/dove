@@ -39,13 +39,14 @@ use super::{
     doc::FlowDoc,
 };
 use crate::{
-    agents::{AgentSession, FlowView, RunView, clock, usd},
-    panes::{
-        PaneDeps,
-        orchestration::{FLOW_PANEL, Orchestration, action_button, dump, header_tile, remove_later},
-    },
+    agents::{AgentSession, FlowView, RunView, usd},
+    display_fmt::format_spaced_elapsed,
+    kit::panel::{action_button, header_tile},
+    panes::{PaneDeps, common::remove_later, orchestration::Orchestration},
     theme::{Tokens, tokens},
 };
+
+pub(crate) const FLOW_PANEL: &str = "dove.orchestration.flow";
 
 /// The clock's tick while a run goes.
 const TICK: Duration = Duration::from_secs(1);
@@ -80,7 +81,7 @@ pub fn status(run: &RunView, now: Instant) -> Status {
         None => usd(run.spent_usd),
     };
     let budget = run.limit_usd.filter(|limit| *limit > 0.).map(|limit| (run.spent_usd / limit).clamp(0., 1.) as f32);
-    let elapsed = clock(run.elapsed(now));
+    let elapsed = format_spaced_elapsed(run.elapsed(now));
     let (text, tone) = match &run.finished {
         Some(finished) => match &finished.outcome {
             RunOutcome::Success => (format!("Done · {elapsed} · {agents} · {}", usd(finished.cost_usd)), Tone::Done),
@@ -399,7 +400,7 @@ impl BasePanel for FlowRunPanel {
     }
 
     fn dump(&self, _: &App) -> PanelState {
-        dump(FLOW_PANEL)
+        PanelState::new(FLOW_PANEL)
     }
 }
 
@@ -598,6 +599,8 @@ mod tests {
         current.finished =
             Some(crate::agents::Finished { outcome: RunOutcome::Success, cost_usd: 1.2, duration: Duration::from_secs(100), files: None });
         assert_eq!(status(&current, now).text, "Done · 1m 40s · 2 agents · $1.20");
+        current.finished.as_mut().unwrap().duration = Duration::from_secs(3659);
+        assert_eq!(status(&current, now).text, "Done · 1h 00m · 2 agents · $1.20");
     }
 
     #[test]

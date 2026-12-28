@@ -30,6 +30,7 @@ use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 pub mod registry;
+pub(crate) mod review_hold;
 pub mod state;
 pub mod store;
 

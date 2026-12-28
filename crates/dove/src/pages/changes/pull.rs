@@ -113,7 +113,7 @@ impl ChangesPage {
     }
 
     /// Show pull request `number`'s Conversation in the middle.
-    pub(super) fn open_pull(&mut self, number: u64, cx: &mut Context<Self>) {
+    pub(crate) fn open_pull(&mut self, number: u64, cx: &mut Context<Self>) {
         self.mode = Mode::Pull(PullView::new(number));
         self.read_pull(cx);
         if let Some(root) = self.root.clone() {
@@ -334,7 +334,7 @@ impl ChangesPage {
                 Verdict::Approved => "approved",
                 Verdict::Commented => "commented",
             };
-            let when = review.submitted.map(|at| gitkit::long_ago(gitkit::now_unix() - at.timestamp())).unwrap_or_default();
+            let when = review.submitted.map(|at| gitkit::long_ago(gitkit::now_unix().saturating_sub(at.timestamp()))).unwrap_or_default();
             list = list.child(
                 div()
                     .flex()
@@ -765,7 +765,7 @@ impl ChangesPage {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.text_muted)
-                                        .child(gitkit::tiny_age(now - comment.created.timestamp())),
+                                        .child(gitkit::tiny_age(now.saturating_sub(comment.created.timestamp()))),
                                 )
                                 .when(mine, |this| this.child(div().text_size(px(11.)).text_color(t.text_muted).child("you"))),
                         )
@@ -1122,7 +1122,7 @@ impl ChangesPage {
             .as_ref()
             .map(|merged| merged.at)
             .or(pr.merged_at.map(|at| at.timestamp()))
-            .map(|at| gitkit::long_ago(gitkit::now_unix() - at))
+            .map(|at| gitkit::long_ago(gitkit::now_unix().saturating_sub(at)))
             .unwrap_or_default();
         let short = pr.merge_commit.as_deref().map(|id| id[..id.len().min(7)].to_owned());
         let detail = match (how, short) {

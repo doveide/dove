@@ -1053,13 +1053,6 @@ pub fn show_commit(id: String, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Show pull request `number`'s Conversation in the Changes view.
-pub fn show_pull_request(number: u64, window: &mut Window, cx: &mut App) {
-    if let Some(page) = shown_page(window, cx) {
-        page.update(cx, |page, cx| page.open_pull(number, cx));
-    }
-}
-
 impl ChangesPage {
     /// Show commit `id` in the middle, read from the repository.
     fn open_commit_id(&mut self, id: &str, cx: &mut Context<Self>) {

@@ -644,19 +644,6 @@ fn quiet(now: DateTime<Local>, _: &App) -> bool {
 
 // ----- Time -----
 
-/// How long ago, as the list says it: "now", "2 min", "3 h"; before today
-/// the time of day ("16:16"); before yesterday the date ("Mar 3").
-pub fn ago(at: DateTime<Local>, now: DateTime<Local>) -> String {
-    let minutes = (now - at).num_minutes().max(0);
-    match day_of(at, now) {
-        Day::Today if minutes < 1 => "now".into(),
-        Day::Today if minutes < 60 => format!("{minutes} min"),
-        Day::Today => format!("{} h", minutes / 60),
-        Day::Yesterday => at.format("%H:%M").to_string(),
-        Day::Earlier => at.format("%b %-d").to_string(),
-    }
-}
-
 /// The list's sections after "Needs you".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Day {
@@ -676,13 +663,10 @@ impl Day {
 }
 
 pub fn day_of(at: DateTime<Local>, now: DateTime<Local>) -> Day {
-    let (at, today) = (at.date_naive(), now.date_naive());
-    if at >= today {
-        Day::Today
-    } else if today.pred_opt() == Some(at) {
-        Day::Yesterday
-    } else {
-        Day::Earlier
+    match crate::display_fmt::calendar_days_between(&at, &now) {
+        0 => Day::Today,
+        1 => Day::Yesterday,
+        _ => Day::Earlier,
     }
 }
 
@@ -842,14 +826,20 @@ mod tests {
 
     #[test]
     fn times_read_like_the_list() {
+        use crate::display_fmt::notification_time;
+
         let now = at(10, 16, 30);
-        assert_eq!(ago(at(10, 16, 28), now), "2 min");
-        assert_eq!(ago(at(10, 13, 20), now), "3 h");
-        assert_eq!(ago(at(10, 16, 30), now), "now");
-        assert_eq!(ago(at(9, 16, 16), now), "16:16");
+        assert_eq!(notification_time(at(10, 16, 28), now), "2 min");
+        assert_eq!(notification_time(at(10, 13, 20), now), "3 h");
+        assert_eq!(notification_time(at(10, 16, 30), now), "now");
+        assert_eq!(notification_time(at(9, 16, 16), now), "16:16");
         assert_eq!(day_of(at(9, 23, 0), now), Day::Yesterday);
         assert_eq!(day_of(at(3, 9, 0), now), Day::Earlier);
-        assert_eq!(ago(at(3, 9, 0), now), "Mar 3");
+        assert_eq!(notification_time(at(3, 9, 0), now), "Mar 3");
+        let midnight = at(10, 0, 1);
+        assert_eq!(notification_time(at(9, 23, 59), midnight), "23:59");
+        assert_eq!(notification_time(at(8, 23, 59), midnight), "Mar 8");
+        assert_eq!(notification_time(at(10, 0, 2), midnight), "now");
     }
 
     #[test]

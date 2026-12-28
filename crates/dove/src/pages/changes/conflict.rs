@@ -577,7 +577,7 @@ impl ChangesPage {
                             format!(
                                 "{} · {}",
                                 merge.theirs.split('/').next().unwrap_or("origin"),
-                                model::ago(Self::now_unix() - merge.time)
+                                model::ago(Self::now_unix().saturating_sub(merge.time))
                             ),
                             format!("Keep {theirs}"),
                             other,

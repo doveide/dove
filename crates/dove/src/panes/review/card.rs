@@ -20,7 +20,7 @@ use gpui_kit::*;
 
 use super::{ApplyCheck, COMPOSER_CONTEXT, COMPOSER_FADE, FLASH_FADE, ReviewThreads};
 use crate::{
-    chrome::agent_stack::flock_logo,
+    kit::brand::flock_logo,
     motion,
     panes::diff_surface::{CODE_GAP, EDGE, LANE, NUMBER, RowRoom},
     theme::{Tokens, tokens},
@@ -210,14 +210,7 @@ fn body_text(text: &str, t: &Tokens) -> StyledText {
 
 /// "now", "4m", "2h", "3d" since `time`.
 fn ago(time: dove_review::Timestamp) -> String {
-    let now = super::now().0;
-    let seconds = (now - time.0).max(0) / 1000;
-    match seconds {
-        0..60 => "now".to_string(),
-        60..3600 => format!("{}m", seconds / 60),
-        3600..86_400 => format!("{}h", seconds / 3600),
-        _ => format!("{}d", seconds / 86_400),
-    }
+    crate::display_fmt::minute_age(crate::display_fmt::millis_since(time.0, super::now().0))
 }
 
 /// The pill a thread's card shows.
@@ -949,7 +942,7 @@ impl ReviewThreads {
                         .font_family(t.mono_font.clone())
                         .text_size(px(11.))
                         .text_color(t.text_muted)
-                        .child(super::bar::clock(since))
+                        .child(crate::display_fmt::minute_clock(since.elapsed()))
                 }))
                 .when(stoppable, |this| {
                     this.child(

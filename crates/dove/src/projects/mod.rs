@@ -38,6 +38,7 @@ mod dashboard;
 pub mod instance;
 pub mod model;
 mod new_project;
+pub(crate) mod ownership;
 pub(crate) mod picker;
 pub(crate) mod start;
 pub(crate) mod status;
@@ -53,7 +54,6 @@ use std::{
 };
 
 use gpui_kit::component::dock::ClosePanel;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub use model::ProjectsSettings;
@@ -67,7 +67,7 @@ use crate::{
     theme::{tokens, with_alpha},
 };
 use crate::{
-    actions::{CloseWindow, CommandList, CommandPalette, FileFinder, OpenComponentPreview, OpenSettings, secondary},
+    actions::{CloseWindow, secondary},
     agents::{AgentSession, AgentStore, AgentStoreEvent},
     chrome::confirm::Confirm,
     panes::{PaneDeps, build, file::FilePanel, tests as test_panes},
@@ -329,6 +329,9 @@ fn shell_showing(workspace: EntityId, cx: &App) -> Option<Entity<ProjectShell>> 
 pub fn canvas(workspace: EntityId, settings: bool, cx: &App) -> Option<AnyElement> {
     let shell = shell_showing(workspace, cx)?;
     let shell = shell.read(cx);
+    if shell.dashboard_shown {
+        return Some(shell.dashboard.clone().into_any_element());
+    }
     if let Some((first_run, _)) = &shell.first_run {
         return Some(first_run.clone().into_any_element());
     }
@@ -341,8 +344,23 @@ pub fn settings_opened(workspace: EntityId, cx: &mut App) {
     leave_start(workspace, cx);
 }
 
-/// `workspace` shows a view or opens a file there (a view tab, Ctrl+K):
-/// All projects' start screen, when it shows over it, gives way.
+pub(crate) fn dashboard_shown(workspace: EntityId, cx: &App) -> bool {
+    shell_showing(workspace, cx).is_some_and(|shell| shell.read(cx).dashboard_shown)
+}
+
+/// Escape goes back to the project after the workspace's key handler has returned.
+pub(crate) fn back_from_dashboard(window: &mut Window, cx: &mut App) {
+    let Some(shell) = shell_of(window, cx) else { return };
+    window.defer(cx, move |window, cx| {
+        shell.update(cx, |shell, cx| {
+            if shell.dashboard_shown {
+                shell.toggle_dashboard(window, cx);
+            }
+        });
+    });
+}
+
+/// A project view or its settings replaces the start screen or dashboard.
 pub fn leave_start(workspace: EntityId, cx: &mut App) {
     // Later: the shell may be the one that asked the workspace, and can't
     // be read while it does.
@@ -351,8 +369,9 @@ pub fn leave_start(workspace: EntityId, cx: &mut App) {
             return;
         };
         shell.update(cx, |shell, cx| {
-            if shell.start_shown {
-                shell.start_shown = false;
+            let dashboard = std::mem::take(&mut shell.dashboard_shown);
+            let start = std::mem::take(&mut shell.start_shown);
+            if dashboard || start {
                 shell.redraw_bars(cx);
             }
         })
@@ -492,6 +511,39 @@ pub fn open_project(path: PathBuf, window: &mut Window, cx: &mut App) {
             }
         }
     }
+}
+
+/// Reveal a project, then open content in its live workspace (possibly in another
+/// window). A missing folder never falls back to the currently shown project.
+pub(crate) fn open_project_content(
+    root: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+    run: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) {
+    let Some(shell) = shell_of(window, cx) else { return };
+    window.defer(cx, move |window, cx| {
+        shell.update(cx, |shell, cx| shell.open_content(root, window, cx, run));
+    });
+}
+
+/// Run a window-local operation (including with no project open), independent
+/// of which window last installed the global pane dependencies.
+pub(crate) fn with_shown_workspace(
+    window: &mut Window,
+    cx: &mut App,
+    run: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) {
+    let Some(shell) = shell_of(window, cx) else { return };
+    window.defer(cx, move |window, cx| {
+        let workspace = shell.update(cx, |shell, cx| {
+            if shell.dashboard_shown {
+                shell.activate(shell.set.active(), window, cx);
+            }
+            shell.shown_workspace().clone()
+        });
+        workspace.update(cx, |workspace, cx| run(workspace, window, cx));
+    });
 }
 
 /// The open projects and the shown one at launch: the stored ones, the
@@ -666,7 +718,7 @@ impl ProjectShell {
         // No project open: the empty window.
         let blank = set.is_empty().then(|| Self::build_blank(window, cx));
 
-        let dashboard = cx.new(|cx| dashboard::Dashboard::new(weak.clone(), window, cx));
+        let dashboard = cx.new(|cx| dashboard::Dashboard::new(weak.clone(), cx));
         let start = cx.new(|cx| StartScreen::new(window, cx));
         let store = AgentStore::global(cx);
         let builds = build::builds(cx);
@@ -1558,6 +1610,9 @@ impl ProjectShell {
         if self.dashboard_shown {
             let ix = self.set.active();
             self.activate(ix, window, cx);
+            if let Some((first_run, _)) = &self.first_run {
+                first_run.focus_handle(cx).focus(window, cx);
+            }
             return;
         }
         self.show_dashboard(window, cx);
@@ -1573,7 +1628,7 @@ impl ProjectShell {
         self.refresh(cx);
         let focus = self.dashboard.focus_handle(cx);
         focus.focus(window, cx);
-        cx.notify();
+        self.redraw_bars(cx);
     }
 
     pub fn set_view(&mut self, view: DashboardView, cx: &mut Context<Self>) {
@@ -1585,12 +1640,51 @@ impl ProjectShell {
         }
     }
 
-    /// Run `action` in the shown project once it draws (from All projects,
-    /// whose own views don't take workspace actions).
-    fn run_in_project(&mut self, action: Box<dyn Action>, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self.set.active();
-        self.activate(ix, window, cx);
-        window.on_next_frame(move |window, cx| window.dispatch_action(action, cx));
+    fn open_content(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) {
+        if !crate::remote::is_remote(&root) && !root.is_dir() {
+            notify(window, cx, NoticeLevel::Error, format!("{} is not a folder", root.display()));
+            return;
+        }
+        if let Some(ix) = self.set.position(&root) {
+            self.activate(ix, window, cx);
+        } else if let Some(handle) = self.open_elsewhere(&root, window, cx) {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let Some(shell) = shell_of(window, cx) else { return };
+                    shell.update(cx, |shell, cx| {
+                        let Some(ix) = shell.set.position(&root) else { return };
+                        window.activate_window();
+                        shell.activate(ix, window, cx);
+                        shell.run_in_shown_workspace(window, cx, run);
+                    });
+                });
+            });
+            return;
+        } else {
+            self.open(root.clone(), window, cx);
+            if self.set.position(&root) != Some(self.set.active()) {
+                return;
+            }
+        }
+        self.run_in_shown_workspace(window, cx, run);
+    }
+
+    fn run_in_shown_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) {
+        let workspace = self.shown_workspace().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| run(workspace, window, cx));
+        });
     }
 
     /// The window where `root` is open, when it isn't this one.
@@ -1909,9 +2003,12 @@ impl ProjectShell {
 
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
-        let focus = match &self.first_run {
-            Some((first_run, _)) => first_run.focus_handle(cx),
-            None => self.shown_workspace().focus_handle(cx),
+        let focus = if self.dashboard_shown {
+            self.dashboard.focus_handle(cx)
+        } else if let Some((first_run, _)) = &self.first_run {
+            first_run.focus_handle(cx)
+        } else {
+            self.shown_workspace().focus_handle(cx)
         };
         focus.focus(window, cx);
         cx.notify();
@@ -2418,11 +2515,7 @@ fn merge_recent(stored: &[RecentProject], ours: &[RecentProject]) -> Vec<RecentP
 
 impl Render for ProjectShell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown: AnyElement = if self.dashboard_shown {
-            self.dashboard.clone().into_any_element()
-        } else {
-            self.shown_workspace().clone().into_any_element()
-        };
+        let shown = self.shown_workspace().clone();
         if self.drop_target.is_some() && !cx.has_active_drag() {
             self.drop_target = None;
         }
@@ -2506,19 +2599,6 @@ impl Render for ProjectShell {
                 .on_action(cx.listener(|this, _: &ProjectSlot7, window, cx| this.slot(6, window, cx)))
                 .on_action(cx.listener(|this, _: &ProjectSlot8, window, cx| this.slot(7, window, cx)))
                 .on_action(cx.listener(|this, _: &ProjectSlot9, window, cx| this.slot(8, window, cx)))
-                // All projects has no palette or settings of its own: they open
-                // over the shown project.
-                .when(self.dashboard_shown, |el| {
-                    el.on_action(
-                        cx.listener(|this, _: &CommandPalette, window, cx| this.run_in_project(Box::new(CommandPalette), window, cx)),
-                    )
-                    .on_action(cx.listener(|this, _: &CommandList, window, cx| this.run_in_project(Box::new(CommandList), window, cx)))
-                    .on_action(cx.listener(|this, _: &FileFinder, window, cx| this.run_in_project(Box::new(FileFinder), window, cx)))
-                    .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.run_in_project(Box::new(OpenSettings), window, cx)))
-                    .on_action(cx.listener(|this, _: &OpenComponentPreview, window, cx| {
-                        this.run_in_project(Box::new(OpenComponentPreview), window, cx)
-                    }))
-                })
                 .child(shown)
                 .children(drop)
                 .children(modal)
@@ -2796,11 +2876,29 @@ mod close_tests {
             cx.update(|cx| shell_a.read(cx).projects[0].is_some() && shell_a.read(cx).projects[1].is_none()),
             "inactive saved project stays dormant until activated"
         );
+        use std::{cell::RefCell, rc::Rc};
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        for root in [root_a.clone(), root_b.clone(), root_c.clone(), root_a.join("missing")] {
+            let opened = opened.clone();
+            cx.update(|cx| {
+                first
+                    .update(cx, |_, window, cx| {
+                        shell_a.update(cx, |shell, cx| shell.show_dashboard(window, cx));
+                        super::open_project_content(root, window, cx, move |workspace, window, cx| {
+                            opened.borrow_mut().push((workspace.root(cx), window.window_handle()));
+                        });
+                    })
+                    .expect("first window is open");
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(*opened.borrow(), [(root_a.clone(), first), (root_b.clone(), second), (root_c.clone(), first)]);
         cx.update(|cx| {
-            first.update(cx, |_, window, cx| shell_a.update(cx, |this, cx| this.activate(1, window, cx))).expect("first window is open");
+            let shell = shell_a.read(cx);
+            assert!(shell.projects[1].is_some(), "a content destination hydrates its dormant workspace");
+            assert_eq!(shell.set.active_root(), Some(root_c.as_path()));
+            assert!(shell.dashboard_shown, "an unavailable destination leaves All Projects in place");
         });
-        cx.run_until_parked();
-        assert!(cx.update(|cx| shell_a.read(cx).projects[1].is_some()), "activating a dormant project hydrates its workspace on demand");
         // Closing the active project while another dormant project remains
         // hydrates the newly active project cleanly.
         let root_d = std::path::PathBuf::from(&home).join("project-d");

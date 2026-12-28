@@ -77,7 +77,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
 use super::{chat::From, task_view::TaskView};
-use crate::theme::Tokens;
+use crate::{display_fmt::format_rounded_tokens, theme::Tokens};
 
 /// From this many steps on, a log folds its steps by kind.
 pub(super) const LONG: usize = 12;
@@ -824,7 +824,7 @@ pub(super) fn waiting_for_reply(steps: &[Step], items: &[Item], context_tokens: 
     }
     let context = context_tokens
         .filter(|tokens| *tokens > 0)
-        .map(|tokens| format!(" · {} tokens of context", super::chat::format_tokens(tokens)))
+        .map(|tokens| format!(" · {} tokens of context", format_rounded_tokens(tokens)))
         .unwrap_or_default();
     Some(format!(" · waiting for the model to reply{context}"))
 }
@@ -884,25 +884,6 @@ pub(super) fn clock(took: Duration) -> String {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m {}s", secs / 60, secs % 60),
         _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
-    }
-}
-
-/// A step's time: "<0.1s" (what would read "0.0s"), "0.3s", "1.1s", "4s" (a
-/// thought's, whole seconds), "12s", "1m 40s".
-pub(super) fn took_label(took: Duration) -> String {
-    let secs = took.as_secs_f64();
-    if took < Duration::from_millis(50) {
-        "<0.1s".to_string()
-    } else if secs < 9.95 && took.subsec_nanos() != 0 {
-        format!("{secs:.1}s")
-    } else if secs < 59.5 {
-        format!("{}s", secs.round() as u64)
-    } else {
-        let secs = secs.round() as u64;
-        match secs % 60 {
-            0 => format!("{}m", secs / 60),
-            rest => format!("{}m {rest}s", secs / 60),
-        }
     }
 }
 

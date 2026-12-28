@@ -33,7 +33,7 @@ use crate::github::{
 use crate::{
     actions::ShowProblems,
     agents::is_running,
-    chrome::agent_stack::{agent_logo, session_color},
+    kit::{agent::session_color, brand::agent_logo},
     panes::{HOVER_EASE, PaneDeps, Tool, Tools, build, ease, ease_id, mix, panel_state},
     project::NoticeLevel,
     theme::{Tokens, tokens},

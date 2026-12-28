@@ -38,7 +38,8 @@ use gpui_kit::*;
 
 use super::{ask, node_hue, paused, trouble};
 use crate::{
-    agents::{AgentSession, RunView, clock, usd},
+    agents::{AgentSession, RunView, usd},
+    display_fmt::format_spaced_elapsed,
     flow_editor::{
         canvas::{CanvasEvent, FlowCanvas, RunOverlay},
         doc::{FlowDoc, Selection},
@@ -1449,7 +1450,7 @@ impl LiveRun {
         let live = snap.live;
         let needs_you = snap.needs_you;
         let paused = snap.paused;
-        let elapsed = clock(snap.elapsed);
+        let elapsed = format_spaced_elapsed(snap.elapsed);
         let cost = snap.cost_usd;
         let limit = snap.limit_usd;
         let spend = match limit {

@@ -48,9 +48,8 @@ pub fn running(count: usize) -> String {
 /// The name of the project work in `cwd` is on: an open project's (a task
 /// worktree is its project's), else the folder's.
 pub fn project_label(cwd: &Path, cx: &App) -> SharedString {
-    let projects = crate::chrome::agents_manager::open_projects(cx);
-    crate::chrome::agents_manager::project_of(cwd, &projects)
-        .unwrap_or_else(|| crate::spending::project_name(&cwd.to_string_lossy()).into())
+    let projects = crate::projects::ownership::open_projects(cx);
+    crate::projects::ownership::project_of(cwd, &projects).unwrap_or_else(|| crate::spending::project_name(&cwd.to_string_lossy()).into())
 }
 
 /// The agent a service names (a Flock worker's name; `None`: the task's

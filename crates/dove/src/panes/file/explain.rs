@@ -57,7 +57,7 @@ pub(crate) fn cost_text(provider: &str, cost: Option<f64>) -> Option<String> {
     } else if cost < 0.01 {
         format!("${cost:.3}")
     } else {
-        format!("${cost:.2}")
+        crate::display_fmt::format_cost(cost)
     })
 }
 

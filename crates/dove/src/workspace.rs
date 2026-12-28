@@ -21,8 +21,8 @@ use dove_os::paths::same_path;
 use gpui_kit::component::{
     Placement, TitleBar, WindowExt as _,
     dock::{
-        BasePanelView, DockArea, DockAreaState, DockArrangement, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId,
-        PaneRef, PanelHandle, PanelId, panel_handle,
+        BasePanelView, DockArea, DockAreaState, DockArrangement, DockEvent, DockLayout, DockPlacement, DockSkin, DockState, InsertTarget,
+        NodeId, PaneRef, PanelHandle, PanelId, PanelInfo, PanelState, panel_handle,
     },
     notification::{Notification, NotificationType},
     v_flex,
@@ -36,7 +36,6 @@ use crate::{
     chrome::{
         agents_manager::{AgentsManager, AgentsManagerEvent},
         nest::{NestCard, NestEvent, NestKind, NestView},
-        top_strip,
     },
     flow_editor::{FlowEditor, FlowEditorEvent},
     history::History,
@@ -63,7 +62,7 @@ use crate::{
     },
     project::{NoticeLevel, Project, ProjectEvent},
     settings::{self, CodeLayout, NestMode},
-    shell::{Popup, ShellPopups, StatusBar, StatusInfo, TopBar, TopBarInfo, ViewTab},
+    shell::{Popup, ShellPopups, StatusBar, StatusInfo, TopBar, TopBarInfo, ViewTab, window_chrome},
     tasks,
     theme::{self, tokens},
     views::{self, Emptied, ViewKind, Views},
@@ -255,15 +254,102 @@ fn remove_empty_docks(dock: &mut DockArea, window: &mut Window, cx: &mut Context
     removed
 }
 
-/// Load the saved code layout `json` into `dock` exactly as it was saved:
-/// an empty layout stays empty, nothing is put in it. `None` for a layout
-/// that does not parse or is of another version.
+/// Restore the current Code layout without constructing obsolete tool panes.
+/// Return the original state for save deduplication: if we removed anything,
+/// the next save must replace the old layout on disk.
 fn load_layout(dock: &mut DockArea, json: &str, window: &mut Window, cx: &mut Context<DockArea>) -> anyhow::Result<Option<DockAreaState>> {
     let Some(state) = serde_json::from_str::<DockAreaState>(json).ok().filter(|state| state.version == Some(LAYOUT_VERSION)) else {
         return Ok(None);
     };
-    dock.load(state.clone(), window, cx)?;
+    let mut filtered = state.clone();
+    filter_disposable_panes(&mut filtered);
+    dock.load(filtered, window, cx)?;
     Ok(Some(state))
+}
+
+fn filter_disposable_panes(state: &mut DockAreaState) {
+    use crate::panes::{flow, orchestration, profiler};
+
+    // Match DockArea's flattened tab order, including the nested groups
+    // older layout writers produced. A nested group's own active index is
+    // not used by the loader when it is inside another tab group.
+    fn retain_tabs(children: &mut Vec<PanelState>, active: usize, seen: &mut usize, kept: &mut usize, before: &mut usize) {
+        children.retain_mut(|child| {
+            if matches!(child.info, PanelInfo::Tabs { .. }) {
+                retain_tabs(&mut child.children, active, seen, kept, before);
+                return !child.children.is_empty();
+            }
+            if matches!(child.info, PanelInfo::Panel(_)) && matches!(child.panel_name.as_str(), "TabPanel" | "StackPanel") {
+                return false;
+            }
+            // A non-tab container nested inside tabs is itself a leaf to the loader.
+            let keep = matches!(child.info, PanelInfo::Stack { .. }) || retain_panel(child);
+            if keep {
+                *kept += 1;
+                *before += usize::from(*seen < active);
+            }
+            *seen += 1;
+            keep
+        });
+    }
+
+    // Keep all Code panes and unfamiliar names, but do not build panes
+    // belonging to separately opened tool views from an old Code layout.
+    fn retain_panel(panel: &mut PanelState) -> bool {
+        match &mut panel.info {
+            PanelInfo::Panel(_) => {
+                return !matches!(
+                    panel.panel_name.as_str(),
+                    flow::PANEL_NAME
+                        | flow::CARD_PANEL_NAME
+                        | orchestration::LEAD_PANEL
+                        | orchestration::WORKERS_PANEL
+                        | orchestration::NEEDS_PANEL
+                        | crate::flow_editor::run_view::FLOW_PANEL
+                        | profiler::flame::PANEL_NAME
+                        | profiler::top::PANEL_NAME
+                        | profiler::source::PANEL_NAME
+                        // Older dock writers emitted empty containers as leaves.
+                        | "TabPanel"
+                        | "StackPanel"
+                );
+            }
+            PanelInfo::Tabs { active_index } => {
+                let (mut seen, mut kept, mut before) = (0, 0, 0);
+                retain_tabs(&mut panel.children, *active_index, &mut seen, &mut kept, &mut before);
+                // The same rank selects the old active tab or the first
+                // survivor to its right; clamp to the nearest left otherwise.
+                *active_index = before.min(kept.saturating_sub(1));
+            }
+            PanelInfo::Stack { sizes, .. } => {
+                let mut old_index = 0;
+                let mut kept_sizes = 0;
+                panel.children.retain_mut(|child| {
+                    let keep = retain_panel(child);
+                    if keep && let Some(size) = sizes.get(old_index).copied() {
+                        sizes[kept_sizes] = size;
+                        kept_sizes += 1;
+                    }
+                    old_index += 1;
+                    keep
+                });
+                sizes.truncate(kept_sizes);
+            }
+        }
+        !panel.children.is_empty()
+    }
+
+    if !retain_panel(&mut state.center) && !matches!(state.center.info, PanelInfo::Stack { .. }) {
+        state.center =
+            PanelState { panel_name: "StackPanel".into(), children: Vec::new(), info: PanelInfo::stack(Vec::new(), Axis::Horizontal) };
+    }
+    for slot in [&mut state.left_dock, &mut state.right_dock, &mut state.bottom_dock] {
+        let Some(dock) = slot.take() else { continue };
+        let mut panel = dock.panel().clone();
+        if retain_panel(&mut panel) {
+            *slot = Some(DockState::new(panel, dock.placement(), dock.size(), dock.open()));
+        }
+    }
 }
 
 /// What the layout file keeps beside the dock area's own state: the share
@@ -487,10 +573,10 @@ pub struct Workspace {
     /// The cross-fade of the last view switch, while it runs.
     view_fade: Option<ViewFade>,
     palette: Entity<Palette>,
-    nest: Entity<NestView>,
+    nest: Option<Entity<NestView>>,
     /// The top bar's and status bar's popups.
     shell_popups: Entity<ShellPopups>,
-    agents_manager: Entity<AgentsManager>,
+    agents_manager: Option<Entity<AgentsManager>>,
     /// The Sessions import/backup sheet, over everything while open.
     sessions_dialog: Option<Entity<crate::pages::settings::sessions::SessionsDialog>>,
     /// The Flock flow editor, over everything while open.
@@ -569,8 +655,6 @@ impl Workspace {
         let project_root = project.read(cx).root().to_path_buf();
         let palette = cx.new(|cx| Palette::new(weak.clone(), window, cx));
         let shell_popups = cx.new(|cx| ShellPopups::new(weak.clone(), &project_root, window, cx));
-        let nest = cx.new(NestView::new);
-        let agents_manager = cx.new(AgentsManager::new);
         let flow_editor = cx.new(|cx| FlowEditor::new(window, cx));
         let agent_store = AgentStore::global(cx);
         let builds = build::builds(cx);
@@ -607,19 +691,6 @@ impl Workspace {
             }),
             // The bars press the item whose popup is open.
             cx.observe(&shell_popups, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&nest, window, |this, nest, event: &NestEvent, window, cx| {
-                this.nest_held = false;
-                nest.update(cx, |nest, cx| nest.hide(cx));
-                if let NestEvent::Open(id) = event {
-                    this.focus_panel(PanelId::from(*id), window, cx);
-                }
-            }),
-            cx.subscribe_in(&agents_manager, window, |this, _, event: &AgentsManagerEvent, window, cx| match event {
-                AgentsManagerEvent::OpenSession(session) => this.open_session(session.clone(), window, cx),
-                AgentsManagerEvent::OpenAgent(session, agent) => this.open_agent_chat(session.clone(), agent.clone(), window, cx),
-                AgentsManagerEvent::NewAgent => this.new_agent(window, cx),
-                AgentsManagerEvent::Dismissed => cx.notify(),
-            }),
             cx.subscribe_in(&flow_editor, window, |this, _, event: &FlowEditorEvent, window, cx| match event {
                 FlowEditorEvent::Closed { back_to_settings } => {
                     if *back_to_settings {
@@ -692,9 +763,9 @@ impl Workspace {
             views: Views::new(code),
             view_fade: None,
             palette,
-            nest,
+            nest: None,
             shell_popups,
-            agents_manager,
+            agents_manager: None,
             sessions_dialog: None,
             flow_editor,
             code_layout: settings::code_layout(),
@@ -974,10 +1045,7 @@ impl Workspace {
             slot.focused_block = self.focused_block;
         }
         self.close_transient(window, cx);
-        if self.nest.read(cx).is_visible() {
-            self.nest_held = false;
-            self.nest.update(cx, |nest, cx| nest.hide(cx));
-        }
+        self.hide_nest(cx);
         let shown = self.views.shown();
         let previous = std::mem::replace(&mut self.dock_area, shown.dock.clone());
         self.focused_block = shown.focused_block;
@@ -1135,26 +1203,26 @@ impl Workspace {
             crate::shell::updates::close_dialog(cx);
             return;
         }
-        if event.keystroke.key != "escape"
-            || event.keystroke.modifiers.modified()
-            || self.views.current() == ViewKind::Code
-            || self.overlay_open(window, cx)
-            || self.focused_panel(window, cx).is_none()
-        {
+        if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() || self.overlay_open(window, cx) {
             return;
         }
-        cx.stop_propagation();
-        self.enter_code(window, cx);
+        if crate::projects::dashboard_shown(self.weak.entity_id(), cx) {
+            cx.stop_propagation();
+            crate::projects::back_from_dashboard(window, cx);
+        } else if self.views.current() != ViewKind::Code && self.focused_panel(window, cx).is_some() {
+            cx.stop_propagation();
+            self.enter_code(window, cx);
+        }
     }
 
     /// Whether anything floats over the panes: a sheet, a popup, the nest,
     /// the Projects sheet or host switcher, or a provider or server dialog.
     pub(crate) fn overlay_open(&self, window: &Window, cx: &App) -> bool {
         self.palette.read(cx).is_open()
-            || self.nest.read(cx).is_visible()
-            || self.agents_manager.read(cx).is_visible()
+            || self.visible_nest(cx).is_some()
+            || self.agents_manager_visible(cx)
             || self.sessions_dialog.is_some()
-            || self.flow_editor.read(cx).is_visible()
+            || (self.flow_editor.read(cx).is_visible() && !crate::projects::dashboard_shown(self.weak.entity_id(), cx))
             || self.shell_popups.read(cx).open_popup().is_some()
             || crate::remote::overlay(cx).is_some()
             || crate::live_share::overlay(window, cx).is_some()
@@ -1190,7 +1258,6 @@ impl Workspace {
                 // In this window's sizes before Settings › Layout hides or
                 // moves a panel, which measures it.
                 self.fit_docks(window, cx);
-                self.drop_tool_panes(window, cx);
                 self.dock_area.update(cx, |dock, cx| {
                     for placement in [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom] {
                         dock.set_dock_collapsible(placement, true, window, cx);
@@ -1232,51 +1299,6 @@ impl Workspace {
         self.fit_docks(window, cx);
         self.save_layout_now(cx);
         self.layout_changed(window, cx);
-    }
-
-    /// Take the tool panes out of a restored code layout (it was saved
-    /// before their views had them): the views build their own.
-    fn drop_tool_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::panes::{
-            flow::{FlowCardPanel, FlowPanel},
-            orchestration::{lead::LeadPanel, needs::NeedsPanel, workers::WorkersPanel},
-            profiler::{flame::ProfilePanel, source::HotSourcePanel, top::TopFunctionsPanel},
-        };
-        fn remove<P: gpui_kit::component::dock::Panel>(
-            dock: &mut DockArea,
-            view: &AnyView,
-            window: &mut Window,
-            cx: &mut Context<DockArea>,
-        ) -> bool {
-            match view.clone().downcast::<P>() {
-                Ok(panel) => {
-                    dock.remove_panel(panel, window, cx);
-                    true
-                }
-                Err(_) => false,
-            }
-        }
-        let strays: Vec<AnyView> = self
-            .all_panels(cx)
-            .into_iter()
-            .map(|panel| panel.view())
-            .filter(|view| views::home_of(view.entity_type()) != ViewKind::Code)
-            .collect();
-        if strays.is_empty() {
-            return;
-        }
-        self.dock_area.update(cx, |dock, cx| {
-            for view in &strays {
-                let _ = remove::<FlowPanel>(dock, view, window, cx)
-                    || remove::<FlowCardPanel>(dock, view, window, cx)
-                    || remove::<ProfilePanel>(dock, view, window, cx)
-                    || remove::<TopFunctionsPanel>(dock, view, window, cx)
-                    || remove::<HotSourcePanel>(dock, view, window, cx)
-                    || remove::<LeadPanel>(dock, view, window, cx)
-                    || remove::<WorkersPanel>(dock, view, window, cx)
-                    || remove::<NeedsPanel>(dock, view, window, cx);
-            }
-        });
     }
 
     fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1513,6 +1535,9 @@ impl Workspace {
     /// Bring the `ix`th tab of the editor group last focused (or the first
     /// one) forward and focus it (Alt+1..9).
     fn focus_block(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run_from_dashboard(window, cx, move |workspace, window, cx| workspace.focus_block(ix, window, cx)) {
+            return;
+        }
         let panel = {
             let dock = self.dock_area.read(cx);
             let in_centre = |node: NodeId| dock.layout(DockPlacement::Center).is_some_and(|tree| tree.find_node(node).is_some());
@@ -1751,12 +1776,12 @@ impl Workspace {
     pub(crate) fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient(window, cx);
         self.palette.update(cx, |palette, cx| palette.close(window, cx));
-        self.agents_manager.update(cx, |manager, cx| manager.hide(cx));
+        if let Some(manager) = self.agents_manager.as_ref().filter(|manager| manager.read(cx).is_visible()) {
+            manager.update(cx, |manager, cx| manager.hide(cx));
+        }
         self.sessions_dialog = None;
         crate::live_share::close_overlay(window, cx);
-        if self.nest.read(cx).is_visible() {
-            self.nest_held = false;
-            self.nest.update(cx, |nest, cx| nest.hide(cx));
+        if self.hide_nest(cx) {
             self.refocus(window, cx);
         }
     }
@@ -1806,6 +1831,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.run_from_dashboard(window, cx, move |workspace, window, cx| workspace.open_settings_at(page, at, window, cx)) {
+            return;
+        }
         self.close_overlays(window, cx);
         // Tab size's row shows what the `.editorconfig` says now, also when it
         // was written outside dove.
@@ -1834,6 +1862,9 @@ impl Workspace {
 
     /// Open or focus the in-app Component Preview panel in the centre dock.
     pub(crate) fn open_component_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run_from_dashboard(window, cx, Self::open_component_preview) {
+            return;
+        }
         self.close_overlays(window, cx);
         if self.dock_area != self.views.code().dock {
             self.enter_code(window, cx);
@@ -1849,9 +1880,34 @@ impl Workspace {
 
     // Agents.
 
+    fn agents_manager_visible(&self, cx: &App) -> bool {
+        self.agents_manager.as_ref().is_some_and(|manager| manager.read(cx).is_visible())
+    }
+
+    fn ensure_agents_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<AgentsManager> {
+        self.agents_manager
+            .get_or_insert_with(|| {
+                let manager = cx.new(AgentsManager::new);
+                self._subscriptions.push(cx.subscribe_in(
+                    &manager,
+                    window,
+                    |this, _, event: &AgentsManagerEvent, window, cx| match event {
+                        AgentsManagerEvent::OpenSession(session) => this.open_session(session.clone(), window, cx),
+                        AgentsManagerEvent::OpenAgent(session, agent) => this.open_agent_chat(session.clone(), agent.clone(), window, cx),
+                        AgentsManagerEvent::NewAgent => this.new_agent(window, cx),
+                        AgentsManagerEvent::Dismissed => cx.notify(),
+                    },
+                ));
+                // The new entity isn't in the workspace's render tree yet.
+                cx.notify();
+                manager
+            })
+            .clone()
+    }
+
     fn show_agents_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlays(window, cx);
-        self.agents_manager.update(cx, |manager, cx| manager.show(window, cx));
+        self.ensure_agents_manager(window, cx).update(cx, |manager, cx| manager.show(window, cx));
     }
 
     fn open_sessions_dialog(&mut self, tab: crate::pages::settings::sessions::SessionsTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -2192,7 +2248,7 @@ impl Workspace {
     /// the PR header's button): its threads become the jobs of a Flock run
     /// in a worktree of the PR's branch (the user's checkout stays as it
     /// is), whose block opens.
-    fn address_review(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn address_review(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(flock) = self.startable_flock(window, cx) else {
             return;
         };
@@ -2204,7 +2260,7 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let prepared = work.await;
-            let _ = this.update_in(cx, |_, window, cx| match prepared {
+            let _ = this.update_in(cx, |workspace, window, cx| match prepared {
                 Ok(prepared) => {
                     let (tree, brief) = (prepared.tree.clone(), prepared.brief.clone());
                     let prompt = crate::pr_flock::jobs::prompt(&prepared.pr);
@@ -2214,7 +2270,8 @@ impl Workspace {
                     session.update(cx, |session, cx| session.prompt(prompt, vec![dove_agents::Attachment::from_path(brief)], cx));
                     // The run shows in the pull request's Conversation (its
                     // card has Open task), where its replies land.
-                    window.defer(cx, move |window, cx| crate::pages::changes::show_pull_request(number, window, cx));
+                    let visible = crate::projects::is_shown(workspace.weak.entity_id(), cx);
+                    workspace.open_pull_conversation(number, visible, window, cx);
                 }
                 Err(err) => notify(window, cx, NoticeLevel::Error, format!("Can't start a task for #{number}: {err:#}")),
             });
@@ -2289,45 +2346,73 @@ impl Workspace {
             .collect()
     }
 
+    fn visible_nest(&self, cx: &App) -> Option<&Entity<NestView>> {
+        self.nest.as_ref().filter(|nest| nest.read(cx).is_visible())
+    }
+
+    fn hide_nest(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(nest) = self.visible_nest(cx) else { return false };
+        nest.update(cx, |nest, cx| nest.hide(cx));
+        self.nest_held = false;
+        true
+    }
+
+    fn ensure_nest(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<NestView> {
+        self.nest
+            .get_or_insert_with(|| {
+                let nest = cx.new(NestView::new);
+                self._subscriptions.push(cx.subscribe_in(&nest, window, |this, nest, event: &NestEvent, window, cx| {
+                    this.nest_held = false;
+                    nest.update(cx, |nest, cx| nest.hide(cx));
+                    if let NestEvent::Open(id) = event {
+                        this.focus_panel(PanelId::from(*id), window, cx);
+                    }
+                }));
+                cx.notify();
+                nest
+            })
+            .clone()
+    }
+
     /// Ctrl+Tab. Held (hold mode): the first press shows the nest on the next
     /// block, further presses step on, and releasing Ctrl opens the
     /// selection. Toggle mode, or from the palette: show or hide it.
     fn nest_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !settings::store::get::<bool>("appearance.panes_overview", None)
-            || self.agents_manager.read(cx).is_visible()
+            || self.agents_manager_visible(cx)
             || self.sessions_dialog.is_some()
             || self.flow_editor.read(cx).is_visible()
         {
             return;
         }
-        let visible = self.nest.read(cx).is_visible();
         let held =
             settings::store::get::<NestMode>("appearance.panes_overview_opens", None) == NestMode::Hold && window.modifiers().control;
         if held {
             self.nest_held = true;
-            if !visible {
-                self.show_nest(window, cx);
-            }
-            self.nest.update(cx, |nest, cx| nest.select_next(cx));
-        } else if visible {
-            self.nest_held = false;
-            self.nest.update(cx, |nest, cx| nest.hide(cx));
+            let nest = match self.visible_nest(cx) {
+                Some(nest) => nest.clone(),
+                None => self.show_nest(window, cx),
+            };
+            nest.update(cx, |nest, cx| nest.select_next(cx));
+        } else if self.hide_nest(cx) {
             self.refocus(window, cx);
         } else {
             self.show_nest(window, cx);
         }
     }
 
-    fn show_nest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_nest(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<NestView> {
         self.close_transient(window, cx);
         self.palette.update(cx, |palette, cx| palette.close(window, cx));
         let cards = self.nest_cards(cx);
         let name = self.project.read(cx).name();
-        self.nest.update(cx, |nest, cx| {
+        let nest = self.ensure_nest(window, cx);
+        nest.update(cx, |nest, cx| {
             nest.set_workspace(name, cx);
             nest.set_cards(cards, cx);
             nest.show(window, cx);
         });
+        nest
     }
 
     // Finding panes.
@@ -3220,12 +3305,25 @@ impl Workspace {
     /// it is read.
     pub fn open_pull_request(&mut self, number: u64, review: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !review {
-            window.defer(cx, move |window, cx| crate::pages::changes::show_pull_request(number, window, cx));
+            self.open_pull_conversation(number, true, window, cx);
             return;
         }
         self.open_changes(OpenChanges { source: crate::panes::changes_view::Source::PullRequest { number }, root: None }, window, cx);
         if review && let Some(pane) = self.panels_of::<ChangesView>(cx).into_iter().next() {
             pane.update(cx, |pane, cx| pane.open_pr_submit(window, cx));
+        }
+    }
+
+    fn open_pull_conversation(&mut self, number: u64, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_page_view(ViewKind::Changes, window, cx);
+        if focus {
+            self.show_view(ViewKind::Changes, window, cx);
+        }
+        if let Some(slot) = self.views.get(ViewKind::Changes)
+            && let Some(page) =
+                panels_in(slot.dock.read(cx)).into_iter().find_map(|pane| pane.view().downcast::<crate::pages::changes::ChangesPage>().ok())
+        {
+            page.update(cx, |page, cx| page.open_pull(number, cx));
         }
     }
 
@@ -3617,7 +3715,24 @@ impl Workspace {
         }
     }
 
+    /// Restore the real dock and its last focused pane before a pane action.
+    fn run_from_dashboard(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        if !crate::projects::dashboard_shown(self.weak.entity_id(), cx) {
+            return false;
+        }
+        crate::projects::with_shown_workspace(window, cx, run);
+        true
+    }
+
     fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run_from_dashboard(window, cx, move |workspace, window, cx| workspace.open_palette(mode, window, cx)) {
+            return;
+        }
         self.close_transient(window, cx);
         let shell = self
             .active_terminal
@@ -3662,8 +3777,13 @@ impl Workspace {
     /// The top bar: the project, the shown view, what waits in the Agents
     /// and Changes views, the branch, and the palette's input while Ctrl K
     /// is open.
-    fn top_bar_info(&self, cx: &App) -> TopBarInfo {
+    fn top_bar_info(&self, dashboard: bool, cx: &App) -> TopBarInfo {
         let mut info = self.top_bar_base(cx);
+        if dashboard {
+            info.view = None;
+            info.settings_page = false;
+            return info;
+        }
         // The first launch and the start screen: the views wait for a
         // project, and the chip names the one the first launch picked.
         if let Some(bar) = crate::projects::bar_state(self.weak.entity_id(), cx) {
@@ -3791,7 +3911,9 @@ impl Workspace {
 
     /// Show the top bar's `tab`, opening its view the first time.
     fn show_tab(&mut self, tab: ViewTab, window: &mut Window, cx: &mut Context<Self>) {
-        // Over All projects too: the view shows.
+        if self.run_from_dashboard(window, cx, move |workspace, window, cx| workspace.show_tab(tab, window, cx)) {
+            return;
+        }
         crate::projects::leave_start(self.weak.entity_id(), cx);
         match tab {
             ViewTab::Code => {
@@ -3811,6 +3933,11 @@ impl Workspace {
     /// Open `kind` (Agents or Run): one page filling the view, built the
     /// first time.
     fn open_page_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_page_view(kind, window, cx);
+        self.show_view(kind, window, cx);
+    }
+
+    fn ensure_page_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
         if !self.views.is_open(kind) {
             let (page, primary) = match kind {
                 ViewKind::Agents => {
@@ -3838,7 +3965,6 @@ impl Workspace {
             let layout = DockLayout::v_split().child(DockLayout::tabs().panel_view(page, cx), None);
             self.build_view(kind, layout, primary, None, window, cx);
         }
-        self.show_view(kind, window, cx);
     }
 
     /// Show the Changes view and its page (built the first time).
@@ -3860,7 +3986,7 @@ pub fn window_options(size: Size<Pixels>, cx: &App) -> WindowOptions {
         window_min_size: Some(gpui_kit::size(px(720.), px(480.))),
         app_id: Some("dove".into()),
         window_background: WindowBackgroundAppearance::Opaque,
-        titlebar: Some(TitlebarOptions { traffic_light_position: Some(top_strip::TRAFFIC_LIGHTS), ..TitleBar::title_bar_options() }),
+        titlebar: Some(TitlebarOptions { traffic_light_position: Some(window_chrome::TRAFFIC_LIGHTS), ..TitleBar::title_bar_options() }),
         ..TitleBar::window_options()
     }
 }
@@ -3957,8 +4083,13 @@ impl Render for Workspace {
         let t = tokens(cx);
         // A narrow window: the panes that became rails, and what is open
         // over the editor (`crate::narrow`).
-        self.fit_width(window, cx);
-        let narrow = self.narrow_layers(window, cx);
+        let dashboard = crate::projects::dashboard_shown(self.weak.entity_id(), cx);
+        let narrow = if dashboard {
+            code_layout::NarrowLayers { left: None, right: None, over: None }
+        } else {
+            self.fit_width(window, cx);
+            self.narrow_layers(window, cx)
+        };
         // A view switch cross-fades: the view shown before fades out under
         // the new one fading in (no fade under reduced motion: see
         // `show_view`).
@@ -3993,7 +4124,7 @@ impl Render for Workspace {
             None => view_layers.into_any_element(),
         };
 
-        let top_bar = self.top_bar_region(TopBar::new(self.top_bar_info(cx)), cx);
+        let top_bar = self.top_bar_region(TopBar::new(self.top_bar_info(dashboard, cx)), cx);
         let status_bar = self.code_layout.status_bar.then(|| StatusBar::new(self.status_info(cx)));
         // Ctrl K's dropdown hangs centred under the command field.
         let field = self.field_bounds.get();
@@ -4024,13 +4155,11 @@ impl Render for Workspace {
             .on_key_down(cx.listener(Self::escape_view))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 // Hold mode: letting go of Ctrl opens the selected block.
-                if this.nest_held && !event.modifiers.control {
-                    this.nest_held = false;
-                    this.nest.update(cx, |nest, cx| {
-                        if nest.is_visible() {
-                            nest.commit(cx);
-                        }
-                    });
+                if !event.modifiers.control
+                    && std::mem::take(&mut this.nest_held)
+                    && let Some(nest) = this.visible_nest(cx)
+                {
+                    nest.update(cx, |nest, cx| nest.commit(cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(PaletteMode::All, window, cx)))
@@ -4373,29 +4502,39 @@ impl Render for Workspace {
                     .children(status_bar),
             )
             // The flow editor: the Agents view's page for one flow, under the sheets.
-            .children((self.views.current() == ViewKind::Agents).then(|| self.flow_editor.clone()))
+            .children((!dashboard && self.views.current() == ViewKind::Agents).then(|| self.flow_editor.clone()))
             // Agents' live browsers float over the panes, under the sheets.
-            .children(crate::browser_live::overlay(
-                &self.root(cx),
-                crate::shell::top_bar::HEIGHT + px(1.),
-                crate::shell::status_bar::HEIGHT + px(1.),
-                cx,
-            ))
+            .children(
+                (!dashboard)
+                    .then(|| {
+                        crate::browser_live::overlay(
+                            &self.root(cx),
+                            crate::shell::top_bar::HEIGHT + px(1.),
+                            crate::shell::status_bar::HEIGHT + px(1.),
+                            cx,
+                        )
+                    })
+                    .flatten(),
+            )
             // A task that needs you, while you are in another view (but not
             // the one the open agents panel shows, with its own Allow).
-            .children(crate::pages::agents::needs_you_notice(
-                &self.root(cx),
-                self.views.current() != ViewKind::Agents
-                    && !(self.views.current() == ViewKind::Code
-                        && self.agents_panel_in_sight(cx)
-                        && crate::panes::agents_panel::lists_tasks(cx)),
-                (self.views.current() == ViewKind::Code && self.agents_panel_in_sight(cx))
-                    .then(|| crate::panes::agents_panel::shown_task(cx))
-                    .flatten()
-                    .map(|task| task.session.entity_id()),
-                self.agents_right_extent(cx),
-                cx,
-            ))
+            .children(
+                (!dashboard)
+                    .then(|| {
+                        let agents_in_sight = self.views.current() == ViewKind::Code && self.agents_panel_in_sight(cx);
+                        crate::pages::agents::needs_you_notice(
+                            &self.root(cx),
+                            self.views.current() != ViewKind::Agents && !(agents_in_sight && crate::panes::agents_panel::lists_tasks(cx)),
+                            agents_in_sight
+                                .then(|| crate::panes::agents_panel::shown_task(cx))
+                                .flatten()
+                                .map(|task| task.session.entity_id()),
+                            self.agents_right_extent(cx),
+                            cx,
+                        )
+                    })
+                    .flatten(),
+            )
             // The Projects sheet's scrim.
             .children(crate::projects::overlays(true, window, cx))
             .child(
@@ -4421,8 +4560,8 @@ impl Render for Workspace {
             .children(crate::remote::overlay(cx))
             .children(crate::live_share::overlay(window, cx))
             .children(crate::projects::overlays(false, window, cx))
-            .child(self.nest.clone())
-            .child(self.agents_manager.clone())
+            .children(self.nest.clone())
+            .children(self.agents_manager.clone())
             .children(self.sessions_dialog.clone())
             // F6's ring, Ctrl /, Ctrl Shift N and the read-out.
             .children(self.keyboard_layers(window, cx))
@@ -4500,8 +4639,8 @@ impl Workspace {
             "overlays": {
                 "palette": self.palette.read(cx).is_open(),
                 "settings": self.views.current() == ViewKind::Settings,
-                "nest": self.nest.read(cx).is_visible(),
-                "agents_manager": self.agents_manager.read(cx).is_visible(),
+                "nest": self.visible_nest(cx).is_some(),
+                "agents_manager": self.agents_manager_visible(cx),
                 "sessions_dialog": self.sessions_dialog.is_some(),
                 "flow_editor": self.flow_editor.read(cx).is_visible(),
                 "shell_popup": self.shell_popups.read(cx).open_popup().map(|popup| format!("{popup:?}")),
@@ -4582,7 +4721,7 @@ mod tests {
 
     impl Render for Pane {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            Empty
+            div().track_focus(&self.focus)
         }
     }
 
@@ -4670,6 +4809,350 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(views::emptied(ViewKind::Code, 0), Emptied::No, "the code view stays, empty");
+    }
+
+    /// A workspace loads settings, agents and (for restored PR panes) runs
+    /// `gh`. Keep both the home and the command isolated in a child.
+    fn in_scratch_home(test: &str, run: impl FnOnce(&Path)) {
+        const CHILD: &str = "DOVE_WORKSPACE_DEMAND_TEST_CHILD";
+        if let Some(home) = std::env::var_os(CHILD) {
+            run(Path::new(&home));
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("dove-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let gh = home.join("gh");
+            std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::write(home.join("gh.cmd"), "@exit /b 1\r\n").unwrap();
+        let path =
+            std::env::join_paths(std::iter::once(home.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())))
+                .unwrap();
+        // libtest lists module paths without the crate's name.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env(CHILD, &home)
+            .env(dove_home::OVERRIDE, &home)
+            .env("DOVE_AUTOMATION", "1")
+            .env("GH_CONFIG_DIR", &home)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove("GITHUB_ENTERPRISE_TOKEN")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn mixed_code_layout_round_trips_without_building_disposable_panes() {
+        use gpui_kit::component::dock::{DockState, PanelInfo, PanelState, register_panel};
+
+        in_scratch_home("mixed_code_layout_round_trips_without_building_disposable_panes", |home| {
+            let tabs = |active_index, children| PanelState { panel_name: "TabPanel".into(), children, info: PanelInfo::tabs(active_index) };
+            let stack =
+                |axis, sizes, children| PanelState { panel_name: "StackPanel".into(), children, info: PanelInfo::stack(sizes, axis) };
+            let leaf = PanelState::new;
+            let worktree = home.join("task-worktree");
+            std::fs::create_dir(&worktree).unwrap();
+            let changes = crate::panes::panel_state("dove.changes", &serde_json::json!({"compare": "staged", "root": &worktree}));
+            let working_tree = crate::panes::panel_state("dove.changes", &serde_json::json!({"compare": "working_tree", "root": null}));
+            let agents = crate::panes::panel_state(
+                "dove.agents-panel",
+                &serde_json::json!({"tasks": ["chat-a"], "shown": "chat-a", "chats": {"chat-a": {"folder": worktree}}}),
+            );
+            let unknown = crate::panes::panel_state(
+                "dove.orchestration.extension",
+                &serde_json::json!({"opaque": [true, null, {"rev": 7}], "text": "unchanged"}),
+            );
+            let left = |p| Some(DockState::new(p, DockPlacement::Left, px(287.), false));
+            let bottom = |p| Some(DockState::new(p, DockPlacement::Bottom, px(242.), true));
+            let state = DockAreaState {
+                version: Some(LAYOUT_VERSION),
+                center: stack(
+                    Axis::Horizontal,
+                    vec![px(370.), px(290.), px(420.)],
+                    vec![
+                        // The dock applies this index after flattening old nested tab groups.
+                        tabs(3, vec![tabs(0, vec![leaf("dove.flow"), leaf("dove.git"), unknown.clone()]), leaf("dove.pull_requests")]),
+                        tabs(0, vec![leaf("dove.profile"), leaf("dove.profile.top"), leaf("dove.profile.source")]),
+                        stack(
+                            Axis::Vertical,
+                            vec![px(210.), px(180.), px(310.)],
+                            vec![
+                                tabs(1, vec![changes.clone(), leaf("dove.orchestration.flow"), unknown.clone()]),
+                                tabs(0, vec![leaf("dove.orchestration.lead"), leaf("dove.orchestration.workers")]),
+                                tabs(0, vec![leaf("dove.changes")]), // was a session comparison with no saved payload
+                            ],
+                        ),
+                    ],
+                ),
+                left_dock: left(tabs(1, vec![agents.clone(), leaf("dove.orchestration.needs")])),
+                bottom_dock: bottom(tabs(1, vec![leaf("dove.flow.card"), unknown.clone()])),
+                right_dock: Some(DockState::new(tabs(0, vec![]), DockPlacement::Right, px(333.), true)),
+            };
+            let expected = DockAreaState {
+                version: Some(LAYOUT_VERSION),
+                center: stack(
+                    Axis::Horizontal,
+                    vec![px(370.), px(420.)],
+                    vec![
+                        tabs(2, vec![leaf("dove.git"), unknown.clone(), leaf("dove.pull_requests")]),
+                        stack(
+                            Axis::Vertical,
+                            vec![px(210.), px(310.)],
+                            vec![tabs(1, vec![changes, unknown.clone()]), tabs(0, vec![working_tree])],
+                        ),
+                    ],
+                ),
+                left_dock: left(tabs(0, vec![agents])),
+                bottom_dock: bottom(tabs(0, vec![unknown])),
+                right_dock: None,
+            };
+            let dragged = HashMap::from([(DockPlacement::Left, 0.18), (DockPlacement::Bottom, 0.31)]);
+            let cx = gpui_test::TestAppContext::single();
+            let mut json = serde_json::to_string(&LayoutFile {
+                state: &state,
+                dragged: &dragged,
+                hidden_widths: Default::default(),
+                agents_maximized: false,
+            })
+            .unwrap();
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                theme::init(theme::ThemeKey::dark(), cx);
+                crate::agents::tests::install_store(cx);
+                crate::panes::register(cx);
+                let project = cx.new(Project::none);
+                cx.set_global(PaneDeps { project, workspace: WeakEntity::new_invalid() });
+                for name in [
+                    "dove.flow",
+                    "dove.flow.card",
+                    "dove.profile",
+                    "dove.profile.top",
+                    "dove.profile.source",
+                    "dove.orchestration.flow",
+                    "dove.orchestration.lead",
+                    "dove.orchestration.workers",
+                    "dove.orchestration.needs",
+                ] {
+                    register_panel(cx, name, move |_, _, _| panic!("discarded pane {name} reached its registered builder"));
+                }
+                for _ in 0..2 {
+                    dock_window(cx)
+                        .update(cx, |dock, window, cx| {
+                            assert!(load_layout(dock, &json, window, cx).unwrap().is_some());
+                            let panes = panels_in(dock);
+                            assert!(panes.iter().any(|p| p.view().downcast::<GitPanel>().is_ok()));
+                            assert!(panes.iter().any(|p| p.view().downcast::<PullRequestsPanel>().is_ok()));
+                            assert!(panes.iter().any(|p| p.view().downcast::<crate::panes::agents_panel::AgentsPanel>().is_ok()));
+                            let state = dock.dump(cx);
+                            assert_eq!(state, expected);
+                            let dragged = saved_drags(&json).unwrap();
+                            json = serde_json::to_string(&LayoutFile {
+                                state: &state,
+                                dragged: &dragged,
+                                hidden_widths: saved_hidden_widths(&json),
+                                agents_maximized: saved_maximized(&json),
+                            })
+                            .unwrap();
+                        })
+                        .unwrap();
+                    assert_eq!(saved_drags(&json).as_ref(), Some(&dragged));
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn a_layout_with_only_disposable_panes_restores_an_empty_center() {
+        use gpui_kit::component::dock::{DockState, PanelInfo, PanelState, register_panel};
+
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            register_panel(cx, "dove.orchestration.flow", |_, _, _| panic!("a saved run with no session reached its builder"));
+            let pane = PanelState::new("dove.orchestration.flow");
+            let state = DockAreaState {
+                version: Some(LAYOUT_VERSION),
+                center: PanelState { panel_name: "TabPanel".into(), children: vec![pane.clone()], info: PanelInfo::tabs(0) },
+                bottom_dock: Some(DockState::new(pane, DockPlacement::Bottom, px(242.), false)),
+                ..DockAreaState::default()
+            };
+            let json = serde_json::to_string(&state).unwrap();
+            dock_window(cx)
+                .update(cx, |dock, window, cx| {
+                    assert!(load_layout(dock, &json, window, cx).unwrap().is_some());
+                    assert!(dock.is_empty(DockPlacement::Center, cx));
+                    assert!(docks(dock).is_empty());
+                    assert_eq!(dock.dump(cx).version, Some(LAYOUT_VERSION));
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn retained_overlays_open_on_demand_and_reopen_without_extra_subscriptions() {
+        in_scratch_home("retained_overlays_open_on_demand_and_reopen_without_extra_subscriptions", |_| {
+            let cx = gpui_test::TestAppContext::single();
+            let (a, b) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                theme::init(theme::ThemeKey::dark(), cx);
+                crate::agents::tests::install_store(cx);
+                let mut workspace_window =
+                    || cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| Workspace::blank(window, cx))).unwrap();
+                (workspace_window(), workspace_window())
+            });
+            let (nest, target, events, _subscription) = cx.update(|cx| {
+                a.update(cx, |workspace, window, cx| {
+                    assert!(!workspace.overlay_open(window, cx));
+                    workspace.close_overlays(window, cx);
+                    assert!(workspace.nest.is_none() && workspace.agents_manager.is_none());
+
+                    workspace.show_agents_manager(window, cx);
+                    let manager = workspace.agents_manager.clone().unwrap();
+                    assert!(workspace.agents_manager_visible(cx));
+                    assert!(workspace.nest.is_none());
+                    let subscribed = workspace._subscriptions.len();
+                    workspace.close_overlays(window, cx);
+                    assert!(!workspace.agents_manager_visible(cx));
+                    workspace.show_agents_manager(window, cx);
+                    assert_eq!(workspace.agents_manager.as_ref(), Some(&manager));
+                    assert_eq!(workspace._subscriptions.len(), subscribed, "reopening must not subscribe to the manager again");
+                    workspace.close_overlays(window, cx);
+
+                    let (_, first) = pane(false, cx);
+                    let (target, second) = pane(false, cx);
+                    let focus = second.focus_handle(cx);
+                    let layout = DockLayout::h_split()
+                        .child(DockLayout::tabs().panel_view(first, cx), None)
+                        .child(DockLayout::tabs().panel_view(second, cx), None);
+                    workspace.dock_area.update(cx, |dock, cx| dock.set_center(layout, window, cx));
+                    workspace.rebuild_blocks(cx);
+                    workspace.focused_block = None;
+                    let nest = workspace.show_nest(window, cx);
+                    workspace.close_overlays(window, cx);
+                    assert!(workspace.visible_nest(cx).is_none());
+                    let subscribed = workspace._subscriptions.len();
+                    assert_eq!(workspace.show_nest(window, cx), nest);
+                    assert_eq!(workspace._subscriptions.len(), subscribed, "reopening must not subscribe to Nest again");
+
+                    let events = Rc::new(Cell::new(0));
+                    let subscription = cx.subscribe(&nest, {
+                        let events = events.clone();
+                        move |_, _, _: &NestEvent, _| events.set(events.get() + 1)
+                    });
+                    assert_ne!(nest.read(cx).selected_id().map(PanelId::from), Some(target));
+                    (nest, focus, events, subscription)
+                })
+                .unwrap()
+            });
+            cx.update(|cx| {
+                b.update(cx, |workspace, window, cx| {
+                    workspace.close_overlays(window, cx);
+                    assert!(!workspace.overlay_open(window, cx));
+                    assert!(workspace.nest.is_none() && workspace.agents_manager.is_none());
+                    assert_ne!(workspace.show_nest(window, cx), nest);
+                })
+                .unwrap();
+                cx.update_window(a.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(
+                        PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                            modifiers: Modifiers { control: true, ..Modifiers::default() },
+                            capslock: Capslock { on: false },
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+                a.update(cx, |workspace, window, cx| {
+                    workspace.nest_overview(window, cx);
+                    assert!(workspace.nest_held);
+                })
+                .unwrap();
+                cx.update_window(a.into(), |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                            modifiers: Modifiers::default(),
+                            capslock: Capslock { on: false },
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+            });
+            cx.update(|cx| {
+                a.update(cx, |workspace, window, cx| {
+                    assert!(!workspace.nest_held);
+                    assert!(workspace.visible_nest(cx).is_none());
+                    assert_eq!(window.focused(cx), Some(target), "Ctrl release opens the selected block");
+                    assert_eq!(events.get(), 1);
+                })
+                .unwrap();
+                b.update(cx, |workspace, _, cx| assert!(workspace.visible_nest(cx).is_some())).unwrap();
+            });
+        });
+    }
+
+    #[test]
+    fn opening_orchestration_builds_the_requested_custom_flow_view() {
+        use crate::{agents::tests as agents, flow_editor::run_view::FlowRunPanel, panes::orchestration::lead::LeadPanel};
+        use dove_agents::{ChosenBy, Event, FlowEvent};
+
+        in_scratch_home("opening_orchestration_builds_the_requested_custom_flow_view", |home| {
+            let cx = gpui_test::TestAppContext::single();
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                theme::init(theme::ThemeKey::dark(), cx);
+                let mut session = |id: &str| {
+                    let folder = home.join(id);
+                    std::fs::create_dir(&folder).unwrap();
+                    let session = cx.new(|_| agents::session_in(folder.to_str().unwrap()));
+                    let mut flow = dove_flow::default_flow(&[], false);
+                    flow.id = FlowId::new(id);
+                    agents::feed(
+                        &session,
+                        vec![Event::Flow(FlowEvent::Loaded {
+                            flow: id.into(),
+                            name: id.into(),
+                            rev: 1,
+                            chosen_by: ChosenBy::Project,
+                            file: dove_flow::to_json(&flow).into(),
+                        })],
+                        cx,
+                    );
+                    session
+                };
+                let (chosen, other) = (session("chosen"), session("other"));
+                agents::install_store_with(vec![other.clone(), chosen.clone()], cx);
+                cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| Workspace::blank(window, cx)))
+                    .unwrap()
+                    .update(cx, |workspace, window, cx| {
+                        assert!(!workspace.views.is_open(ViewKind::Orchestration));
+                        workspace.open_orchestration(chosen.clone(), window, cx);
+                        assert_eq!(workspace.views.current(), ViewKind::Orchestration);
+                        let run = workspace.panels_of::<FlowRunPanel>(cx).pop().expect("the custom run pane is present");
+                        let lead = workspace.panels_of::<LeadPanel>(cx).pop().unwrap();
+                        assert_eq!(lead.read(cx).session(cx), Some(&chosen));
+
+                        workspace.open_orchestration(chosen, window, cx);
+                        assert_eq!(workspace.panels_of::<FlowRunPanel>(cx), std::slice::from_ref(&run));
+                        workspace.open_orchestration(other.clone(), window, cx);
+                        assert_ne!(workspace.panels_of::<FlowRunPanel>(cx), [run]);
+                        assert_eq!(workspace.panels_of::<LeadPanel>(cx)[0].read(cx).session(cx), Some(&other));
+                    })
+                    .unwrap();
+            });
+        });
     }
 
     /// An empty layout saved is an empty layout restored: loading it

@@ -611,7 +611,7 @@ impl Composer {
                     .font_family(t.mono_font.clone())
                     .text_size(px(12.))
                     .text_color(t.text_muted)
-                    .child(voice::clock(dictation.started.elapsed())),
+                    .child(crate::display_fmt::minute_clock(dictation.started.elapsed())),
             )
             .child(h_flex().flex_1().min_w_0().h(px(28.)).gap(px(3.)).overflow_hidden().children(bars))
             .child(div().flex_none().text_size(px(11.)).text_color(t.line_number).child(right))

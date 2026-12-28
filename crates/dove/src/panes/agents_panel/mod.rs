@@ -415,7 +415,7 @@ impl AgentsPanel {
                         tasks::load_models(cx);
                         cx.notify();
                     }
-                    AgentStoreEvent::ChatDeleted | AgentStoreEvent::Activity(_) => cx.notify(),
+                    AgentStoreEvent::ChatDeleted | AgentStoreEvent::Activity => cx.notify(),
                 }
             }),
         ];

@@ -18,17 +18,22 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    LEAD_PANEL, Orchestration, avatar_of, dump,
+    LEAD_PANEL, Orchestration, avatar_of,
     model::{self, Step},
-    phase_color, remove_later,
+    phase_color,
 };
 use crate::{
     agents::AgentSession,
-    chrome::agent_stack::{agent_logo, context_bar, flock_logo, format_cost},
+    display_fmt::{format_cost, format_spaced_elapsed},
+    kit::{
+        agent::context_bar,
+        brand::{agent_logo, flock_logo},
+    },
     motion,
     panes::{
         PaneDeps,
         agent::composer::{Composer, ComposerDeps, ComposerEvent, SteerBox},
+        common::remove_later,
     },
     theme::{Tokens, tokens},
 };
@@ -332,7 +337,7 @@ impl LeadPanel {
                 .map(|(start, end)| end.unwrap_or(now).saturating_duration_since(start))
                 .map(model::span_label)
                 .unwrap_or_default();
-            let cost = agent.usage.cost_usd.map(format_cost).unwrap_or_else(|| SharedString::new_static("—"));
+            let cost = agent.usage.cost_usd.map(format_cost).unwrap_or_else(|| "—".into());
             let name: Arc<str> = agent.name.as_str().into();
             let hover = t.hover_bg;
             card = card.child(
@@ -395,7 +400,7 @@ impl LeadPanel {
         let tally = model::tally(subagents);
         let running = tally.running;
         let end = if running > 0 { Instant::now() } else { spans.iter().filter_map(|(_, end)| *end).max()? };
-        let clock = model::clock_label(end.saturating_duration_since(start));
+        let clock = format_spaced_elapsed(end.saturating_duration_since(start));
         let label = if running > 0 {
             if running == 1 { "Watching 1 worker".to_string() } else { format!("Watching {running} workers") }
         } else {
@@ -542,7 +547,7 @@ impl BasePanel for LeadPanel {
     }
 
     fn dump(&self, _: &App) -> PanelState {
-        dump(LEAD_PANEL)
+        PanelState::new(LEAD_PANEL)
     }
 }
 

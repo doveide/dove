@@ -193,7 +193,7 @@ fn state_pill(service: &ServiceCard, live: Option<FeedStatus>, waits: Option<Ser
             // Whole seconds ("2s"): the probe that saw it ready polls.
             if let Some(ready) = service.ready_in {
                 let ready = if ready >= 1.0 { ready.round() } else { ready };
-                label.push_str(&format!(" \u{b7} {}", super::took_label(Duration::from_secs_f64(ready))));
+                label.push_str(&format!(" \u{b7} {}", crate::display_fmt::format_precise_elapsed(Duration::from_secs_f64(ready))));
             }
             (label, Tone::Good)
         }

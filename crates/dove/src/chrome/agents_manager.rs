@@ -16,7 +16,6 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,16 +27,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    agents::{AgentSession, AgentStore, AgentStoreEvent, status_color},
-    chrome::{
-        agent_stack::{
-            ButtonKind, activity_label, activity_line, agent_button, agent_logo, context_bar, format_cost, format_elapsed, format_tokens,
-            session_color, status_pill, total_tokens, worker_logo,
-        },
-        flight_bar::key_chip,
-        workers,
+    agents::{AgentSession, AgentStore, AgentStoreEvent, status_color, workers},
+    display_fmt::{format_cost, format_elapsed, format_spaced_elapsed, format_tokens},
+    kit::{
+        agent::{ButtonKind, activity_label, activity_line, agent_button, context_bar, session_color, status_pill, total_tokens},
+        brand::{agent_logo, worker_logo},
+        panel::key_chip,
     },
     motion,
+    projects::ownership::{open_projects, project_of},
     theme::{Tokens, tokens},
 };
 
@@ -512,7 +510,8 @@ impl AgentsManager {
                     elapsed += session.elapsed_at(now);
                 }
             }
-            let summary = format!("{} · {} · {} tok", format_cost(store.total_cost(cx)), format_total(elapsed), format_tokens(tokens_used));
+            let summary =
+                format!("{} · {} · {} tok", format_cost(store.total_cost(cx)), format_spaced_elapsed(elapsed), format_tokens(tokens_used));
             let logos: Vec<AnyElement> = sessions
                 .iter()
                 .take(MAX_HEADER_LOGOS)
@@ -762,7 +761,7 @@ impl AgentsManager {
                 )
                 .children(row.project.map(|project| div().flex_none().text_size(t.row_size).text_color(t.text_muted).child(project)))
                 .child(div().flex_1())
-                .child(numeric(row.cost.map(format_cost).unwrap_or_default(), COST_COLUMN, t.text, t))
+                .child(numeric(row.cost.map(format_cost).unwrap_or_default().into(), COST_COLUMN, t.text, t))
                 .child(numeric(row.elapsed.unwrap_or_default(), TIME_COLUMN, t.text_secondary, t))
                 .child(numeric(row.tokens, TOKENS_COLUMN, t.text_secondary, t))
                 .child(h_flex().flex_none().w(px(CONTEXT_COLUMN)).justify_end().child(context_bar(ctx_id, row.context, CONTEXT_BAR, t)))
@@ -1077,8 +1076,8 @@ impl Render for AgentsManager {
                                 color: if waiting { t.text_muted } else { session_color(session, &t) },
                                 ended: is_ended(session.status()),
                                 cost: usage.cost_usd,
-                                elapsed: (!waiting).then(|| format_elapsed(session.elapsed_at(now))),
-                                tokens: format_tokens(total_tokens(usage)),
+                                elapsed: (!waiting).then(|| format_elapsed(session.elapsed_at(now)).into()),
+                                tokens: format_tokens(total_tokens(usage)).into(),
                                 context: usage.context_used,
                             }
                         }
@@ -1096,8 +1095,8 @@ impl Render for AgentsManager {
                                 cost: sub.usage.cost_usd,
                                 elapsed: session
                                     .subagent_span(&sub.id)
-                                    .map(|(start, end)| format_elapsed(end.unwrap_or(now).saturating_duration_since(start))),
-                                tokens: format_tokens(total_tokens(&sub.usage)),
+                                    .map(|(start, end)| format_elapsed(end.unwrap_or(now).saturating_duration_since(start)).into()),
+                                tokens: format_tokens(total_tokens(&sub.usage)).into(),
                                 context: sub.usage.context_used,
                             }
                         }
@@ -1314,25 +1313,6 @@ fn held(session: &Entity<AgentSession>, cx: &App) -> bool {
     crate::ai::queue::waiting_prompt(session, cx).is_some()
 }
 
-/// Every window's open projects: name, folder, and the folder of its task
-/// worktrees.
-pub(crate) fn open_projects(cx: &App) -> Vec<(SharedString, PathBuf, PathBuf)> {
-    crate::projects::open_roots(cx)
-        .into_iter()
-        .map(|root| (crate::pages::settings::rows::project_name(&root), crate::shell::branches::task_trees(&root), root))
-        .collect()
-}
-
-/// The name of the project work in `cwd` is on: in its folder or one of its
-/// task worktrees, the innermost project when they nest.
-pub(crate) fn project_of(cwd: &Path, projects: &[(SharedString, PathBuf, PathBuf)]) -> Option<SharedString> {
-    projects
-        .iter()
-        .filter(|(_, trees, root)| crate::tasks::belongs(Some(root), Some(trees), cwd))
-        .max_by_key(|(_, _, root)| root.as_os_str().len())
-        .map(|(name, ..)| name.clone())
-}
-
 /// `text` with its first letter in lower case, to go on a sentence.
 fn lower_first(text: &str) -> String {
     let mut chars = text.chars();
@@ -1353,18 +1333,6 @@ fn status_word(status: &Status) -> &'static str {
         Status::Interrupted => "interrupted",
         Status::Failed(_) => "failed",
         Status::Exited => "exited",
-    }
-}
-
-/// The header's total agent time: `58s`, `9m 40s`, `1h 05m`.
-fn format_total(elapsed: Duration) -> SharedString {
-    let secs = elapsed.as_secs();
-    if secs < 60 {
-        format!("{secs}s").into()
-    } else if secs < 3600 {
-        format!("{}m {:02}s", secs / 60, secs % 60).into()
-    } else {
-        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60).into()
     }
 }
 
@@ -1470,9 +1438,9 @@ mod tests {
 
     #[test]
     fn totals_read_like_the_header() {
-        assert_eq!(format_total(Duration::from_secs(580)).to_string(), "9m 40s");
-        assert_eq!(format_total(Duration::from_secs(42)).to_string(), "42s");
-        assert_eq!(format_total(Duration::from_secs(3900)).to_string(), "1h 05m");
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(580)), "9m 40s");
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(42)), "42s");
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(3900)), "1h 05m");
     }
 
     #[test]
@@ -1503,21 +1471,5 @@ mod tests {
         assert_eq!(passes, [Filter::All, Filter::Waiting]);
         assert!(!Filter::Waiting.matches(&Status::Idle, false, false), "an idle task that started is not waiting");
         assert!(!Filter::Waiting.matches(&Status::Working, false, false));
-    }
-
-    #[test]
-    fn a_task_is_labelled_with_the_project_it_works_on() {
-        let p = |path: &str| PathBuf::from(path);
-        let projects = vec![
-            (SharedString::from("tiny-git"), p("/data/task-trees/tiny-git-165da611"), p("/projects/tiny-git")),
-            (SharedString::from("lisp"), p("/data/task-trees/lisp-0000beef"), p("/projects/lisp")),
-        ];
-        assert_eq!(project_of(&p("/projects/lisp/src"), &projects).as_deref(), Some("lisp"));
-        assert_eq!(
-            project_of(&p("/data/task-trees/tiny-git-165da611/task-implement-tiny"), &projects).as_deref(),
-            Some("tiny-git"),
-            "a task worktree is its project's"
-        );
-        assert_eq!(project_of(&p("/elsewhere"), &projects), None);
     }
 }

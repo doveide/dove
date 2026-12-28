@@ -3,9 +3,11 @@
 //! [`TextScale`]), shared interactive controls, layout surfaces, and the in-app
 //! Component Preview ([`preview`]).
 
+pub(crate) mod agent;
 mod badge;
 mod banner;
-mod brand;
+pub(crate) mod bounds;
+pub(crate) mod brand;
 mod button;
 mod card;
 mod checkbox;
@@ -13,6 +15,7 @@ mod dialog;
 mod focus;
 mod link;
 mod menu;
+pub(crate) mod panel;
 pub mod preview;
 mod ring;
 mod role;

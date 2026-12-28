@@ -369,16 +369,6 @@ fn event_run(event: &FlowEvent) -> Option<&RunId> {
     }
 }
 
-/// "1m 12s", "48s", "1h 03m".
-pub fn clock(elapsed: Duration) -> String {
-    let secs = elapsed.as_secs();
-    match secs {
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
-        s => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
-    }
-}
-
 /// `$0.84`, `$10`, `$12.50`, `$0.003`.
 pub fn usd(amount: f64) -> String {
     if amount >= 1. && (amount - amount.round()).abs() < 0.005 {
@@ -386,7 +376,7 @@ pub fn usd(amount: f64) -> String {
     } else if amount > 0. && amount < 0.01 {
         format!("${amount:.3}")
     } else {
-        format!("${amount:.2}")
+        crate::display_fmt::format_cost(amount)
     }
 }
 
@@ -553,9 +543,11 @@ mod tests {
 
     #[test]
     fn numbers_read_as_the_design() {
-        assert_eq!(clock(Duration::from_secs(72)), "1m 12s");
-        assert_eq!(clock(Duration::from_secs(48)), "48s");
-        assert_eq!(clock(Duration::from_secs(3780)), "1h 03m");
+        use crate::display_fmt::format_spaced_elapsed;
+
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(72)), "1m 12s");
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(48)), "48s");
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(3780)), "1h 03m");
         assert_eq!(usd(0.84), "$0.84");
         assert_eq!(usd(10.), "$10");
         assert_eq!(usd(12.5), "$12.50");
