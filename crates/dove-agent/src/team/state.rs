@@ -1467,4 +1467,28 @@ mod tests {
         let local = claim("peer-0", "Flock", next, Some((0, 5)), 10_000);
         assert!(matches!(team.acquire_local_intent(local), IntentDecision::Yield { winner } if winner.seq == 50));
     }
+
+    #[test]
+    fn local_root_tasks_flock_and_flock_2_arbitrate_instead_of_matching_same_claimant() {
+        let team = Team::new(PathBuf::from("repo"));
+        team.set_me("peer-local");
+
+        let flock = claim("peer-local", "Flock", 1, Some((10, 15)), 10_000);
+        let flock_2 = claim("peer-local", "Flock-2", 2, Some((12, 18)), 10_000);
+        assert_eq!(team.acquire_local_intent(flock.clone()), IntentDecision::Proceed);
+
+        // Distinct local root tasks on the same peer must NOT be skipped as `same_claimant`.
+        assert_eq!(team.intent_conflicts(&flock_2), vec![flock.clone()]);
+        assert_eq!(team.acquire_local_intent(flock_2.clone()), IntentDecision::Yield { winner: flock.clone() });
+
+        // The same claimant (`Flock` itself) still does not conflict with its own active claim.
+        let flock_next = claim("peer-local", "Flock", 3, Some((12, 18)), 10_000);
+        assert!(team.intent_conflicts(&flock_next).is_empty());
+        assert_eq!(team.acquire_local_intent(flock_next.clone()), IntentDecision::Proceed);
+
+        // Once `Flock` releases its claims, `Flock-2` proceeds cleanly.
+        team.release_local_intent(&flock.to_release());
+        team.release_local_intent(&flock_next.to_release());
+        assert_eq!(team.acquire_local_intent(flock_2), IntentDecision::Proceed);
+    }
 }

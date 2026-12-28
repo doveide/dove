@@ -1365,4 +1365,78 @@ mod tests {
         p.b.person_left("a");
         assert_eq!(p.b.shared.team.arbitrate_intent(&claim_b2), IntentDecision::Proceed);
     }
+
+    #[test]
+    fn root_leads_publish_updates_over_live_share_and_attribute_overlaps_to_flock_2() {
+        use crate::team::wire::{ChangeKind, FileChange, FileText, RepoIdentity, WorkState};
+
+        let p = connected("root-leads");
+        let alice2 = p.a.shared.hub.join_root(None, None, Arc::new(|_| {}));
+        alice2.set_place(&p.roots[0]);
+        alice2.set_presence(Presence::Working, None);
+        eventually("Alice's Flock-2 on Bob's bus", || roster(&p.bob).contains("@alice/Flock-2"));
+
+        // Neither lead calls `set_presence` again: `working_on`, `now`, and `changed`
+        // alone must wake `Bridge::publish` and push full lead state to Bob.
+        p.alice.working_on("Refactor parser module");
+        p.alice.now("edit: src/parser.rs");
+        p.alice.changed(&[p.roots[0].join("src/parser.rs")]);
+
+        let outside = std::env::temp_dir().join(format!("dove-bridge-outside-{}.rs", std::process::id()));
+        alice2.working_on("Add CSV import");
+        alice2.now("edit: src/csv.rs");
+        alice2.changed(&[p.roots[0].join("src/csv.rs"), outside]);
+
+        eventually("both leads' tasks, activities, and repo-relative files on Bob's roster", || {
+            let listed = roster(&p.bob);
+            listed.contains(
+                "- @alice/Flock — Alice's lead, working — task: \"Refactor parser module\"; now: edit: src/parser.rs; changed: src/parser.rs\n",
+            ) && listed.contains(
+                "- @alice/Flock-2 — Alice's lead, working — task: \"Add CSV import\"; now: edit: src/csv.rs; changed: src/csv.rs\n",
+            )
+        });
+        let listed = roster(&p.bob);
+        assert!(!listed.contains("dove-bridge-outside-"), "outside files must not leak over Live Share: {listed}");
+
+        // Bob's `Team::overlaps` on `src/csv.rs` must attribute the conflict specifically
+        // to `Flock-2` with its real task rather than falling back to `Flock`.
+        let base = "line0\nline1\nline2\n";
+        let theirs = "line0\nalice_csv\nline2\n";
+        let planned = "line0\nbob_csv\nline2\n";
+        let repo = RepoIdentity { remotes: vec!["github.com/team/app".into()], root: None };
+        let empty_work = WorkState {
+            repo: repo.clone(),
+            branch: Some("main".into()),
+            head: "h1".into(),
+            default_ref: Some("origin/main".into()),
+            base: Some("b1".into()),
+            ahead: 0,
+            behind: 0,
+            files: Vec::new(),
+            truncated: false,
+            at_ms: 1,
+            seq: 1,
+            supports_delta: false,
+        };
+        p.b.shared.team.set_mine(empty_work.clone());
+        p.b.shared.team.set_work(
+            "a",
+            WorkState {
+                files: vec![FileChange {
+                    path: "src/csv.rs".into(),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                    base: Some(FileText::new(base.as_bytes())),
+                    current: Some(FileText::new(theirs.as_bytes())),
+                }],
+                ..empty_work
+            },
+        );
+
+        let overlaps = p.b.shared.team.overlaps("src/csv.rs", Some(base), Some(planned));
+        assert_eq!(overlaps.len(), 1, "{overlaps:?}");
+        assert_eq!(overlaps[0].agent.as_deref(), Some("Flock-2"));
+        assert_eq!(overlaps[0].task.as_deref(), Some("Add CSV import"));
+        drop(alice2);
+    }
 }

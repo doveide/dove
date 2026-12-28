@@ -1513,3 +1513,92 @@ fn three_agent_ask_cycle_breaks_immediately_and_cleans_up_on_abort() {
     t_reply.join().unwrap();
     assert!(matches!(ok, Asked::Answered { ref answer, .. } if answer.body == "clean"), "{ok:?}");
 }
+
+#[test]
+fn root_leads_publish_task_activity_and_files_and_wake_roster_listeners() {
+    let dir = std::env::temp_dir().join(format!("dove-bus-root-local-agents-{}", uuid::Uuid::now_v7()));
+    let repo = dir.join("repo");
+    let sub = repo.join("crates/app");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let hub = Hub::new();
+    let lead1 = hub.join_root(None, None, Arc::new(|_| {}));
+    lead1.set_place(&repo);
+    lead1.set_presence(Presence::Working, None);
+
+    let lead2 = hub.join_root(None, None, Arc::new(|_| {}));
+    lead2.set_place(&sub);
+    lead2.set_presence(Presence::Working, None);
+
+    // Helper verifying that `action` bumps `roster_version()` AND wakes `wait_roster`.
+    let expect_wake = |label: &str, action: &dyn Fn()| {
+        let seen = hub.roster_version();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, s) = (hub.clone(), stop.clone());
+        let waiter = thread::spawn(move || h.wait_roster(seen, &s));
+        thread::sleep(Duration::from_millis(10));
+        let start = Instant::now();
+        action();
+        let woke = waiter.join().unwrap();
+        assert!(woke.is_some_and(|v| v > seen), "{label} must bump roster_version (seen={seen}, got={woke:?})");
+        assert!(start.elapsed() < Duration::from_millis(200), "{label} woke wait_roster too slowly: {:?}", start.elapsed());
+    };
+
+    expect_wake("working_on", &|| lead1.working_on("Refactor parser module cleanly"));
+    let v_after_task = hub.roster_version();
+    // Redundant same prompt and short follow-up that doesn't replace `ask` must not bump `roster`.
+    lead1.working_on("Refactor parser module cleanly");
+    lead1.working_on("yes, go on");
+    assert_eq!(hub.roster_version(), v_after_task, "unchanged working_on must not spam roster_changed");
+
+    expect_wake("now", &|| lead1.now("edit: src/parser.rs"));
+    let v_after_now = hub.roster_version();
+    lead1.now("edit: src/parser.rs");
+    assert_eq!(hub.roster_version(), v_after_now, "unchanged now must not spam roster_changed");
+
+    let parser = repo.join("src/parser.rs");
+    expect_wake("changed", &|| lead1.changed(std::slice::from_ref(&parser)));
+    let v_after_changed = hub.roster_version();
+    lead1.changed(std::slice::from_ref(&parser));
+    assert_eq!(hub.roster_version(), v_after_changed, "unchanged file list must not spam roster_changed");
+
+    // Second lead in a subdirectory with a long multi-line prompt and a file inside `crates/app/`.
+    let long_prompt = format!("Add CSV import\nwith extra details {}", "x".repeat(200));
+    lead2.working_on(&long_prompt);
+    lead2.now("edit: src/main.rs");
+    let sub_file = sub.join("src/main.rs");
+    lead2.changed(std::slice::from_ref(&sub_file));
+
+    let agents = hub.local_agents(&repo);
+    assert_eq!(agents.len(), 2, "{agents:?}");
+
+    let a1 = agents.iter().find(|a| a.name == "Flock").expect("Flock");
+    assert!(a1.lead);
+    assert_eq!(a1.task.as_deref(), Some("Refactor parser module cleanly"));
+    assert_eq!(a1.activity.as_deref(), Some("edit: src/parser.rs"));
+    assert_eq!(a1.files, vec!["src/parser.rs"]);
+
+    let a2 = agents.iter().find(|a| a.name == "Flock-2").expect("Flock-2");
+    assert!(a2.lead);
+    let task2 = a2.task.as_deref().expect("clipped task");
+    assert!(task2.starts_with("Add CSV import with extra details ") && task2.ends_with('…') && !task2.contains('\n'), "{task2}");
+    assert_eq!(task2.chars().count(), 161, "160 chars plus ellipsis: {task2}");
+    assert_eq!(a2.activity.as_deref(), Some("edit: src/main.rs"));
+    assert_eq!(a2.files, vec!["crates/app/src/main.rs"], "subdir lead paths must be repo-root-relative");
+
+    // When a worker takes over the lead's file, `roster_version` bumps and the lead drops that file.
+    let worker = lead1.join_child("Worker1", "worker", "fake/m", None);
+    worker.record_start("worker", Some("worker"), "finish parser");
+    let v_before_takeover = hub.roster_version();
+    worker.changed(std::slice::from_ref(&parser));
+    assert!(hub.roster_version() > v_before_takeover, "taking over a lead's file must wake roster listeners");
+    let agents_after = hub.local_agents(&repo);
+    let a1_after = agents_after.iter().find(|a| a.name == "Flock").expect("Flock");
+    assert!(a1_after.files.is_empty(), "lead should drop file after worker takes it over: {a1_after:?}");
+
+    drop(worker);
+    drop(lead2);
+    drop(lead1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

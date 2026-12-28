@@ -154,25 +154,38 @@ impl Work {
         shared
     }
 
-    /// The user asked `prompt` of it.
-    pub fn asked(&mut self, prompt: &str) {
+    /// The user asked `prompt` of it. Returns whether the recorded ask changed.
+    pub fn asked(&mut self, prompt: &str) -> bool {
         if self.ask.is_empty() || prompt.split_whitespace().nth(ASK_WORDS - 1).is_some() {
-            self.ask = prompt.trim().to_owned();
+            let next = prompt.trim();
+            if self.ask != next {
+                next.clone_into(&mut self.ask);
+                return true;
+            }
         }
+        false
     }
 
     /// `by` changed `files` (canonical paths): those another of its agents
-    /// changed last, and which.
-    pub fn record(&mut self, by: &Arc<str>, files: &[PathBuf]) -> Vec<(PathBuf, Arc<str>)> {
+    /// changed last, and whether `self.changed` was modified (a new file was
+    /// added or an existing file's last author changed).
+    pub fn record(&mut self, by: &Arc<str>, files: &[PathBuf]) -> (Vec<(PathBuf, Arc<str>)>, bool) {
         let mut others = Vec::new();
+        let mut modified = false;
         for file in files {
             match self.changed.iter_mut().find(|(path, _)| path == file) {
-                Some((_, last)) if last != by => others.push((file.clone(), std::mem::replace(last, by.clone()))),
+                Some((_, last)) if last != by => {
+                    others.push((file.clone(), std::mem::replace(last, by.clone())));
+                    modified = true;
+                }
                 Some(_) => {}
-                None => self.changed.push((file.clone(), by.clone())),
+                None => {
+                    self.changed.push((file.clone(), by.clone()));
+                    modified = true;
+                }
             }
         }
-        others
+        (others, modified)
     }
 
     /// Those of `files` it changed and hasn't been told that `other` did.
@@ -195,6 +208,19 @@ impl Work {
     /// Those its agent `name` changed last.
     pub fn files_of(&self, name: &str) -> Vec<String> {
         self.changed.iter().filter(|(_, by)| **by == *name).map(|(path, _)| self.shown(path)).collect()
+    }
+
+    /// Those its agent `name` changed last, relative to `root` (with `/`)
+    /// when inside it, or the canonical path when outside.
+    pub fn files_of_in(&self, name: &str, root: &Path) -> Vec<String> {
+        self.changed
+            .iter()
+            .filter(|(_, by)| **by == *name)
+            .map(|(path, _)| {
+                let shown = path.strip_prefix(root).ok().filter(|rel| !rel.as_os_str().is_empty()).unwrap_or(path);
+                shown.to_string_lossy().replace('\\', "/")
+            })
+            .collect()
     }
 
     /// Which of its agents changed `file` last: a path as a review names it,
