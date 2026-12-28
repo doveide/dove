@@ -7,7 +7,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::frame::{self, BULK_CAP, Bytes, CONTROL_CAP, Frame};
+use crate::frame::{self, BULK_CAP, Bytes, CONTROL_CAP, Frame, GUEST_BULK_CAP, SENDER_STAMP_OVERHEAD};
 use crate::guest::GuestTimeouts;
 use crate::host::accept_with_slots;
 use crate::net::{self, Backlog, Net, Wire};
@@ -827,4 +827,182 @@ fn end_and_wait_flushes_bye_immediately_for_guest_and_host() {
         ShareEvent::Ended(reason) => assert!(reason.contains("Hana ended the session"), "{reason}"),
         other => panic!("expected Ended after host clean shutdown, got {other:?}"),
     }
+}
+
+/// Constructs a `Value::String` whose unstamped (`from: None`) JSON frame body
+/// for recipient `to` is exactly `guest_frame_len` bytes long.
+fn sized_guest_string(to: Option<&PeerId>, guest_frame_len: usize, fill: char) -> Value {
+    let empty_len = frame::encode_payload(None, to, &Value::String(String::new())).expect("empty encodes").len() - 4;
+    let body_len = guest_frame_len.checked_sub(empty_len).expect("guest_frame_len >= envelope");
+    Value::String(std::iter::repeat_n(fill, body_len).collect())
+}
+
+/// Constructs raw JSON string bytes (`"..."`) matching [`sized_guest_string`]
+/// without running a debug-mode `serde_json` pass over 32 MiB.
+fn sized_guest_raw_string(to: Option<&PeerId>, guest_frame_len: usize, fill: u8) -> Arc<[u8]> {
+    let empty_len = frame::encode_payload(None, to, &Value::String(String::new())).expect("empty encodes").len() - 4;
+    let body_len = guest_frame_len.checked_sub(empty_len).expect("guest_frame_len >= envelope");
+    let mut raw = vec![fill; body_len + 2];
+    raw[0] = b'"';
+    raw[body_len + 1] = b'"';
+    raw.into()
+}
+
+fn assert_sized_string(got: &(PeerId, Value), expected_from: &PeerId, expected_len: usize, expected_byte: u8, label: &str) {
+    assert_eq!(&got.0, expected_from, "{label}: wrong sender");
+    let text = got.1.as_str().unwrap_or_else(|| panic!("{label}: expected string payload"));
+    assert_eq!(text.len(), expected_len, "{label}: wrong string length");
+    assert_eq!(text.as_bytes().first().copied(), Some(expected_byte), "{label}: wrong first byte");
+    assert_eq!(text.as_bytes().last().copied(), Some(expected_byte), "{label}: wrong last byte");
+}
+
+#[test]
+fn guest_boundary_frames_never_diverge_between_host_and_guests() {
+    let host = host();
+    let ann = join(&host, "Ann", &[]);
+    let bo = join(&host, "Bo", &[&ann]);
+    let (ann_id, bo_id) = (ann.me().id.clone(), bo.me().id.clone());
+
+    assert_eq!(BULK_CAP - GUEST_BULK_CAP, SENDER_STAMP_OVERHEAD);
+
+    // 1. Exact GUEST_BULK_CAP broadcast: host stamps +62 bytes (landing on exact
+    //    BULK_CAP) and delivers identically to both Host and Bo across send,
+    //    send_bulk, and send_bulk_raw.
+    let exact_bulk = sized_guest_string(None, GUEST_BULK_CAP, 'a');
+    let exact_len = exact_bulk.as_str().unwrap().len();
+    let exact_raw = sized_guest_raw_string(None, GUEST_BULK_CAP, b'r');
+
+    ann.send_bulk(None, exact_bulk);
+    assert_sized_string(&payload(&host), &ann_id, exact_len, b'a', "host exact send_bulk");
+    assert_sized_string(&payload(&bo), &ann_id, exact_len, b'a', "bo exact send_bulk");
+
+    ann.send_bulk_raw(None, exact_raw);
+    assert_sized_string(&payload(&host), &ann_id, exact_len, b'r', "host exact send_bulk_raw");
+    assert_sized_string(&payload(&bo), &ann_id, exact_len, b'r', "bo exact send_bulk_raw");
+
+    let exact_ctrl = sized_guest_string(None, GUEST_BULK_CAP, 'c');
+    ann.send(None, exact_ctrl);
+    assert_sized_string(&payload(&host), &ann_id, exact_len, b'c', "host exact send");
+    assert_sized_string(&payload(&bo), &ann_id, exact_len, b'c', "bo exact send");
+
+    // 2. Exact GUEST_BULK_CAP guest-to-guest unicast: reaches Bo without truncation.
+    let exact_unicast = sized_guest_string(Some(&bo_id), GUEST_BULK_CAP, 'u');
+    let unicast_len = exact_unicast.as_str().unwrap().len();
+    ann.send_bulk(Some(&bo_id), exact_unicast);
+    assert_sized_string(&payload(&bo), &ann_id, unicast_len, b'u', "bo exact unicast send_bulk");
+
+    // 3. Lengths in (GUEST_BULK_CAP, BULK_CAP] (previously accepted by guest and
+    //    delivered to Host while silently dropped for Bo): rejected cleanly on
+    //    the guest for send, send_bulk, and send_bulk_raw with zero partial delivery.
+    let over_one = sized_guest_string(None, GUEST_BULK_CAP + 1, 'x');
+    ann.send(None, over_one.clone());
+    ann.send_bulk(None, over_one);
+    ann.send_bulk_raw(None, sized_guest_raw_string(None, GUEST_BULK_CAP + 1, b'x'));
+    ann.send_bulk_raw(None, sized_guest_raw_string(None, BULK_CAP, b'y'));
+    ann.send(None, sized_guest_string(None, BULK_CAP, 'y'));
+
+    // Sentinels confirm neither Host nor Bo saw any of the oversized frames.
+    ann.send(None, json!("sentinel-ctrl"));
+    assert_eq!(payload(&host), (ann_id.clone(), json!("sentinel-ctrl")));
+    assert_eq!(payload(&bo), (ann_id.clone(), json!("sentinel-ctrl")));
+
+    ann.send_bulk(None, json!("sentinel-bulk"));
+    assert_eq!(payload(&host), (ann_id.clone(), json!("sentinel-bulk")));
+    assert_eq!(payload(&bo), (ann_id, json!("sentinel-bulk")));
+
+    host.end();
+}
+
+/// Crafts a raw `from: None, to: None` payload frame bypassing `GUEST_BULK_CAP`
+/// to simulate an older guest that checked only `len <= BULK_CAP`.
+fn raw_legacy_broadcast(body_len: usize, fill: u8) -> Vec<u8> {
+    let prefix = br#"{"t":"payload","from":null,"to":null,"payload":""#;
+    let suffix = br#""}"#;
+    let str_len = body_len - prefix.len() - suffix.len();
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.extend_from_slice(prefix);
+    out.resize(4 + prefix.len() + str_len, fill);
+    out.extend_from_slice(suffix);
+    assert_eq!(out.len() - 4, body_len);
+    out
+}
+
+#[test]
+fn host_drops_legacy_guest_oversize_broadcast_atomically() {
+    let host = host();
+    let bo = join(&host, "Bo", &[]);
+    let link = host.link().expect("link");
+    let addr = iroh::EndpointAddr::from(EndpointTicket::from_str(&parse_link(&link).expect("parse")).expect("ticket"));
+
+    let legacy_ident = Identity::generate();
+    let legacy_id = legacy_ident.id();
+    let legacy_info = PeerInfo { id: legacy_id.clone(), name: "Legacy".into(), version: "test".into() };
+
+    let (ep, conn, mut send, mut recv) = net::RUNTIME.block_on(async {
+        let ep = net::bind(&legacy_ident, Network::Local, false).await.expect("bind");
+        let conn = ep.connect(addr, ALPN).await.expect("connect");
+        let (mut send, recv) = conn.open_bi().await.expect("open_bi");
+        let hello = frame::encode(&Frame::Hello { protocol: PROTOCOL, info: legacy_info.clone() }).expect("hello");
+        send.write_all(&hello).await.expect("write hello");
+        (ep, conn, send, recv)
+    });
+
+    match next(&host) {
+        ShareEvent::JoinRequest(who) => {
+            assert_eq!(who.id, legacy_id);
+            host.admit(&who.id, true);
+        }
+        other => panic!("expected JoinRequest, got {other:?}"),
+    }
+    assert_eq!(next(&host), ShareEvent::PeerJoined(legacy_info.clone()));
+    assert_eq!(next(&bo), ShareEvent::PeerJoined(legacy_info));
+
+    net::RUNTIME.block_on(async {
+        let welcome = tokio::time::timeout(Duration::from_secs(10), frame::read(&mut recv, CONTROL_CAP))
+            .await
+            .expect("welcome timeout")
+            .expect("welcome read")
+            .expect("welcome frame");
+        assert!(matches!(welcome, Frame::Welcome { .. }), "expected Welcome, got {welcome:?}");
+    });
+
+    // Send a broadcast frame of length GUEST_BULK_CAP + 1 (<= BULK_CAP on the
+    // guest->host wire, but BULK_CAP + 1 once host stamps `from`) over BOTH a
+    // bulk uni-stream and the ordered control stream. The host must drop both
+    // atomically so neither Host nor Bo receives them, while keeping the
+    // connection healthy for subsequent frames.
+    let oversize_bulk = raw_legacy_broadcast(GUEST_BULK_CAP + 1, b'b');
+    let oversize_ctrl = raw_legacy_broadcast(GUEST_BULK_CAP + 1, b'c');
+    let ctrl_sentinel = frame::encode_payload(None, None, &json!("after-legacy-ctrl")).expect("ctrl sentinel");
+    let bulk_sentinel = frame::encode_payload(None, None, &json!("after-legacy-bulk")).expect("bulk sentinel");
+
+    net::RUNTIME.block_on(async {
+        let mut bulk_stream = conn.open_uni().await.expect("open_uni oversize");
+        bulk_stream.write_all(&oversize_bulk).await.expect("write oversize bulk");
+        bulk_stream.finish().expect("finish oversize bulk");
+        let _ = tokio::time::timeout(Duration::from_secs(20), bulk_stream.stopped()).await;
+
+        send.write_all(&oversize_ctrl).await.expect("write oversize ctrl");
+        send.write_all(&ctrl_sentinel).await.expect("write ctrl sentinel");
+    });
+
+    assert_eq!(payload(&host), (legacy_id.clone(), json!("after-legacy-ctrl")));
+    assert_eq!(payload(&bo), (legacy_id.clone(), json!("after-legacy-ctrl")));
+
+    net::RUNTIME.block_on(async {
+        let mut bulk_stream = conn.open_uni().await.expect("open_uni sentinel");
+        bulk_stream.write_all(&bulk_sentinel).await.expect("write bulk sentinel");
+        bulk_stream.finish().expect("finish bulk sentinel");
+        let _ = tokio::time::timeout(Duration::from_secs(10), bulk_stream.stopped()).await;
+    });
+
+    assert_eq!(payload(&host), (legacy_id.clone(), json!("after-legacy-bulk")));
+    assert_eq!(payload(&bo), (legacy_id, json!("after-legacy-bulk")));
+
+    net::RUNTIME.block_on(async {
+        conn.close(0u32.into(), b"done");
+        ep.close().await;
+    });
+    host.end();
 }
