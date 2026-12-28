@@ -432,6 +432,18 @@ impl Shared {
 
     /// Mail from person `from`'s agent, posted here by its proxy.
     fn mail(&self, from: &str, mail: Mail) {
+        if mail.kind == MailKind::Answer && mail.error {
+            if self.team.person(from).is_none() {
+                log::warn!("live share: mail from someone not in the session ({from}) dropped");
+                return;
+            }
+            if let Some(question) = mail.reply_to
+                && let Err(error) = self.hub.fail_remote_ask(self.run, question, &mail.body)
+            {
+                log::debug!("live share: remote ask error for #{question} from {from} ignored: {error}");
+            }
+            return;
+        }
         let Some(proxy) = self.proxy(from, &mail.from) else {
             log::warn!("live share: mail from someone not in the session ({from}) dropped");
             return;
@@ -455,11 +467,6 @@ impl Shared {
             remember_reply(sent);
         };
         match (mail.kind, mail.reply_to, mail.error) {
-            (MailKind::Answer, Some(question), true) => {
-                if let Err(error) = proxy.remote_fail_ask(question, &mail.body) {
-                    log::debug!("live share: remote ask error for #{question} from {from} ignored: {error}");
-                }
-            }
             (MailKind::Answer, Some(question), false) => {
                 let delivered = proxy
                     .remote_answer(question, &mail.body, remember_reply)
@@ -502,6 +509,19 @@ impl Shared {
                     }
                     Err(RemoteDeliverError::Other(error)) => {
                         log::warn!("live share: mail from {from}'s @{} for @{} not delivered: {error}", mail.from, mail.to);
+                        self.link.send(
+                            Some(from),
+                            TeamPayload::Mail(Mail {
+                                id: 0,
+                                from: mail.to,
+                                to: mail.from,
+                                kind: MailKind::Answer,
+                                body: error,
+                                reply_to: Some(mail.id),
+                                ask_chain: Vec::new(),
+                                error: true,
+                            }),
+                        );
                     }
                 }
             }
@@ -1689,5 +1709,272 @@ mod tests {
         bridge.stop();
         registry().close(&root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conductor_root_is_hidden_over_live_share_while_workers_stay_addressable_and_entry_lead_takes_over() {
+        use crate::team::wire::{ChangeKind, FileChange, FileText, RepoIdentity, WorkState};
+
+        let roots = ["a", "b"].map(|side| {
+            let dir = std::env::temp_dir().join(format!("dove-bridge-conductor-{side}-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let (team_a, team_b) = (registry().open(&roots[0]), registry().open(&roots[1]));
+        team_a.set_me("a");
+        team_b.set_me("b");
+        team_a.upsert_person(person("b", "Bob", "bob"));
+        team_b.upsert_person(person("a", "Alice", "alice"));
+        let (cell_a, cell_b) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
+        let (hub_a, hub_b) = (Hub::new(), Hub::new());
+
+        let alice = hub_a.join_root(None, None, Arc::new(|_| {}));
+        alice.set_place(&roots[0]);
+        alice.set_presence(Presence::Working, None);
+
+        // Bob runs ONLY a Conductor-mode flow with one active flow worker `Coder1`.
+        let bob_conductor = hub_b.join_root(None, None, Arc::new(|_| {}));
+        bob_conductor.set_conductor(true);
+        bob_conductor.set_place(&roots[1]);
+        bob_conductor.set_presence(Presence::Idle, None);
+        let coder = bob_conductor.join_child("Coder1", "coder", "fake/m1", None);
+        coder.record_start("coder", Some("coder"), "implement parser");
+        coder.set_presence(Presence::Working, None);
+
+        let a = Arc::new(Bridge::on(hub_a, team_a.clone(), pipe("a", "b", cell_b.clone())));
+        let b = Arc::new(Bridge::on(hub_b.clone(), team_b, pipe("b", "a", cell_a.clone())));
+        let _ = cell_a.set(Arc::downgrade(&a));
+        let _ = cell_b.set(Arc::downgrade(&b));
+
+        // 1. Bob's published roster has ONLY `Coder1` (`lead: false`) — NOT `Flock` (`lead: true`).
+        let bob_agents = b.local_agents();
+        assert_eq!(bob_agents.len(), 1, "{bob_agents:?}");
+        assert_eq!((bob_agents[0].name.as_str(), bob_agents[0].lead), ("Coder1", false));
+
+        eventually("Alice sees @bob/Coder1", || roster(&alice).contains("@bob/Coder1"));
+        assert!(!roster(&alice).contains("@bob/Flock"), "conductor root must not appear in Alice's roster: {}", roster(&alice));
+
+        // 2. Alice can ask `@bob/Coder1` and receive its answer cleanly over Live Share.
+        let alice_ask = alice.clone();
+        let asking = thread::spawn(move || {
+            alice_ask.ask("@bob/Coder1", "Are you editing src/api.rs?", Duration::from_secs(5), &AbortSignal::default())
+        });
+        let q = unread(&coder).remove(0);
+        assert_eq!((q.kind, q.from.as_str()), (MessageKind::Question, "alice/Flock"));
+        coder.answer(q.id, "Yes, lines 10-20").unwrap();
+        match asking.join().unwrap().unwrap() {
+            Asked::Answered { answer, .. } => assert_eq!(answer.body, "Yes, lines 10-20"),
+            other => panic!("unexpected ask outcome: {other:?}"),
+        }
+
+        // 3. Asking `@bob` or `@bob/Flock` fails immediately (does not deliver to conductor root or hang).
+        let t0 = Instant::now();
+        let err_handle = alice.ask("@bob", "Hello?", Duration::from_secs(5), &AbortSignal::default()).unwrap_err();
+        let err_flock = alice.ask("@bob/Flock", "Hello?", Duration::from_secs(5), &AbortSignal::default()).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(1), "asks to conductor lead stalled: {:?}", t0.elapsed());
+        assert!(err_handle.contains("@bob/Coder1"), "{err_handle}");
+        assert!(err_flock.contains("@bob/Coder1"), "{err_flock}");
+
+        // Even direct wire mail targeting `Flock` must NOT deliver to Bob's conductor root.
+        b.receive(
+            "a",
+            TeamPayload::Mail(Mail {
+                id: 901,
+                from: "Flock".into(),
+                to: "Flock".into(),
+                kind: MailKind::Message,
+                body: "should never reach conductor root".into(),
+                reply_to: None,
+                ask_chain: Vec::new(),
+                error: false,
+            }),
+        );
+        assert!(!bob_conductor.has_pending(), "conductor root must not receive remote mail");
+        assert!(bob_conductor.inbox(true, 10, Duration::from_millis(30), &AbortSignal::default()).unwrap().is_empty());
+
+        // 4. Once `Coder1` finishes, Bob's roster is empty and TeamOverlap does NOT point at dead `@bob/Flock`.
+        coder.leave();
+        eventually("Bob's roster clears on Alice", || !roster(&alice).contains("@bob/"));
+        assert!(b.local_agents().is_empty(), "{:?}", b.local_agents());
+
+        let work = |files| WorkState {
+            repo: RepoIdentity { remotes: vec!["github.com/team/app".into()], root: None },
+            branch: Some("main".into()),
+            head: "h".into(),
+            default_ref: Some("origin/main".into()),
+            base: Some("b".into()),
+            ahead: 1,
+            behind: 0,
+            files,
+            truncated: false,
+            at_ms: 0,
+            seq: 0,
+            supports_delta: false,
+        };
+        team_a.set_mine(work(Vec::new()));
+        team_a.set_work(
+            "b",
+            work(vec![FileChange {
+                path: "src/api.rs".into(),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                base: Some(FileText::new(b"a\nb\nc\n")),
+                current: Some(FileText::new(b"a\nbob\nc\n")),
+            }]),
+        );
+        let overlaps = team_a.overlaps("src/api.rs", Some("a\nb\nc\n"), Some("a\nalice\nc\n"));
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].agent, None, "must not point TeamOverlap at dead @bob/Flock");
+
+        // 5. If Bob also runs an Entry-mode task (`Flock-2`), `@bob` resolves cleanly to `@bob/Flock-2`.
+        let bob_entry = hub_b.join_root(None, None, Arc::new(|_| {}));
+        bob_entry.set_place(&roots[1]);
+        bob_entry.set_presence(Presence::Working, None);
+        eventually("Alice sees @bob/Flock-2 lead", || roster(&alice).contains("- @bob/Flock-2 — Bob's lead"));
+        assert!(!roster(&alice).contains("@bob/Flock —"), "conductor root must remain hidden: {}", roster(&alice));
+
+        let alice_ask2 = alice.clone();
+        let asking2 =
+            thread::spawn(move || alice_ask2.ask("@bob", "Can I edit src/api.rs?", Duration::from_secs(5), &AbortSignal::default()));
+        let q2 = unread(&bob_entry).remove(0);
+        assert_eq!(q2.body, "Can I edit src/api.rs?");
+        bob_entry.answer(q2.id, "Yes from Flock-2").unwrap();
+        match asking2.join().unwrap().unwrap() {
+            Asked::Answered { answer, .. } => assert_eq!((answer.from.as_str(), answer.body.as_str()), ("bob/Flock-2", "Yes from Flock-2")),
+            other => panic!("unexpected ask outcome: {other:?}"),
+        }
+        assert!(!bob_conductor.has_pending(), "conductor root must still have received nothing");
+
+        // Even wire mail explicitly naming `Flock` falls back to `Flock-2`, never the conductor root.
+        b.receive(
+            "a",
+            TeamPayload::Mail(Mail {
+                id: 902,
+                from: "Flock".into(),
+                to: "Flock".into(),
+                kind: MailKind::Message,
+                body: "fallback to entry lead".into(),
+                reply_to: None,
+                ask_chain: Vec::new(),
+                error: false,
+            }),
+        );
+        assert_eq!(unread(&bob_entry)[0].body, "fallback to entry lead");
+        assert!(!bob_conductor.has_pending());
+
+        // 6. Switching Bob's conductor session back to Entry mode restores `@bob/Flock` over Live Share.
+        bob_conductor.set_conductor(false);
+        eventually("Alice sees restored @bob/Flock lead", || roster(&alice).contains("- @bob/Flock — Bob's lead"));
+
+        drop(bob_entry);
+        drop(bob_conductor);
+        drop(alice);
+        drop(a);
+        drop(b);
+        for root in &roots {
+            registry().close(root);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn in_flight_question_to_conductor_only_peer_fails_fast_without_creating_ghost_proxy() {
+        /// Forwards only `Mail` payloads while holding back `Agents` updates so
+        /// we deterministically test the race window where Alice still has a
+        /// cached `@bob/Flock` proxy right after Bob switches to Conductor mode.
+        struct MailOnlyLink {
+            tx: mpsc::Sender<TeamPayload>,
+            to: String,
+        }
+        impl Link for MailOnlyLink {
+            fn send(&self, to: Option<&str>, payload: TeamPayload) {
+                if to.is_none_or(|to| to == self.to) && matches!(payload, TeamPayload::Mail(_)) {
+                    let _ = self.tx.send(payload);
+                }
+            }
+        }
+        fn mail_pipe(me: &str, to: &str, bridge: Arc<OnceLock<Weak<Bridge>>>) -> Arc<dyn Link> {
+            let (tx, rx) = mpsc::channel::<TeamPayload>();
+            let me = me.to_owned();
+            thread::spawn(move || {
+                for payload in rx {
+                    let bridge = loop {
+                        match bridge.get() {
+                            Some(bridge) => break bridge.clone(),
+                            None => thread::yield_now(),
+                        }
+                    };
+                    if let Some(bridge) = bridge.upgrade() {
+                        bridge.receive(&me, payload);
+                    }
+                }
+            });
+            Arc::new(MailOnlyLink { tx, to: to.to_owned() })
+        }
+
+        let roots = ["a", "b"].map(|side| {
+            let dir = std::env::temp_dir().join(format!("dove-bridge-conductor-race-{side}-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let (team_a, team_b) = (registry().open(&roots[0]), registry().open(&roots[1]));
+        team_a.set_me("a");
+        team_b.set_me("b");
+        team_a.upsert_person(person("b", "Bob", "bob"));
+        team_b.upsert_person(person("a", "Alice", "alice"));
+        let (cell_a, cell_b) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
+        let (hub_a, hub_b) = (Hub::new(), Hub::new());
+
+        let alice = hub_a.join_root(None, None, Arc::new(|_| {}));
+        alice.set_place(&roots[0]);
+        alice.set_presence(Presence::Working, None);
+        let bob = hub_b.join_root(None, None, Arc::new(|_| {}));
+        bob.set_conductor(true);
+        bob.set_place(&roots[1]);
+        bob.set_presence(Presence::Idle, None);
+
+        let a = Arc::new(Bridge::on(hub_a, team_a, mail_pipe("a", "b", cell_b.clone())));
+        let b = Arc::new(Bridge::on(hub_b, team_b, mail_pipe("b", "a", cell_a.clone())));
+        let _ = cell_a.set(Arc::downgrade(&a));
+        let _ = cell_b.set(Arc::downgrade(&b));
+
+        // Seed Alice with a stale `@bob/Flock` proxy (as if Bob just switched to Conductor mode).
+        a.receive("b", TeamPayload::Agents { agents: vec![lead()] });
+        b.receive("a", TeamPayload::Agents { agents: vec![lead()] });
+        assert!(roster(&alice).contains("@bob/Flock"));
+
+        // Alice's `ask_agent` must fail fast (< 1s) via Bob's error reply instead of hanging 10s.
+        let t0 = Instant::now();
+        let err = alice.ask("@bob/Flock", "Can I edit src/api.rs?", Duration::from_secs(10), &AbortSignal::default()).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(1), "in-flight ask hung instead of failing fast: {:?}", t0.elapsed());
+        assert!(err.contains("No agent is running in this repository"), "{err}");
+        assert!(!bob.has_pending(), "conductor root must not have received the question");
+
+        // Once Alice drops `@bob/Flock`, a late `error: true` reply from Bob must NOT recreate a ghost proxy.
+        a.receive("b", TeamPayload::Agents { agents: Vec::new() });
+        assert!(!roster(&alice).contains("@bob/"));
+        a.receive(
+            "b",
+            TeamPayload::Mail(Mail {
+                id: 0,
+                from: "Flock".into(),
+                to: "Flock".into(),
+                kind: MailKind::Answer,
+                body: "No agent is running in this repository on this dove.".into(),
+                reply_to: Some(9999),
+                ask_chain: Vec::new(),
+                error: true,
+            }),
+        );
+        assert!(!roster(&alice).contains("@bob/"), "late error reply must not recreate ghost proxy: {}", roster(&alice));
+
+        drop(alice);
+        drop(bob);
+        drop(a);
+        drop(b);
+        for root in &roots {
+            registry().close(root);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }
