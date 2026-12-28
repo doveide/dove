@@ -5277,3 +5277,419 @@ fn concurrent_swarm_activations_do_not_drop_completion_tokens() {
     assert_eq!(swarm_dones, 2, "swarm must complete once per activation: {:#?}", h.flow());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Issue #921: When a continuation chain hits a retry back-edge from `RunTests.no`,
+/// Attempt 1 must unwind immediately so remaining outgoing wires on `no` and
+/// remaining output ports (`RunTests.then`) do not double-fire with Attempt 1's
+/// stale failing payload after Attempt 2 passes.
+#[test]
+fn cont_retry_does_not_double_fire_run_tests_then_on_passing_retry() {
+    for own_worktree in [false, true] {
+        let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            if !has_tool(ctx, "yield") {
+                return answer("Hand off to coder.");
+            }
+            let retries = user_texts(ctx).iter().filter(|text| text.contains("said no after your change")).count();
+            tool("yield", json!({ "result": format!("coder attempt {}", retries + 1) }))
+        };
+        let flow = small_flow(
+            &format!("Cont retry pass own_worktree={own_worktree}"),
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Starts coder." },
+                {
+                    "id": "coder",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "Coder",
+                    "model": "anthropic/claude-opus-5-5",
+                    "limits": { "ownWorktree": own_worktree },
+                    "purpose": "Implements the change."
+                },
+                { "id": "tests", "at": [0, 0], "kind": "runTests", "title": "Run tests" },
+                { "id": "fallback", "at": [0, 0], "kind": "runCommand", "title": "Fallback", "command": "fallback {input}" },
+                { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Record", "command": "record {input}" },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+                wire("w3", "runsNext", ("lead", "then"), ("coder", "start")),
+                wire("w4", "results", ("lead", "result"), ("coder", "inputs")),
+                wire("w5", "results", ("coder", "result"), ("r", "results")),
+                wire("w6", "runsNext", ("coder", "then"), ("tests", "check")),
+                // Declared before the retry wire to ensure retries preempt sibling hops on `no`.
+                wire("w_fallback", "runsNext", ("tests", "no"), ("fallback", "run")),
+                { "id": "w_retry", "kind": "runsNext", "from": { "node": "tests", "port": "no" }, "to": { "node": "coder", "port": "start" }, "retry": 1 },
+                wire("w_then", "runsNext", ("tests", "then"), ("cmd", "run")),
+                wire("w_report", "runsNext", ("cmd", "then"), ("r", "report")),
+            ]),
+        );
+        let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+        assert!(errs.is_empty(), "flow validation errors (own_worktree={own_worktree}): {errs:#?}");
+
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.mcp = false;
+        setup.build = Arc::new(|args, n| {
+            assert_eq!(args["op"], "test");
+            match n {
+                1 => (false, "ATTEMPT_1_FAIL".into()),
+                _ => (true, "ATTEMPT_2_PASS".into()),
+            }
+        });
+        let mut h = Harness::start(setup);
+        h.prompt("Implement and test.");
+        assert_eq!(h.until_finished(1), RunOutcome::Success, "own_worktree={own_worktree}: {:#?}", h.flow());
+
+        assert_eq!(h.build.lock().unwrap().len(), 2, "tests should run twice (fail then pass)");
+        let bash_cmds: Vec<String> =
+            h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(
+            bash_cmds.len(),
+            1,
+            "downstream RunTests.then must run once (and fallback must not run), own_worktree={own_worktree}: {bash_cmds:?}"
+        );
+        assert!(
+            bash_cmds[0].starts_with("record ") && bash_cmds[0].contains("ATTEMPT_2_PASS") && !bash_cmds[0].contains("ATTEMPT_1_FAIL"),
+            "downstream command must receive only Attempt 2's passing output, got: {bash_cmds:?}"
+        );
+
+        let pulses = |wire_id: &str| h.flow().iter().filter(|ev| matches!(ev, FlowEvent::Wire { wire, .. } if &**wire == wire_id)).count();
+        assert_eq!(pulses("w_retry"), 1, "one retry pulse");
+        assert_eq!(pulses("w_then"), 1, "RunTests.then must pulse once, own_worktree={own_worktree}");
+        assert_eq!(pulses("w_fallback"), 0, "fallback on RunTests.no must not pulse when retry passes");
+        if own_worktree {
+            let report = h.notices().join("\n");
+            assert!(
+                report.contains("coder attempt 2") && !report.contains("coder attempt 1"),
+                "isolated deferred report result must drop stale Attempt 1 output: {report}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #921: When a continuation chain exhausts its retry cap (Attempt 1 fails,
+/// Attempt 2 also fails), Attempt 1 must still have unwound while Attempt 2's
+/// refusal to retry allows `RunTests.then` (and fallback wires on `no`) to fire
+/// exactly ONCE with Attempt 2's final failing payload.
+#[test]
+fn cont_retry_exhausted_fires_run_tests_then_once_with_final_failure() {
+    for own_worktree in [false, true] {
+        let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            if !has_tool(ctx, "yield") {
+                return answer("Hand off to coder.");
+            }
+            let retries = user_texts(ctx).iter().filter(|text| text.contains("said no after your change")).count();
+            tool("yield", json!({ "result": format!("coder attempt {}", retries + 1) }))
+        };
+        let flow = small_flow(
+            &format!("Cont retry exhausted own_worktree={own_worktree}"),
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Starts coder." },
+                {
+                    "id": "coder",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "Coder",
+                    "model": "anthropic/claude-opus-5-5",
+                    "limits": { "ownWorktree": own_worktree },
+                    "purpose": "Implements the change."
+                },
+                { "id": "tests", "at": [0, 0], "kind": "runTests", "title": "Run tests" },
+                { "id": "fallback", "at": [0, 0], "kind": "runCommand", "title": "Fallback", "command": "fallback {input}" },
+                { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Record", "command": "record {input}" },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+                wire("w3", "runsNext", ("lead", "then"), ("coder", "start")),
+                wire("w4", "results", ("lead", "result"), ("coder", "inputs")),
+                wire("w5", "runsNext", ("coder", "then"), ("tests", "check")),
+                wire("w_fallback", "runsNext", ("tests", "no"), ("fallback", "run")),
+                { "id": "w_retry", "kind": "runsNext", "from": { "node": "tests", "port": "no" }, "to": { "node": "coder", "port": "start" }, "retry": 1 },
+                wire("w_then", "runsNext", ("tests", "then"), ("cmd", "run")),
+                wire("w_report", "runsNext", ("cmd", "then"), ("r", "report")),
+            ]),
+        );
+        let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+        assert!(errs.is_empty(), "flow validation errors (own_worktree={own_worktree}): {errs:#?}");
+
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.mcp = false;
+        setup.build = Arc::new(|args, n| {
+            assert_eq!(args["op"], "test");
+            match n {
+                1 => (false, "ATTEMPT_1_FAIL".into()),
+                _ => (false, "ATTEMPT_2_FINAL_FAIL".into()),
+            }
+        });
+        let mut h = Harness::start(setup);
+        h.prompt("Implement and test.");
+        assert!(
+            matches!(h.until_finished(1), RunOutcome::Failure(_)),
+            "exhausted retry must fail the run (own_worktree={own_worktree}): {:#?}",
+            h.flow()
+        );
+
+        assert_eq!(h.build.lock().unwrap().len(), 2, "tests should run twice (initial + 1 retry)");
+        let bash_cmds: Vec<String> =
+            h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap_or_default().to_owned()).collect();
+        let records: Vec<&String> = bash_cmds.iter().filter(|cmd| cmd.starts_with("record ")).collect();
+        let fallbacks: Vec<&String> = bash_cmds.iter().filter(|cmd| cmd.starts_with("fallback ")).collect();
+        assert_eq!(records.len(), 1, "RunTests.then must run once on retry exhaustion (own_worktree={own_worktree}): {bash_cmds:?}");
+        assert!(
+            records[0].contains("ATTEMPT_2_FINAL_FAIL") && !records[0].contains("ATTEMPT_1_FAIL"),
+            "RunTests.then must receive Attempt 2's final failing output: {records:?}"
+        );
+        assert_eq!(fallbacks.len(), 1, "fallback on RunTests.no must run once on retry exhaustion: {bash_cmds:?}");
+        assert!(
+            fallbacks[0].contains("ATTEMPT_2_FINAL_FAIL") && !fallbacks[0].contains("ATTEMPT_1_FAIL"),
+            "fallback must receive Attempt 2's final failing output: {fallbacks:?}"
+        );
+
+        let pulses = |wire_id: &str| h.flow().iter().filter(|ev| matches!(ev, FlowEvent::Wire { wire, .. } if &**wire == wire_id)).count();
+        assert_eq!(pulses("w_then"), 1, "RunTests.then must pulse once");
+        assert_eq!(pulses("w_fallback"), 1, "fallback on RunTests.no must pulse once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #921: Non-continuation `fire()` (entry-agent retry back-edge) must also
+/// stop firing remaining hops and `RunTests.then` when a retry is taken, while
+/// still firing them once when retries are exhausted.
+#[test]
+fn non_continuation_entry_retry_does_not_double_fire_run_tests_then() {
+    for second_passes in [true, false] {
+        let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            let retries = user_texts(ctx).iter().filter(|text| text.contains("said no after your change")).count();
+            answer(&format!("lead attempt {}", retries + 1))
+        };
+        let flow = small_flow(
+            &format!("Entry retry pass={second_passes}"),
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Implements and retries." },
+                { "id": "tests", "at": [0, 0], "kind": "runTests", "title": "Run tests" },
+                { "id": "fallback", "at": [0, 0], "kind": "runCommand", "title": "Fallback", "command": "fallback {input}" },
+                { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Record", "command": "record {input}" },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+                wire("w3", "runsNext", ("lead", "then"), ("tests", "check")),
+                wire("w_fallback", "runsNext", ("tests", "no"), ("fallback", "run")),
+                { "id": "w_retry", "kind": "runsNext", "from": { "node": "tests", "port": "no" }, "to": { "node": "lead", "port": "start" }, "retry": 1 },
+                wire("w_then", "runsNext", ("tests", "then"), ("cmd", "run")),
+                wire("w_report", "runsNext", ("cmd", "then"), ("r", "report")),
+            ]),
+        );
+        let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+        assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.mcp = false;
+        setup.build = Arc::new(move |args, n| {
+            assert_eq!(args["op"], "test");
+            match (n, second_passes) {
+                (1, _) => (false, "ATTEMPT_1_FAIL".into()),
+                (_, true) => (true, "ATTEMPT_2_PASS".into()),
+                (_, false) => (false, "ATTEMPT_2_FINAL_FAIL".into()),
+            }
+        });
+        let mut h = Harness::start(setup);
+        h.prompt("Implement and test.");
+        let outcome = h.until_finished(1);
+        if second_passes {
+            assert_eq!(outcome, RunOutcome::Success, "{:#?}", h.flow());
+        } else {
+            assert!(matches!(outcome, RunOutcome::Failure(_)), "{:#?}", h.flow());
+        }
+
+        assert_eq!(h.build.lock().unwrap().len(), 2, "tests should run twice");
+        let bash_cmds: Vec<String> =
+            h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap_or_default().to_owned()).collect();
+        let records: Vec<&String> = bash_cmds.iter().filter(|cmd| cmd.starts_with("record ")).collect();
+        let fallbacks: Vec<&String> = bash_cmds.iter().filter(|cmd| cmd.starts_with("fallback ")).collect();
+        let expected = if second_passes { "ATTEMPT_2_PASS" } else { "ATTEMPT_2_FINAL_FAIL" };
+        assert_eq!(records.len(), 1, "RunTests.then must run once (second_passes={second_passes}): {bash_cmds:?}");
+        assert!(
+            records[0].contains(expected) && !records[0].contains("ATTEMPT_1_FAIL"),
+            "RunTests.then must receive only Attempt 2's output: {records:?}"
+        );
+        if second_passes {
+            assert!(fallbacks.is_empty(), "fallback on RunTests.no must not run when retry passes: {bash_cmds:?}");
+        } else {
+            assert_eq!(fallbacks.len(), 1, "fallback on RunTests.no must run once when retries exhaust: {bash_cmds:?}");
+            assert!(
+                fallbacks[0].contains("ATTEMPT_2_FINAL_FAIL") && !fallbacks[0].contains("ATTEMPT_1_FAIL"),
+                "fallback must receive Attempt 2's final failing output: {fallbacks:?}"
+            );
+        }
+        let pulses = |wire_id: &str| h.flow().iter().filter(|ev| matches!(ev, FlowEvent::Wire { wire, .. } if &**wire == wire_id)).count();
+        assert_eq!(pulses("w_then"), 1, "RunTests.then must pulse once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #921: A retry back-edge targeting an earlier non-entry agent (`coder_a`)
+/// from a later agent's continuation (`coder_b`, both non-isolated inline and
+/// isolated post-merge `sync_tool`) must not double-fire `RunTests.then`.
+#[test]
+fn outer_agent_retry_from_continuation_does_not_double_fire_run_tests_then() {
+    for own_worktree in [false, true] {
+        let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+            if is_summary(ctx) {
+                return answer("Summary.");
+            }
+            if !has_tool(ctx, "yield") {
+                return answer("Start pipeline.");
+            }
+            tool("yield", json!({ "result": format!("{} done", me(ctx)) }))
+        };
+        let flow = small_flow(
+            &format!("Outer retry own_worktree={own_worktree}"),
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Starts pipeline." },
+                { "id": "a", "at": [0, 0], "kind": "agent", "role": "CoderA", "model": "anthropic/claude-opus-5-5", "purpose": "First step." },
+                {
+                    "id": "b",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "CoderB",
+                    "model": "anthropic/claude-opus-5-5",
+                    "limits": { "ownWorktree": own_worktree },
+                    "purpose": "Second step."
+                },
+                { "id": "tests", "at": [0, 0], "kind": "runTests", "title": "Run tests" },
+                { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Record", "command": "record {input}" },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+                wire("w3", "runsNext", ("lead", "then"), ("a", "start")),
+                wire("w4", "results", ("lead", "result"), ("a", "inputs")),
+                wire("w5", "runsNext", ("a", "then"), ("b", "start")),
+                wire("w6", "results", ("a", "result"), ("b", "inputs")),
+                wire("w7", "runsNext", ("b", "then"), ("tests", "check")),
+                { "id": "w_retry", "kind": "runsNext", "from": { "node": "tests", "port": "no" }, "to": { "node": "a", "port": "start" }, "retry": 1 },
+                wire("w_then", "runsNext", ("tests", "then"), ("cmd", "run")),
+                wire("w_report", "runsNext", ("cmd", "then"), ("r", "report")),
+            ]),
+        );
+        let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+        assert!(errs.is_empty(), "flow validation errors (own_worktree={own_worktree}): {errs:#?}");
+
+        let dir = flows_dir();
+        let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+        setup.mcp = false;
+        setup.build = Arc::new(|args, n| {
+            assert_eq!(args["op"], "test");
+            match n {
+                1 => (false, "ATTEMPT_1_FAIL".into()),
+                _ => (true, "ATTEMPT_2_PASS".into()),
+            }
+        });
+        let mut h = Harness::start(setup);
+        h.prompt("Run pipeline.");
+        assert_eq!(h.until_finished(1), RunOutcome::Success, "own_worktree={own_worktree}: {:#?}", h.flow());
+
+        assert_eq!(h.build.lock().unwrap().len(), 2, "tests should run twice");
+        let bash_cmds: Vec<String> =
+            h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(bash_cmds.len(), 1, "RunTests.then must run once (own_worktree={own_worktree}): {bash_cmds:?}");
+        assert!(
+            bash_cmds[0].starts_with("record ") && bash_cmds[0].contains("ATTEMPT_2_PASS") && !bash_cmds[0].contains("ATTEMPT_1_FAIL"),
+            "RunTests.then must receive only Attempt 2's passing output: {bash_cmds:?}"
+        );
+        let pulses = |wire_id: &str| h.flow().iter().filter(|ev| matches!(ev, FlowEvent::Wire { wire, .. } if &**wire == wire_id)).count();
+        assert_eq!(pulses("w_then"), 1, "RunTests.then must pulse once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #921: A retry back-edge nested deeper in a continuation chain
+/// (`Coder -> RunTests -> Branch -> no(retry) -> Coder`) must unwind every
+/// enclosing `cont_fire` frame on Attempt 1 so `RunTests.then` does not fire
+/// with Attempt 1's stale payload.
+#[test]
+fn nested_cont_retry_unwinds_enclosing_run_tests_then() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            return answer("Hand off to coder.");
+        }
+        let retries = user_texts(ctx).iter().filter(|text| text.contains("said no after your change")).count();
+        tool("yield", json!({ "result": format!("coder attempt {}", retries + 1) }))
+    };
+    let flow = small_flow(
+        "Nested cont retry unwind",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Starts coder." },
+            { "id": "coder", "at": [0, 0], "kind": "agent", "role": "Coder", "model": "anthropic/claude-opus-5-5", "purpose": "Writes code." },
+            { "id": "tests", "at": [0, 0], "kind": "runTests", "title": "Run tests" },
+            { "id": "chk", "at": [0, 0], "kind": "branch", "condition": { "type": "contains", "text": "ALL_GREEN" } },
+            { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Record", "command": "record {input}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("lead", "then"), ("coder", "start")),
+            wire("w4", "results", ("lead", "result"), ("coder", "inputs")),
+            wire("w5", "runsNext", ("coder", "then"), ("tests", "check")),
+            wire("w6", "runsNext", ("tests", "yes"), ("chk", "check")),
+            { "id": "w_retry", "kind": "runsNext", "from": { "node": "chk", "port": "no" }, "to": { "node": "coder", "port": "start" }, "retry": 1 },
+            wire("w_then", "runsNext", ("tests", "then"), ("cmd", "run")),
+            wire("w_report", "runsNext", ("cmd", "then"), ("r", "report")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    setup.build = Arc::new(|args, n| {
+        assert_eq!(args["op"], "test");
+        match n {
+            1 => (true, "ATTEMPT_1_PARTIAL".into()),
+            _ => (true, "ATTEMPT_2_ALL_GREEN".into()),
+        }
+    });
+    let mut h = Harness::start(setup);
+    h.prompt("Run nested check.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    assert_eq!(h.build.lock().unwrap().len(), 2, "tests should run twice");
+    let bash_cmds: Vec<String> =
+        h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap_or_default().to_owned()).collect();
+    assert_eq!(bash_cmds.len(), 1, "RunTests.then must run once after nested retry unwinds: {bash_cmds:?}");
+    assert!(
+        bash_cmds[0].contains("ATTEMPT_2_ALL_GREEN") && !bash_cmds[0].contains("ATTEMPT_1_PARTIAL"),
+        "RunTests.then must receive only Attempt 2's output: {bash_cmds:?}"
+    );
+    let pulses = |wire_id: &str| h.flow().iter().filter(|ev| matches!(ev, FlowEvent::Wire { wire, .. } if &**wire == wire_id)).count();
+    assert_eq!(pulses("w_then"), 1, "RunTests.then must pulse once");
+    let _ = std::fs::remove_dir_all(dir);
+}
