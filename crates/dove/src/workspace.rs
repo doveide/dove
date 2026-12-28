@@ -4514,6 +4514,8 @@ impl Workspace {
             "guards": crate::ai::embedded::guards_state(cx),
             // The chat's guard chips and pause buttons, by name.
             "guardChips": crate::panes::agent::guard_targets(),
+            // The open task chat's scroll position and "Latest" jump button.
+            "chat": self.panels_of::<crate::panes::agents_panel::AgentsPanel>(cx).first().and_then(|panel| panel.read(cx).automation_state(cx)),
         })
     }
 }

@@ -127,6 +127,41 @@ pub(super) struct ChatSelectionPopup {
 /// if scrolled back into the viewport.
 const MAX_CACHED_REPLIES: usize = 32;
 
+/// How far past the bottom of the chat viewport content must extend before
+/// the "Latest" jump button appears (absorbs sub-pixel rounding at the end).
+const SCROLLED_UP_THRESHOLD: Pixels = px(2.);
+
+/// Whether a bottom-aligned chat [`ListState`] is scrolled up from its end.
+///
+/// Unlike [`ListState::is_scrolled_to_end`], this works on virtualized lists
+/// whose off-screen items have not been measured yet: only items from the
+/// current scroll top to the end matter, and a `ListAlignment::Bottom` list
+/// resting at its end has `logical_scroll_top().item_ix >= count`.
+fn list_scrolled_up(list: &ListState, view_row_count: usize) -> bool {
+    let count = list.item_count().min(view_row_count);
+    if count == 0 {
+        return false;
+    }
+    let viewport = list.viewport_bounds();
+    if viewport.size.height <= px(0.) {
+        return false;
+    }
+    let top = list.logical_scroll_top();
+    if top.item_ix >= count {
+        return false;
+    }
+    let last = count - 1;
+    if let Some(bounds) = list.bounds_for_item(last) {
+        return bounds.bottom() - viewport.bottom() > SCROLLED_UP_THRESHOLD;
+    }
+    // `last` is currently unmeasured (far past trailing overdraw, newly
+    // appended while scrolled up, or remeasuring mid-stream). Adding
+    // `max_offset` and `scroll_px_offset` cancels out all item heights above
+    // `top` and leaves the known height remaining below the viewport bottom.
+    let remaining = list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y;
+    remaining > SCROLLED_UP_THRESHOLD || list.is_scrollbar_dragging()
+}
+
 /// Pure LRU helper for bounding cached reply items while keeping `keep`
 /// resident.
 fn evict_lru_keys<V>(map: &mut HashMap<usize, V>, use_ticks: &mut HashMap<usize, u64>, keep: usize, max_entries: usize) {
@@ -227,6 +262,8 @@ pub struct TaskView {
     selection_popup: Option<ChatSelectionPopup>,
     /// Window bounds of the painted floating selection toolbar.
     selection_toolbar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Window bounds of the painted "Latest" jump-to-bottom button.
+    latest_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Whether the plan card was out of the chat's view when last painted:
     /// the pinned plan shows.
     plan_away: Rc<Cell<bool>>,
@@ -343,6 +380,7 @@ impl TaskView {
             selection_press: None,
             selection_popup: None,
             selection_toolbar_bounds: Rc::default(),
+            latest_button_bounds: Rc::default(),
             plan_away: Rc::default(),
             reveal_row: Rc::default(),
             bar_height: Rc::default(),
@@ -477,7 +515,7 @@ impl TaskView {
         self.selection_press = None;
         self.selection_popup = None;
         self.rebuild(cx);
-        self.list.scroll_to(ListOffset { item_ix: self.view_rows.len(), offset_in_item: px(0.) });
+        self.list.scroll_to_end();
         // The box holds what this task's held when it last showed.
         let draft = cx.default_global::<Drafts>().0.remove(&session.entity_id()).unwrap_or_default();
         self.composer.update(cx, |composer, cx| composer.set_draft(draft, window, cx));
@@ -1124,7 +1162,7 @@ impl TaskView {
             self.rebuild(cx);
         }
         crate::ai::queue::send_or_wait(&self.session, text, attachments, cx);
-        self.list.scroll_to(ListOffset { item_ix: self.view_rows.len(), offset_in_item: px(0.) });
+        self.list.scroll_to_end();
     }
 
     /// Write to agent `agent` of the task, as the lead: it reads it at its
@@ -1337,7 +1375,7 @@ impl TaskView {
         // to show it in full (the list's own reveal puts a row it starts
         // in at the top).
         let mut shown = (-self.list.scroll_px_offset_for_scrollbar().y).min(self.list.max_offset_for_scrollbar().y);
-        if self.list.is_scrolled_to_end().unwrap_or(false) {
+        if !self.scrolled_up() {
             shown = (shown - self.bar_height.get() - px(6.)).max(px(0.));
         }
         self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
@@ -2131,8 +2169,29 @@ impl TaskView {
 
     /// Whether the chat is scrolled up from its end.
     fn scrolled_up(&self) -> bool {
+        list_scrolled_up(&self.list, self.view_rows.len())
+    }
+
+    #[cfg(automation)]
+    pub(crate) fn automation_state(&self) -> serde_json::Value {
         let top = self.list.logical_scroll_top();
-        self.view_rows.len() > 1 && !self.list.is_scrolled_to_end().unwrap_or(true) && top.item_ix + 1 < self.view_rows.len()
+        let viewport = self.list.viewport_bounds();
+        let rect = |bounds: Bounds<Pixels>| {
+            serde_json::json!({
+                "x": f32::from(bounds.origin.x),
+                "y": f32::from(bounds.origin.y),
+                "width": f32::from(bounds.size.width),
+                "height": f32::from(bounds.size.height),
+            })
+        };
+        serde_json::json!({
+            "scrolled_up": self.scrolled_up(),
+            "view_rows": self.view_rows.len(),
+            "scroll_top_item": top.item_ix,
+            "scroll_top_offset": f32::from(top.offset_in_item),
+            "viewport": rect(viewport),
+            "latest_button": self.latest_button_bounds.get().map(rect),
+        })
     }
 
     /// "● flaky watcher test is ready to review  Review": another task
@@ -2650,6 +2709,8 @@ impl Render for TaskView {
         let has_plan = self.agent.is_none() && self.rows.contains(&Row::Plan);
         let pinned = (has_plan && self.plan_away.get())
             .then(|| crate::motion::pop_in("chat-pinned-plan-in", self.render_pinned_plan(&t, cx), -8., cx));
+        let scrolled_up = self.scrolled_up();
+        let view_row_count = self.view_rows.len();
         self.plan_bounds.set(None);
         let watch = {
             let (slot, away, reveal, list, view) =
@@ -2657,8 +2718,12 @@ impl Render for TaskView {
             canvas(
                 move |_, window, _| {
                     let now = has_plan && plan_scrolled_away(slot.get(), list.viewport_bounds());
-                    // Rows that go by the chat's width need its new one.
-                    let mut redraw = now != away.replace(now) || list.viewport_bounds().size.width != chat_width;
+                    // Rows that go by the chat's width need its new one, and
+                    // layout changes (resizing, folding a log, measuring new
+                    // rows) can flip whether the chat is scrolled up from its end.
+                    let mut redraw = now != away.replace(now)
+                        || list.viewport_bounds().size.width != chat_width
+                        || list_scrolled_up(&list, view_row_count) != scrolled_up;
                     if let Some(row) = reveal.take()
                         && let Some(bounds) = list.bounds_for_item(row)
                     {
@@ -2699,25 +2764,33 @@ impl Render for TaskView {
             None => self.render_loose_requests(keyboard, &t, cx),
             Some(agent) => self.render_agent_requests(&agent, keyboard, &t, cx),
         };
+        self.latest_button_bounds.set(None);
         // Not while a rewind waits on you: its card is what to look at.
-        let latest = (self.scrolled_up() && self.rewind.is_none()).then(|| {
+        let latest = (scrolled_up && self.rewind.is_none()).then(|| {
             let list = self.list.clone();
+            let latest_bounds = self.latest_button_bounds.clone();
+            let hover_bg = t.raised_bg.blend(t.hover_bg);
             let pill = h_flex()
                 .id("chat-latest")
+                .relative()
                 .control(accesskit::Role::Button, "Jump to the latest", &t)
                 .gap(px(5.))
                 .py(px(4.))
                 .px(px(10.))
                 .rounded(px(13.))
-                .bg(t.tooltip_bg)
+                .bg(t.raised_bg)
                 .border_1()
-                .border_color(t.border_default)
+                .border_color(t.border_strong)
                 .shadow(vec![Tokens::drop_shadow(&t, 4., 12., 0x60)])
                 .cursor_pointer()
+                .block_mouse_except_scroll()
+                .hover(move |this| this.bg(hover_bg))
+                .child(canvas(move |bounds, _, _| latest_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                 .child(Icon::new(IconName::ArrowDown).size(px(13.)).text_color(t.text))
                 .child(div().text_size(px(12.)).text_color(t.text).child("Latest"))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    list.scroll_to(ListOffset { item_ix: usize::MAX / 2, offset_in_item: px(0.) });
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.selection_press = None;
+                    list.scroll_to_end();
                     cx.notify();
                 }));
             div().absolute().bottom(px(8.)).left_0().right_0().flex().justify_center().child(crate::motion::pop_in(
@@ -2818,7 +2891,9 @@ impl Render for TaskView {
                     .min_h_0()
                     .w_full()
                     .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        if this.selection_toolbar_bounds.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                        if this.selection_toolbar_bounds.get().is_some_and(|bounds| bounds.contains(&event.position))
+                            || this.latest_button_bounds.get().is_some_and(|bounds| bounds.contains(&event.position))
+                        {
                             return;
                         }
                         match event.button {
@@ -3703,5 +3778,288 @@ mod tests {
         assert!(!map.contains_key(&1));
         assert!(!map.contains_key(&2));
         assert_eq!(ticks.len(), 2);
+    }
+
+    #[test]
+    fn list_scrolled_up_handles_virtualized_long_short_and_tall_last_rows() {
+        struct HeightList {
+            state: ListState,
+            heights: Vec<Pixels>,
+        }
+
+        impl Render for HeightList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let heights = self.heights.clone();
+                list(self.state.clone(), move |ix, _, _| div().w_full().h(heights[ix]).into_any_element()).size_full()
+            }
+        }
+
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| cx.set_global(ScrollMotion { smooth: false }));
+        let viewport = size(px(320.), px(300.));
+        let open_list = |state: ListState, heights: Vec<Pixels>| {
+            let bounds = Bounds { origin: Point::default(), size: viewport };
+            let handle = cx.update(|cx| {
+                cx.open_window(
+                    WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..WindowOptions::default() },
+                    |_, cx| cx.new(|_| HeightList { state, heights }),
+                )
+                .expect("the test platform opens windows")
+            });
+            let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx
+        };
+
+        // 1. Long virtualized list: 40 rows x 60px = 2400px in a 300px viewport.
+        let list_state = ListState::new(40, ListAlignment::Bottom, px(400.));
+        let mut vcx = open_list(list_state.clone(), vec![px(60.); 40]);
+
+        // Off-screen early rows are unmeasured, so GPUI's `is_scrolled_to_end` returns None.
+        assert_eq!(list_state.is_scrolled_to_end(), None, "long virtualized list has unmeasured off-screen rows");
+        assert!(!super::list_scrolled_up(&list_state, 40), "at the bottom initially");
+
+        // Scroll up via wheel event: `is_scrolled_to_end` is still None, yet `list_scrolled_up` detects it.
+        vcx.simulate_event(ScrollEvent {
+            position: point(px(160.), px(150.)),
+            delta: ScrollDelta::Lines(point(0., 5.)),
+            ..Default::default()
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(list_state.is_scrolled_to_end(), None, "early rows remain unmeasured");
+        assert!(super::list_scrolled_up(&list_state, 40), "must report scrolled up even with unmeasured off-screen rows");
+
+        // Mid-stream remeasure of the last row leaves it temporarily unmeasured before paint; still scrolled up.
+        list_state.remeasure_items(39..40);
+        assert!(super::list_scrolled_up(&list_state, 40), "must not flicker off while the last row remeasures");
+
+        // Scroll way up to item 0 and resize width (unmeasures all rows, including the last row).
+        list_state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        vcx.update(|window, cx| {
+            window.resize(size(px(360.), px(300.)));
+            let _ = window.draw(cx);
+        });
+        assert!(list_state.bounds_for_item(39).is_none(), "last row is unmeasured after resize at top");
+        assert!(super::list_scrolled_up(&list_state, 40), "must stay scrolled up when last row is unmeasured past overdraw");
+
+        // Jumping to the end immediately clears `list_scrolled_up` and re-anchors to the bottom.
+        list_state.scroll_to_end();
+        assert!(!super::list_scrolled_up(&list_state, 40), "cleared immediately before next paint");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!super::list_scrolled_up(&list_state, 40), "stays at the bottom after paint");
+        assert_eq!(list_state.logical_scroll_top(), ListOffset { item_ix: 40, offset_in_item: px(0.) });
+        assert_eq!(list_state.scroll_px_offset_for_scrollbar().y, -list_state.max_offset_for_scrollbar().y);
+
+        // Scrolling up and then manually scrolling all the way back down also clears `list_scrolled_up`.
+        vcx.simulate_event(ScrollEvent {
+            position: point(px(160.), px(150.)),
+            delta: ScrollDelta::Lines(point(0., 5.)),
+            ..Default::default()
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(super::list_scrolled_up(&list_state, 40));
+        vcx.simulate_event(ScrollEvent {
+            position: point(px(160.), px(150.)),
+            delta: ScrollDelta::Lines(point(0., -10.)),
+            ..Default::default()
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!super::list_scrolled_up(&list_state, 40), "manually scrolling back to bottom clears scrolled_up");
+
+        // 2. Single tall final message: scrolling up inside the last item (top.item_ix == count - 1).
+        let tall_state = ListState::new(2, ListAlignment::Bottom, px(400.));
+        let mut tall_vcx = open_list(tall_state.clone(), vec![px(50.), px(900.)]);
+        assert!(!super::list_scrolled_up(&tall_state, 2));
+        tall_vcx.simulate_event(ScrollEvent {
+            position: point(px(160.), px(150.)),
+            delta: ScrollDelta::Lines(point(0., 8.)),
+            ..Default::default()
+        });
+        tall_vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(tall_state.logical_scroll_top().item_ix, 1, "still inside the last item");
+        assert!(super::list_scrolled_up(&tall_state, 2), "scrolled up inside a tall last item must show Latest");
+        tall_state.scroll_to_end();
+        assert!(!super::list_scrolled_up(&tall_state, 2));
+
+        // 3. Short chat that fits completely inside the viewport never reports scrolled up.
+        let short_state = ListState::new(3, ListAlignment::Bottom, px(400.));
+        let mut short_vcx = open_list(short_state.clone(), vec![px(40.); 3]);
+        short_vcx.simulate_event(ScrollEvent {
+            position: point(px(160.), px(150.)),
+            delta: ScrollDelta::Lines(point(0., 5.)),
+            ..Default::default()
+        });
+        short_vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!super::list_scrolled_up(&short_state, 3), "short chat that fits in viewport is never scrolled up");
+    }
+
+    #[test]
+    fn task_view_latest_button_shows_on_scroll_up_and_jumps_to_last_message() {
+        const CHILD: &str = "DOVE_TASK_VIEW_LATEST_TEST_CHILD";
+        let Some(_home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-task-view-latest-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "panes::agents_panel::task_view::tests::task_view_latest_button_shows_on_scroll_up_and_jumps_to_last_message",
+                    "--nocapture",
+                ])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+
+        // Contrast check: the Latest pill uses `t.text` on `t.raised_bg` in both light and dark themes.
+        for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+            let ratio = crate::types_compat::hsla_from_gpui(t.text)
+                .to_rgba()
+                .contrast_ratio(crate::types_compat::hsla_from_gpui(t.raised_bg).to_rgba());
+            assert!(ratio >= 4.5, "Latest pill contrast too low: {ratio}");
+        }
+
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(ScrollMotion { smooth: false });
+            crate::theme::init(crate::theme::ThemeKey::light(), cx);
+            crate::agents::tests::install_store(cx);
+        });
+
+        let session = cx.update(|cx| cx.new(|_| crate::agents::tests::session()));
+        let mut events = Vec::new();
+        for turn in 0..25 {
+            events.push(dove_agents::Event::ItemAdded(Item::User {
+                id: format!("u{turn}").into(),
+                text: format!("Question #{turn}: explain how the chat scroll anchor works when messages overflow."),
+                attachments: Vec::new(),
+            }));
+            events.push(dove_agents::Event::ItemAdded(Item::Assistant {
+                id: format!("a{turn}").into(),
+                text: format!(
+                    "Reply #{turn}: here is a multi-line response explaining virtualization, overdraw, and bottom alignment in detail.\n\nLine two of reply #{turn} so each turn takes plenty of vertical space."
+                ),
+            }));
+        }
+        cx.update(|cx| crate::agents::tests::feed(&session, events, cx));
+
+        let bounds = Bounds { origin: Point::default(), size: size(px(520.), px(640.)) };
+        let (handle, view) = cx.update(|cx| {
+            let mut task_view = None;
+            let handle = cx
+                .open_window(
+                    WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..WindowOptions::default() },
+                    |window, cx| {
+                        let view = cx.new(|cx| super::TaskView::new(session.clone(), super::Host::CodePanel, window, cx));
+                        task_view = Some(view.clone());
+                        cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+                    },
+                )
+                .expect("the test platform opens windows");
+            (handle, task_view.expect("TaskView built"))
+        });
+
+        let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+        let draw = |vcx: &mut gpui_test::VisualTestContext| {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+
+        // Initially at the bottom: Latest button is hidden, and early off-screen rows are unmeasured.
+        let (initially_up, initial_btn, viewport, row_count) = vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.list.is_scrolled_to_end(), None, "long chat has unmeasured off-screen rows");
+            (v.scrolled_up(), v.latest_button_bounds.get(), v.list.viewport_bounds(), v.view_rows.len())
+        });
+        assert!(!initially_up, "starts at the bottom");
+        assert!(initial_btn.is_none(), "Latest button hidden at bottom");
+        assert!(row_count >= 50);
+
+        // Scroll far up inside the chat viewport with real wheel events (past trailing overdraw).
+        let center = viewport.center();
+        for _ in 0..12 {
+            vcx.simulate_event(ScrollEvent { position: center, delta: ScrollDelta::Lines(point(0., 8.)), ..Default::default() });
+            draw(&mut vcx);
+        }
+
+        let (up_after_scroll, btn_bounds) = vcx.update(|_, cx| {
+            let v = view.read(cx);
+            (v.scrolled_up(), v.latest_button_bounds.get())
+        });
+        assert!(up_after_scroll, "chat must detect being scrolled up in a long virtualized transcript");
+        let btn_bounds = btn_bounds.expect("Latest button must be rendered and report its bounds");
+        assert!(btn_bounds.size.width > px(40.) && btn_bounds.size.height > px(16.));
+        assert!(viewport.contains(&btn_bounds.center()), "Latest button sits inside the chat viewport");
+
+        // Appending a new reply while scrolled far up keeps the button visible and leaves the new reply off-screen.
+        let final_item_ix = 50usize;
+        vcx.update(|_, cx| {
+            crate::agents::tests::feed(
+                &session,
+                vec![dove_agents::Event::ItemAdded(Item::Assistant {
+                    id: "a-final".into(),
+                    text: "Final message at the very bottom of the chat.".into(),
+                })],
+                cx,
+            );
+        });
+        draw(&mut vcx);
+        let btn_bounds = vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.scrolled_up(), "stays scrolled up when a new message arrives");
+            assert!(!v.replies.contains_key(&final_item_ix), "new final reply is still off-screen before clicking Latest");
+            v.latest_button_bounds.get().expect("Latest button stays visible")
+        });
+
+        // Click the Latest button with real mouse events: jumps all the way to the last message and hides the button.
+        let click_at = btn_bounds.center();
+        vcx.simulate_mouse_move(click_at, None, Modifiers::none());
+        vcx.simulate_mouse_down(click_at, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(click_at, MouseButton::Left, Modifiers::none());
+        draw(&mut vcx);
+
+        let (up_after_click, btn_after_click, scroll_top, row_count_after, final_rendered, scroll_y, max_y) = vcx.update(|_, cx| {
+            let v = view.read(cx);
+            (
+                v.scrolled_up(),
+                v.latest_button_bounds.get(),
+                v.list.logical_scroll_top(),
+                v.view_rows.len(),
+                v.replies.contains_key(&final_item_ix),
+                v.list.scroll_px_offset_for_scrollbar().y,
+                v.list.max_offset_for_scrollbar().y,
+            )
+        });
+        assert!(!up_after_click, "clicking Latest returns to the bottom");
+        assert!(btn_after_click.is_none(), "Latest button hides once back at the bottom");
+        assert_eq!(scroll_top, ListOffset { item_ix: row_count_after, offset_in_item: px(0.) }, "re-anchored to the end");
+        assert_eq!(scroll_y, -max_y, "scrollbar sits at the bottom");
+        assert!(final_rendered, "the newly arrived final reply is now rendered in view");
     }
 }
