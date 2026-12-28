@@ -42,7 +42,7 @@ impl Recorder {
             asked: asked(&run.payload().text),
             by,
             try_run,
-            session: None,
+            session: run.session(),
             started_at: run.started_at(),
             flow_file: dove_flow::to_json(flow),
             again_from: run.payload().data.as_ref().and_then(|data| data.get("againFrom")).and_then(|again| {

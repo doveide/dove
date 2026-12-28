@@ -3155,6 +3155,11 @@ impl FlowRun {
         }
     }
 
+    /// The session ID bound to this run, if already bound.
+    pub(super) fn session(&self) -> Option<String> {
+        self.lock().session.clone()
+    }
+
     /// The run is saved with session `id` from now on (`flow_runs`: its
     /// row, its nodes' last states, its end), so a resumed chat draws it.
     pub fn bind_session(&self, id: &str) {

@@ -2928,3 +2928,261 @@ fn entry_flow_without_post_nodes_drains_queued_follow_up_through_on_prompt() {
     };
     assert_ne!(run1, run2);
 }
+
+/// Initialize a minimal git repository in `project` so isolated worktree tests
+/// have a committed HEAD to branch from.
+fn init_git_repo(project: &Path) {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(project)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(project.join("README.md"), "# repo\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+}
+
+/// Directory names directly under `<agent_dir>/worktrees/`.
+fn worktree_session_dirs(agent_dir: &Path) -> Vec<String> {
+    let root = agent_dir.join("worktrees");
+    if !root.exists() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// On a brand-new chat's first prompt in an Entry-mode flow, the real SQLite
+/// session ID must be created before `FlowRun` freezes its `Spawner`, so
+/// post-entry isolated workers put their worktrees and held-merge metadata
+/// under `worktrees/<session_id>/` (visible to `held_merges`) rather than an
+/// ephemeral `cache_key` UUID.
+#[test]
+fn first_turn_entry_flow_puts_isolated_worker_worktrees_and_held_merges_under_session_id() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let project = dir.join("project");
+    let agent_dir = dir.join("agent");
+    init_git_repo(&project);
+
+    let mut post = agent("post", "agent", "PostWorker", "Applies the change in its own worktree.", &["editFiles"], 1, None);
+    post["limits"]["ownWorktree"] = json!(true);
+    post["limits"]["merge"] = json!("review");
+    let nodes = vec![on_prompt(), agent("lead", "teamLead", "Orchestrator", "Plans the work.", &[], 1, None), post, report()];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w3", "runsNext", ("lead", "then"), ("post", "start")),
+        wire("w4", "results", ("lead", "result"), ("post", "inputs")),
+        wire("w5", "runsNext", ("post", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "PostReview", nodes, wires);
+
+    let script = |ctx: &Context| match me(ctx).as_str() {
+        "Flock" => say("ready for post worker"),
+        "Postworker1" if results(ctx).is_empty() => tool("write", json!({ "path": "post.txt", "content": "from post worker\n" })),
+        "Postworker1" => tool("yield", json!({ "result": "post done" })),
+        other => panic!("unexpected agent: {other}"),
+    };
+
+    let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, script);
+    h.until_idle();
+    h.prompt("ship it");
+    let finished = h.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    assert!(matches!(finished, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Success, .. })), "{finished:?}");
+
+    let session_ids: Vec<Arc<str>> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::SessionId(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(session_ids.len(), 1, "Event::SessionId should be emitted once: {session_ids:?}");
+    let session = session_ids[0].clone();
+
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let recent = store.list_recent(&project, 10).unwrap();
+    assert_eq!(recent.len(), 1, "exactly one SQLite session should exist: {recent:?}");
+    assert_eq!(recent[0].id, session, "emitted SessionId must match SQLite session row");
+
+    // Entry agent's prompt() must not double-open a turn.
+    let turn_starts = store
+        .branch(&session)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| matches!(&entry.body, crate::session::EntryBody::Custom { custom_type, .. } if custom_type == crate::session::context::TURN_START))
+        .count();
+    assert_eq!(turn_starts, 1, "first turn should record exactly one TURN_START");
+
+    // The run must be bound to the real session ID in both SQLite and the Runs record.
+    assert!(store.last_flow_run(&session).unwrap().is_some(), "flow_runs row should be bound to the session");
+    let run_id = h
+        .seen
+        .iter()
+        .find_map(|event| match event {
+            Event::Flow(FlowEvent::RunStarted { run, .. }) => Some(run.to_string()),
+            _ => None,
+        })
+        .expect("RunStarted emitted");
+    let record = dove_flow::runs::RunStore::open(&agent_dir).find(&run_id).expect("run record saved");
+    assert_eq!(record.session().as_deref(), Some(&*session), "run record should carry the real session ID");
+
+    // Worktree and held-merge sidecar must live exclusively under worktrees/<session_id>/.
+    assert_eq!(
+        worktree_session_dirs(&agent_dir),
+        vec![session.to_string()],
+        "worktrees/ must only contain the real session ID (no ephemeral cache_key dir)"
+    );
+    let held = crate::subagent::isolation::held_merges(&agent_dir, &session);
+    assert_eq!(held.len(), 1, "held_merges(&agent_dir, &session) must find the held worker: {held:?}");
+    assert_eq!((held[0].worker.as_str(), held[0].files.as_slice()), ("Postworker1", ["post.txt".to_owned()].as_slice()));
+    assert!(!project.join("post.txt").exists(), "held merge must not touch the main tree yet");
+    assert_eq!(
+        std::fs::read_to_string(agent_dir.join("worktrees").join(&*session).join("Postworker1").join("post.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "from post worker\n"
+    );
+
+    // Merging the held worker through the UI entry point succeeds cleanly.
+    let merged = crate::subagent::isolation::merge_held(&agent_dir, &session, "Postworker1").unwrap();
+    assert_eq!(merged, ["post.txt"]);
+    assert_eq!(std::fs::read_to_string(project.join("post.txt")).unwrap().replace("\r\n", "\n"), "from post worker\n");
+
+    // The Flock bus also recorded the worker under the real SQLite session ID.
+    let worker_items = crate::worker_transcript(&store, &session, "Postworker1").unwrap();
+    assert!(!worker_items.is_empty(), "Postworker1 transcript should be stored under session {session}");
+}
+
+/// On a brand-new chat's first prompt in an Entry-mode flow, a failing
+/// post-entry isolated worker must save its `.patch` under
+/// `worktrees/<session_id>/` so `saved_changes(&agent_dir, &session_id)` finds it.
+#[test]
+fn first_turn_entry_flow_puts_failed_isolated_worker_saved_patch_under_session_id() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let project = dir.join("project");
+    let agent_dir = dir.join("agent");
+    init_git_repo(&project);
+
+    let mut post = agent("post", "agent", "PostWorker", "Writes a draft then fails.", &["editFiles"], 1, None);
+    post["limits"]["ownWorktree"] = json!(true);
+    post["limits"]["merge"] = json!("patch");
+    let nodes = vec![on_prompt(), agent("lead", "teamLead", "Orchestrator", "Plans the work.", &[], 1, None), post, report()];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w3", "runsNext", ("lead", "then"), ("post", "start")),
+        wire("w4", "results", ("lead", "result"), ("post", "inputs")),
+        wire("w5", "runsNext", ("post", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "PostFailed", nodes, wires);
+
+    let script = |ctx: &Context| match me(ctx).as_str() {
+        "Flock" => say("hand off to worker"),
+        "Postworker1" if results(ctx).is_empty() => tool("write", json!({ "path": "draft.txt", "content": "partial work\n" })),
+        "Postworker1" => tool("yield", json!({ "failed": "checks failed" })),
+        other => panic!("unexpected agent: {other}"),
+    };
+
+    let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, script);
+    h.until_idle();
+    h.prompt("try it");
+    h.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    let session = session_of(&h);
+    assert_eq!(worktree_session_dirs(&agent_dir), vec![session.to_string()]);
+    let saved = crate::subagent::isolation::saved_changes(&agent_dir, &session);
+    assert_eq!(saved.len(), 1, "saved_changes must find the failed worker's patch under session ID: {saved:?}");
+    assert_eq!((saved[0].worker.as_str(), saved[0].files.as_slice()), ("Postworker1", ["draft.txt".to_owned()].as_slice()));
+    assert!(!project.join("draft.txt").exists(), "failed worker must not merge into the main tree");
+}
+
+/// On a brand-new chat in an Entry-mode flow, firing a secondary trigger that
+/// runs a pre-entry isolated worker before reaching the entry agent must also
+/// put that worker's worktree and held-merge metadata under the same real
+/// SQLite session ID the entry agent uses.
+#[test]
+fn first_turn_entry_flow_puts_pre_entry_isolated_worker_under_session_id() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let project = dir.join("project");
+    let agent_dir = dir.join("agent");
+    init_git_repo(&project);
+
+    let mut pre = agent("pre", "agent", "PreWorker", "Prepares files before the lead.", &["editFiles"], 1, None);
+    pre["limits"]["ownWorktree"] = json!(true);
+    pre["limits"]["merge"] = json!("review");
+    let nodes = vec![
+        on_prompt(),
+        json!({ "id": "fs", "at": [0, 0], "kind": "onFileSave", "pattern": "*.rs" }),
+        pre,
+        agent("lead", "teamLead", "Orchestrator", "Plans the work.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w3", "runsNext", ("fs", "then"), ("pre", "start")),
+        wire("w4", "handsWorkTo", ("fs", "task"), ("pre", "task")),
+        wire("w5", "runsNext", ("pre", "then"), ("lead", "start")),
+        wire("w6", "results", ("pre", "result"), ("lead", "inputs")),
+        wire("w7", "runsNext", ("lead", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "PreAndEntry", nodes, wires);
+
+    let script = |ctx: &Context| match me(ctx).as_str() {
+        "Preworker1" if results(ctx).is_empty() => tool("write", json!({ "path": "pre.txt", "content": "from pre worker\n" })),
+        "Preworker1" => tool("yield", json!({ "result": "pre done" })),
+        "Flock" => say("entry finished"),
+        other => panic!("unexpected agent: {other}"),
+    };
+
+    let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, script);
+    h.until_idle();
+    h.send(Command::Fire {
+        trigger: "fs".into(),
+        payload: dove_agent_model::TriggerPayload { text: "saved src/lib.rs".into(), data: None, files: Vec::new() },
+    });
+    let finished = h.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    assert!(
+        matches!(finished, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Failure(_), .. })),
+        "held-for-review pre-entry worker stops downstream entry node cleanly: {finished:?}"
+    );
+    // Wait for the Entry-mode fallback in run_flow (`add_user_input` + `conducted`) to settle.
+    h.until_idle();
+
+    let session_ids: Vec<Arc<str>> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::SessionId(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(session_ids.len(), 1, "Event::SessionId should be emitted once: {session_ids:?}");
+    let session = session_ids[0].clone();
+
+    assert_eq!(worktree_session_dirs(&agent_dir), vec![session.to_string()]);
+    let held = crate::subagent::isolation::held_merges(&agent_dir, &session);
+    assert_eq!(held.len(), 1, "held_merges must find the pre-entry worker under session ID: {held:?}");
+    assert_eq!((held[0].worker.as_str(), held[0].files.as_slice()), ("Preworker1", ["pre.txt".to_owned()].as_slice()));
+
+    // The Flock bus also recorded the pre-entry worker under the real session ID.
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let worker_items = crate::worker_transcript(&store, &session, "Preworker1").unwrap();
+    assert!(!worker_items.is_empty(), "Preworker1 transcript should be stored under session {session}");
+}
