@@ -12,8 +12,17 @@ use crate::{PROTOCOL, PeerId, PeerInfo};
 
 /// The largest pre-admission frame on the control stream.
 pub(crate) const CONTROL_CAP: usize = 1 << 20;
-/// The largest payload frame (ordered or bulk).
+/// The largest payload frame (ordered or bulk) on the wire.
 pub(crate) const BULK_CAP: usize = 32 << 20;
+/// Length in bytes of a hex-encoded iroh public key (32 bytes).
+const PEER_ID_HEX_LEN: usize = 64;
+/// Extra bytes the host adds when stamping a guest's frame: `"from":null` (4)
+/// becomes `"from":"<64-hex>"` (66), an increase of 62 bytes.
+pub(crate) const SENDER_STAMP_OVERHEAD: usize = (PEER_ID_HEX_LEN + 2) - "null".len();
+/// The largest payload frame a guest may send with `from: None`, reserving
+/// [`SENDER_STAMP_OVERHEAD`] bytes so the host can stamp `from: Some(&peer)`
+/// and forward the frame within [`BULK_CAP`].
+pub(crate) const GUEST_BULK_CAP: usize = BULK_CAP - SENDER_STAMP_OVERHEAD;
 
 /// An encoded frame, length included; cheap to share between recipients.
 pub(crate) type Bytes = Arc<[u8]>;
@@ -67,37 +76,54 @@ struct PayloadRef<'a> {
     payload: &'a Value,
 }
 
+/// Encoded byte limit for a payload frame. Unstamped frames (`from: None`,
+/// sent by guests) reserve [`SENDER_STAMP_OVERHEAD`] bytes so the host's
+/// stamped forwarding frame always stays within [`BULK_CAP`].
+pub(crate) fn payload_cap(from: Option<&PeerId>) -> usize {
+    match from {
+        Some(_) => BULK_CAP,
+        None => GUEST_BULK_CAP,
+    }
+}
+
 pub(crate) fn encode(frame: &Frame) -> Option<Bytes> {
-    encode_with(frame)
+    let cap = match frame {
+        Frame::Payload { from, .. } => payload_cap(from.as_ref()),
+        _ => BULK_CAP,
+    };
+    encode_with(frame, cap)
 }
 
 pub(crate) fn encode_payload(from: Option<&PeerId>, to: Option<&PeerId>, payload: &Value) -> Option<Bytes> {
-    encode_with(&PayloadRef { from, to, payload })
+    encode_with(&PayloadRef { from, to, payload }, payload_cap(from))
 }
 
 /// Encode a `Frame::Payload` directly from already-serialized JSON bytes for
 /// `payload`, avoiding a `serde_json::Value` DOM round-trip on bulk paths.
 pub(crate) fn encode_raw_payload(from: Option<&PeerId>, to: Option<&PeerId>, raw_payload: &[u8]) -> Option<Bytes> {
-    let mut out = Vec::with_capacity(4 + 64 + raw_payload.len());
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(br#"{"t":"payload","from":"#);
-    if let Err(err) = serde_json::to_writer(&mut out, &from) {
+    let cap = payload_cap(from);
+    let mut header = Vec::with_capacity(4 + 192);
+    header.extend_from_slice(&[0; 4]);
+    header.extend_from_slice(br#"{"t":"payload","from":"#);
+    if let Err(err) = serde_json::to_writer(&mut header, &from) {
         log::warn!("Live Share: couldn't encode a frame: {err}");
         return None;
     }
-    out.extend_from_slice(br#","to":"#);
-    if let Err(err) = serde_json::to_writer(&mut out, &to) {
+    header.extend_from_slice(br#","to":"#);
+    if let Err(err) = serde_json::to_writer(&mut header, &to) {
         log::warn!("Live Share: couldn't encode a frame: {err}");
         return None;
     }
-    out.extend_from_slice(br#","payload":"#);
+    header.extend_from_slice(br#","payload":"#);
+    let len = (header.len() - 4).saturating_add(raw_payload.len()).saturating_add(1);
+    if len > cap {
+        log::warn!("Live Share: dropped a {len}-byte payload (the limit is {cap})");
+        return None;
+    }
+    let mut out = Vec::with_capacity(4 + len);
+    out.extend_from_slice(&header);
     out.extend_from_slice(raw_payload);
     out.push(b'}');
-    let len = out.len() - 4;
-    if len > BULK_CAP {
-        log::warn!("Live Share: dropped a {len}-byte payload (the limit is {BULK_CAP})");
-        return None;
-    }
     out[..4].copy_from_slice(&(len as u32).to_be_bytes());
     Some(out.into())
 }
@@ -240,15 +266,15 @@ fn scan_value(bytes: &[u8], start: usize) -> Result<Range<usize>> {
     }
 }
 
-fn encode_with(value: &impl Serialize) -> Option<Bytes> {
+fn encode_with(value: &impl Serialize, cap: usize) -> Option<Bytes> {
     let mut out = vec![0; 4];
     if let Err(err) = serde_json::to_writer(&mut out, value) {
         log::warn!("Live Share: couldn't encode a frame: {err}");
         return None;
     }
     let len = out.len() - 4;
-    if len > BULK_CAP {
-        log::warn!("Live Share: dropped a {len}-byte payload (the limit is {BULK_CAP})");
+    if len > cap {
+        log::warn!("Live Share: dropped a {len}-byte payload (the limit is {cap})");
         return None;
     }
     out[..4].copy_from_slice(&(len as u32).to_be_bytes());
@@ -337,6 +363,15 @@ pub mod fuzz {
             let raw_sent =
                 encode_raw_payload(from.as_ref(), to.as_ref(), &bytes[4 + range.start..4 + range.end]).expect("raw payload encodes");
             assert_eq!(*raw_sent, *bytes, "raw payload encodes identically to Value payload");
+            if from.is_none() {
+                let stamped_from = PeerId::from("0".repeat(PEER_ID_HEX_LEN));
+                let stamped = encode_payload(Some(&stamped_from), to.as_ref(), payload)
+                    .expect("a guest payload that encodes fits when stamped by the host");
+                assert_eq!(stamped.len() - bytes.len(), SENDER_STAMP_OVERHEAD);
+                let raw_stamped = encode_raw_payload(Some(&stamped_from), to.as_ref(), &bytes[4 + range.start..4 + range.end])
+                    .expect("a raw guest payload that encodes fits when stamped by the host");
+                assert_eq!(*raw_stamped, *stamped, "raw stamped payload encodes identically to Value stamped payload");
+            }
         }
     }
 }
@@ -381,5 +416,87 @@ mod tests {
         // Malformed frames return Err.
         assert!(split_payload_frame(br#"{"t":"payload""#).is_err());
         assert!(split_payload_frame(br#"{"t":"payload","payload":{"unterminated":1}"#).is_err());
+    }
+
+    #[test]
+    fn sender_stamp_overhead_matches_real_peer_id() {
+        let sender = crate::Identity::generate().id();
+        let target = crate::Identity::generate().id();
+        assert_eq!(sender.as_str().len(), PEER_ID_HEX_LEN);
+
+        let payload = serde_json::json!({"hello": "world", "nums": [1, 2, 3]});
+        let raw = serde_json::to_vec(&payload).unwrap();
+
+        for to in [None, Some(&target)] {
+            let unstamped = encode_payload(None, to, &payload).expect("unstamped encodes");
+            let stamped = encode_payload(Some(&sender), to, &payload).expect("stamped encodes");
+            assert_eq!(stamped.len() - unstamped.len(), SENDER_STAMP_OVERHEAD);
+
+            let raw_unstamped = encode_raw_payload(None, to, &raw).expect("raw unstamped encodes");
+            let raw_stamped = encode_raw_payload(Some(&sender), to, &raw).expect("raw stamped encodes");
+            assert_eq!(*raw_unstamped, *unstamped);
+            assert_eq!(*raw_stamped, *stamped);
+            assert_eq!(raw_stamped.len() - raw_unstamped.len(), SENDER_STAMP_OVERHEAD);
+
+            let frame_unstamped =
+                encode(&Frame::Payload { from: None, to: to.cloned(), payload: payload.clone() }).expect("frame unstamped");
+            let frame_stamped =
+                encode(&Frame::Payload { from: Some(sender.clone()), to: to.cloned(), payload: payload.clone() }).expect("frame stamped");
+            assert_eq!(*frame_unstamped, *unstamped);
+            assert_eq!(*frame_stamped, *stamped);
+        }
+    }
+
+    #[test]
+    fn guest_payload_cap_reserves_exact_sender_stamp_headroom() {
+        let sender = crate::Identity::generate().id();
+        let target = crate::Identity::generate().id();
+
+        let make_raw_string = |str_len: usize, fill: u8| -> Vec<u8> {
+            let mut raw = vec![fill; str_len + 2];
+            raw[0] = b'"';
+            raw[str_len + 1] = b'"';
+            raw
+        };
+
+        for to in [None, Some(&target)] {
+            let empty_guest_len = encode_payload(None, to, &Value::String(String::new())).unwrap().len() - 4;
+            let exact_str_len = GUEST_BULK_CAP - empty_guest_len;
+
+            // Exact guest cap: guest encodes, and host-stamped frame lands on exact BULK_CAP.
+            let max_raw = make_raw_string(exact_str_len, b'a');
+            let guest_raw = encode_raw_payload(None, to, &max_raw).expect("exact GUEST_BULK_CAP raw encodes on guest");
+            assert_eq!(guest_raw.len() - 4, GUEST_BULK_CAP);
+            let host_raw = encode_raw_payload(Some(&sender), to, &max_raw).expect("raw stamped exact GUEST_BULK_CAP fits BULK_CAP");
+            assert_eq!(host_raw.len() - 4, BULK_CAP);
+
+            let max_val = Value::String("a".repeat(exact_str_len));
+            let guest_bytes = encode_payload(None, to, &max_val).expect("exact GUEST_BULK_CAP encodes on guest");
+            assert_eq!(*guest_bytes, *guest_raw);
+            let guest_frame =
+                encode(&Frame::Payload { from: None, to: to.cloned(), payload: max_val.clone() }).expect("Frame::Payload encodes");
+            assert_eq!(*guest_frame, *guest_raw);
+            let host_bytes = encode_payload(Some(&sender), to, &max_val).expect("stamped exact GUEST_BULK_CAP fits BULK_CAP");
+            assert_eq!(*host_bytes, *host_raw);
+
+            // Any length in (GUEST_BULK_CAP, BULK_CAP] must be rejected on guest encode
+            // and on stamped host encode so nothing can enter the silent-drop window.
+            for bad_guest_len in [GUEST_BULK_CAP + 1, BULK_CAP] {
+                let over_raw = make_raw_string(bad_guest_len - empty_guest_len, b'b');
+                assert!(encode_raw_payload(None, to, &over_raw).is_none(), "guest encode_raw_payload should reject {bad_guest_len}");
+                assert!(
+                    encode_raw_payload(Some(&sender), to, &over_raw).is_none(),
+                    "host encode_raw_payload should reject stamped {bad_guest_len}"
+                );
+            }
+
+            let over_val = Value::String("b".repeat(exact_str_len + 1));
+            assert!(encode_payload(None, to, &over_val).is_none(), "guest encode_payload should reject GUEST_BULK_CAP + 1");
+            assert!(
+                encode(&Frame::Payload { from: None, to: to.cloned(), payload: over_val.clone() }).is_none(),
+                "guest encode(Frame::Payload) should reject GUEST_BULK_CAP + 1"
+            );
+            assert!(encode_payload(Some(&sender), to, &over_val).is_none(), "host encode_payload should reject stamped GUEST_BULK_CAP + 1");
+        }
     }
 }

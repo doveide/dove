@@ -366,7 +366,13 @@ impl Host {
                 }
             }
             None => {
-                self.forward(from, None, &payload, bulk);
+                // Encode the stamped forwarding frame first; if an older or
+                // non-standard guest sent a frame that exceeds `BULK_CAP` once
+                // stamped, drop it for the host too so host and guests never diverge.
+                let Some(bytes) = frame::encode_payload(Some(from), None, &payload) else {
+                    return;
+                };
+                self.forward_encoded(from, None, bytes, bulk);
                 self.emit(ShareEvent::Payload { from: from.clone(), payload });
             }
         }

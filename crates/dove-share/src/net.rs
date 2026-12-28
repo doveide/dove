@@ -274,6 +274,16 @@ impl Wire {
                                 let raw = &body[range];
                                 let for_host = to.is_none() || to.as_ref() == Some(&host_id);
                                 let for_guests = to.is_none() || (to.as_ref() != Some(&host_id) && to.as_ref() != Some(&peer));
+                                let forwarded = if for_guests {
+                                    // Don't deliver locally when the stamped frame exceeds `BULK_CAP`
+                                    // and can't be forwarded, so host and guest state never diverge.
+                                    let Some(bytes) = frame::encode_raw_payload(Some(&peer), to.as_ref(), raw) else {
+                                        return;
+                                    };
+                                    Some(bytes)
+                                } else {
+                                    None
+                                };
                                 let host_value = if for_host {
                                     match serde_json::from_slice::<serde_json::Value>(raw) {
                                         Ok(value) => Some(value),
@@ -289,7 +299,6 @@ impl Wire {
                                     }
                                     None
                                 };
-                                let forwarded = if for_guests { frame::encode_raw_payload(Some(&peer), to.as_ref(), raw) } else { None };
                                 let _ = net.send(Net::BulkPayload { peer, wire, to, forwarded, host_value });
                             }
                             Ok(None) => {}
