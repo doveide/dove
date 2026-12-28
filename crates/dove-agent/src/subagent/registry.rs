@@ -353,7 +353,7 @@ fn restored(agent: SavedAgent) -> Subagent {
         activity: agent.activity,
         parent: agent.parent.map(Into::into),
         agent: Some(agent.agent.into()),
-        node: None,
+        node: agent.node,
         isolated: agent.spec.as_deref().and_then(|spec| serde_json::from_str::<StartedAs>(spec).ok()).is_some_and(|how| how.isolated),
         ran_ms: None,
     }
@@ -995,31 +995,38 @@ impl Spawner {
         text: String,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
     ) -> Started {
+        // Ad-hoc user revivals run outside any flow run so a stopped, settled,
+        // or capped run never aborts them, blocks them on ask limits, or
+        // re-triggers downstream flow continuations.
+        let spawner = Self { run: None, ..self.clone() };
         let name = name.trim_start_matches('@');
         // Its list row keeps the assignment it was started with.
-        let assignment = self.registry.get(name).map(|agent| agent.task);
+        let assignment = spawner.registry.get(name).map(|agent| agent.task);
         let spec = TaskSpec { task: text, resume: Some(name.to_owned()), ..TaskSpec::default() };
-        let mut jobs = self.prepare_items(vec![(spec, None)], node);
+        let mut jobs = spawner.prepare_items(vec![(spec, None)], node);
         for job in &mut jobs {
             if let Some(revival) = &mut job.revival {
                 revival.by_user = true;
             }
             if let Some(task) = assignment.clone() {
-                self.registry.update(&job.id, |subagent| subagent.task = task);
+                spawner.registry.update(&job.id, |subagent| subagent.task = task);
             }
         }
         let jobs = Arc::new(jobs);
         let mut started: Vec<Started> = jobs.iter().map(started_of).collect();
-        let (slots, editing) = self.call_slots(&format!("message-{}", uuid::Uuid::now_v7()));
-        let spawner = self.clone();
+        if started.first().is_some_and(|first| first.error.is_some()) {
+            return started.into_iter().next().unwrap();
+        }
+        let (slots, editing) = spawner.call_slots(&format!("message-{}", uuid::Uuid::now_v7()));
+        let spawn_spawner = spawner.clone();
         let run_jobs = Arc::clone(&jobs);
         let spawned = spawn(Box::new(move || {
-            let abort = spawner.background_abort.clone();
-            spawner.run_jobs(&run_jobs, "", &slots, editing, &abort, false);
+            let abort = spawn_spawner.background_abort.clone();
+            spawn_spawner.run_jobs(&run_jobs, "", &slots, editing, &abort, false);
         }));
         if let Err(error) = spawned {
             log::error!("can't start @{name} again: {error}");
-            self.fail_unspawned(&jobs, &mut started, &error);
+            spawner.fail_unspawned(&jobs, &mut started, &error);
         }
         started.into_iter().next().unwrap_or_else(|| Started {
             id: name.to_owned(),
@@ -2027,12 +2034,15 @@ mod tests {
             peers: None,
             parent: None,
             spec,
+            node: Some("wrk".into()),
             updated_at: 0,
         };
         let spec = TaskSpec { task: "t".into(), ..TaskSpec::default() };
         // A definition that gives its agents a copy counts, not only the item.
         let how = serde_json::to_string(&StartedAs::of(&spec, true, MergeMode::Patch)).unwrap();
-        assert!(restored(saved(Some(how))).isolated);
+        let copy = restored(saved(Some(how)));
+        assert!(copy.isolated);
+        assert_eq!(copy.node.as_deref(), Some("wrk"));
         let how = serde_json::to_string(&StartedAs::of(&spec, false, MergeMode::Patch)).unwrap();
         assert!(!restored(saved(Some(how))).isolated);
         assert!(!restored(saved(None)).isolated);

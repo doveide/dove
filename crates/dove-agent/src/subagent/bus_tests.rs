@@ -742,19 +742,37 @@ fn a_database_from_before_preambles_were_saved_is_upgraded_in_place() {
         )
         .unwrap();
 
-    let lead = Hub::new().join_root(Some(sessions), Some("s1"), Arc::new(|_| {}));
+    let lead = Hub::new().join_root(Some(sessions.clone()), Some("s1"), Arc::new(|_| {}));
+    let sessions_check = sessions;
     let (old, _) = lead.saved("Old").unwrap();
     assert_eq!((old.task.as_str(), old.status.as_str()), ("write the parser", "done"), "its row is still read");
-    assert_eq!((old.preamble, old.peers), (None, None), "nothing was saved for it: a revival builds them");
-    // From now on an agent's preamble and peers are kept with its row.
-    let worker = lead.join_child("New", "worker", "m", None);
+    assert_eq!((old.preamble, old.peers, old.node), (None, None, None), "nothing was saved for it: a revival builds them");
+    // From now on an agent's preamble, peers and flow node are kept with its row.
+    let worker = lead.join_child("New", "worker", "m", Some("n3/alpha".into()));
     worker.record_start("worker", None, "write the lexer");
     worker.record_preamble("# Your role\nWrite the lexer.");
     assert!(worker.prompt_block().contains("Peers when you joined: nobody yet."));
     worker.finish("<agent-report from=\"New\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
     let (new, _) = lead.saved("New").unwrap();
     assert_eq!((new.preamble.as_deref(), new.peers.as_deref()), (Some("# Your role\nWrite the lexer."), Some("nobody yet")));
+    assert_eq!(new.node.as_deref(), Some("n3/alpha"));
+    let version: i64 = sessions_check.connection().pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    assert_eq!(version, 1, "adding `flock_agents.node` keeps SCHEMA_VERSION = 1");
     drop(lead);
+
+    // Reopening the session restores the persisted flow node both in
+    // `saved_agents` and on the bus's finished seat.
+    let reopened = Hub::new().join_root(Some(sessions_check), Some("s1"), Arc::new(|_| {}));
+    let (restored, _) = reopened.saved("New").unwrap();
+    assert_eq!(restored.node.as_deref(), Some("n3/alpha"));
+    let seen_node: Arc<Mutex<Option<Option<NodePath>>>> = Arc::default();
+    let capture = seen_node.clone();
+    reopened.set_reviver(Some(Arc::new(move |revive| {
+        *capture.lock().unwrap() = Some(revive.node);
+    })));
+    let _ = reopened.ask("New", "still there?", Duration::from_secs(5), &AbortSignal::default());
+    assert_eq!(seen_node.lock().unwrap().as_ref().and_then(|n| n.as_deref()), Some("n3/alpha"));
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
