@@ -594,8 +594,14 @@ impl DeferredActivations {
             items.into_iter().partition(|action| matches!(action, DeferredAction::DeliverResult { .. }));
         match gate {
             MergeGate::Clean => {
-                for action in results.into_iter().chain(rest) {
-                    self.run.run_deferred_clean(action.with_merge(merge.clone()));
+                let mut iter = results.into_iter().chain(rest);
+                while let Some(action) = iter.next() {
+                    if self.run.run_deferred_clean(action.with_merge(merge.clone())) {
+                        for skipped in iter {
+                            self.run.leave(skipped.entered_path());
+                        }
+                        break;
+                    }
                 }
             }
             MergeGate::Blocked(reason) => {
@@ -1320,8 +1326,10 @@ impl FlowRun {
     /// delegated siblings run here; for isolated copies, repo-level tool nodes
     /// (`Commit`, `OpenPullRequest`, `RunCommand`, `RunTests`, `Build`, …),
     /// joins, and downstream nodes are deferred until after `isolation.finish()`
-    /// merges into the main repository.
-    fn cont_fire(&self, cont: &mut Cont, from: &NodePath, port: &str, payload: &Payload) {
+    /// merges into the main repository. Returns `true` when a retry back-edge
+    /// actually executed so enclosing loops unwind without firing remaining
+    /// hops or output ports for the superseded attempt.
+    fn cont_fire(&self, cont: &mut Cont, from: &NodePath, port: &str, payload: &Payload) -> bool {
         for hop in self.ordered(self.hops(from, port)) {
             match hop.kind {
                 WireKind::Results => self.cont_deliver(cont, from, &hop, payload),
@@ -1337,7 +1345,9 @@ impl FlowRun {
                 WireKind::RunsNext => {
                     if hop.to == *cont.copy.node {
                         self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
-                        self.cont_retry(cont, from, &hop, payload);
+                        if self.cont_retry(cont, from, &hop, payload) {
+                            return true;
+                        }
                         continue;
                     }
                     let Some(node) = self.node(&hop.to) else { continue };
@@ -1346,6 +1356,7 @@ impl FlowRun {
                         // worktree and returns its result alongside the worker's.
                         if matches!(node.kind, NodeKind::Agent(_) | NodeKind::TeamLead(_))
                             && !cont.flow_run
+                            && hop.retry.is_none()
                             && Some(&hop.to) != self.compiled.entry.as_ref()
                             && !self.is_exec_join(&hop)
                         {
@@ -1362,7 +1373,9 @@ impl FlowRun {
                             self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                             let fires = self.exec(&hop.to, &hop.port, payload, cont.copy.cwd, cont.copy.abort);
                             for (out, payload) in fires {
-                                self.cont_fire(cont, &hop.to, &out, &payload);
+                                if self.cont_fire(cont, &hop.to, &out, &payload) {
+                                    return true;
+                                }
                             }
                             continue;
                         }
@@ -1378,14 +1391,18 @@ impl FlowRun {
                     }
                     self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     match &node.kind {
-                        NodeKind::Agent(_) | NodeKind::TeamLead(_) if !cont.flow_run && Some(&hop.to) != self.compiled.entry.as_ref() => {
+                        NodeKind::Agent(_) | NodeKind::TeamLead(_)
+                            if !cont.flow_run && hop.retry.is_none() && Some(&hop.to) != self.compiled.entry.as_ref() =>
+                        {
                             if !self.all_arrived(&hop, payload) {
                                 continue;
                             }
                             self.run_delegated_sibling(cont, &hop, payload);
                         }
                         NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => {
-                            self.next_with(&hop, payload, Some((from, &mut cont.deferred)), None)
+                            if self.next_with(&hop, payload, Some((from, &mut cont.deferred)), None) {
+                                return true;
+                            }
                         }
                         _ => match self.check_join_status(&hop, payload) {
                             JoinCheck::Waiting | JoinCheck::Blocked => continue,
@@ -1397,7 +1414,9 @@ impl FlowRun {
                             JoinCheck::NotAJoin => {
                                 let fires = self.exec(&hop.to, &hop.port, payload, cont.copy.cwd, cont.copy.abort);
                                 for (out, payload) in fires {
-                                    self.cont_fire(cont, &hop.to, &out, &payload);
+                                    if self.cont_fire(cont, &hop.to, &out, &payload) {
+                                        return true;
+                                    }
                                 }
                             }
                             JoinCheck::Ready(merges) => {
@@ -1406,7 +1425,9 @@ impl FlowRun {
                                 };
                                 let fires = self.exec(&hop.to, &hop.port, &routed, cont.copy.cwd, cont.copy.abort);
                                 for (out, payload) in fires {
-                                    self.cont_fire(cont, &hop.to, &out, &payload);
+                                    if self.cont_fire(cont, &hop.to, &out, &payload) {
+                                        return true;
+                                    }
                                 }
                             }
                         },
@@ -1414,6 +1435,7 @@ impl FlowRun {
                 }
             }
         }
+        false
     }
 
     /// Run a delegated sibling agent under the same parent (in the copy's cwd
@@ -1432,8 +1454,11 @@ impl FlowRun {
     }
 
     /// A runs-next wire back into the copy's own `start`: revive it with the
-    /// failure as its instruction, up to the wire's `retry`.
-    fn cont_retry(&self, cont: &mut Cont, from: &NodePath, hop: &Hop, payload: &Payload) {
+    /// failure as its instruction, up to the wire's `retry`. Returns `true`
+    /// when a retry actually executed (so the caller unwinds the superseded
+    /// attempt without firing any remaining hops or ports), or `false` when
+    /// the retry budget was already exhausted.
+    fn cont_retry(&self, cont: &mut Cont, from: &NodePath, hop: &Hop, payload: &Payload) -> bool {
         let allowed = hop.retry.unwrap_or(0);
         let title = self.title(from);
         let used = *cont.retries.get(&hop.wire).unwrap_or(&0);
@@ -1445,8 +1470,15 @@ impl FlowRun {
             };
             cont.notes.push(note.clone());
             self.fail(format!("{}: {note}", self.title(cont.copy.node)));
-            return;
+            return false;
         }
+        // Discard any deferred downstream actions and local deliveries recorded
+        // earlier in the superseded attempt; the revived attempt will run
+        // `cont_after` fresh.
+        for action in cont.deferred.drain(..) {
+            self.leave(action.entered_path());
+        }
+        cont.local_data.clear();
         cont.retries.insert(hop.wire.clone(), used + 1);
         let node = cont.copy.node.clone();
         self.set_node(&node, NodeState::Running, Some(format!("retry {} of {allowed}", used + 1)));
@@ -1460,17 +1492,20 @@ impl FlowRun {
             if cont.flow_run {
                 self.fail(format!("{}: {}", self.title(&node), first_line(&cont.result.output, "failed")));
             }
-            return;
+            return true;
         }
         let payload = Payload::from_result(&node, &cont.result);
         self.cont_after(cont, &node, &payload);
+        true
     }
 
     // ===== tokens =====
 
     /// `from`'s output `port` fires with `payload`: results first, then
-    /// work, then runs-next (each on a thread of its own).
-    pub(super) fn fire(&self, from: &NodePath, port: &str, payload: &Payload) {
+    /// work, then runs-next (each on a thread of its own). Returns `true`
+    /// when a retry back-edge actually executed so callers stop firing any
+    /// remaining hops or output ports for this attempt.
+    pub(super) fn fire(&self, from: &NodePath, port: &str, payload: &Payload) -> bool {
         let hops = self.ordered(self.hops(from, port));
         // When a single port fans out directly into >= 2 isolated agents via
         // `RunsNext` (e.g. `OnPrompt.then -> e1, e2`), coordinate their merges
@@ -1491,11 +1526,14 @@ impl FlowRun {
                 WireKind::RunsNext => {
                     self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     let ticket = if activates_isolated_exec(&hop) { exec_tickets.pop_front() } else { None };
-                    self.next_with(&hop, payload, None, ticket);
+                    if self.next_with(&hop, payload, None, ticket) {
+                        return true;
+                    }
                 }
                 WireKind::CanTalk => {}
             }
         }
+        false
     }
 
     /// Fan out a `Parallel { lanes }` node in canonical lane order `0..lanes-1`,
@@ -1550,9 +1588,10 @@ impl FlowRun {
         self.compiled.agent(path).is_some_and(|agent| agent.def.isolated)
     }
 
-    /// A runs-next token reaches `hop.to`.
-    fn next(&self, hop: &Hop, payload: &Payload) {
-        self.next_with(hop, payload, None, None);
+    /// A runs-next token reaches `hop.to`. Returns `true` when a retry
+    /// back-edge actually executed.
+    fn next(&self, hop: &Hop, payload: &Payload) -> bool {
+        self.next_with(hop, payload, None, None)
     }
 
     fn next_with(
@@ -1561,16 +1600,23 @@ impl FlowRun {
         payload: &Payload,
         deferred: Option<(&NodePath, &mut Vec<DeferredAction>)>,
         ticket: Option<LaneMergeTicket>,
-    ) {
+    ) -> bool {
         if Some(&hop.to) == self.compiled.entry.as_ref() {
             if hop.retry.is_some() && self.lock().entry.is_some() {
-                self.entry_retry(hop, payload);
-                return;
+                if self.entry_retry(hop, payload) {
+                    if let Some((_, deferred)) = deferred {
+                        for action in deferred.drain(..) {
+                            self.leave(action.entered_path());
+                        }
+                    }
+                    return true;
+                }
+                return false;
             }
             let work = self.lock().work.get(&hop.to).cloned();
             let arrived = if payload.conflict { payload.clone() } else { work.unwrap_or_else(|| payload.clone()) };
             self.entry_arrive(&hop.to, arrived);
-            return;
+            return false;
         }
         if hop.retry.is_some() {
             // A back-edge outside its copy's continuation: the node runs
@@ -1587,27 +1633,31 @@ impl FlowRun {
                     && let Some(from) = payload.from.clone()
                 {
                     // "After that: go on": the check's other way out, as if it passed.
-                    self.fire(&from, "yes", payload);
-                    return;
+                    return self.fire(&from, "yes", payload);
                 }
                 let from = payload.from.as_ref().map_or_else(String::new, |from| self.title(from));
                 self.fail(format!("{}: {from} no — gave up after {allowed} retries", self.title(&hop.to)));
-                return;
+                return false;
             }
             let from = payload.from.as_ref().map_or_else(|| "a check".to_owned(), |from| self.title(from));
             let retry = Payload { text: retry_instruction(&from, payload), ..payload.clone() };
             match deferred {
-                Some((src, deferred)) => self.defer_activate(deferred, src.clone(), hop.to.clone(), "retry".to_owned(), retry),
+                Some((src, deferred)) => {
+                    for action in deferred.drain(..) {
+                        self.leave(action.entered_path());
+                    }
+                    self.defer_activate(deferred, src.clone(), hop.to.clone(), "retry".to_owned(), retry);
+                }
                 None => self.activate_with_ticket(hop.to.clone(), "retry".to_owned(), retry, ticket),
             }
-            return;
+            return true;
         }
         let payload = match self.check_join_status(hop, payload) {
-            JoinCheck::Waiting | JoinCheck::Blocked => return,
+            JoinCheck::Waiting | JoinCheck::Blocked => return false,
             JoinCheck::NotAJoin => payload.clone(),
             JoinCheck::Ready(merges) => {
                 let Some(routed) = self.route_exec_join_conflicts(&hop.to, &merges, payload) else {
-                    return;
+                    return false;
                 };
                 if self.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::Branch { .. })) {
                     self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(routed.clone());
@@ -1619,6 +1669,7 @@ impl FlowRun {
             Some((src, deferred)) => self.defer_activate(deferred, src.clone(), hop.to.clone(), hop.port.clone(), payload),
             None => self.activate_with_ticket(hop.to.clone(), hop.port.clone(), payload, ticket),
         }
+        false
     }
 
     /// Whether `hop` is a non-retry `RunsNext` wire entering a parallel join
@@ -1792,8 +1843,8 @@ impl FlowRun {
 
     /// A back-edge into the entry agent after its turn: the chat's agent
     /// takes another turn of this run with the check's output, up to the
-    /// wire's `retry`.
-    fn entry_retry(&self, hop: &Hop, payload: &Payload) {
+    /// wire's `retry`. Returns `true` when a retry was actually scheduled.
+    fn entry_retry(&self, hop: &Hop, payload: &Payload) -> bool {
         let allowed = hop.retry.unwrap_or(0);
         let from = payload.from.as_ref().map_or_else(|| "a check".to_owned(), |from| self.title(from));
         let used = {
@@ -1808,18 +1859,19 @@ impl FlowRun {
                 self.title(&hop.to),
                 if allowed == 1 { "retry" } else { "retries" }
             ));
-            return;
+            return false;
         }
         {
             let mut state = self.lock();
             if state.entry_busy {
-                return;
+                return false;
             }
             state.entry_busy = true;
             state.entry_retry = Some(retry_instruction(&from, payload));
         }
         self.set_node(&hop.to, NodeState::Running, Some(format!("retry {used} of {allowed}")));
         (self.cx.wake)();
+        true
     }
 
     /// Record a cleanly merged isolated worker's changes (`Some(bytes)` for
@@ -2106,70 +2158,84 @@ impl FlowRun {
         deferred.push(DeferredAction::DeliverResult { from, hop, payload });
     }
 
-    /// Execute one deferred post-merge action after a clean merge.
-    fn run_deferred_clean(&self, action: DeferredAction) {
+    /// Execute one deferred post-merge action after a clean merge. Returns
+    /// `true` when the action took a retry back-edge so callers skip any
+    /// remaining deferred actions from the superseded attempt.
+    fn run_deferred_clean(&self, action: DeferredAction) -> bool {
         match action {
             DeferredAction::DeliverResult { hop, payload, .. } => {
                 self.deliver(&hop, &payload);
                 self.leave(&hop.to);
+                false
             }
             DeferredAction::GiveWork { hop, payload, .. } => {
                 self.give_work(&hop, &payload);
                 self.leave(&hop.to);
+                false
             }
             DeferredAction::Activate { node, port, payload, .. } => {
                 self.spawn_entered_with_ticket(node, port, payload, None);
+                false
             }
             DeferredAction::RunsNext { from, port, hop, payload, sync_tool } => {
                 let is_entry = Some(&hop.to) == self.compiled.entry.as_ref();
                 if is_entry || hop.retry.is_some() {
                     self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &payload), &payload);
-                    self.next(&hop, &payload);
+                    let retried = self.next(&hop, &payload);
                     self.leave(&hop.to);
-                    return;
+                    return retried;
                 }
                 match self.check_join_status(&hop, &payload) {
                     JoinCheck::Blocked => {
                         self.leave(&hop.to);
+                        false
                     }
                     JoinCheck::Waiting => {
                         self.pulse(&hop, Pulse::Token, self.token_label(&from, &port, &payload), &payload);
                         self.leave(&hop.to);
+                        false
                     }
-                    JoinCheck::NotAJoin => {
-                        self.run_deferred_runs_next(&from, &port, hop, payload, sync_tool);
-                    }
+                    JoinCheck::NotAJoin => self.run_deferred_runs_next(&from, &port, hop, payload, sync_tool),
                     JoinCheck::Ready(merges) => {
                         let Some(routed) = self.route_exec_join_conflicts(&hop.to, &merges, &payload) else {
                             self.leave(&hop.to);
-                            return;
+                            return false;
                         };
                         if self.node(&hop.to).is_some_and(|n| matches!(n.kind, NodeKind::Branch { .. })) {
                             self.lock().data.entry((hop.to.clone(), "value".to_owned())).or_default().push(routed.clone());
                         }
-                        self.run_deferred_runs_next(&from, &port, hop, routed, sync_tool);
+                        self.run_deferred_runs_next(&from, &port, hop, routed, sync_tool)
                     }
                 }
             }
         }
     }
 
-    fn run_deferred_runs_next(&self, from: &NodePath, port: &str, hop: Hop, payload: Payload, sync_tool: bool) {
+    fn run_deferred_runs_next(&self, from: &NodePath, port: &str, hop: Hop, payload: Payload, sync_tool: bool) -> bool {
         self.pulse(&hop, Pulse::Token, self.token_label(from, port, &payload), &payload);
         if sync_tool {
             let cwd = self.cx.cwd.clone();
             let ran = catch_unwind(AssertUnwindSafe(|| {
                 for (out, payload) in self.exec(&hop.to, &hop.port, &payload, &cwd, &self.abort) {
-                    self.fire(&hop.to, &out, &payload);
+                    if self.fire(&hop.to, &out, &payload) {
+                        return true;
+                    }
                 }
+                false
             }));
-            if ran.is_err() {
-                self.set_node(&hop.to, NodeState::Failed("crashed".into()), None);
-                self.fail(format!("{} crashed", self.title(&hop.to)));
-            }
+            let retried = match ran {
+                Ok(retried) => retried,
+                Err(_) => {
+                    self.set_node(&hop.to, NodeState::Failed("crashed".into()), None);
+                    self.fail(format!("{} crashed", self.title(&hop.to)));
+                    false
+                }
+            };
             self.leave(&hop.to);
+            retried
         } else {
             self.spawn_entered_with_ticket(hop.to, hop.port, payload, None);
+            false
         }
     }
 
@@ -2256,7 +2322,9 @@ impl FlowRun {
             let cwd = run.cx.cwd.clone();
             let ran = catch_unwind(AssertUnwindSafe(|| {
                 for (out, payload) in run.exec_with_ticket(&node, &port, &payload, &cwd, &run.abort, ticket) {
-                    run.fire(&node, &out, &payload);
+                    if run.fire(&node, &out, &payload) {
+                        break;
+                    }
                 }
             }));
             if ran.is_err() {
@@ -3701,16 +3769,18 @@ impl FlowRun {
             .collect()
     }
 
-    /// Results first, then work, then runs-next: a node a token starts reads
-    /// what came with it.
+    /// Results first, then work, then runs-next (retry back-edges before
+    /// non-retry wires on the same port): a node a token starts reads what
+    /// came with it, and a retry preempts sibling fallback wires.
     fn ordered(&self, mut hops: Vec<Hop>) -> Vec<Hop> {
-        let rank = |kind: WireKind| match kind {
+        let rank = |hop: &Hop| match hop.kind {
             WireKind::Results => 0,
             WireKind::HandsWorkTo => 1,
-            WireKind::RunsNext => 2,
-            WireKind::CanTalk => 3,
+            WireKind::RunsNext if hop.retry.is_some() => 2,
+            WireKind::RunsNext => 3,
+            WireKind::CanTalk => 4,
         };
-        hops.sort_by_key(|hop| rank(hop.kind));
+        hops.sort_by_key(rank);
         hops
     }
 
