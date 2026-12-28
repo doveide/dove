@@ -5693,3 +5693,383 @@ fn nested_cont_retry_unwinds_enclosing_run_tests_then() {
     assert_eq!(pulses("w_then"), 1, "RunTests.then must pulse once");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Issue #915: sending a new prompt while an entry-mode flow's post-entry node
+/// is still running must queue the prompt until Run 1 settles rather than
+/// overlapping or orphaning Run 1, then automatically start Run 2 once Run 1
+/// finishes.
+#[test]
+fn entry_post_run_queues_follow_up_prompt_until_first_run_settles() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let last = user_texts(ctx).last().cloned().unwrap_or_default();
+        answer(&format!("Lead handled: {last}"))
+    };
+    let flow = small_flow(
+        "Entry post cmd",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Leads." },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Post check", "command": "post {task}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("lead", "then"), ("c", "run")),
+            wire("w4", "runsNext", ("c", "then"), ("r", "report")),
+        ]),
+    );
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    setup.bash = Arc::new(move |_args, n| {
+        if n == 1
+            && let Some(tx) = entered.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        (true, format!("post ok #{n}"))
+    });
+    let mut h = Harness::start(setup);
+    h.prompt("first");
+    h.until("entry agent finished", |event| matches!(event, Event::Status(Status::Done)));
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("Run 1 post-entry command started");
+
+    // While Run 1's post-entry node is running, Prompt 2 must queue instead of
+    // starting an overlapping run.
+    h.prompt("second");
+    let deferred = h.until("Prompt 2 deferred to next run", |event| matches!(event, Event::Deferred(_)));
+    assert!(matches!(&deferred, Event::Deferred(Deferred::NextRun { text }) if text == "second"), "{deferred:?}");
+    let starts_before = h.flow().iter().filter(|event| matches!(event, FlowEvent::RunStarted { .. })).count();
+    let finishes_before = h.flow().iter().filter(|event| matches!(event, FlowEvent::RunFinished { .. })).count();
+    assert_eq!((starts_before, finishes_before), (1, 0), "Run 2 must not start while Run 1 post-entry is active");
+    assert!(
+        !h.requests().iter().any(|ctx| user_texts(ctx).iter().any(|text| text.contains("second"))),
+        "Prompt 2 must not reach the model before Run 1 settles"
+    );
+
+    // Releasing Run 1's post-entry step must settle Run 1 and automatically
+    // wake the loop to run Prompt 2 as Run 2.
+    release_tx.send(()).unwrap();
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+
+    let lifecycle: Vec<(&str, String)> = h
+        .flow()
+        .into_iter()
+        .filter_map(|event| match event {
+            FlowEvent::RunStarted { run, .. } => Some(("start", run.to_string())),
+            FlowEvent::RunFinished { run, outcome, .. } => {
+                assert_eq!(outcome, RunOutcome::Success);
+                Some(("finish", run.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lifecycle.len(), 4, "{lifecycle:?}");
+    assert_eq!(lifecycle[0].0, "start");
+    assert_eq!(lifecycle[1], ("finish", lifecycle[0].1.clone()), "Run 1 must finish before Run 2 starts: {lifecycle:?}");
+    assert_eq!(lifecycle[2].0, "start");
+    assert_ne!(lifecycle[0].1, lifecycle[2].1, "Run 2 must have its own run id");
+    assert_eq!(lifecycle[3], ("finish", lifecycle[2].1.clone()));
+
+    let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(commands[0].contains("first") && commands[1].contains("second"), "{commands:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #915: queueing `SetFlow` and a new prompt while an entry-mode flow's
+/// post-entry agent is running must not mutate Flow 1 mid-run; Flow 2 installs
+/// only after Run 1 finishes, and then Prompt 2 runs on Flow 2.
+#[test]
+fn entry_post_run_defers_set_flow_and_prompt_without_mutating_active_run() {
+    let (post_entered_tx, post_entered_rx) = std::sync::mpsc::channel();
+    let (post_release_tx, post_release_rx) = std::sync::mpsc::channel();
+    let post_entered = Mutex::new(Some(post_entered_tx));
+    let post_release = Mutex::new(Some(post_release_rx));
+
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if has_tool(ctx, "yield") {
+            if let Some(tx) = post_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+                if let Some(rx) = post_release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            return tool("yield", json!({ "result": "Post worker done." }));
+        }
+        let last = user_texts(ctx).last().cloned().unwrap_or_default();
+        answer(&format!("Lead answered: {last}"))
+    };
+    let flow1 = small_flow(
+        "Flow One",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Flow One lead." },
+            { "id": "post", "at": [0, 0], "kind": "agent", "role": "PostWorker", "model": "anthropic/claude-opus-5-5", "purpose": "Runs after lead." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("lead", "then"), ("post", "start")),
+            wire("w4", "results", ("lead", "result"), ("post", "inputs")),
+            wire("w5", "runsNext", ("post", "then"), ("r", "report")),
+        ]),
+    );
+    let flow2 = small_flow(
+        "Flow Two Next",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Flow Two solo instructions." },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("lead", "then"), ("r", "report")),
+        ]),
+    );
+
+    let dir = flows_dir();
+    let flow1_path = write_flow(&dir, &flow1);
+    let flow2_path = write_flow(&dir, &flow2);
+    let mut setup = Setup::new(FlowChoice::File(flow1_path), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+
+    h.prompt("first");
+    h.until("entry done", |event| matches!(event, Event::Status(Status::Done)));
+    post_entered_rx.recv_timeout(Duration::from_secs(10)).expect("Run 1 post-entry worker started");
+
+    // Queue a flow switch AND a follow-up prompt while PostWorker still runs.
+    h.send(Command::SetFlow { flow: FlowChoice::File(flow2_path) });
+    h.until("deferred flow notice", |event| {
+        matches!(
+            event,
+            Event::ItemAdded(Item::Notice { level: NoticeLevel::Info, text, .. })
+                if text == "Will switch to ‘Flow Two Next’ after this turn."
+        )
+    });
+    h.prompt("second");
+    h.until("Prompt 2 deferred", |event| matches!(event, Event::Deferred(Deferred::NextRun { text }) if text == "second"));
+
+    assert!(
+        !h.flow().iter().any(|event| matches!(event, FlowEvent::Loaded { name, .. } if name == "Flow Two Next")),
+        "Flow Two Next must not load while Run 1's post-entry worker still runs"
+    );
+    assert_eq!(
+        h.flow().iter().filter(|event| matches!(event, FlowEvent::RunStarted { .. })).count(),
+        1,
+        "Run 2 must not start before Run 1 settles"
+    );
+
+    post_release_tx.send(()).unwrap();
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+
+    let events = h.flow();
+    let idx = |pred: &dyn Fn(&FlowEvent) -> bool| events.iter().position(pred).expect("expected flow event");
+    let r1_start = idx(&|e| matches!(e, FlowEvent::RunStarted { .. }));
+    let r1_finish = idx(&|e| matches!(e, FlowEvent::RunFinished { .. }));
+    let f2_loaded = idx(&|e| matches!(e, FlowEvent::Loaded { name, .. } if name == "Flow Two Next"));
+    let r2_start = events.iter().rposition(|e| matches!(e, FlowEvent::RunStarted { .. })).unwrap();
+    let r2_finish = events.iter().rposition(|e| matches!(e, FlowEvent::RunFinished { .. })).unwrap();
+    assert!(
+        r1_start < r1_finish && r1_finish < f2_loaded && f2_loaded < r2_start && r2_start < r2_finish,
+        "expected Run 1 finish -> Flow Two load -> Run 2 start/finish, got: {events:#?}"
+    );
+
+    let second_req = h
+        .requests()
+        .into_iter()
+        .find(|ctx| !has_tool(ctx, "yield") && !is_summary(ctx) && user_texts(ctx).iter().any(|text| text.contains("second")))
+        .expect("Prompt 2 ran on Flow Two Next");
+    assert!(
+        second_req.system.iter().any(|block| block.contains("Flow Two solo instructions.")),
+        "Prompt 2 must run with Flow Two Next instructions: {:?}",
+        second_req.system
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #915: `Command::Fire` arriving while an entry-mode flow's post-entry
+/// step is still running must queue until Run 1 settles rather than starting an
+/// overlapping run.
+#[test]
+fn entry_post_run_queues_fire_trigger_until_first_run_settles() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        answer("Entry done.")
+    };
+    let flow = small_flow(
+        "Entry post fire",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "s", "at": [0, 0], "kind": "onFileSave", "pattern": "**/*.rs" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Leads." },
+            { "id": "c1", "at": [0, 0], "kind": "runCommand", "title": "Post entry", "command": "post-entry {task}" },
+            { "id": "c2", "at": [0, 0], "kind": "runCommand", "title": "On save", "command": "on-save {task}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("lead", "then"), ("c1", "run")),
+            wire("w4", "runsNext", ("c1", "then"), ("r", "report")),
+            wire("w5", "runsNext", ("s", "then"), ("c2", "run")),
+            wire("w6", "runsNext", ("c2", "then"), ("r", "report")),
+        ]),
+    );
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    setup.bash = Arc::new(move |args, _| {
+        let cmd = args["command"].as_str().unwrap_or("");
+        if cmd.starts_with("post-entry")
+            && let Some(tx) = entered.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        (true, format!("ran {cmd}"))
+    });
+    let mut h = Harness::start(setup);
+    h.prompt("build");
+    h.until("entry done", |event| matches!(event, Event::Status(Status::Done)));
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("Run 1 post-entry command started");
+
+    // Fire the file-save trigger while Run 1's post-entry command is still active.
+    h.send(Command::Fire {
+        trigger: "s".into(),
+        payload: TriggerPayload { text: "lib.rs".into(), files: vec!["src/lib.rs".into()], data: None },
+    });
+    // Send a prompt behind it so we have a deterministic synchronization event
+    // proving the idle loop already processed `Command::Fire` before release.
+    h.prompt("after");
+    h.until("after deferred", |event| matches!(event, Event::Deferred(Deferred::NextRun { text }) if text == "after"));
+    assert_eq!(
+        h.flow().iter().filter(|event| matches!(event, FlowEvent::RunStarted { .. })).count(),
+        1,
+        "Command::Fire must not start while Run 1 post-entry is active"
+    );
+    assert!(
+        !h.bash.lock().unwrap().iter().any(|(args, _)| args["command"].as_str().unwrap_or("").starts_with("on-save")),
+        "on-save trigger must not run concurrently with Run 1"
+    );
+
+    release_tx.send(()).unwrap();
+    assert_eq!(h.until_finished(3), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Run 1 (prompt), Run 2 (queued prompt "after"), Run 3 (queued fire "s")
+    // must execute strictly sequentially without overlap.
+    let mut open: Option<String> = None;
+    let mut triggers = Vec::new();
+    for event in h.flow() {
+        match event {
+            FlowEvent::RunStarted { run, trigger, .. } => {
+                assert!(open.is_none(), "overlapping run {run} started while {open:?} still active");
+                open = Some(run.to_string());
+                triggers.push(trigger.to_string());
+            }
+            FlowEvent::RunFinished { run, outcome, .. } => {
+                assert_eq!(open.as_deref(), Some(&*run), "unexpected finish for {run}");
+                assert_eq!(outcome, RunOutcome::Success);
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    assert!(open.is_none());
+    assert_eq!(triggers, ["p", "p", "s"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #915: `Command::Cancel` during an entry-mode flow's post-entry step
+/// stops Run 1 cleanly, withdraws pending approvals, flushes queued prompts
+/// without starting Run 2, and leaves the session ready for a subsequent prompt.
+#[test]
+fn entry_post_run_cancel_stops_active_post_entry_node_cleanly() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let last = user_texts(ctx).last().cloned().unwrap_or_default();
+        answer(&format!("Lead answered: {last}"))
+    };
+    let flow = small_flow(
+        "Entry post cancel",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Leads." },
+            { "id": "k", "at": [0, 0], "kind": "askMeFirst", "question": "Deploy build?" },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Deploy", "command": "deploy {task}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("lead", "then"), ("k", "ask")),
+            wire("w4", "runsNext", ("k", "approved"), ("c", "run")),
+            wire("w5", "runsNext", ("c", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+
+    h.prompt("first");
+    h.until("entry done", |event| matches!(event, Event::Status(Status::Done)));
+    let Event::ApprovalRequested(ask) = h.until("post-entry AskMeFirst", |event| matches!(event, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    assert_eq!(ask.title, "Deploy build?");
+
+    // Queue Prompt 2 while waiting on post-entry AskMeFirst, then press Stop.
+    h.prompt("queued-before-stop");
+    h.until("Prompt 2 deferred", |event| matches!(event, Event::Deferred(Deferred::NextRun { text }) if text == "queued-before-stop"));
+    h.send(Command::Cancel);
+
+    h.until("AskMeFirst withdrawn", |event| matches!(event, Event::ApprovalResolved { id } if *id == ask.id));
+    assert_eq!(h.until_finished(1), RunOutcome::Stopped, "{:#?}", h.flow());
+    assert!(
+        h.seen.iter().any(|event| matches!(event, Event::Deferred(Deferred::Unread { messages: 1 }))),
+        "Cancel must flush queued prompts as unread rather than running them"
+    );
+    assert!(h.bash.lock().unwrap().is_empty(), "Deploy command must not run after Cancel");
+
+    // A fresh prompt after Cancel starts Run 2 cleanly and succeeds once approved.
+    h.prompt("fresh");
+    let Event::ApprovalRequested(ask2) =
+        h.until("second AskMeFirst", |event| matches!(event, Event::ApprovalRequested(a) if a.id != ask.id))
+    else {
+        unreachable!()
+    };
+    h.send(Command::Respond { approval: ask2.id.clone(), option: "approve".into() });
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+    assert_eq!(h.bash.lock().unwrap().len(), 1, "Deploy command ran once for the approved run");
+    let _ = std::fs::remove_dir_all(dir);
+}

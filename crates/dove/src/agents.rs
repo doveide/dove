@@ -1840,11 +1840,19 @@ impl AgentSession {
         matches!(self.status, Status::Working | Status::NeedsYou)
     }
 
-    /// A new prompt would wait: a turn runs, the context is being
-    /// compacted, or a prompt was just sent and its turn has not started.
-    /// A lead held for its agents ([`Self::is_held`]) takes it at once.
+    /// Whether this session's Flock flow has a live (unsettled) run.
+    pub fn has_live_flow_run(&self) -> bool {
+        !matches!(self.status, Status::Failed(_) | Status::Exited | Status::Interrupted)
+            && self.flow.as_ref().is_some_and(FlowView::running)
+    }
+
+    /// A new prompt would wait: a turn runs, a flow run is still active
+    /// (such as post-entry steps running after the entry agent finished),
+    /// the context is being compacted, or a prompt was just sent and its
+    /// turn has not started. A lead held for its agents ([`Self::is_held`])
+    /// takes it at once.
     pub fn is_busy(&self) -> bool {
-        (self.is_working() && !self.held) || self.compacting.is_some() || self.prompt_pending
+        ((self.is_working() || self.has_live_flow_run()) && !self.held) || self.compacting.is_some() || self.prompt_pending
     }
 
     /// Its own turn is over and it holds for the agents it started: still
@@ -5693,5 +5701,73 @@ pub(crate) mod tests {
         );
         assert_eq!(s.run_messages().len(), 1);
         assert_eq!(s.run_messages()[0].body, "run 2 message");
+    }
+
+    #[test]
+    fn a_live_post_entry_flow_keeps_session_busy_and_pumps_queue_on_run_finished() {
+        let (mut session, sent) = live_session();
+        let loaded = Event::Flow(FlowEvent::Loaded {
+            flow: "entry-post".into(),
+            name: "Entry post".into(),
+            rev: 1,
+            chosen_by: dove_agents::ChosenBy::Project,
+            file: "".into(),
+        });
+        let started = |run: &str| Event::Flow(FlowEvent::RunStarted { run: run.into(), trigger: "p".into(), at: 0, budget_usd: None });
+        let finished = |run: &str, outcome: dove_agents::RunOutcome| {
+            Event::Flow(FlowEvent::RunFinished { run: run.into(), outcome, cost_usd: 0.0, duration_ms: 10, files: None })
+        };
+
+        deliver(&mut session, vec![loaded, Event::Status(Status::Idle)]);
+        session.submit_core("first".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["prompt first"]);
+        deliver(&mut session, vec![Event::Status(Status::Working), started("r1")]);
+
+        // Held for subagents still allows immediate chat messages.
+        deliver(&mut session, vec![Event::Held(true)]);
+        assert!(session.is_held() && session.has_live_flow_run() && !session.is_busy());
+        deliver(&mut session, vec![Event::Held(false)]);
+
+        // Entry agent finishes (`Status::Done`) while post-entry steps keep `r1` live.
+        deliver(&mut session, vec![Event::Status(Status::Done)]);
+        assert!(!session.is_working());
+        assert!(session.has_live_flow_run());
+        assert!(session.is_busy(), "live post-entry flow run must keep session busy");
+
+        // New prompts and steers queue while post-entry steps run.
+        session.submit_core("second".into(), Vec::new());
+        session.steer_core("urgent".into(), Vec::new());
+        assert!(sent_texts(&sent).is_empty(), "prompts must wait for the live flow run to finish");
+        let queued: Vec<&str> = session.queue().iter().map(|q| q.text.as_str()).collect();
+        assert_eq!(queued, ["urgent", "second"]);
+
+        // Once RunFinished arrives, the session stops being busy and pumps the front prompt.
+        deliver(&mut session, vec![finished("r1", dove_agents::RunOutcome::Success)]);
+        assert!(!session.has_live_flow_run());
+        assert_eq!(sent_texts(&sent), ["prompt urgent"]);
+        assert_eq!(session.queue().len(), 1);
+
+        // Post-entry AskMeFirst approval resolved optimistically sets `Working`
+        // without a turn; `RunFinished` settles status back to `Done`.
+        deliver(&mut session, vec![Event::Status(Status::Working), started("r2"), Event::Status(Status::Done)]);
+        deliver(
+            &mut session,
+            vec![Event::ApprovalRequested(Approval {
+                id: "ask-1".into(),
+                request: None,
+                expires_at: None,
+                title: "Deploy?".into(),
+                detail: None,
+                tool: None,
+                options: vec![ApprovalOption { id: "approve".into(), label: "Approve".into(), kind: ApprovalKind::AllowOnce }],
+            })],
+        );
+        assert_eq!(session.status(), &Status::NeedsYou);
+        deliver(&mut session, vec![Event::ApprovalResolved { id: "ask-1".into() }]);
+        assert_eq!(session.status(), &Status::Working);
+        deliver(&mut session, vec![finished("r2", dove_agents::RunOutcome::Success)]);
+        assert_eq!(session.status(), &Status::Done, "post-entry RunFinished must settle optimistic Working status");
+        assert_eq!(sent_texts(&sent), ["prompt second"]);
+        assert!(session.queue().is_empty());
     }
 }

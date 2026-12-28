@@ -35,7 +35,7 @@ use gpui_kit::*;
 pub use runs_view::{RunsView, open_live_run, open_run};
 
 use crate::{
-    agents::{AgentSession, AgentStore, RunView, is_running},
+    agents::{AgentSession, AgentStore, RunView},
     tasks,
     theme::Tokens,
 };
@@ -81,6 +81,9 @@ pub(crate) fn is_run_live(session: &AgentSession, run: &RunView) -> bool {
 
 /// The run `session` goes on with now, and the id of its flow.
 fn live_run(session: &AgentSession) -> Option<(&Arc<str>, &RunView)> {
+    if !session.has_live_flow_run() {
+        return None;
+    }
     let flow = session.flow()?;
     flow.run.as_ref().filter(|run| is_run_live(session, run)).map(|run| (&flow.id, run))
 }
@@ -95,14 +98,14 @@ pub fn live_run_of(id: &str, cx: &App) -> Option<String> {
 
 /// The id of the flow `session` counts as a running task of, on the Flows
 /// page of the project at `root` (none: every project's): it goes on with a
-/// run, at work or waiting on you, in the project or one of its task
-/// worktrees. A `/btw` side thread is no task, and a session that failed or
-/// closed runs nothing, whatever its run last said.
+/// run, at work or waiting on you (including post-entry steps after the entry
+/// agent finished), in the project or one of its task worktrees. A `/btw`
+/// side thread is no task, and a session that failed or closed runs nothing,
+/// whatever its run last said.
 pub fn running_flow<'a>(session: &'a AgentSession, root: Option<&Path>) -> Option<&'a Arc<str>> {
     let (flow, _) = live_run(session)?;
-    let at_it = is_running(session.status()) || session.approval().is_some();
     let ours = || root.is_none_or(|root| tasks::in_project(root)(session.cwd()));
-    (at_it && !session.is_unpromoted_side_thread() && ours()).then_some(flow)
+    (!session.is_unpromoted_side_thread() && ours()).then_some(flow)
 }
 
 /// The open session whose chat is `id` (a run's task).
@@ -331,6 +334,26 @@ pub(crate) mod tests {
         let thread = SideThread { root_session_id: Some("root".into()), forked_items: 0, forked_messages: 0, promoted: false };
         apply(&mut side, vec![Event::SideThread(thread), loaded("f"), Event::Status(Status::Working), started("r1")]);
         assert!(running_flow(&side, None).is_none());
+
+        let mut closed = session_in("/work/demo");
+        apply(&mut closed, vec![loaded("f"), Event::Status(Status::Working), started("r1")]);
+        apply(&mut closed, vec![Event::Exited { code: None, error: None }]);
+        assert!(running_flow(&closed, None).is_none(), "a closed session runs no flow");
+    }
+
+    #[test]
+    fn an_entry_flow_stays_running_while_post_entry_steps_run_after_done() {
+        let root = Path::new("/work/demo");
+        let mut task = session_in("/work/demo");
+        let of = |task: &AgentSession| running_flow(task, Some(root)).map(ToString::to_string);
+        apply(&mut task, vec![loaded("post-entry"), Event::Status(Status::Working), started("r1")]);
+        assert_eq!(of(&task).as_deref(), Some("post-entry"));
+        // Entry agent finished and emitted Done, while post-entry steps still run.
+        apply(&mut task, vec![Event::Status(Status::Done)]);
+        assert_eq!(of(&task).as_deref(), Some("post-entry"), "post-entry run must stay listed until RunFinished");
+        // Once the run finishes, it drops from running flows.
+        apply(&mut task, vec![ended("r1")]);
+        assert_eq!(of(&task), None);
     }
 
     #[test]
