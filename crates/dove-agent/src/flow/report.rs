@@ -281,7 +281,7 @@ pub(super) fn light(run: &FlowRun, system: &str, user: &str, abort: &AbortSignal
 /// [`light`] on the model `selector` names (blank: the light one).
 pub(super) fn light_as(run: &FlowRun, selector: &str, system: &str, user: &str, abort: &AbortSignal) -> Result<String, String> {
     let shared = &run.cx.shared;
-    let anchor = run.spawner.get().and_then(|spawner| spawner.model.clone());
+    let anchor = run.cx.model.clone();
     let picked = Some(selector.trim())
         .filter(|selector| !selector.is_empty())
         .and_then(|selector| shared.resolve_model_for(selector, anchor.as_ref()));
@@ -466,7 +466,7 @@ fn deliver(run: &FlowRun, dest: &Destination, vars: &Vars) {
         .map(str::to_owned)
         .unwrap_or_else(|| Json::Object(args.clone()).to_string());
     let name = mcp_tool_name(&dest.server, &dest.tool);
-    let policy = run.spawner.get().map_or_else(|| run.cx.shared.settings.approval.clone(), |spawner| spawner.policy.clone());
+    let policy = &run.cx.policy;
     let reported = |ok: bool, preview: bool, detail: String| {
         run.event(FlowEvent::Reported { run: run.id.clone(), destination: label.clone(), ok, preview, detail });
     };

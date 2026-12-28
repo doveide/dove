@@ -25,18 +25,19 @@ use std::{
 
 use dove_agent_model::{BudgetState, Event, FlowEvent, NodeState, Pulse, RunOutcome};
 use dove_flow::{Graph, Node, NodeKind, WireKind};
-use dove_llm::{AbortSignal, Json};
+use dove_llm::{AbortSignal, Json, Model};
 
 use super::{Admission, Budget, Compiled, Gates, NodePath, RunId, RunMode, SeatHandle, control, report, tool_nodes};
 use crate::{
     agent_loop::{Emit, now_ms},
+    approval::ApprovalPolicy,
     runtime::Shared,
     subagent::{
         TaskResult,
         isolation::{LaneMergeOutcome, LaneMergeStatus, LaneMergeTicket, OrderedMergeGroup},
         registry::{Desk, Spawner},
     },
-    tools::yield_,
+    tools::{EditStore, Scratch, yield_},
 };
 
 /// How often `Spend` may go out per run (≤ 4/s).
@@ -121,6 +122,17 @@ pub(crate) struct RunCx {
     pub post: bool,
     /// The session's project folder.
     pub cwd: PathBuf,
+    /// The session's live approval policy (mode and grants), used by tool
+    /// nodes and report delivery even when `max_depth: 0` leaves no spawner.
+    pub policy: ApprovalPolicy,
+    /// The session's current model, anchoring light-model requests.
+    pub model: Option<Model>,
+    /// The session's edit snapshots store for tool nodes.
+    pub snapshots: Arc<EditStore>,
+    /// The session's artifacts directory for tool nodes.
+    pub artifacts_dir: PathBuf,
+    /// The session's scratch directory for tool nodes.
+    pub scratch: Arc<Scratch>,
     /// Tells the session's agent loop that the run moved on (the entry was
     /// reached, the run finished).
     pub wake: Arc<dyn Fn() + Send + Sync>,
@@ -787,9 +799,12 @@ impl FlowRun {
     }
 
     /// Emit `FlowEvent::RunStarted` and move the first tokens; `spawner`
-    /// starts the agents the flow itself runs.
-    pub fn start(self: &Arc<Self>, spawner: Spawner) {
-        let _ = self.spawner.set(spawner);
+    /// starts the agents the flow itself runs (`None` when nesting depth
+    /// forbids starting nested agents, e.g. `max_depth: 0`).
+    pub fn start(self: &Arc<Self>, spawner: Option<Spawner>) {
+        if let Some(spawner) = spawner {
+            let _ = self.spawner.set(spawner);
+        }
         if self.base.get().is_none() {
             self.measure_from(None);
         }
@@ -918,8 +933,10 @@ impl FlowRun {
     /// off (entry mode): it starts at the entry agent. The trigger and the
     /// nodes between it and the agent ran when the prompt was sent (their
     /// results are in the agent's transcript) and don't run again.
-    pub fn start_at_entry(self: &Arc<Self>, spawner: Spawner) {
-        let _ = self.spawner.set(spawner);
+    pub fn start_at_entry(self: &Arc<Self>, spawner: Option<Spawner>) {
+        if let Some(spawner) = spawner {
+            let _ = self.spawner.set(spawner);
+        }
         if self.base.get().is_none() {
             self.measure_from(None);
         }
@@ -2434,7 +2451,13 @@ impl FlowRun {
     /// through the run's spawner, its continuation included.
     fn run_agent(&self, path: &NodePath, port: &str, payload: &Payload, ticket: Option<LaneMergeTicket>) {
         let Some(spawner) = self.spawner.get() else {
-            self.fail(format!("{}: the run has no spawner", self.title(path)));
+            let reason = if self.compiled.max_depth() == 0 {
+                "max nesting depth is 0, so this flow can't start nested agents"
+            } else {
+                "the run has no spawner"
+            };
+            self.set_node(path, NodeState::Failed(reason.into()), None);
+            self.fail(format!("{}: {reason}", self.title(path)));
             return;
         };
         let mut task = self.agent_task(path, payload);

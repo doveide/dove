@@ -6073,3 +6073,136 @@ fn entry_post_run_cancel_stops_active_post_entry_node_cleanly() {
     assert_eq!(h.bash.lock().unwrap().len(), 1, "Deploy command ran once for the approved run");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Issue #918: a valid `max_depth: 0` entry-mode flow (`OnPrompt -> Lead ->
+/// RunCommand -> ReportToYou`) runs without a subagent spawner, completes
+/// cleanly, and leaves the session ready to switch flows and take more prompts.
+#[test]
+fn max_depth_zero_entry_flow_runs_and_switches_cleanly() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if user_texts(ctx).iter().any(|text| text.contains("after switch")) {
+            return answer("Switched reply.");
+        }
+        answer("Lead finished without nesting.")
+    };
+    let mut flow = small_flow(
+        "Solo lead depth zero",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Answers directly." },
+            { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Check", "command": "echo ok" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("lead", "then"), ("cmd", "run")),
+            wire("w4", "results", ("lead", "result"), ("r", "results")),
+            wire("w5", "runsNext", ("cmd", "then"), ("r", "report")),
+            wire("w6", "results", ("cmd", "output"), ("r", "results")),
+        ]),
+    );
+    flow.limits.max_depth = 0;
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "max_depth: 0 entry flow must validate cleanly: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.until("flow loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "Solo lead depth zero"));
+
+    h.prompt("Check the build.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    assert_eq!(h.bash.lock().unwrap().len(), 1, "post-entry RunCommand must execute");
+    let lead_req = h.requests().into_iter().find(|ctx| !is_summary(ctx)).expect("lead request sent");
+    assert!(!has_tool(&lead_req, "task"), "entry lead with max_depth: 0 must not receive task tool");
+    assert!(
+        h.notices().iter().any(|notice| notice.starts_with("Report · Solo lead depth zero — succeeded")),
+        "expected entry report notice: {:#?}",
+        h.notices()
+    );
+
+    h.send(Command::SetFlow { flow: FlowChoice::Builtin });
+    h.until(
+        "immediate switch to built-in",
+        |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID),
+    );
+    assert!(
+        !h.notices().iter().any(|notice| notice.contains("Will switch")),
+        "SetFlow must apply immediately after settled max_depth: 0 run: {:#?}",
+        h.notices()
+    );
+
+    h.prompt("after switch");
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #918: a valid `max_depth: 0` tool-only conductor flow (`OnPrompt ->
+/// RunCommand -> ReportToYou` and `OnFileSave -> RunTests`) runs both prompt
+/// and file-save triggers cleanly without a spawner, and leaves the session
+/// unbricked for subsequent `SetFlow` and prompts.
+#[test]
+fn max_depth_zero_tool_only_conductor_flow_runs_and_switches_cleanly() {
+    let mut flow = small_flow(
+        "Tool only depth zero",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "save", "at": [0, 0], "kind": "onFileSave", "pattern": "*.rs" },
+            { "id": "cmd", "at": [0, 0], "kind": "runCommand", "title": "Echo", "command": "echo hi" },
+            { "id": "tests", "at": [0, 0], "kind": "runTests", "title": "Tests", "command": "cargo test" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("cmd", "run")),
+            wire("w2", "runsNext", ("cmd", "then"), ("r", "report")),
+            wire("w3", "results", ("cmd", "output"), ("r", "results")),
+            wire("w4", "runsNext", ("save", "then"), ("tests", "check")),
+            wire("w5", "runsNext", ("tests", "yes"), ("r", "report")),
+            wire("w6", "results", ("tests", "output"), ("r", "results")),
+        ]),
+    );
+    flow.limits.max_depth = 0;
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "max_depth: 0 tool-only flow must validate cleanly: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), |ctx| {
+        if is_summary(ctx) { answer("Tool run summary.") } else { answer("Default team reply.") }
+    });
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.until("flow loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "Tool only depth zero"));
+
+    h.prompt("Run the command.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    h.until("conductor done", |event| matches!(event, Event::Status(Status::Done)));
+    assert_eq!(h.bash.lock().unwrap().len(), 1, "OnPrompt RunCommand must execute");
+
+    h.send(Command::Fire {
+        trigger: "save".into(),
+        payload: TriggerPayload { text: "Saved lib.rs".into(), files: vec![PathBuf::from("src/lib.rs")], data: None },
+    });
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+    h.until("fire run done", |event| matches!(event, Event::Status(Status::Done)));
+    assert_eq!(h.build.lock().unwrap().len(), 1, "OnFileSave RunTests must execute");
+
+    h.send(Command::SetFlow { flow: FlowChoice::Builtin });
+    h.until(
+        "immediate switch to built-in",
+        |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID),
+    );
+    assert!(
+        !h.notices().iter().any(|notice| notice.contains("Will switch")),
+        "SetFlow must apply immediately after settled tool-only run: {:#?}",
+        h.notices()
+    );
+
+    h.prompt("Hello after switch");
+    assert_eq!(h.until_finished(3), RunOutcome::Success, "{:#?}", h.flow());
+    let _ = std::fs::remove_dir_all(dir);
+}
