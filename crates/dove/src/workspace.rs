@@ -1157,7 +1157,7 @@ impl Workspace {
             || self.flow_editor.read(cx).is_visible()
             || self.shell_popups.read(cx).open_popup().is_some()
             || crate::remote::overlay(cx).is_some()
-            || crate::live_share::overlay(cx).is_some()
+            || crate::live_share::overlay(window, cx).is_some()
             || crate::ai::overlay(window, cx).is_some()
             || crate::pages::flows::dialog_open(window, cx)
             || crate::shell::updates::dialog_open(window, cx)
@@ -1750,6 +1750,7 @@ impl Workspace {
         self.palette.update(cx, |palette, cx| palette.close(window, cx));
         self.agents_manager.update(cx, |manager, cx| manager.hide(cx));
         self.sessions_dialog = None;
+        crate::live_share::close_overlay(window, cx);
         if self.nest.read(cx).is_visible() {
             self.nest_held = false;
             self.nest.update(cx, |nest, cx| nest.hide(cx));
@@ -2348,7 +2349,7 @@ impl Workspace {
             .collect()
     }
 
-    fn panels_of<T: 'static>(&self, cx: &App) -> Vec<Entity<T>> {
+    pub(crate) fn panels_of<T: 'static>(&self, cx: &App) -> Vec<Entity<T>> {
         self.all_panels(cx).into_iter().filter_map(|panel| panel.view().downcast::<T>().ok()).collect()
     }
 
@@ -4415,7 +4416,7 @@ impl Render for Workspace {
             // "This task may cost about $2.40" (crate::spending::estimate).
             .children(crate::spending::estimate::overlay(window, cx))
             .children(crate::remote::overlay(cx))
-            .children(crate::live_share::overlay(cx))
+            .children(crate::live_share::overlay(window, cx))
             .children(crate::projects::overlays(false, window, cx))
             .child(self.nest.clone())
             .child(self.agents_manager.clone())

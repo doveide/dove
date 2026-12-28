@@ -3,7 +3,7 @@
 //! conflicts predicted between their work and this dove's, and the health
 //! check.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dove_agent::team::{predict::Region, state::Overlap};
 use dove_share::Role;
@@ -18,7 +18,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Live, LiveShare, Mate, State, TEAMMATE_STEPS, health};
+use super::{
+    Live, LiveShare, Mate, State, TEAMMATE_STEPS,
+    health::{self, PeerLink},
+};
 use crate::{
     panes::{PaneDeps, file_icon, problems::tile},
     theme::{Tokens, tokens},
@@ -32,14 +35,66 @@ const EXCERPT_LINES: usize = 4;
 pub struct TeamPanel {
     focus_handle: FocusHandle,
     service: Option<Entity<LiveShare>>,
+    /// The `checked_at` timestamp and relative-time bucket last painted by the
+    /// Health footer, so the panel repaints only when `"Checked {ago}"` text
+    /// actually changes.
+    checked_age: Option<(Instant, u64)>,
+    age_tick: Option<Task<()>>,
     _subscription: Option<Subscription>,
 }
 
 impl TeamPanel {
     pub fn new(_: PaneDeps, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let service = super::service(cx);
-        let subscription = service.as_ref().map(|service| cx.observe(service, |_, _, cx| cx.notify()));
-        Self { focus_handle: cx.focus_handle(), service, _subscription: subscription }
+        let subscription = service.as_ref().map(|service| {
+            cx.observe(service, |this, _, cx| {
+                this.sync_age_tick(cx);
+                cx.notify();
+            })
+        });
+        let mut panel = Self { focus_handle: cx.focus_handle(), service, checked_age: None, age_tick: None, _subscription: subscription };
+        panel.sync_age_tick(cx);
+        panel
+    }
+
+    fn checked_at(&self, cx: &App) -> Option<Instant> {
+        self.service.as_ref().and_then(|service| match service.read(cx).state() {
+            State::On(live) if !live.checking => live.checked_at,
+            _ => None,
+        })
+    }
+
+    fn sync_age_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.checked_at(cx) else {
+            self.checked_age = None;
+            self.age_tick = None;
+            return;
+        };
+        self.checked_age = Some((at, ago_bucket(at.elapsed())));
+        if self.age_tick.is_none() {
+            self.age_tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(super::TICK).await;
+                    if !this.update(cx, |this, cx| this.refresh_checked_age(cx)).unwrap_or(false) {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn refresh_checked_age(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(at) = self.checked_at(cx) else {
+            self.checked_age = None;
+            self.age_tick = None;
+            return false;
+        };
+        let next = (at, ago_bucket(at.elapsed()));
+        if self.checked_age != Some(next) {
+            self.checked_age = Some(next);
+            cx.notify();
+        }
+        true
     }
 }
 
@@ -121,10 +176,22 @@ fn excerpt(text: &str) -> String {
     if shown.is_empty() { "(nothing)".to_owned() } else { shown.join("\n") }
 }
 
+/// Discrete display bucket for [`format_ago`]: changes once per second below
+/// 60 s and once per minute from 60 s onward.
+fn ago_bucket(elapsed: Duration) -> u64 {
+    let secs = elapsed.as_secs();
+    if secs < 60 { secs } else { 60 + secs / 60 }
+}
+
+/// "12 s ago", "3 min ago".
+fn format_ago(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 { format!("{secs} s ago") } else { format!("{} min ago", secs / 60) }
+}
+
 /// "12 s ago", "3 min ago".
 fn ago(at: Instant) -> String {
-    let secs = at.elapsed().as_secs();
-    if secs < 60 { format!("{secs} s ago") } else { format!("{} min ago", secs / 60) }
+    format_ago(at.elapsed())
 }
 
 impl TeamPanel {
@@ -271,9 +338,12 @@ impl TeamPanel {
         }
         for mate in mates {
             let connection = match mate.link {
-                Some(link) if link.direct => chip(format!("direct · {} ms", link.rtt_ms), t.status_done, t),
-                Some(link) => chip(format!("relay · {} ms", link.rtt_ms), t.warning, t),
-                None => chip("connecting", t.text_muted, t),
+                PeerLink::Measured(link) if link.direct => chip(format!("direct · {} ms", link.rtt_ms), t.status_done, t),
+                PeerLink::Measured(link) => chip(format!("relay · {} ms", link.rtt_ms), t.warning, t),
+                PeerLink::ViaHost(Some(host_link)) if host_link.direct => chip("via host", t.status_done, t),
+                PeerLink::ViaHost(Some(_)) => chip("via host", t.warning, t),
+                PeerLink::ViaHost(None) => chip("via host", t.text_muted, t),
+                PeerLink::Connecting => chip("connecting", t.text_muted, t),
             };
             let work: SharedString = match mate.work.as_deref() {
                 Some(work) => {
@@ -564,5 +634,20 @@ mod tests {
         assert_eq!(excerpt("a\nb"), "a\nb");
         assert_eq!(excerpt("1\n2\n3\n4\n5\n6"), "1\n2\n3\n4\n…");
         assert_eq!(excerpt(""), "(nothing)");
+    }
+
+    #[test]
+    fn checked_ago_buckets_match_rendered_text() {
+        assert_eq!(format_ago(Duration::from_secs(0)), "0 s ago");
+        assert_eq!(format_ago(Duration::from_secs(1)), "1 s ago");
+        assert_eq!(format_ago(Duration::from_secs(59)), "59 s ago");
+        assert_eq!(format_ago(Duration::from_secs(60)), "1 min ago");
+        assert_eq!(format_ago(Duration::from_secs(119)), "1 min ago");
+        assert_eq!(format_ago(Duration::from_secs(120)), "2 min ago");
+
+        assert_ne!(ago_bucket(Duration::from_secs(0)), ago_bucket(Duration::from_secs(1)));
+        assert_ne!(ago_bucket(Duration::from_secs(59)), ago_bucket(Duration::from_secs(60)));
+        assert_eq!(ago_bucket(Duration::from_secs(60)), ago_bucket(Duration::from_secs(119)));
+        assert_ne!(ago_bucket(Duration::from_secs(119)), ago_bucket(Duration::from_secs(120)));
     }
 }
