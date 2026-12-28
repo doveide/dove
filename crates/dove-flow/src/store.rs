@@ -13,9 +13,10 @@
 //! build's format on the next save; the index keeps fields a newer dove
 //! wrote, so writing it never drops them.
 //!
-//! The built-in flow ([`BUILTIN_ID`]) has no file: it can be chosen for a
-//! project or as the default like any flow (the caller builds it with
-//! [`crate::default_flow`]), but never saved, listed or loaded.
+//! The built-in flow ([`BUILTIN_ID`]) and "No flow" ([`OFF_ID`]) have no
+//! files: they can be chosen for a project or as the default like any flow
+//! (the caller builds them with [`crate::default_flow`] / [`crate::off_flow`]),
+//! but never saved, listed or loaded.
 
 use std::{
     collections::BTreeMap,
@@ -30,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::{
-    BUILTIN_ID, EXTENSION, LoadError, Severity,
+    BUILTIN_ID, EXTENSION, LoadError, OFF_ID, Severity,
     model::{Flow, FlowId, NodeId, NodeKind},
 };
 
@@ -401,7 +402,8 @@ impl FlowStore {
     }
 
     /// The flow for a session in `cwd`: its project's, else the default,
-    /// else none (the built-in). A mapping may name [`BUILTIN_ID`].
+    /// else none (the built-in). A mapping may name [`BUILTIN_ID`] or
+    /// [`OFF_ID`].
     pub fn resolve(&self, cwd: &Path) -> (Option<FlowId>, MappedBy) {
         let index = self.index();
         if let Some(flow) = index.projects.get(&project_key(cwd)) {
@@ -474,16 +476,23 @@ fn read_flow(path: &Path) -> Result<Flow, LoadError> {
 }
 
 fn not_a_file(id: &FlowId) -> String {
-    if id.as_str() == BUILTIN_ID { "the built-in flow has no file".to_owned() } else { format!("`{id}` isn't a flow id") }
+    if id.as_str() == BUILTIN_ID {
+        "the built-in flow has no file".to_owned()
+    } else if id.as_str() == OFF_ID {
+        "no flow has no file".to_owned()
+    } else {
+        format!("`{id}` isn't a flow id")
+    }
 }
 
-/// Whether `id` names a file in the flows folder: not the built-in, no path
-/// separators, `..`, drive colons or control characters (so a flow file a
+/// Whether `id` names a file in the flows folder: not the built-in or "No flow",
+/// no path separators, `..`, drive colons or control characters (so a flow file a
 /// user copied in under any plain name is still one of theirs).
 fn file_id(id: &FlowId) -> bool {
     let id = id.as_str();
     !id.is_empty()
         && id != BUILTIN_ID
+        && id != OFF_ID
         && id != "."
         && id != ".."
         && id.len() <= 128

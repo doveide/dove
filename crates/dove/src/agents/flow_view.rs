@@ -125,6 +125,17 @@ impl FlowView {
         &*self.id == dove_flow::BUILTIN_ID
     }
 
+    /// Whether flow execution is turned off ("No flow": single solo agent).
+    pub fn is_off(&self) -> bool {
+        &*self.id == dove_flow::OFF_ID
+    }
+
+    /// Whether this is a user or project custom flow (neither the built-in
+    /// Default team nor No flow).
+    pub fn is_custom(&self) -> bool {
+        !self.is_builtin() && !self.is_off()
+    }
+
     /// A run is going on.
     pub fn running(&self) -> bool {
         self.run.as_ref().is_some_and(|run| run.live())
@@ -490,5 +501,32 @@ mod tests {
         assert_eq!(usd(12.5), "$12.50");
         assert_eq!(usd(0.0031), "$0.003");
         assert_eq!(usd(0.), "$0.00");
+    }
+
+    #[test]
+    fn flow_view_distinguishes_builtin_off_and_custom() {
+        let builtin = FlowView::loaded(
+            dove_flow::BUILTIN_ID.into(),
+            "Flock (default)".into(),
+            0,
+            ChosenBy::Builtin,
+            &dove_flow::to_json(&dove_flow::default_flow(&[], false)),
+        );
+        assert!(builtin.is_builtin());
+        assert!(!builtin.is_off());
+        assert!(!builtin.is_custom());
+
+        let off =
+            FlowView::loaded(dove_flow::OFF_ID.into(), "No flow".into(), 0, ChosenBy::Chat, &dove_flow::to_json(&dove_flow::off_flow()));
+        assert!(!off.is_builtin());
+        assert!(off.is_off());
+        assert!(!off.is_custom());
+        assert!(off.flow.is_some());
+
+        let custom =
+            FlowView::loaded("f1".into(), "Review".into(), 1, ChosenBy::Chat, &dove_flow::to_json(&dove_flow::default_flow(&[], false)));
+        assert!(!custom.is_builtin());
+        assert!(!custom.is_off());
+        assert!(custom.is_custom());
     }
 }

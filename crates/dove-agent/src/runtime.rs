@@ -303,6 +303,43 @@ impl Shared {
         tools
     }
 
+    /// Local tools for a solo session with no flow (`FlowChoice::Off`): every
+    /// local tool the session allows (respecting `read_only`, `SessionBash`,
+    /// `browser`, `graph`, etc.), without `task`.
+    pub fn solo_tools(&self) -> Vec<Arc<dyn Tool>> {
+        if self.settings.read_only {
+            return self
+                .local_tools()
+                .into_iter()
+                .filter_map(|tool| {
+                    let name = tool.spec().name;
+                    if !READ_ONLY_TOOLS.contains(&name.as_str()) {
+                        return None;
+                    }
+                    if name == "lsp" {
+                        return Some(Arc::new(ReadOnlyLsp(tool)) as Arc<dyn Tool>);
+                    }
+                    Some(tool)
+                })
+                .collect();
+        }
+        let tools = self.local_tools();
+        let serviced = self.hooks.tools.is_none() && tools.iter().any(|tool| tool.spec().name == "service");
+        tools
+            .into_iter()
+            .filter_map(|tool| {
+                let name = tool.spec().name;
+                if name == "task" {
+                    return None;
+                }
+                if name == "bash" && serviced {
+                    return Some(Arc::new(crate::tools::bash::SessionBash::new(self.services.clone())) as Arc<dyn Tool>);
+                }
+                Some(tool)
+            })
+            .collect()
+    }
+
     /// The local tools an agent of `node` at `depth` gets in `compiled`:
     /// those its definition allows, `task` listing the agents it may hand
     /// work to (none, or as deep as the flow goes: no `task`), `lsp` that
@@ -423,6 +460,8 @@ impl Shared {
     pub fn flow_choice_name(&self, choice: &FlowChoice) -> Option<String> {
         let non_empty = |name: String| (!name.trim().is_empty()).then_some(name);
         match choice {
+            FlowChoice::Off => Some(dove_flow::default::OFF_NAME.into()),
+            FlowChoice::Saved(id) if &**id == dove_flow::OFF_ID => Some(dove_flow::default::OFF_NAME.into()),
             FlowChoice::Builtin => Some("Default team".into()),
             FlowChoice::Saved(id) if &**id == dove_flow::BUILTIN_ID => Some("Default team".into()),
             FlowChoice::File(path) | FlowChoice::TestRun { file: Some(path), .. } => {
@@ -997,6 +1036,9 @@ impl FlowInputs<'_> {
         if let Some(info) = resume {
             match self.sessions.session_flow(&info.id) {
                 Ok(Some((flow, chosen_by))) => {
+                    if flow.id.as_str() == dove_flow::OFF_ID {
+                        return (self.off(chosen_by), None);
+                    }
                     let choice = match flow.id.as_str() {
                         dove_flow::BUILTIN_ID => FlowChoice::Builtin,
                         id => FlowChoice::Saved(id.into()),
@@ -1009,6 +1051,8 @@ impl FlowInputs<'_> {
         }
         let saved = |id: &str| store.load(&dove_flow::FlowId::new(id)).map_err(|error| error.to_string());
         match &options.flow {
+            Some(FlowChoice::Off) => (self.off(ChosenBy::Chat), None),
+            Some(FlowChoice::Saved(id)) if &**id == dove_flow::OFF_ID => (self.off(ChosenBy::Chat), None),
             Some(choice @ FlowChoice::Builtin) => (self.builtin(ChosenBy::Chat, choice.clone()), None),
             Some(FlowChoice::Saved(id)) if &**id == dove_flow::BUILTIN_ID => (self.builtin(ChosenBy::Chat, FlowChoice::Builtin), None),
             Some(choice @ (FlowChoice::File(path) | FlowChoice::TestRun { file: Some(path), .. })) => {
@@ -1028,6 +1072,7 @@ impl FlowInputs<'_> {
                     dove_flow::MappedBy::Builtin => ChosenBy::Builtin,
                 };
                 match id {
+                    Some(id) if id.as_str() == dove_flow::OFF_ID => (self.off(chosen_by), None),
                     // A project's own flow (`.dove/flows/<slug>.json`): this
                     // checkout's copy of it.
                     Some(id) if dove_flow::project::referenced(&id).is_some() => {
@@ -1050,6 +1095,10 @@ impl FlowInputs<'_> {
         }
     }
 
+    fn off(&self, chosen_by: ChosenBy) -> SessionFlow {
+        SessionFlow { compiled: Arc::new(Compiled::off()), chosen_by, choice: FlowChoice::Off }
+    }
+
     fn builtin(&self, chosen_by: ChosenBy, choice: FlowChoice) -> SessionFlow {
         SessionFlow { compiled: Arc::new(crate::flow::compile::builtin(self.agents, self.routing)), chosen_by, choice }
     }
@@ -1067,11 +1116,15 @@ impl FlowInputs<'_> {
                 let name = match &choice {
                     FlowChoice::File(path) => path.display().to_string(),
                     FlowChoice::Saved(id) | FlowChoice::TestRun { flow: id, .. } => id.to_string(),
+                    FlowChoice::Off => dove_flow::default::OFF_NAME.to_owned(),
                     FlowChoice::Builtin => dove_flow::default::NAME.to_owned(),
                 };
                 return fallback(&name, &sentence(&error));
             }
         };
+        if flow.id.as_str() == dove_flow::OFF_ID && matches!(choice, FlowChoice::Off) {
+            return (self.off(chosen_by), None);
+        }
         if flow.id.as_str() == dove_flow::BUILTIN_ID && matches!(choice, FlowChoice::Builtin) {
             return (self.builtin(chosen_by, choice), None);
         }

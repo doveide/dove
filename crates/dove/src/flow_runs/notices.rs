@@ -52,7 +52,7 @@ fn look(cx: &mut App) {
     for session in sessions {
         let Some(flow) = session.read(cx).flow() else { continue };
         let Some(run) = flow.run.as_ref().filter(|run| !run.replayed) else { continue };
-        if flow.is_builtin() {
+        if !flow.is_custom() {
             continue;
         }
         match &run.finished {

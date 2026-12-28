@@ -614,7 +614,7 @@ pub fn rounded_polyline(waypoints: &[Point2], radius: f32) -> Vec<Point2> {
 /// Build a live [`GraphScene`] directly from an [`AgentSession`] (supporting
 /// both custom Flock flows and the default Flock team).
 pub fn build_from_session(session: &AgentSession, title: &str, cx: &App) -> GraphScene {
-    let custom_flow = session.flow().filter(|fv| !fv.is_builtin()).and_then(|fv| fv.flow.as_ref().map(|f| (fv, f)));
+    let custom_flow = session.flow().filter(|fv| fv.is_custom()).and_then(|fv| fv.flow.as_ref().map(|f| (fv, f)));
     if let Some((fv, flow)) = custom_flow {
         build_custom_flow_scene(session, title, fv, flow, cx)
     } else {

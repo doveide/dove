@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    BUILTIN_ID,
+    BUILTIN_ID, OFF_ID,
     model::{
         AgentLimits, AgentNode, Builtin, Flow, FlowId, FlowLimits, Graph, McpGrants, Node, NodeId, NodeKind, PortId, PortRef, ReportNode,
         ReportWhen, TalkMode, ToolGrants, Wire, WireId, WireKind,
@@ -66,10 +66,13 @@ pub fn bundled() -> Vec<Definition> {
 
 /// The built-in flow's name.
 pub const NAME: &str = "Flock (default)";
+/// The "No flow" mode's name.
+pub const OFF_NAME: &str = "No flow";
 /// The lead's role: the session's own agent, whose bus seat is `Flock`.
 pub const LEAD_ROLE: &str = "Flock";
 const LEAD_PURPOSE: &str = "Orchestrates, plans and makes the hard calls; the session's own agent";
 const SUMMARY: &str = "Lead + workers, a runner and a reviewer.";
+const OFF_SUMMARY: &str = "Single agent, no flow.";
 /// Copies at once of each definition's node: Flock's `MAX_CONCURRENCY`.
 const COPIES: u16 = 32;
 // Layout: the definitions in a column, the rest centred on it.
@@ -183,6 +186,25 @@ pub fn default_flow(definitions: &[Definition], parent_picks_model: bool) -> Flo
         limits: FlowLimits::default(),
         talk: TalkMode::Open,
         graph: Graph { comments: Vec::new(), nodes, wires },
+        swarms: BTreeMap::new(),
+        template: None,
+        guards: Vec::new(),
+        origin: None,
+    }
+}
+
+/// The "No flow" placeholder: valid v1 `.dove-flow` JSON with an empty graph
+/// so session persistence (`session_flows`) and `FlowEvent::Loaded` need no
+/// wire or schema changes.
+pub fn off_flow() -> Flow {
+    Flow {
+        id: FlowId::new(OFF_ID),
+        name: OFF_NAME.to_owned(),
+        summary: OFF_SUMMARY.to_owned(),
+        rev: 0,
+        limits: FlowLimits::default(),
+        talk: TalkMode::Open,
+        graph: Graph::default(),
         swarms: BTreeMap::new(),
         template: None,
         guards: Vec::new(),

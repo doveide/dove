@@ -240,7 +240,17 @@ pub fn refresh(cx: &mut App) {
                         title: task_name(&record),
                         task: record.task,
                         cwd: record.cwd,
-                        flow: record.flow.map(|(id, name)| if name.is_empty() { id } else { name }),
+                        flow: record.flow.map(|(id, name)| {
+                            if id == dove_flow::OFF_ID {
+                                NO_FLOW.into()
+                            } else if id == dove_flow::BUILTIN_ID {
+                                DEFAULT_TEAM.into()
+                            } else if name.is_empty() {
+                                id
+                            } else {
+                                name
+                            }
+                        }),
                         tokens: record.input + record.output + record.cache_read + record.cache_write,
                         provider: record.provider,
                         model: record.model,
@@ -544,6 +554,13 @@ pub enum By {
 
 /// The default team's name in By flow: tasks run without a flow of their own.
 pub const DEFAULT_TEAM: &str = "Default team";
+/// Solo tasks run with flow turned off (`OFF_ID`).
+pub const NO_FLOW: &str = "No flow";
+
+/// Whether a spending flow label represents a custom flow (not Default team or No flow).
+fn is_custom_flow(flow: Option<&str>) -> bool {
+    flow.is_some_and(|name| name != DEFAULT_TEAM && name != NO_FLOW)
+}
 
 /// This month's answers grouped `by`, the costliest first.
 pub fn breakdown(uses: &[Use], today: NaiveDate, by: By) -> Vec<Line> {
@@ -593,7 +610,7 @@ pub fn tasks_today(uses: &[Use], today: NaiveDate) -> Vec<(String, String, bool,
     for used in uses.iter().filter(|used| used.at.date_naive() == today) {
         match tasks.iter_mut().find(|(task, ..)| *task == used.task) {
             Some(task) => task.3 += used.cost,
-            None => tasks.push((used.task.clone(), used.title.clone(), used.flow.is_some(), used.cost)),
+            None => tasks.push((used.task.clone(), used.title.clone(), is_custom_flow(used.flow.as_deref()), used.cost)),
         }
     }
     tasks.sort_by(|a, b| b.3.total_cmp(&a.3));
@@ -620,7 +637,7 @@ pub fn tasks_today_live(cx: &App) -> Vec<(String, String, bool, f64)> {
             (delta > 0.).then(|| {
                 let id = session.session_id().map(|id| id.to_string()).unwrap_or_else(|| format!("live:{}", entity.entity_id().as_u64()));
                 let title = crate::tasks::title_of(entity, cx).to_string();
-                let flow = session.flow().is_some_and(|flow| flow.name != DEFAULT_TEAM);
+                let flow = session.flow().is_some_and(|flow| flow.is_custom());
                 (id, title, flow, delta)
             })
         })
@@ -872,11 +889,15 @@ mod tests {
             used(10, "a", None, "opus", 0.5),
             used(10, "b", Some("f"), "opus", 1.1),
             used(10, "a", None, "opus", 0.3),
+            used(10, "d", Some(NO_FLOW), "opus", 0.2),
             used(9, "c", None, "opus", 9.),
         ];
         let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
         let tasks = tasks_today(&uses, today);
-        assert_eq!(tasks.iter().map(|(task, _, flow, _)| (task.as_str(), *flow)).collect::<Vec<_>>(), [("b", true), ("a", false)]);
+        assert_eq!(
+            tasks.iter().map(|(task, _, flow, _)| (task.as_str(), *flow)).collect::<Vec<_>>(),
+            [("b", true), ("a", false), ("d", false)]
+        );
         assert!((tasks[1].3 - 0.8).abs() < 1e-9);
     }
 

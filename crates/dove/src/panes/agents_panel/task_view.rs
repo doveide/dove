@@ -1063,14 +1063,55 @@ impl TaskView {
         let compacting = self.shown().read(cx).compacting().is_some();
         let allow_btw = self.agent.is_none() && !external_cli;
         let side_thread = self.agent.is_none() && session.is_unpromoted_side_thread();
+        let can_switch_flow = self.can_switch_flow(cx);
+        let flow_off_pill = if can_switch_flow {
+            let flow_off =
+                session.flow().map_or_else(|| matches!(session.flow_choice(), Some(dove_agents::FlowChoice::Off)), |flow| flow.is_off());
+            let pending_off = session.pending_flow().and_then(super::flow_pick::id_of).as_deref() == Some(dove_flow::OFF_ID);
+            if flow_off {
+                Some(SharedString::from(super::flow_pick::NO_FLOW))
+            } else if pending_off {
+                Some(SharedString::from("→ No flow"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.composer.update(cx, |composer, cx| {
             let reply = composer.task_look().and_then(|look| look.reply.clone());
-            composer
-                .set_task_look(TaskLook { permission, model, model_fixed, reply, flow: None, external_cli, allow_btw, side_thread }, cx);
+            composer.set_task_look(
+                TaskLook {
+                    permission,
+                    model,
+                    model_fixed,
+                    reply,
+                    flow: None,
+                    flow_off: false,
+                    flow_off_pill,
+                    external_cli,
+                    allow_btw,
+                    side_thread,
+                },
+                cx,
+            );
             composer.set_busy(busy, cx);
             composer.set_compacting(compacting, cx);
             composer.set_context(context, cx);
         });
+    }
+
+    /// Whether this view's task can switch flows: hidden for individual worker
+    /// chats, external ACP CLI sessions, and unpromoted `/btw` side threads.
+    fn can_switch_flow(&self, cx: &App) -> bool {
+        if self.agent.is_some() {
+            return false;
+        }
+        let session = self.session.read(cx);
+        if session.is_unpromoted_side_thread() {
+            return false;
+        }
+        session.models().0.as_deref().and_then(dove_agents::acp::parse_model_selector).is_none()
     }
 
     /// Offer the file and lines selected in the editor as a chip, and watch
@@ -1127,6 +1168,7 @@ impl TaskView {
                 cx.notify();
             }
             ComposerEvent::ModelPicker => self.open_model_menu(window, cx),
+            ComposerEvent::FlowPicker => self.open_flow_menu(window, cx),
             ComposerEvent::ChangeDefaultPermission => window.dispatch_action(Box::new(crate::actions::OpenProvidersSettings), cx),
             ComposerEvent::Compact => self.compact(cx),
             ComposerEvent::Resume(query) => cx.emit(TaskViewEvent::Resume(query.clone())),
@@ -2006,6 +2048,30 @@ impl TaskView {
             let _ = this.update(cx, |this, cx| this.open_symbol_picker(window, cx));
         });
         let mut items = context_items(&self.composer, symbols, cx);
+        if self.can_switch_flow(cx) {
+            let session = self.session.clone();
+            let pick: super::flow_pick::OnPick = Rc::new(move |flow, _, cx| {
+                if let Some(flow) = flow {
+                    session.update(cx, |session, cx| session.set_flow(flow, cx));
+                }
+            });
+            let (current, pending) = {
+                let session = self.session.read(cx);
+                (session.flow().map(|flow| flow.id.clone()), session.pending_flow().and_then(super::flow_pick::id_of))
+            };
+            items.push(MenuItem::separator());
+            items.push(super::flow_pick::flow_row(current.as_deref(), pending.as_deref(), None, pick, None, cx));
+        }
+        let anchor = self.composer.read(cx).add_anchor();
+        let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
+        self.open_menu(menu, window, cx);
+    }
+
+    /// Flow picker opened from the composer's "No flow" pill.
+    fn open_flow_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_switch_flow(cx) {
+            return;
+        }
         let session = self.session.clone();
         let pick: super::flow_pick::OnPick = Rc::new(move |flow, _, cx| {
             if let Some(flow) = flow {
@@ -2016,10 +2082,17 @@ impl TaskView {
             let session = self.session.read(cx);
             (session.flow().map(|flow| flow.id.clone()), session.pending_flow().and_then(super::flow_pick::id_of))
         };
-        items.push(MenuItem::separator());
-        items.push(super::flow_pick::flow_row(current.as_deref(), pending.as_deref(), None, pick, None, cx));
-        let anchor = self.composer.read(cx).add_anchor();
-        let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
+        let root = cx.try_global::<PaneDeps>().and_then(|deps| {
+            let project = deps.project.read(cx);
+            (!project.is_none()).then(|| project.root().to_path_buf())
+        });
+        let mut items = super::flow_pick::flow_items(current.as_deref(), pending.as_deref(), None, pick, cx);
+        items.extend(super::flow_pick::default_team_items(current.as_deref(), root, None, cx));
+        let anchor = self.composer.read(cx).flow_anchor();
+        let menu = cx.new(|cx| {
+            Menu::new(items, point(anchor.left(), anchor.top() - px(4.)), Anchor::BottomLeft, window, cx)
+                .width(crate::pages::flows::default_team::MENU_W)
+        });
         self.open_menu(menu, window, cx);
     }
 

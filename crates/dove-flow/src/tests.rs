@@ -90,6 +90,20 @@ fn the_default_flow_for_the_bundled_definitions_is_the_fixture() {
     assert_eq!(default::bundled(), bundled_definitions());
 }
 
+#[test]
+fn off_flow_round_trips_as_v1_json_with_empty_graph() {
+    let off = off_flow();
+    assert_eq!(off.id.as_str(), OFF_ID);
+    assert_eq!(off.name, default::OFF_NAME);
+    assert_eq!(off.rev, 0);
+    assert!(off.graph.nodes.is_empty());
+    assert!(off.graph.wires.is_empty());
+    assert_eq!(version_of(&off), 1);
+    let json = to_json(&off);
+    assert!(json.contains("\"version\": 1,"));
+    assert_eq!(parse(&json), Ok(off));
+}
+
 /// The bundled worker, runner and reviewer as `dove_agent` discovers them.
 fn bundled_definitions() -> Vec<Definition> {
     let list = |tools: &[&str]| Some(tools.iter().map(|tool| (*tool).to_owned()).collect());

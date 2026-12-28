@@ -1599,10 +1599,11 @@ fn start_with(
     // such as Antigravity CLI (`acp/antigravity`). If a Flock flow was explicitly
     // requested without explicitly picking an ACP model, run the flow on Flock.
     let explicit_acp = options.model.as_deref().and_then(dove_agents::acp::parse_model_selector);
+    let wants_flow = flow.as_ref().is_some_and(|flow| !matches!(flow, dove_agents::FlowChoice::Off));
     let selected_model =
-        if flow.is_some() && explicit_acp.is_none() { options.model.clone() } else { options.model.clone().or_else(|| default_model(cx)) };
+        if wants_flow && explicit_acp.is_none() { options.model.clone() } else { options.model.clone().or_else(|| default_model(cx)) };
     if let Some((acp_id, _)) = selected_model.as_deref().and_then(dove_agents::acp::parse_model_selector) {
-        if flow.is_some() {
+        if wants_flow {
             crate::workspace::notify(
                 window,
                 cx,

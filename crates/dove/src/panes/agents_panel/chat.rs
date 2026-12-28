@@ -1622,8 +1622,8 @@ impl TaskView {
                 let Some(row) = self.rows.get(row_ix).cloned() else {
                     return div().into_any_element();
                 };
-                // A flow task's steps say what each agent does (flow_runs): no plan card.
-                if row == Row::Plan && self.session.read(cx).flow().is_some_and(|flow| !flow.is_builtin()) {
+                // A custom flow task's steps say what each agent does (flow_runs): no plan card.
+                if row == Row::Plan && self.session.read(cx).flow().is_some_and(|flow| flow.is_custom()) {
                     return div().into_any_element();
                 }
                 match row {

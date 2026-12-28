@@ -295,7 +295,7 @@ impl std::fmt::Display for Violation {
 }
 
 /// Complete formal verification certificate for a [`Flow`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProofReport {
     pub violations: Vec<Violation>,
     pub tainted_nodes: BTreeMap<NodeId, BTreeSet<NodeId>>,

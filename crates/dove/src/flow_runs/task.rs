@@ -196,10 +196,10 @@ fn collapsed_summary(
     CollapsedSummary { tone: SummaryTone::Muted, text }
 }
 
-/// The section over a flow task's chat; `None` for a task on the built-in flow.
+/// The section over a flow task's chat; `None` for a task on the built-in flow or with flow off.
 pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let flow = session.read(cx).flow()?.clone();
-    if flow.is_builtin() {
+    if !flow.is_custom() {
         return None;
     }
     let t = tokens(cx);
@@ -623,7 +623,7 @@ fn done_so_far(record: &RunRecord, flow: &dove_flow::Flow, t: &Tokens) -> Option
 /// The board card's flow line: "⑂ Reverse a function   step 3 of 6  [Live ↗]".
 pub fn card_flow_line(session: &Entity<AgentSession>, cx: &App) -> Option<AnyElement> {
     let flow = session.read(cx).flow()?.clone();
-    if flow.is_builtin() {
+    if !flow.is_custom() {
         return None;
     }
     let t = tokens(cx);

@@ -15,6 +15,9 @@ pub type RunId = Arc<str>;
 /// The flow a session runs.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum FlowChoice {
+    /// No flow: one solo agent with the task's selected model and full local
+    /// tools (no delegation, bus tools, or automatic review).
+    Off,
     /// The built-in "Flock (default)": today's Flock.
     Builtin,
     /// A saved flow of the user's, by id.

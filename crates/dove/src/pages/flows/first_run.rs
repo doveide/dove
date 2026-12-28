@@ -74,7 +74,7 @@ pub fn of_task(choice: Option<&dove_agents::FlowChoice>, cwd: &Path, cx: &App) -
     let found = match choice {
         Some(FlowChoice::Saved(id)) => saved(id),
         Some(FlowChoice::File(path)) => file(path.clone()),
-        Some(FlowChoice::Builtin | FlowChoice::TestRun { .. }) => None,
+        Some(FlowChoice::Off | FlowChoice::Builtin | FlowChoice::TestRun { .. }) => None,
         None => {
             let id = library.resolved(cwd)?;
             match dove_flow::project::referenced(id) {

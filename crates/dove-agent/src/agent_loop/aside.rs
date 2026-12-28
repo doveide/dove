@@ -76,7 +76,9 @@ impl Agent {
             self.promotion_told = true;
             return told(&branch[own..]).filter(|last| last != PROMOTED).map(|_| PROMOTED.to_owned());
         }
-        let main = side.root_session_id.as_deref().and_then(|root| self.flock.as_ref()?.lead_of(root));
+        let main = (!self.shared.flow().is_off())
+            .then(|| side.root_session_id.as_deref().and_then(|root| self.flock.as_ref()?.lead_of(root)))
+            .flatten();
         let note = note(main.as_deref());
         match told(&branch[own.max(sent_from(&branch))..]) {
             // The main task was closed since: what was said still holds.

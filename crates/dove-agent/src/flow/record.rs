@@ -26,10 +26,10 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    /// Start `run`'s file; `None` for the built-in flow or when it can't be written.
+    /// Start `run`'s file; `None` for the built-in flow, No flow, or when it can't be written.
     pub fn begin(run: &FlowRun, try_run: bool) -> Option<Arc<Self>> {
         let flow = &run.compiled.flow;
-        if flow.id.as_str() == dove_flow::BUILTIN_ID {
+        if !run.compiled.is_custom() {
             return None;
         }
         let trigger = run.node(&run.trigger).map(|node| node.kind.clone());

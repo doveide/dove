@@ -29,6 +29,9 @@ use crate::{
 /// How a session's prompts reach the graph (flow-design.md §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunMode {
+    /// No flow: the session runs as a single solo agent without creating
+    /// flow runs, delegating to subagents, or exposing Flock bus tools.
+    Off,
     /// On prompt leads to an agent first: that agent is the session's own
     /// (the chat's lead), its turns are the runs.
     Entry,
@@ -143,9 +146,35 @@ impl McpAllow {
 }
 
 impl Compiled {
+    /// No flow: one solo agent with no graph, subagents, or bus tools.
+    pub fn off() -> Self {
+        Self {
+            flow: Arc::new(dove_flow::off_flow()),
+            mode: RunMode::Off,
+            entry: None,
+            agents: HashMap::new(),
+            limits: FlowLimits::default(),
+            talk: None,
+            ask_backs: HashSet::new(),
+            verification: ProofReport::default(),
+            allow_unsafe: false,
+        }
+    }
+
     /// The built-in "Flock (default)".
     pub fn is_builtin(&self) -> bool {
         self.flow.id.as_str() == dove_flow::BUILTIN_ID
+    }
+
+    /// Whether flow execution is turned off for this session ("No flow").
+    pub fn is_off(&self) -> bool {
+        self.mode == RunMode::Off || self.flow.id.as_str() == dove_flow::OFF_ID
+    }
+
+    /// Whether this is a user or project custom flow (neither the built-in
+    /// Default team nor No flow).
+    pub fn is_custom(&self) -> bool {
+        !self.is_builtin() && !self.is_off()
     }
 
     pub fn agent(&self, path: &str) -> Option<&CompiledAgent> {

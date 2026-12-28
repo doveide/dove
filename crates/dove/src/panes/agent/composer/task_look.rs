@@ -240,6 +240,40 @@ impl Composer {
                 }))
                 .child("Promote")
         });
+        let no_flow_pill = look.flow_off_pill.clone().map(|label| {
+            let bounds = self.flow_bounds.clone();
+            let hover_bg = t.surface_hover;
+            let hover_text = t.text_secondary;
+            let tip = if label.starts_with('→') {
+                "Will turn off flow after this turn · Click to change"
+            } else {
+                "Flow is off (single agent) · Click to choose a flow"
+            };
+            h_flex()
+                .id("task-composer-no-flow")
+                .control(gpui_kit::accesskit::Role::Button, format!("{label} — choose flow"), t)
+                .relative()
+                .flex_none()
+                .gap(px(4.))
+                .py(px(2.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .bg(t.surface_subtle)
+                .border_1()
+                .border_color(t.border_subtle)
+                .cursor_pointer()
+                .text_color(t.text_muted)
+                .hover(move |this| this.bg(hover_bg).text_color(hover_text))
+                .child(Icon::new(IconName::CircleSlash).size(px(12.)).text_color(t.text_muted))
+                .child(div().text_size(px(11.5)).child(label))
+                .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                .managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(ComposerEvent::FlowPicker);
+                }))
+        });
         // Many chips wrap onto more lines; Promote, Compacting and the ring
         // keep their place at the right (leaving the footer bar uncrowded in
         // narrow columns).
@@ -247,7 +281,7 @@ impl Composer {
             .w_full()
             .min_h(px(21.))
             .gap(px(6.))
-            .child(h_flex().flex_1().min_w_0().flex_wrap().gap(px(6.)).children(chips).child(add))
+            .child(h_flex().flex_1().min_w_0().flex_wrap().gap(px(6.)).children(chips).child(add).children(no_flow_pill))
             .children(promote)
             .children(compacting_pill)
             .children(ring)
@@ -330,9 +364,16 @@ impl Composer {
         });
         // The flow the task runs, on the Agents tab's box (39321's "flow
         // chip"): a pill that opens the flow picker.
+        let flow_off = look.flow_off;
         let flow = look.flow.clone().map(|name| {
             let bounds = self.flow_bounds.clone();
             let hover = t.surface_hover;
+            let (icon, icon_color, text_color) = if flow_off {
+                (IconName::CircleSlash, t.text_muted, t.text_secondary)
+            } else {
+                // #ff9f0a, the design's orange for flows (the conflict hue).
+                (IconName::GitFork, t.git_conflict, t.text)
+            };
             h_flex()
                 .id("task-composer-flow")
                 .control(gpui_kit::accesskit::Role::Button, format!("Flow: {name}"), t)
@@ -347,9 +388,8 @@ impl Composer {
                 .bg(t.surface_subtle)
                 .cursor_pointer()
                 .hover(move |this| this.bg(hover))
-                // #ff9f0a, the design's orange for flows (the conflict hue).
-                .child(Icon::new(IconName::GitFork).size(px(13.)).text_color(t.git_conflict))
-                .child(div().whitespace_nowrap().text_size(px(12.)).text_color(t.text).child(name))
+                .child(Icon::new(icon).size(px(13.)).text_color(icon_color))
+                .child(div().whitespace_nowrap().text_size(px(12.)).text_color(text_color).child(name))
                 .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

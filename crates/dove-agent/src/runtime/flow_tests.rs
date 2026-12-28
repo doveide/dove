@@ -34,6 +34,7 @@ const REQUEST_USD: f64 = 1.0;
 struct FakeProvider {
     script: Box<Script>,
     requests: Mutex<Vec<Context>>,
+    efforts: Mutex<Vec<Option<dove_llm::Effort>>>,
 }
 
 impl Provider for FakeProvider {
@@ -45,7 +46,7 @@ impl Provider for FakeProvider {
         &self,
         model: &Model,
         ctx: &Context,
-        _: &StreamOptions,
+        options: &StreamOptions,
         _: &ResolvedAuth,
         sink: &mut dyn FnMut(StreamEvent) -> ControlFlow<()>,
     ) {
@@ -53,6 +54,7 @@ impl Provider for FakeProvider {
             (vec![text("<title>Flow</title>")], StopReason::Stop)
         } else {
             self.requests.lock().unwrap().push(ctx.clone());
+            self.efforts.lock().unwrap().push(options.effort);
             (self.script)(ctx)
         };
         let mut usage = Usage { input: 100, output: 100, ..Usage::default() };
@@ -150,7 +152,19 @@ impl Harness {
         resume: Option<Arc<str>>,
         script: impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static,
     ) -> Self {
-        let provider = Arc::new(FakeProvider { script: Box::new(script), requests: Mutex::new(Vec::new()) });
+        Self::start_custom(dir, flow, resume, model(), Overrides::default(), script)
+    }
+
+    fn start_custom(
+        dir: PathBuf,
+        flow: Option<FlowChoice>,
+        resume: Option<Arc<str>>,
+        model: Model,
+        mut overrides: Overrides,
+        script: impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static,
+    ) -> Self {
+        let provider =
+            Arc::new(FakeProvider { script: Box::new(script), requests: Mutex::new(Vec::new()), efforts: Mutex::new(Vec::new()) });
         let mut providers = Providers::default();
         providers.register(provider.clone());
         let agent_dir = dir.join("agent");
@@ -161,14 +175,15 @@ impl Harness {
         if !config.exists() {
             std::fs::write(&config, r#"{"guards":{"off":["builtin/spend-velocity"]}}"#).unwrap();
         }
+        overrides.host_tools.push(Arc::new(FakeDebug));
         let deps = RuntimeDeps {
             providers: Arc::new(providers),
-            catalog: Arc::new(Catalog::from_models(vec![model()])),
+            catalog: Arc::new(Catalog::from_models(vec![model])),
             creds: Arc::new(FakeCreds),
             sessions: Arc::new(SessionStore::open(&agent_dir).unwrap()),
             mcp: None,
             agent_dir,
-            overrides: Overrides { host_tools: vec![Arc::new(FakeDebug)], ..Overrides::default() },
+            overrides,
         };
         let options = StartOptions { cwd: dir.join("project"), model: None, resume, flow };
         let session = start_with(deps, options, Hooks::default()).unwrap();
@@ -2209,4 +2224,240 @@ fn nested_flow_tasks_yield_seats_in_blocking_task_and_wait_agents() {
     assert!(started.elapsed() < Duration::from_secs(15), "nested flow stalled for {:?}", started.elapsed());
     let report = &results(&h.last_of("Flock"))[0].1;
     assert!(report.contains("leaf1-ok") && report.contains("sub2 got leaf2-ok"), "{report}");
+}
+
+/// Starting a task with `FlowChoice::Off` runs strictly as one solo agent:
+/// zero `FlowRun` events, no `task`/`wait_agents`/Flock bus tools, no `# Agents`
+/// section or Flock seat block in the prompt, full session reasoning effort
+/// (no `first_look` downgrade), persists `"off"` in `session_flows`, keeps flow
+/// off across resume and forks, and ignores `Command::Fire` cleanly.
+#[test]
+fn flow_off_runs_as_solo_agent_persists_and_resumes_without_flow_runs() {
+    let dir = scratch();
+    let agent_dir = dir.join("agent");
+    let mut thinking_model = model();
+    thinking_model.thinking = Some(dove_llm::ThinkingSpec {
+        mode: dove_llm::ThinkingMode::AnthropicAdaptive,
+        efforts: vec![dove_llm::Effort::Low, dove_llm::Effort::Medium, dove_llm::Effort::High],
+        budgets: None,
+    });
+    let overrides = Overrides {
+        thinking: Some(crate::runtime::Thinking::Level(dove_llm::Effort::High)),
+        flock_thinking: Some(Some(dove_llm::Effort::Medium)),
+        ..Overrides::default()
+    };
+
+    let mut h =
+        Harness::start_custom(dir.clone(), Some(FlowChoice::Off), None, thinking_model.clone(), overrides.clone(), |_| say("solo answer"));
+    let loaded = h.until("flow off loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { .. })));
+    assert!(
+        matches!(
+            &loaded,
+            Event::Flow(FlowEvent::Loaded { flow, name, rev: 0, chosen_by: dove_agent_model::ChosenBy::Chat, .. })
+                if &**flow == dove_flow::OFF_ID && name == dove_flow::default::OFF_NAME
+        ),
+        "unexpected loaded event: {loaded:?}"
+    );
+    h.until_idle();
+
+    h.prompt("fix the parser");
+    let session_id = match h.until("session id", |event| matches!(event, Event::SessionId(_))) {
+        Event::SessionId(id) => id,
+        _ => unreachable!(),
+    };
+    h.until("solo turn done", |event| matches!(event, Event::Status(Status::Done)));
+
+    // Zero flow runs created.
+    assert!(
+        !h.seen.iter().any(|ev| matches!(ev, Event::Flow(FlowEvent::RunStarted { .. } | FlowEvent::RunFinished { .. }))),
+        "FlowChoice::Off must not create FlowRuns: {:?}",
+        h.seen
+    );
+
+    // Check first request: solo tools (no task/wait_agents/bus tools), host tools kept, no # Agents or seat block, full effort.
+    let reqs = h.provider.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+    let tool_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+    for forbidden in ["task", "wait_agents", "message", "ask_agent", "agents", "inbox", "task_add", "task_claim", "task_done", "tasks"] {
+        assert!(!tool_names.contains(&forbidden), "flow-off session must not expose `{forbidden}`: {tool_names:?}");
+    }
+    for kept in ["read", "edit", "write", "bash", "plan"] {
+        assert!(tool_names.contains(&kept), "flow-off session should keep `{kept}`: {tool_names:?}");
+    }
+    let full_system = req.system.join("\n\n");
+    assert!(!full_system.contains("# Agents"), "flow-off prompt must omit # Agents section: {full_system}");
+    assert!(full_system.contains("# Finishing"), "flow-off prompt should keep # Finishing guidance: {full_system}");
+    assert!(!full_system.contains("You are @Flock"), "flow-off <agent> block must omit Flock seat block: {full_system}");
+    assert!(full_system.contains("Working directory:"), "flow-off <agent> block must keep Working directory: {full_system}");
+    assert_eq!(
+        *h.provider.efforts.lock().unwrap(),
+        vec![Some(dove_llm::Effort::High)],
+        "flow-off must use full session effort without first_look downgrade"
+    );
+
+    // Command::Fire while flow is off notices without starting a run.
+    h.send(Command::Fire { trigger: "t1".into(), payload: Default::default() });
+    h.until("fire notice", |event| {
+        matches!(
+            event,
+            Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Info, text, .. })
+                if text.contains("Flow is turned off")
+        )
+    });
+    assert!(!h.seen.iter().any(|ev| matches!(ev, Event::Flow(FlowEvent::RunStarted { .. }))));
+
+    // Persisted in session_flows as OFF_ID and preserved across forks.
+    let store = SessionStore::open(&agent_dir).unwrap();
+    let (stored_flow, chosen_by) = store.session_flow(&session_id).unwrap().expect("session_flows row");
+    assert_eq!(stored_flow.id.as_str(), dove_flow::OFF_ID);
+    assert_eq!(chosen_by, dove_agent_model::ChosenBy::Chat);
+    let leaf = store.branch(&session_id).unwrap().last().unwrap().id.clone();
+    let forked = store.fork(&session_id, &leaf).unwrap();
+    assert_eq!(store.session_flow(&forked.id).unwrap().unwrap().0.id.as_str(), dove_flow::OFF_ID);
+    let (side, _) = store.fork_side_thread(&session_id).unwrap();
+    assert_eq!(store.session_flow(&side.id).unwrap().unwrap().0.id.as_str(), dove_flow::OFF_ID);
+
+    // Prevent Drop from deleting `dir` before resume.
+    h.dir = std::env::temp_dir().join(format!("dove-flow-e2e-off-keep-{}", uuid::Uuid::now_v7()));
+    drop(h);
+
+    // Resuming the session keeps flow off without attempting to compile the empty graph.
+    let mut resumed = Harness::start_custom(dir, None, Some(session_id), thinking_model, overrides, |_| say("resumed solo"));
+    let loaded = resumed.until("resumed flow off", |event| matches!(event, Event::Flow(FlowEvent::Loaded { .. })));
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::OFF_ID),
+        "resumed session must stay on OFF_ID: {loaded:?}"
+    );
+    resumed.until_idle();
+    resumed.prompt("follow up");
+    resumed.until("resumed turn done", |event| matches!(event, Event::Status(Status::Done)));
+    assert!(
+        !resumed.seen.iter().any(|ev| matches!(ev, Event::Flow(FlowEvent::RunStarted { .. }))),
+        "resumed flow-off session must not start a FlowRun"
+    );
+    let resumed_tools: Vec<String> = resumed.provider.requests.lock().unwrap()[0].tools.iter().map(|t| t.name.clone()).collect();
+    assert!(!resumed_tools.iter().any(|t| t == "task" || t == "wait_agents"), "resumed tools: {resumed_tools:?}");
+}
+
+/// Switching to `FlowChoice::Off` (when idle or queued mid-turn) disables the
+/// flow for subsequent turns, and switching back to `FlowChoice::Builtin`
+/// re-enables delegation and flow runs.
+#[test]
+fn set_flow_toggles_between_flow_and_off_idle_and_mid_turn() {
+    let dir = scratch();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+
+    let mut h = Harness::start(dir, Some(FlowChoice::Builtin), None, move |ctx| {
+        if let Some(tx) = entered.lock().unwrap().take() {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        if user_texts(ctx).iter().any(|text| text.contains("turn 3")) {
+            say("turn 3 back on flow")
+        } else if user_texts(ctx).iter().any(|text| text.contains("turn 2")) {
+            say("turn 2 solo")
+        } else {
+            say("turn 1 builtin")
+        }
+    });
+    h.until("builtin loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID));
+    h.until_idle();
+
+    // Turn 1 starts on Default team; mid-turn, user turns off the flow and queues turn 2.
+    h.prompt("turn 1");
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("turn 1 entered provider");
+
+    h.send(Command::SetFlow { flow: FlowChoice::Off });
+    h.until("deferred off notice", |event| {
+        matches!(
+            event,
+            Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Info, text, .. })
+                if text == "Will turn off the flow after this turn."
+        )
+    });
+    h.prompt("turn 2");
+
+    release_tx.send(()).unwrap();
+    h.until("turn 1 run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    h.until(
+        "off loaded after turn 1",
+        |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::OFF_ID),
+    );
+    let runs_before_turn2 = h.seen.iter().filter(|ev| matches!(ev, Event::Flow(FlowEvent::RunStarted { .. }))).count();
+    assert_eq!(runs_before_turn2, 1);
+
+    // Queued turn 2 runs with flow off: no new RunStarted, no task tool.
+    h.until("turn 2 done", |event| matches!(event, Event::Status(Status::Done)));
+    let runs_after_turn2 = h.seen.iter().filter(|ev| matches!(ev, Event::Flow(FlowEvent::RunStarted { .. }))).count();
+    assert_eq!(runs_after_turn2, 1, "turn 2 must run without a FlowRun");
+    let turn2_req = h
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|ctx| user_texts(ctx).iter().any(|text| text.contains("turn 2")))
+        .cloned()
+        .expect("turn 2 request");
+    assert!(
+        !turn2_req.tools.iter().any(|t| t.name == "task" || t.name == "wait_agents"),
+        "turn 2 must not have task/wait_agents: {:?}",
+        turn2_req.tools.iter().map(|t| &t.name).collect::<Vec<_>>()
+    );
+
+    // Toggle back to Builtin while idle: applies immediately and turn 3 runs with a FlowRun and task tool again.
+    h.send(Command::SetFlow { flow: FlowChoice::Builtin });
+    h.until("builtin re-loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID));
+
+    h.prompt("turn 3");
+    h.until("turn 3 run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    let runs_after_turn3 = h.seen.iter().filter(|ev| matches!(ev, Event::Flow(FlowEvent::RunStarted { .. }))).count();
+    assert_eq!(runs_after_turn3, 2, "turn 3 must run a FlowRun again");
+    let turn3_req = h
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|ctx| user_texts(ctx).iter().any(|text| text.contains("turn 3")))
+        .cloned()
+        .expect("turn 3 request");
+    assert!(turn3_req.tools.iter().any(|t| t.name == "task"), "turn 3 must have task tool again");
+}
+
+/// Project and global default set to `OFF_ID` resolve cleanly to solo mode
+/// without reading any file from disk.
+#[test]
+fn off_id_as_project_and_global_default_starts_sessions_with_flow_off() {
+    let dir = scratch();
+    let agent_dir = dir.join("agent");
+    let project_dir = dir.join("project");
+    let key = dove_flow::store::project_key(&project_dir);
+    let store = dove_flow::FlowStore::open(&agent_dir);
+    let off = dove_flow::FlowId::new(dove_flow::OFF_ID);
+    let kept = std::env::temp_dir().join(format!("dove-flow-e2e-off-default-keep-{}", uuid::Uuid::now_v7()));
+
+    store.set_project_default(&key, &off).unwrap();
+    let mut h1 = Harness::start(dir.clone(), None, None, |_| say("ok"));
+    let loaded = h1.until("project default off", |event| matches!(event, Event::Flow(FlowEvent::Loaded { .. })));
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, chosen_by: dove_agent_model::ChosenBy::Project, .. }) if &**flow == dove_flow::OFF_ID),
+        "{loaded:?}"
+    );
+    h1.dir = kept.clone();
+    drop(h1);
+
+    store.set_global_default(&off, Some(&key)).unwrap();
+    let mut h2 = Harness::start(dir, None, None, |_| say("ok"));
+    let loaded = h2.until("global default off", |event| matches!(event, Event::Flow(FlowEvent::Loaded { .. })));
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { flow, chosen_by: dove_agent_model::ChosenBy::Default, .. }) if &**flow == dove_flow::OFF_ID),
+        "{loaded:?}"
+    );
 }

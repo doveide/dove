@@ -42,7 +42,7 @@ use std::{
 use chrono::{DateTime, Datelike as _, Local, NaiveDateTime, NaiveTime, Timelike as _, Utc, Weekday};
 use dove_agents::{FlowChoice, TriggerPayload};
 use dove_flow::{
-    BUILTIN_ID,
+    BUILTIN_ID, OFF_ID,
     model::{Flow, FlowId, NodeId, NodeKind, PrCommentFilter, Schedule},
     store::{FlowStore, Index},
 };
@@ -173,7 +173,7 @@ impl FlowLibrary {
 
     /// The saved flow a task in `cwd` runs when none is picked: its
     /// project's mapping, else the default (`FlowStore::resolve` on the
-    /// loaded index); `None` (or `BUILTIN_ID`): the built-in.
+    /// loaded index); `None` (or `BUILTIN_ID`): the built-in; `OFF_ID`: No flow.
     pub fn resolved(&self, cwd: &std::path::Path) -> Option<&FlowId> {
         self.index.projects.get(&dove_flow::project_key(cwd)).or(self.index.default.as_ref())
     }
@@ -770,7 +770,9 @@ impl Triggers {
                 want(&root, dove_flow::project::reference(file), flow, Some(file.as_path()));
             }
             // The saved flow it resolves to (a project reference is armed above).
-            let Some(id) = resolved.filter(|id| id.as_str() != BUILTIN_ID && dove_flow::project::referenced(id).is_none()) else {
+            let Some(id) =
+                resolved.filter(|id| id.as_str() != BUILTIN_ID && id.as_str() != OFF_ID && dove_flow::project::referenced(id).is_none())
+            else {
                 continue;
             };
             let Some(entry) = library.flow(id.as_str()) else { continue };

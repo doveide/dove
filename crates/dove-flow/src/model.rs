@@ -33,7 +33,8 @@ macro_rules! id {
 }
 
 id!(
-    /// A flow's id: a uuid v7, or [`crate::BUILTIN_ID`] for the built-in default.
+    /// A flow's id: a uuid v7, [`crate::BUILTIN_ID`] for the built-in default,
+    /// or [`crate::OFF_ID`] for "No flow".
     FlowId
 );
 id!(

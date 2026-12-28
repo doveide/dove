@@ -83,6 +83,7 @@ struct Kept {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 enum KeptFlow {
+    Off,
     Builtin,
     Saved { id: String },
     File { path: PathBuf },
@@ -92,6 +93,7 @@ impl KeptFlow {
     /// `None` for a Test run, which isn't kept.
     fn of(flow: &FlowChoice) -> Option<Self> {
         match flow {
+            FlowChoice::Off => Some(KeptFlow::Off),
             FlowChoice::Builtin => Some(KeptFlow::Builtin),
             FlowChoice::Saved(id) => Some(KeptFlow::Saved { id: id.to_string() }),
             FlowChoice::File(path) => Some(KeptFlow::File { path: path.clone() }),
@@ -101,6 +103,7 @@ impl KeptFlow {
 
     fn choice(&self) -> FlowChoice {
         match self {
+            KeptFlow::Off => FlowChoice::Off,
             KeptFlow::Builtin => FlowChoice::Builtin,
             KeptFlow::Saved { id } => FlowChoice::Saved(id.as_str().into()),
             KeptFlow::File { path } => FlowChoice::File(path.clone()),
@@ -687,6 +690,8 @@ pub(crate) mod tests {
         write(&path, &tasks).unwrap();
         assert_eq!(read(&path), tasks, "every choice and the order come back");
         assert_eq!(KeptFlow::of(&first.flow.as_ref().unwrap().choice()), first.flow, "the flow comes back as chosen");
+        assert_eq!(KeptFlow::of(&FlowChoice::Off), Some(KeptFlow::Off), "No flow is kept");
+        assert_eq!(KeptFlow::Off.choice(), FlowChoice::Off);
         assert_eq!(KeptFlow::of(&FlowChoice::TestRun { flow: "x".into(), post: false, file: None }), None, "a Test run isn't kept");
         write(&path, &[]).unwrap();
         assert!(!path.exists(), "none waits: no file");

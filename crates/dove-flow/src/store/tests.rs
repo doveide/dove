@@ -69,8 +69,48 @@ fn a_flow_without_an_id_gets_one_and_the_builtin_has_no_file() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(builtin.rev, 7, "a refused save doesn't bump rev");
     assert_eq!(store.load(&FlowId::new(BUILTIN_ID)), Err(LoadError::Io("the built-in flow has no file".into())));
+
+    let mut off = reverse();
+    off.id = FlowId::new(OFF_ID);
+    let error = store.save(&mut off).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(off.rev, 7, "a refused off save doesn't bump rev");
+    assert_eq!(store.load(&FlowId::new(OFF_ID)), Err(LoadError::Io("no flow has no file".into())));
+    assert!(store.path(&FlowId::new(OFF_ID)).is_none());
+    // Even if a user drops an `off.dove-flow` file on disk, list() ignores it so it cannot collide with OFF_ID.
+    fs::create_dir_all(store.dir()).unwrap();
+    fs::write(store.dir().join(format!("{OFF_ID}.{EXTENSION}")), REVERSE).unwrap();
+    assert!(store.list().iter().all(|item| item.id.as_str() != OFF_ID));
+
     assert!(store.path(&FlowId::new("../escape")).is_none());
     assert!(store.load(&FlowId::new("..\\escape")).is_err());
+}
+
+#[test]
+fn off_id_resolves_as_project_and_global_default_without_disk_file() {
+    let temp = Temp::new();
+    let (main, _) = repository(&temp);
+    let other = temp.0.join("Other");
+    fs::create_dir_all(&other).unwrap();
+    let store = FlowStore::open(&temp.0.join("agent"));
+    let off = FlowId::new(OFF_ID);
+    let builtin = FlowId::new(BUILTIN_ID);
+
+    // Project default = off
+    store.set_project_default(&project_key(&main), &off).unwrap();
+    assert_eq!(store.resolve(&main), (Some(off.clone()), MappedBy::Project));
+    assert_eq!(store.resolve(&other), (None, MappedBy::Builtin));
+
+    // Global default = off (clears redundant project override when matching global)
+    store.set_global_default(&off, Some(&project_key(&main))).unwrap();
+    assert_eq!(store.index().project_override(&project_key(&main)), None);
+    assert_eq!(store.resolve(&main), (Some(off.clone()), MappedBy::Default));
+    assert_eq!(store.resolve(&other), (Some(off.clone()), MappedBy::Default));
+
+    // Project can still pin back to Default team while global is off
+    store.set_project_default(&project_key(&other), &builtin).unwrap();
+    assert_eq!(store.resolve(&other), (Some(builtin.clone()), MappedBy::Project));
+    assert_eq!(store.resolve(&main), (Some(off), MappedBy::Default));
 }
 
 #[test]

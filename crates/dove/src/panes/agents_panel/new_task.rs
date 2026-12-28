@@ -218,13 +218,18 @@ impl NewTask {
             let logo = crate::chrome::provider_logo::logo(&model, model.split_once('/').map(|(provider, _)| provider));
             (name, logo)
         });
-        let flow = self.flow_chip.then(|| super::flow_pick::flow_name(self.flow.as_ref(), &self.project_dir(cx), cx));
+        let cwd = self.project_dir(cx);
+        let is_off = super::flow_pick::is_flow_off(self.flow.as_ref(), &cwd, cx);
+        let flow = self.flow_chip.then(|| super::flow_pick::flow_name(self.flow.as_ref(), &cwd, cx));
+        let flow_off_pill = (!self.flow_chip && is_off).then(|| SharedString::from(super::flow_pick::NO_FLOW));
         let look = TaskLook {
             permission: self.permission,
             model,
             model_fixed: false,
             reply: None,
             flow,
+            flow_off: self.flow_chip && is_off,
+            flow_off_pill,
             external_cli,
             allow_btw: false,
             side_thread: false,
