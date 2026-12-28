@@ -230,7 +230,7 @@ pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
     let has_ask = mine.iter().any(|approval| ask::is_ask(&approval.id));
     let has_pause_or_budget = mine.iter().any(|approval| paused::is_pause(&approval.id) || trouble::is_budget(&approval.id));
     let has_run = run_view.is_some();
-    let live = run_view.as_ref().is_some_and(|run| run.live());
+    let live = run_view.as_ref().is_some_and(|run| super::is_run_live(session.read(cx), run));
     let finished_outcome = run_view.as_ref().and_then(|run| run.finished.as_ref()).map(|finished| &finished.outcome);
     let outcome = resolved_outcome(finished_outcome, record.as_deref(), live);
     let looks: Vec<Chip> = step_looks.iter().map(|(_, look)| *look).collect();
@@ -635,7 +635,7 @@ pub fn card_flow_line(session: &Entity<AgentSession>, cx: &App) -> Option<AnyEle
             .iter()
             .rposition(|node| run.nodes.get(node.as_str()).is_some_and(|node| !matches!(node.state, NodeState::Idle | NodeState::Skipped)))
     });
-    let live_run = flow.run.as_ref().filter(|r| r.live()).map(|r| r.id.to_string());
+    let live_run = flow.run.as_ref().filter(|r| super::is_run_live(session.read(cx), r)).map(|r| r.id.to_string());
     let flow_id = dove_flow::FlowId::new(flow.id.to_string());
     let hover = with_alpha(t.blue, 0x26);
     Some(

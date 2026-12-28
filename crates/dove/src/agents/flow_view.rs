@@ -32,6 +32,11 @@ pub struct FlowView {
     pub error: Option<String>,
     /// The run going on, or the last one.
     pub run: Option<RunView>,
+    /// Non-replayed custom-flow run ids that finished with a failure on this
+    /// session, newest last (bounded). Preserved across subsequent `RunStarted`
+    /// and `Loaded` events so fast failures overwritten by a queued run still
+    /// surface a bell notice.
+    pub failed_runs: Vec<RunId>,
     /// Bumped on every change, so views redraw only when it moved.
     pub changes: u64,
 }
@@ -117,7 +122,7 @@ impl FlowView {
             Ok(flow) => (Some(Arc::new(flow)), None),
             Err(err) => (None, Some(err.to_string())),
         };
-        Self { id, name, rev, chosen_by, flow, error, run: None, changes: 0 }
+        Self { id, name, rev, chosen_by, flow, error, run: None, failed_runs: Vec::new(), changes: 0 }
     }
 
     /// Whether this is the built-in "Flock (default)".
@@ -141,6 +146,54 @@ impl FlowView {
         self.run.as_ref().is_some_and(|run| run.live())
     }
 
+    /// Record a non-replayed custom-flow failure so notifications still catch
+    /// it even if a queued run immediately replaces `self.run`.
+    fn record_failure(&mut self, id: RunId) {
+        if !self.is_custom() || self.failed_runs.iter().any(|known| known == &id) {
+            return;
+        }
+        const MAX_FAILED_RUNS: usize = 32;
+        if self.failed_runs.len() >= MAX_FAILED_RUNS {
+            self.failed_runs.remove(0);
+        }
+        self.failed_runs.push(id);
+    }
+
+    /// Finalize any in-flight live run when the session's backend exits
+    /// unexpectedly (or closes) without emitting `FlowEvent::RunFinished`.
+    /// Returns whether anything changed.
+    pub fn finalize_on_exit(&mut self, failure: Option<&str>, now: Instant) -> bool {
+        let Some(run) = self.run.as_mut().filter(|run| run.live()) else {
+            return false;
+        };
+        let run_id = run.id.clone();
+        let outcome = match failure {
+            Some(why) => RunOutcome::Failure(why.into()),
+            None => RunOutcome::Stopped,
+        };
+        let settle = |state: &mut NodeState| {
+            if matches!(state, NodeState::Running | NodeState::Waiting | NodeState::NeedsYou) {
+                *state = match failure {
+                    Some(why) => NodeState::Failed(why.into()),
+                    None => NodeState::Idle,
+                };
+            }
+        };
+        for node in run.nodes.values_mut() {
+            settle(&mut node.state);
+            for (_, copy_state) in &mut node.copies {
+                settle(copy_state);
+            }
+        }
+        run.pulses.clear();
+        run.finished = Some(Finished { outcome, cost_usd: run.spent_usd, duration: run.elapsed(now), files: None });
+        if failure.is_some() {
+            self.record_failure(run_id);
+        }
+        self.changes += 1;
+        true
+    }
+
     /// Fold `event` in. `this` is the session's view (`None` before the
     /// first `Loaded`); events of a run arriving before any `Loaded` start a
     /// view without a flow. Returns whether anything changed.
@@ -148,10 +201,12 @@ impl FlowView {
         if let FlowEvent::Loaded { flow, name, rev, chosen_by, file } = event {
             let old = this.take();
             let changes = old.as_ref().map_or(0, |old| old.changes + 1);
+            let failed_runs = old.as_ref().map_or_else(Vec::new, |old| old.failed_runs.clone());
             // The same snapshot again (a resume replay) keeps the run drawn.
             let run = old.filter(|old| old.id == flow && old.rev == rev).and_then(|old| old.run);
             let mut view = FlowView::loaded(flow, name, rev, chosen_by, &file);
             view.run = run;
+            view.failed_runs = failed_runs;
             view.changes = changes;
             *this = Some(view);
             return true;
@@ -164,6 +219,7 @@ impl FlowView {
             flow: None,
             error: None,
             run: None,
+            failed_runs: Vec::new(),
             changes: 0,
         });
         let changed = view.apply_run(event, now);
@@ -258,10 +314,14 @@ impl FlowView {
                 current.reports.push(Reported { destination, ok, preview, detail });
             }
             FlowEvent::RunFinished { outcome, cost_usd, duration_ms, files, .. } => {
+                let failed_id = (!current.replayed && matches!(outcome, RunOutcome::Failure(_))).then(|| current.id.clone());
                 current.spent_usd = cost_usd;
                 current.finished = Some(Finished { outcome, cost_usd, duration: Duration::from_millis(duration_ms), files });
                 // Nothing animates once it is over.
                 current.pulses.clear();
+                if let Some(id) = failed_id {
+                    self.record_failure(id);
+                }
             }
         }
         true
@@ -528,5 +588,109 @@ mod tests {
         assert!(!custom.is_builtin());
         assert!(!custom.is_off());
         assert!(custom.is_custom());
+    }
+
+    #[test]
+    fn finalize_on_exit_settles_live_run_and_records_failure() {
+        let now = Instant::now();
+        let mut view = None;
+        FlowView::apply(&mut view, loaded(1), now);
+        FlowView::apply(&mut view, FlowEvent::RunStarted { run: run("r-crash"), trigger: "n1".into(), at: 100, budget_usd: None }, now);
+        FlowView::apply(
+            &mut view,
+            FlowEvent::Node { run: run("r-crash"), node: "n2".into(), state: NodeState::Running, detail: None },
+            now,
+        );
+        FlowView::apply(
+            &mut view,
+            FlowEvent::Copy { run: run("r-crash"), node: "n2".into(), agent: "Coder".into(), state: NodeState::Running },
+            now,
+        );
+        FlowView::apply(
+            &mut view,
+            FlowEvent::Wire { run: run("r-crash"), wire: "w1".into(), pulse: Pulse::Result, label: "go".into() },
+            now,
+        );
+        let flow = view.as_mut().unwrap();
+        assert!(flow.running());
+        assert!(flow.finalize_on_exit(Some("exited with code 1"), now + Duration::from_secs(3)));
+        assert!(!flow.running());
+        let current = flow.run.as_ref().unwrap();
+        assert!(matches!(
+            current.finished.as_ref().map(|f| &f.outcome),
+            Some(RunOutcome::Failure(why)) if why.as_ref() == "exited with code 1"
+        ));
+        assert!(matches!(current.nodes["n2"].state, NodeState::Failed(_)));
+        assert!(matches!(current.nodes["n2"].copies[0].1, NodeState::Failed(_)));
+        assert!(current.pulses.is_empty());
+        assert_eq!(flow.failed_runs, vec![run("r-crash")]);
+        // Calling again on an already-finished run is a no-op.
+        assert!(!flow.finalize_on_exit(None, now + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn failed_runs_survive_quick_replacement_and_ignore_replayed_runs() {
+        let now = Instant::now();
+        let mut view = None;
+        FlowView::apply(&mut view, loaded(1), now);
+        // Replayed failure must NOT be recorded in failed_runs.
+        FlowView::apply(
+            &mut view,
+            FlowEvent::RunFinished {
+                run: run("old-replayed"),
+                outcome: RunOutcome::Failure("boom".into()),
+                cost_usd: 0.,
+                duration_ms: 10,
+                files: None,
+            },
+            now,
+        );
+        assert!(view.as_ref().unwrap().failed_runs.is_empty());
+
+        // Fast live failure immediately replaced by Run #2 stays in failed_runs.
+        FlowView::apply(&mut view, FlowEvent::RunStarted { run: run("fast-1"), trigger: "n1".into(), at: 10, budget_usd: None }, now);
+        FlowView::apply(
+            &mut view,
+            FlowEvent::RunFinished {
+                run: run("fast-1"),
+                outcome: RunOutcome::Failure("bad cmd".into()),
+                cost_usd: 0.,
+                duration_ms: 50,
+                files: None,
+            },
+            now,
+        );
+        FlowView::apply(&mut view, FlowEvent::RunStarted { run: run("fast-2"), trigger: "n1".into(), at: 70, budget_usd: None }, now);
+        assert_eq!(view.as_ref().unwrap().failed_runs, vec![run("fast-1")]);
+        // Even switching flow rev preserves recorded failures until notices consumes them.
+        FlowView::apply(&mut view, loaded(2), now);
+        assert_eq!(view.as_ref().unwrap().failed_runs, vec![run("fast-1")]);
+
+        // No-flow ("off") failures are not custom-flow failures and must not be recorded.
+        let mut off_view = None;
+        FlowView::apply(
+            &mut off_view,
+            FlowEvent::Loaded {
+                flow: dove_flow::OFF_ID.into(),
+                name: "No flow".into(),
+                rev: 0,
+                chosen_by: ChosenBy::Chat,
+                file: dove_flow::to_json(&dove_flow::off_flow()).into(),
+            },
+            now,
+        );
+        FlowView::apply(&mut off_view, FlowEvent::RunStarted { run: run("off-1"), trigger: "n1".into(), at: 10, budget_usd: None }, now);
+        FlowView::apply(
+            &mut off_view,
+            FlowEvent::RunFinished {
+                run: run("off-1"),
+                outcome: RunOutcome::Failure("solo fail".into()),
+                cost_usd: 0.,
+                duration_ms: 50,
+                files: None,
+            },
+            now,
+        );
+        assert!(off_view.as_ref().unwrap().failed_runs.is_empty());
     }
 }

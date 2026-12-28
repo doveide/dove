@@ -841,6 +841,8 @@ pub struct AgentSession {
     compacting: Option<Compacting>,
     /// Flock agent messages, oldest first.
     messages: Vec<FlockMessage>,
+    /// Index in `messages` where the current non-replayed flow run began.
+    run_messages_start: usize,
     /// The run's shared task board.
     board: Vec<BoardTask>,
     /// Workers' file edits, by first arrival.
@@ -1130,6 +1132,7 @@ impl AgentSession {
             compactions: Vec::new(),
             compacting: None,
             messages: Vec::new(),
+            run_messages_start: 0,
             board: Vec::new(),
             worker_edits: Vec::new(),
             merged_held: false,
@@ -1277,6 +1280,18 @@ impl AgentSession {
     /// Flock agent messages, oldest first.
     pub fn messages(&self) -> &[FlockMessage] {
         &self.messages
+    }
+
+    /// Flock agent messages belonging to the session's active flow run (for
+    /// non-replayed runs, only messages received since `FlowEvent::RunStarted`;
+    /// for replayed runs, all session messages; empty when a flow has no run yet).
+    pub fn run_messages(&self) -> &[FlockMessage] {
+        match self.flow.as_ref().and_then(|flow| flow.run.as_ref()) {
+            Some(run) if run.replayed => &self.messages,
+            Some(_) => &self.messages[self.run_messages_start.min(self.messages.len())..],
+            None if self.flow.is_some() => &[],
+            None => &self.messages,
+        }
     }
 
     /// The run's shared task board.
@@ -1918,6 +1933,9 @@ impl AgentSession {
             self.status = Status::Exited;
             self.outbox.push(AgentSessionEvent::StatusChanged);
         }
+        if self.flow.as_mut().is_some_and(|flow| flow.finalize_on_exit(None, Instant::now())) {
+            self.outbox.push(AgentSessionEvent::FlowChanged);
+        }
     }
 
     /// End the backend on purpose: what runs is stopped first, so it is not
@@ -2513,6 +2531,7 @@ impl AgentSession {
             }
             // A Flock flow's snapshot and its run's live state (flow-design.md §3.11).
             Event::Flow(event) => {
+                let started_run = matches!(event, FlowEvent::RunStarted { .. });
                 let finished_outcome = match &event {
                     FlowEvent::RunFinished { outcome, .. } => Some(outcome.clone()),
                     _ => None,
@@ -2520,6 +2539,9 @@ impl AgentSession {
                 let cleared_pending = matches!(event, FlowEvent::Loaded { .. }) && self.pending_flow.take().is_some();
                 let needed_you = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(RunView::needs_you);
                 applied.flow = FlowView::apply(&mut self.flow, event, Instant::now()) || cleared_pending;
+                if started_run {
+                    self.run_messages_start = self.messages.len();
+                }
                 let needs_you = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(RunView::needs_you);
                 // A paused budget or an Ask me first is something to look at.
                 applied.activity |= needs_you != needed_you;
@@ -2585,6 +2607,9 @@ impl AgentSession {
                 }
                 applied.queue |= self.deliveries.clear();
                 let failure = error.or_else(|| code.filter(|code| *code != 0).map(|code| format!("exited with code {code}")));
+                if self.flow.as_mut().is_some_and(|flow| flow.finalize_on_exit(failure.as_deref(), Instant::now())) {
+                    applied.flow = true;
+                }
                 let status = match failure {
                     Some(message) => {
                         self.push_item(Item::Notice {
@@ -4953,5 +4978,113 @@ pub(crate) mod tests {
         assert!(active.turn_started().is_some());
         apply(&mut active, vec![run_end("r2", RunOutcome::Success)]);
         assert_eq!(active.status(), &Status::Working);
+    }
+
+    #[test]
+    fn exiting_finalizes_an_active_flow_run() {
+        let mut crashed = session();
+        apply(
+            &mut crashed,
+            vec![
+                Event::Flow(FlowEvent::Loaded {
+                    flow: "custom".into(),
+                    name: "Custom".into(),
+                    rev: 1,
+                    chosen_by: dove_agents::ChosenBy::Chat,
+                    file: "".into(),
+                }),
+                Event::Status(Status::Working),
+                Event::Flow(FlowEvent::RunStarted { run: "r1".into(), trigger: "t".into(), at: 10, budget_usd: None }),
+                Event::Flow(FlowEvent::Node {
+                    run: "r1".into(),
+                    node: "coder".into(),
+                    state: dove_agents::NodeState::Running,
+                    detail: None,
+                }),
+            ],
+        );
+        assert!(crashed.flow().unwrap().running());
+        let events = apply(&mut crashed, vec![Event::Exited { code: Some(1), error: None }]);
+        assert!(events.contains(&AgentSessionEvent::FlowChanged));
+        let flow = crashed.flow().unwrap();
+        assert!(!flow.running());
+        let run = flow.run.as_ref().unwrap();
+        assert!(matches!(
+            run.finished.as_ref().map(|f| &f.outcome),
+            Some(dove_agents::RunOutcome::Failure(why)) if why.as_ref() == "exited with code 1"
+        ));
+        assert!(matches!(run.nodes["coder"].state, dove_agents::NodeState::Failed(_)));
+
+        let mut clean = session();
+        apply(
+            &mut clean,
+            vec![
+                Event::Flow(FlowEvent::Loaded {
+                    flow: "custom".into(),
+                    name: "Custom".into(),
+                    rev: 1,
+                    chosen_by: dove_agents::ChosenBy::Chat,
+                    file: "".into(),
+                }),
+                Event::Status(Status::Working),
+                Event::Flow(FlowEvent::RunStarted { run: "r2".into(), trigger: "t".into(), at: 10, budget_usd: None }),
+            ],
+        );
+        let events = apply(&mut clean, vec![Event::Exited { code: Some(0), error: None }]);
+        assert!(events.contains(&AgentSessionEvent::FlowChanged));
+        assert!(!clean.flow().unwrap().running());
+        assert_eq!(
+            clean.flow().unwrap().run.as_ref().and_then(|r| r.finished.as_ref()).map(|f| &f.outcome),
+            Some(&dove_agents::RunOutcome::Stopped)
+        );
+    }
+
+    #[test]
+    fn run_messages_scopes_messages_to_current_flow_run() {
+        let mut s = session();
+        apply(
+            &mut s,
+            vec![
+                Event::Flow(FlowEvent::Loaded {
+                    flow: "custom".into(),
+                    name: "Custom".into(),
+                    rev: 1,
+                    chosen_by: dove_agents::ChosenBy::Chat,
+                    file: "".into(),
+                }),
+                Event::Flow(FlowEvent::RunStarted { run: "r1".into(), trigger: "t".into(), at: 10, budget_usd: None }),
+                Event::AgentMessage {
+                    id: "m1".into(),
+                    from: "Coder".into(),
+                    to: "Reviewer".into(),
+                    body: "run 1 message".into(),
+                    at: 11,
+                    kind: MessageKind::Question,
+                    reply_to: None,
+                },
+            ],
+        );
+        assert_eq!(s.run_messages().len(), 1);
+        assert_eq!(s.run_messages()[0].body, "run 1 message");
+
+        // Starting Run #2 clears the active run's message slice while keeping full session history.
+        apply(&mut s, vec![Event::Flow(FlowEvent::RunStarted { run: "r2".into(), trigger: "t".into(), at: 20, budget_usd: None })]);
+        assert!(s.run_messages().is_empty());
+        assert_eq!(s.messages().len(), 1);
+
+        apply(
+            &mut s,
+            vec![Event::AgentMessage {
+                id: "m2".into(),
+                from: "Coder-2".into(),
+                to: "Reviewer-2".into(),
+                body: "run 2 message".into(),
+                at: 21,
+                kind: MessageKind::Question,
+                reply_to: None,
+            }],
+        );
+        assert_eq!(s.run_messages().len(), 1);
+        assert_eq!(s.run_messages()[0].body, "run 2 message");
     }
 }
