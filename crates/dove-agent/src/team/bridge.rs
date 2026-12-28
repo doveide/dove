@@ -331,7 +331,7 @@ impl Shared {
             let name = seat_name(person, &agent.name);
             match old.iter().position(|proxy| proxy.agent == agent.name) {
                 Some(at) => {
-                    let mut proxy = old.swap_remove(at);
+                    let mut proxy = old.remove(at);
                     proxy.handle = person.handle.clone();
                     proxy.member.update_remote(&name, remote);
                     kept.push(proxy);
@@ -1438,5 +1438,255 @@ mod tests {
         assert_eq!(overlaps[0].agent.as_deref(), Some("Flock-2"));
         assert_eq!(overlaps[0].task.as_deref(), Some("Add CSV import"));
         drop(alice2);
+    }
+
+    #[test]
+    fn concurrent_local_tasks_with_same_named_workers_route_and_survive_independently() {
+        let p = connected("concurrent-same-worker");
+
+        // Bob starts a second concurrent local task (`Flock-2`) in the same repo
+        // that also spawns a worker locally named `Worker1`.
+        let bob2 = p.b.shared.hub.join_root(None, None, Arc::new(|_| {}));
+        bob2.set_place(&p.roots[1]);
+        bob2.set_presence(Presence::Working, None);
+        assert_eq!(bob2.name(), "Flock-2");
+        let worker2 = bob2.join_child("Worker1", "worker", "fake/m2", None);
+        assert_eq!(worker2.name(), "Worker1");
+        worker2.record_start("worker", Some("worker"), "fix auth tokens");
+        let auth_file = format!("{}/src/auth.rs", p.b.shared.team.root().display()).replace('\\', "/");
+        worker2.record_activity("edit: src/auth.rs", &[auth_file]);
+        worker2.set_presence(Presence::Working, None);
+
+        // 1. Bob's advertised local_agents are distinct, stable, and preserve saved metadata.
+        let published = p.b.local_agents();
+        let names: Vec<&str> = published.iter().map(|agent| agent.name.as_str()).collect();
+        assert_eq!(names, ["Flock", "Worker1", "Flock-2", "Flock-2/Worker1"]);
+        let w2_info = published.iter().find(|agent| agent.name == "Flock-2/Worker1").unwrap();
+        assert_eq!(w2_info.task.as_deref(), Some("fix auth tokens"));
+        assert_eq!(w2_info.activity.as_deref(), Some("edit: src/auth.rs"));
+        assert_eq!(w2_info.files, ["src/auth.rs"]);
+
+        // 2. Alice sees distinct proxy seats and repeated syncs cause zero spurious version bumps.
+        eventually("Alice sees both of Bob's Worker1 seats", || {
+            let listed = roster(&p.alice);
+            listed.contains("@bob/Worker1") && listed.contains("@bob/Flock-2/Worker1") && listed.contains("fix auth tokens")
+        });
+        let version_before = p.a.shared.hub.state_version();
+        for _ in 0..5 {
+            p.a.receive("b", TeamPayload::Agents { agents: published.clone() });
+        }
+        assert_eq!(p.a.shared.hub.state_version(), version_before, "repeated roster sync must not spuriously bump hub version");
+
+        // 3. Direct messages route strictly to each worker (never to Bob's leads),
+        //    and outbound replies / threads stay attributed to the exact right worker.
+        let sent1 = p.alice.send(Some("@bob/Worker1"), "msg for task 1", None, false, &[]).unwrap();
+        assert_eq!(sent1.receipts, [("bob/Worker1".into(), Receipt::Remote)]);
+        let got1 = unread(&p.worker);
+        assert_eq!((got1[0].from.as_str(), got1[0].body.as_str()), ("alice/Flock", "msg for task 1"));
+
+        let sent2 = p.alice.send(Some("@bob/Flock-2/Worker1"), "msg for task 2", None, false, &[]).unwrap();
+        assert_eq!(sent2.receipts, [("bob/Flock-2/Worker1".into(), Receipt::Remote)]);
+        let got2 = unread(&worker2);
+        assert_eq!((got2[0].from.as_str(), got2[0].body.as_str()), ("alice/Flock", "msg for task 2"));
+
+        // Task 2's Worker1 replies in-thread; Alice sees `bob/Flock-2/Worker1` (not `bob/Worker1`)!
+        worker2.send(None, "reply from task 2", Some(got2[0].id), false, &[]).unwrap();
+        let back2 = unread(&p.alice);
+        assert_eq!((back2[0].from.as_str(), back2[0].body.as_str()), ("bob/Flock-2/Worker1", "reply from task 2"));
+        assert_eq!(back2[0].reply_to, Some(sent2.id));
+
+        // Alice replies in-thread (`to: None, reply_to: Some(...)`); reaches strictly Task 2's Worker1!
+        p.alice.send(None, "thread follow-up to task 2", Some(back2[0].id), false, &[]).unwrap();
+        let follow2 = unread(&worker2);
+        assert_eq!(follow2[0].body, "thread follow-up to task 2");
+
+        // 4. Bidirectional `ask_agent` routes strictly to each worker with accurate attribution.
+        let alice = p.alice.clone();
+        let ask1 = thread::spawn(move || alice.ask("@bob/Worker1", "Q for task 1?", Duration::from_secs(5), &AbortSignal::default()));
+        let q1 = unread(&p.worker).remove(0);
+        p.worker.answer(q1.id, "A from task 1").unwrap();
+        match ask1.join().unwrap().unwrap() {
+            Asked::Answered { answer, .. } => assert_eq!((answer.from.as_str(), answer.body.as_str()), ("bob/Worker1", "A from task 1")),
+            other => panic!("unexpected ask1 result: {other:?}"),
+        }
+
+        let alice = p.alice.clone();
+        let ask2 =
+            thread::spawn(move || alice.ask("@bob/Flock-2/Worker1", "Q for task 2?", Duration::from_secs(5), &AbortSignal::default()));
+        let q2 = unread(&worker2).remove(0);
+        worker2.answer(q2.id, "A from task 2").unwrap();
+        match ask2.join().unwrap().unwrap() {
+            Asked::Answered { answer, .. } => {
+                assert_eq!((answer.from.as_str(), answer.body.as_str()), ("bob/Flock-2/Worker1", "A from task 2"));
+            }
+            other => panic!("unexpected ask2 result: {other:?}"),
+        }
+
+        // Reverse ask: Task 2's Worker1 asks Alice, and Alice's answer returns to Task 2's Worker1.
+        let w2 = worker2.clone();
+        let rev_ask =
+            thread::spawn(move || w2.ask("@alice/Flock", "Can task 2 edit auth.rs?", Duration::from_secs(5), &AbortSignal::default()));
+        let q_rev = unread(&p.alice).remove(0);
+        assert_eq!((q_rev.kind, q_rev.from.as_str()), (MessageKind::Question, "bob/Flock-2/Worker1"));
+        p.alice.answer(q_rev.id, "yes, task 2 owns auth.rs").unwrap();
+        match rev_ask.join().unwrap().unwrap() {
+            Asked::Answered { answer, .. } => assert_eq!(answer.body, "yes, task 2 owns auth.rs"),
+            other => panic!("unexpected reverse ask result: {other:?}"),
+        }
+
+        // Neither of Bob's leads received any misrouted worker mail.
+        assert!(p.bob.inbox(true, 10, Duration::from_millis(30), &AbortSignal::default()).unwrap().is_empty());
+        assert!(bob2.inbox(true, 10, Duration::from_millis(30), &AbortSignal::default()).unwrap().is_empty());
+        assert!(p.worker.inbox(true, 10, Duration::from_millis(30), &AbortSignal::default()).unwrap().is_empty());
+
+        // 5. Independent worker lifecycles: when Task 1's Worker1 finishes while
+        //    Alice has an in-flight `ask_agent` to Task 2's Worker1, ONLY Task 1's
+        //    proxy is dropped and Task 2's in-flight `ask_agent` completes cleanly.
+        let alice = p.alice.clone();
+        let inflight = thread::spawn(move || {
+            alice.ask("@bob/Flock-2/Worker1", "Still alive after task 1 finishes?", Duration::from_secs(5), &AbortSignal::default())
+        });
+        let q_survive = unread(&worker2).remove(0);
+
+        p.worker.leave();
+        eventually("Alice drops only @bob/Worker1", || {
+            let listed = roster(&p.alice);
+            !listed.contains("@bob/Worker1") && listed.contains("@bob/Flock-2/Worker1")
+        });
+
+        worker2.answer(q_survive.id, "still alive in task 2").unwrap();
+        match inflight.join().unwrap().unwrap() {
+            Asked::Answered { answer, .. } => {
+                assert_eq!((answer.from.as_str(), answer.body.as_str()), ("bob/Flock-2/Worker1", "still alive in task 2"));
+            }
+            other => panic!("in-flight ask to Task 2's Worker1 broke when Task 1's Worker1 finished: {other:?}"),
+        }
+
+        // 6. Late mail addressed to Task 1's now-finished `"Worker1"` must NOT
+        //    misroute to Task 2's surviving `Worker1` (goes to Bob's leads instead).
+        p.b.receive(
+            "a",
+            TeamPayload::Mail(Mail {
+                id: 9999,
+                from: "Flock".into(),
+                to: "Worker1".into(),
+                kind: MailKind::Message,
+                body: "late message for finished task 1 worker".into(),
+                reply_to: None,
+                ask_chain: Vec::new(),
+                error: false,
+            }),
+        );
+        assert!(worker2.inbox(true, 10, Duration::from_millis(30), &AbortSignal::default()).unwrap().is_empty());
+        assert_eq!(unread(&p.bob)[0].body, "late message for finished task 1 worker");
+
+        // 7. Mid-session handle rename preserves qualified proxy in-flight `ask_agent`.
+        let alice = p.alice.clone();
+        let rename_ask = thread::spawn(move || {
+            alice.ask("@bob/Flock-2/Worker1", "Survive rename too?", Duration::from_secs(5), &AbortSignal::default())
+        });
+        let q_rename = unread(&worker2).remove(0);
+        p.a.person_joined(&person("b", "Bob", "bob-9a1b"));
+        eventually("Alice sees renamed @bob-9a1b/Flock-2/Worker1", || roster(&p.alice).contains("@bob-9a1b/Flock-2/Worker1"));
+        worker2.answer(q_rename.id, "renamed ok").unwrap();
+        match rename_ask.join().unwrap().unwrap() {
+            Asked::Answered { answer, .. } => {
+                assert_eq!((answer.from.as_str(), answer.body.as_str()), ("bob-9a1b/Flock-2/Worker1", "renamed ok"));
+            }
+            other => panic!("in-flight ask to qualified worker broke on handle rename: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn concurrent_task_workers_break_cross_peer_ask_cycles_without_false_positives() {
+        let p = connected("concurrent-cycles");
+        let alice_w1 = p.alice.join_child("Worker1", "worker", "fake/m1", None);
+        alice_w1.set_presence(Presence::Working, None);
+
+        let bob2 = p.b.shared.hub.join_root(None, None, Arc::new(|_| {}));
+        bob2.set_place(&p.roots[1]);
+        bob2.set_presence(Presence::Working, None);
+        let bob2_w1 = bob2.join_child("Worker1", "worker", "fake/m2", None);
+        bob2_w1.set_presence(Presence::Working, None);
+
+        eventually("both sides see qualified and unqualified workers", || {
+            roster(&alice_w1).contains("@bob/Worker1")
+                && roster(&alice_w1).contains("@bob/Flock-2/Worker1")
+                && roster(&bob2_w1).contains("@alice/Worker1")
+        });
+
+        // No false positive: Bob's Task 1 Worker1 waits on Alice's Worker1, and
+        // Alice's Worker1 asks Bob's Task 2 Worker1 (`@bob/Flock-2/Worker1`).
+        let bw1 = p.worker.clone();
+        let t_bob1 = thread::spawn(move || bw1.ask("@alice/Worker1", "Q from bob task 1", Duration::from_secs(5), &AbortSignal::default()));
+        let q_from_bob1 = unread(&alice_w1).remove(0);
+
+        let aw1 = alice_w1.clone();
+        let t_alice_to_bob2 =
+            thread::spawn(move || aw1.ask("@bob/Flock-2/Worker1", "Q for bob task 2", Duration::from_secs(5), &AbortSignal::default()));
+        let q_for_bob2 = unread(&bob2_w1).remove(0);
+        bob2_w1.answer(q_for_bob2.id, "answer from bob task 2").unwrap();
+        match t_alice_to_bob2.join().unwrap().unwrap() {
+            Asked::Answered { answer, .. } => assert_eq!(answer.body, "answer from bob task 2"),
+            other => panic!("unexpected false-positive cycle: {other:?}"),
+        }
+        alice_w1.answer(q_from_bob1.id, "answer for bob task 1").unwrap();
+        assert!(matches!(t_bob1.join().unwrap().unwrap(), Asked::Answered { .. }));
+
+        // Real cycle on Task 2's qualified worker: Bob's Task 2 Worker1 waits on
+        // Alice's Worker1, and Alice's Worker1 asks `@bob/Flock-2/Worker1` back.
+        let bw2 = bob2_w1.clone();
+        let t_bob2 = thread::spawn(move || bw2.ask("@alice/Worker1", "Q from bob task 2", Duration::from_secs(5), &AbortSignal::default()));
+        let q_from_bob2 = unread(&alice_w1).remove(0);
+
+        let t0 = Instant::now();
+        let err =
+            alice_w1.ask("@bob/Flock-2/Worker1", "Cycle back to bob task 2", Duration::from_secs(5), &AbortSignal::default()).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(1), "cycle took too long: {:?}", t0.elapsed());
+        assert!(err.to_ascii_lowercase().contains("cycle"), "{err}");
+
+        alice_w1.answer(q_from_bob2.id, "unblock bob task 2").unwrap();
+        assert!(matches!(t_bob2.join().unwrap().unwrap(), Asked::Answered { .. }));
+    }
+
+    #[test]
+    fn legacy_duplicate_agent_names_do_not_churn_hub_version_on_repeated_sync() {
+        let root = std::env::temp_dir().join(format!("dove-bridge-dup-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let team = registry().open(&root);
+        let hub = Hub::new();
+        let alice = hub.join_root(None, None, Arc::new(|_| {}));
+        alice.set_place(&root);
+        let bridge = Bridge::on(hub.clone(), team, Arc::new(Nowhere));
+        bridge.person_joined(&person("b", "Bob", "bob"));
+
+        let worker = |task: &str| AgentInfo {
+            name: "Worker1".into(),
+            role: "worker".into(),
+            lead: false,
+            status: "working".into(),
+            task: Some(task.into()),
+            activity: None,
+            files: Vec::new(),
+        };
+        let dup_roster = vec![lead(), worker("task one"), worker("task two")];
+        bridge.receive("b", TeamPayload::Agents { agents: dup_roster.clone() });
+        let listed = roster(&alice);
+        assert!(listed.contains("@bob/Worker1 ") || listed.contains("@bob/Worker1 —"), "{listed}");
+        assert!(listed.contains("@bob/Worker1-2"), "{listed}");
+
+        let version_before = hub.state_version();
+        for _ in 0..5 {
+            bridge.receive("b", TeamPayload::Agents { agents: dup_roster.clone() });
+        }
+        assert_eq!(
+            hub.state_version(),
+            version_before,
+            "duplicate legacy agent names must not spuriously rename or bump hub version on repeated sync"
+        );
+
+        bridge.stop();
+        registry().close(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -429,7 +429,12 @@ impl Agent {
                     path: rel,
                     line_range,
                     peer_id: team.me().unwrap_or_else(|| "local".to_owned()),
-                    agent: self.agent_name.as_deref().or_else(|| self.flock.as_ref().map(|m| m.name())).unwrap_or("Flock").to_owned(),
+                    agent: self
+                        .flock
+                        .as_ref()
+                        .map(|member| member.wire_name())
+                        .or_else(|| self.agent_name.as_deref().map(str::to_owned))
+                        .unwrap_or_else(|| "Flock".to_owned()),
                     seq: team.next_intent_seq(),
                     ttl_ms: DEFAULT_INTENT_TTL_MS,
                 };
