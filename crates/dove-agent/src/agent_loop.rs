@@ -34,7 +34,7 @@ use dove_llm::{
 };
 
 mod arguments;
-mod aside;
+pub(crate) mod aside;
 pub(crate) mod auto_effort;
 mod batching;
 mod boundary;
@@ -779,6 +779,12 @@ pub(crate) struct Agent {
     /// The promoted side thread has been told so, where it had to be
     /// ([`Self::side_note`]).
     promotion_told: bool,
+    /// Number of parent-branch entries already synced into this side thread
+    /// (initialized at fork time so live deltas only report new progress).
+    parent_sync_seen: usize,
+    /// Last live parent status digest injected into this side thread, used to
+    /// avoid repeating unchanged status across turns.
+    last_parent_status: Option<String>,
 }
 
 impl Agent {
@@ -935,16 +941,25 @@ impl Agent {
             side_thread: None,
             forked_items: 0,
             promotion_told: false,
+            parent_sync_seen: 0,
+            last_parent_status: None,
             shared,
         };
         agent.apply_flow();
         agent
     }
 
+    /// True while this top-level session is an unpromoted `/btw` side thread.
+    pub(crate) fn is_unpromoted_side_thread(&self) -> bool {
+        self.child.is_none() && self.shared.is_unpromoted_side_thread()
+    }
+
     /// Take the session's Flock flow as it is now (at start, and again after
-    /// `SetFlow`): in entry mode this agent is the entry node, with its
-    /// tools, `task` children, MCP grant and instructions; the bus gets the
-    /// flow's talk rules. Its next request rebuilds the prompt.
+    /// `SetFlow` or promotion): in entry mode this agent is the entry node,
+    /// with its tools, `task` children, MCP grant and instructions; the bus
+    /// gets the flow's talk rules. An unpromoted `/btw` side thread bypasses
+    /// the flow and runs as a single solo agent without subagent spawning.
+    /// Its next request rebuilds the prompt.
     pub(crate) fn apply_flow(&mut self) {
         let compiled = self.shared.flow();
         if compiled.is_off() {
@@ -962,8 +977,10 @@ impl Agent {
                 self.tools_dirty = true;
                 return;
             }
+            let side = self.is_unpromoted_side_thread();
             if let Some(flock) = &self.flock {
                 flock.set_flow(None, None, None);
+                flock.set_side_thread(side);
             }
             tools.extend(self.shared.host_tools.iter().map(|tool| Arc::new(Hosted(tool.clone())) as Arc<dyn Tool>));
             self.local_tools = tools;
@@ -979,11 +996,9 @@ impl Agent {
             self.guard_problems.extend(problems);
             return;
         }
-        let node = compiled.entry.clone().filter(|_| compiled.mode == RunMode::Entry);
-        let agent = node.as_ref().and_then(|node| compiled.agent(node));
-        let mut tools = self.shared.agent_tools(&compiled, node.as_ref(), self.depth);
         if self.shared.settings.read_only {
-            self.local_tools = tools;
+            let node = compiled.entry.clone().filter(|_| compiled.mode == RunMode::Entry && !self.is_unpromoted_side_thread());
+            self.local_tools = self.shared.agent_tools(&compiled, node.as_ref(), self.depth);
             self.mcp = McpAllow::None;
             self.role = Some(
                 "You are running in read-only mode. \
@@ -991,15 +1006,45 @@ impl Agent {
                     .into(),
             );
             self.node = None;
+            self.owns = Arc::from([]);
             self.tools_dirty = true;
             return;
         }
+        if self.is_unpromoted_side_thread() {
+            let mut tools = self.shared.solo_tools();
+            if let Some(flock) = &self.flock {
+                tools.extend(flock_tools(flock, self.seat.clone()).into_iter().filter(|tool| tool.spec().name != "wait_agents"));
+                flock.set_flow(None, None, None);
+                flock.set_side_thread(true);
+            }
+            tools.extend(self.shared.host_tools.iter().map(|tool| Arc::new(Hosted(tool.clone())) as Arc<dyn Tool>));
+            self.local_tools = tools;
+            self.install_plan();
+            self.mcp = McpAllow::All;
+            self.role = None;
+            self.node = None;
+            self.owns = Arc::from([]);
+            // Keep the lead block on Default team so the prompt prefix stays
+            // cache-compatible with the main chat; on custom flows drop it so
+            // flow-delegation guidance never leaks into a solo side thread.
+            self.leads = compiled.is_builtin();
+            self.flock_effort = None;
+            self.tools_dirty = true;
+            let problems = self.init_guards();
+            self.guard_problems.extend(problems);
+            return;
+        }
+        self.leads = true;
+        let node = compiled.entry.clone().filter(|_| compiled.mode == RunMode::Entry);
+        let agent = node.as_ref().and_then(|node| compiled.agent(node));
+        let mut tools = self.shared.agent_tools(&compiled, node.as_ref(), self.depth);
         if let Some(flock) = &self.flock {
             let can_spawn = tools.iter().any(|tool| tool.spec().name == "task");
             tools.extend(flock_tools(flock, self.seat.clone()).into_iter().filter(|tool| can_spawn || tool.spec().name != "wait_agents"));
             // A user's flow names its entry agent as its node's copies would be.
             let alias = agent.filter(|_| compiled.is_custom()).map(|agent| default_name(&agent.def.name, 0));
             flock.set_flow(node.clone(), alias, compiled.talk.clone());
+            flock.set_side_thread(false);
         }
         // The app's tools are the lead's; `debug` only where the flow grants it.
         let debugs = agent.is_none_or(|agent| agent.host_tools.contains(&"debug"));
@@ -1034,14 +1079,16 @@ impl Agent {
         if !compiled.is_custom() {
             return None;
         }
-        let agent = compiled.agent(self.node.as_deref()?)?;
+        let node = self.node.as_deref().or_else(|| compiled.entry.as_deref().filter(|_| compiled.mode == RunMode::Entry))?;
+        let agent = compiled.agent(node)?;
         agent.def.model.iter().find_map(|selector| self.shared.resolve_model(selector))
     }
 
     /// The entry node's effort, when its flow sets one.
     fn entry_thinking(&self) -> Option<Effort> {
         let compiled = self.shared.flow();
-        compiled.agent(self.node.as_deref()?)?.def.thinking.filter(|_| compiled.is_custom())
+        let node = self.node.as_deref().or_else(|| compiled.entry.as_deref().filter(|_| compiled.mode == RunMode::Entry))?;
+        compiled.agent(node)?.def.thinking.filter(|_| compiled.is_custom())
     }
 
     pub(crate) fn child(shared: Arc<Shared>, setup: ChildSetup) -> Self {
@@ -1179,6 +1226,8 @@ impl Agent {
             side_thread: None,
             forked_items: 0,
             promotion_told: false,
+            parent_sync_seen: 0,
+            last_parent_status: None,
         };
         agent.guard_problems = agent.init_guards();
         agent
@@ -1206,8 +1255,10 @@ impl Agent {
             let Some(message) = self.next(None) else { break };
             match message {
                 Inbox::Ui(command) => self.idle_command(command),
-                // A conductor runs no model and a flow-off solo session has no bus: mail wakes nothing.
-                Inbox::Flock if matches!(self.shared.flow().mode, RunMode::Conductor | RunMode::Off) => {}
+                // A conductor runs no model, a flow-off solo session has no bus,
+                // and an unpromoted `/btw` side thread never wakes on unsolicited bus mail.
+                Inbox::Flock
+                    if self.is_unpromoted_side_thread() || matches!(self.shared.flow().mode, RunMode::Conductor | RunMode::Off) => {}
                 Inbox::Flock => self.flock_wake(),
                 Inbox::Lapsing => self.lapse(),
                 Inbox::Flow => self.flow_wake(),
@@ -1269,14 +1320,19 @@ impl Agent {
                 Log::Memory { .. } => None,
             };
             self.side_thread = side.clone();
+            let was_unpromoted = self.shared.is_unpromoted_side_thread();
             if side.as_ref().is_none_or(|s| !s.is_unpromoted()) {
                 self.shared.promote_side_thread();
+                if was_unpromoted {
+                    self.apply_flow();
+                }
             }
             // The session's own turn was cut off: the calls it left running.
             let mut cut_turn = None;
             let mut forked_items = 0usize;
             match self.log.branch() {
                 Ok(branch) => {
+                    self.parent_sync_seen = side.as_ref().map_or(0, |s| aside::own_from(s, &branch));
                     forked_items = self.replay(&branch, side.as_ref().and_then(|s| s.forked_entry_id.as_deref()));
                     self.forked_items = forked_items;
                     if !self.shared.settings.read_only && side.as_ref().is_none_or(|s| !s.is_unpromoted()) {
@@ -1344,7 +1400,7 @@ impl Agent {
             match found {
                 // A flow without a lead keeps no run to go on from: its
                 // agents are stopped, and the chat says what to do.
-                Some(_) if flow.mode == RunMode::Conductor => {
+                Some(_) if flow.mode == RunMode::Conductor && !self.is_unpromoted_side_thread() => {
                     self.let_go();
                     self.notice(NoticeLevel::Warning, resuming::notice_unresumable(&flow.flow.name));
                 }
@@ -1645,7 +1701,7 @@ impl Agent {
     /// takes them up; the review runs once a run. Else the run notes why it
     /// didn't, for the reviewer's node.
     fn review_on_its_own(&mut self) {
-        if self.child.is_some() || self.shared.flow().is_off() {
+        if self.child.is_some() || self.shared.flow().is_off() || self.is_unpromoted_side_thread() {
             return;
         }
         let Some(run) = self.flow_run.clone() else { return };
@@ -1854,8 +1910,12 @@ impl Agent {
 
     // ===== Flock flows =====
 
-    /// The top level's On prompt: what a chat prompt fires (`None` when flow is off).
+    /// The top level's On prompt: what a chat prompt fires (`None` when flow is
+    /// off or this is an unpromoted `/btw` side thread).
     fn prompt_trigger(&self) -> Option<NodePath> {
+        if self.is_unpromoted_side_thread() {
+            return None;
+        }
         let compiled = self.shared.flow();
         if compiled.is_off() {
             return None;
@@ -1875,8 +1935,8 @@ impl Agent {
         }
         match self.prompt_trigger() {
             Some(trigger) => self.run_flow(trigger, input, None, None, Vec::new()),
-            // A flow without On prompt can't run chats (validation says so):
-            // this agent answers as itself.
+            // A flow without On prompt (or an unpromoted `/btw` side thread)
+            // answers directly as this single agent.
             None => self.prompt(input, true),
         }
     }
@@ -1884,6 +1944,13 @@ impl Agent {
     /// `Command::Fire`: a run from another trigger (a PR comment, a save, a
     /// schedule), its work shown as the prompt.
     fn fire(&mut self, trigger: NodePath, payload: TriggerPayload) {
+        if self.is_unpromoted_side_thread() {
+            self.notice(
+                NoticeLevel::Info,
+                "Side threads run as a single agent and don't run flow triggers until promoted into a standalone task.".into(),
+            );
+            return;
+        }
         let compiled = self.shared.flow();
         if compiled.is_off() {
             self.notice(NoticeLevel::Info, "Flow is turned off for this task, so triggers don't run.".into());
@@ -2452,6 +2519,11 @@ impl Agent {
         side.root_session_id = None;
         side.promoted_at = Some(now_ms());
         let forked_messages = side.forked_messages;
+        self.kept_warm = None;
+        self.last_parent_status = None;
+        self.apply_flow();
+        let problems = std::mem::take(&mut self.guard_problems);
+        self.report_guard_problems(problems);
         if !self.shared.settings.read_only
             && self.plan.is_empty()
             && !self.plan_shown
@@ -2459,6 +2531,7 @@ impl Agent {
         {
             self.restore_plan(&branch);
         }
+        (self.emit)(Event::Flow(self.shared.flow_loaded()));
         (self.emit)(Event::SideThread(dove_agent_model::SideThread {
             root_session_id: None,
             forked_items: self.forked_items,
@@ -2836,14 +2909,16 @@ impl Agent {
             let start = branch.iter().position(|entry| &*entry.id == fork_id).map_or(0, |ix| ix + 1);
             branch[start..].iter().find_map(|entry| match &entry.body {
                 EntryBody::Message { message: Message::User(user) } => {
-                    Some(split_user_content(&user.content).0).filter(|text| !text.trim().is_empty())
+                    Some(split_user_content(&user.content).0).filter(|text| !text.trim().is_empty() && !is_injected_message(text))
                 }
                 _ => None,
             })
         } else {
             let Ok(context) = self.log.context() else { return };
             context.messages.iter().find_map(|message| match message {
-                Message::User(user) => Some(split_user_content(&user.content).0).filter(|text| !text.trim().is_empty()),
+                Message::User(user) => {
+                    Some(split_user_content(&user.content).0).filter(|text| !text.trim().is_empty() && !is_injected_message(text))
+                }
                 _ => None,
             })
         };
@@ -3060,8 +3135,15 @@ impl Agent {
                         crate::memory::build_ledger(store, &self.cwd, dove_os::paths::config_dir().as_deref(), trusted)
                     })
                     .flatten();
+                let mut side_blocks = Vec::new();
+                if let Some(note) = self.side_note() {
+                    side_blocks.push(note);
+                }
+                if let Some(update) = self.parent_live_update() {
+                    side_blocks.push(update);
+                }
                 self.open_turn();
-                self.add_user_input_with(input, digest, memory);
+                self.add_user_input_with(input, digest, memory, &side_blocks);
             }
             // The turn dove's closing cut off goes on: its start is saved,
             // and what the model reads of it ([`Self::go_on`]).
@@ -3075,8 +3157,10 @@ impl Agent {
         if let Some(briefing) = self.flock_briefing() {
             self.add_user(briefing);
         }
+        let skip_root =
+            self.is_unpromoted_side_thread().then(|| self.side_thread.as_ref().and_then(|side| side.root_session_id.as_deref())).flatten();
         let flock = self.flock.as_ref();
-        let met = flock.filter(|_| asked).and_then(|flock| flock.meet_neighbors());
+        let met = flock.filter(|_| asked).and_then(|flock| flock.meet_neighbors_except(skip_root));
         let others = [met, flock.and_then(|flock| flock.take_overlaps()), flock.and_then(|flock| flock.take_brief())];
         for note in others.into_iter().flatten() {
             self.add_user(note);
@@ -3774,7 +3858,7 @@ impl Agent {
     /// led a flock is at the look's effort already. While agents are at
     /// work there is nothing to decide: the job goes on as it is.
     fn first_look(&mut self) -> Option<(u32, Effort)> {
-        if self.shared.flow().is_off() {
+        if self.shared.flow().is_off() || self.is_unpromoted_side_thread() {
             return None;
         }
         let effort = self.flock_level()?;
@@ -3796,7 +3880,7 @@ impl Agent {
     /// session's own agent, or a Flock flow's Team lead) whose session
     /// thinks harder than that.
     fn flock_level(&self) -> Option<Effort> {
-        if self.shared.flow().is_off() {
+        if self.shared.flow().is_off() || self.is_unpromoted_side_thread() {
             return None;
         }
         if self.child.is_some() && !self.leads {
@@ -4729,8 +4813,11 @@ impl Agent {
         // behind `tool`; its `yield` ends the list.
         let compiled = self.shared.flow();
         let subagent = self.child.is_some();
-        let root = compiled.entry.clone().filter(|_| compiled.mode == RunMode::Entry);
-        // A flow without a lead (its run conducts the agents): each lists its own.
+        let side_thread = self.is_unpromoted_side_thread();
+        let solo_side = side_thread && !compiled.is_builtin();
+        let root = (!solo_side).then(|| compiled.entry.clone().filter(|_| compiled.mode == RunMode::Entry)).flatten();
+        // A flow without a lead (its run conducts the agents), or an unpromoted
+        // side thread off a custom flow: each lists its own tools.
         let lead_tools = match &root {
             Some(_) => self.shared.agent_tools(&compiled, root.as_ref(), 0),
             None => tools.clone(),
@@ -4755,6 +4842,7 @@ impl Agent {
         };
         let flock = match compiled.is_builtin() {
             true => &crate::tools::message::LISTED[..],
+            false if solo_side => &[],
             false if team => &crate::tools::message::NAMES[..],
             false => &[],
         };
@@ -4773,7 +4861,8 @@ impl Agent {
         listed.extend(lead_mcp.iter().flat_map(|snapshot| snapshot.tools.iter().map(|tool| tool.spec())));
         let tail = tools.iter().position(|tool| tool.spec().name == "yield").map(|at| tools.remove(at));
         tools.extend(mcp.iter().flat_map(|snapshot| snapshot.tools.iter().cloned()));
-        let (tools, gateway) = gateway::layout(&listed, tools, tail);
+        let (tools, gateway) =
+            if side_thread { gateway::layout_side_thread(&listed, tools, tail) } else { gateway::layout(&listed, tools, tail) };
         if let Some(previous) = &self.gateway {
             gateway.carry_taught(previous);
         }
@@ -4792,6 +4881,7 @@ impl Agent {
             mcp.as_deref(),
             self.node.as_ref(),
             self.leads,
+            side_thread,
         );
         // The lead's notices only: every worker would repeat them.
         if self.child.is_none() {
@@ -5993,7 +6083,7 @@ impl Agent {
 
     /// Save a user message (its attachments read in) and show it.
     fn add_user_input(&mut self, input: UserInput) {
-        self.add_user_input_with(input, None, None);
+        self.add_user_input_with(input, None, None, &[]);
     }
 
     /// The messages the user sent mid-step, delivered now.
@@ -6004,11 +6094,16 @@ impl Agent {
     }
 
     /// [`Self::add_user_input`], the message opening with `digest` (the
-    /// project's, [`crate::prompt::digest`]) and `memory` (the code-anchored
-    /// decision ledger, [`crate::memory`]): the model reads them, the chat
-    /// and the session's history show the user's text alone.
-    fn add_user_input_with(&mut self, input: UserInput, digest: Option<String>, memory: Option<String>) {
+    /// project's, [`crate::prompt::digest`]), `memory` (the code-anchored
+    /// decision ledger, [`crate::memory`]), and any `side_blocks` (side-thread
+    /// boundary / live main-task update): the model reads them before the
+    /// user's text, while the chat, title, rewind, and history show the user's
+    /// text alone.
+    fn add_user_input_with(&mut self, input: UserInput, digest: Option<String>, memory: Option<String>, side_blocks: &[String]) {
         let mut content = user_content(&input.text, &input.attachments);
+        for block in side_blocks.iter().rev() {
+            content.insert(0, Content::Text { text: block.clone(), text_signature: None });
+        }
         if let Some(memory) = memory {
             content.insert(0, Content::Text { text: memory, text_signature: None });
         }
@@ -6021,7 +6116,7 @@ impl Agent {
         (self.emit)(Event::ItemAdded(Item::User { id: id.clone(), text: input.text.clone(), attachments: input.attachments }));
         // A lead's first turn can last the whole task: the title comes now.
         self.request_title();
-        if is_briefing(&input.text) {
+        if is_injected_message(&input.text) {
             return;
         }
         self.note_user_policy(&input.text);
@@ -6036,7 +6131,7 @@ impl Agent {
 
     /// Update solo / review policy flags from a user prompt (or replayed turn).
     fn note_user_policy(&mut self, text: &str) {
-        if is_briefing(text) {
+        if is_injected_message(text) {
             return;
         }
         if policy::asks_for_solo(text) {
@@ -6571,17 +6666,19 @@ pub(crate) fn system_prompt(
     mcp: Option<&McpSnapshot>,
     node: Option<&NodePath>,
     leads: bool,
+    side_thread: bool,
 ) -> (Vec<String>, Vec<String>) {
     let home = home_dir().unwrap_or_default();
     let tools: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
     let flow = shared.flow();
+    let in_flow = flow.is_custom() && !side_thread;
     let spawns = tools.iter().any(|tool| tool.name == "task");
-    let lead = !subagent || leads;
+    let lead = if side_thread { leads } else { !subagent || leads };
     // The built-in flow: the routing decides; a user's flow: whether its
     // children let their parent pick their model.
     let pick_models = lead
         && spawns
-        && if flow.is_builtin() {
+        && if !in_flow {
             shared.settings.routing == Routing::Mixed
         } else {
             flow.children_of(node).iter().any(|child| child.parent_picks_model)
@@ -6597,7 +6694,7 @@ pub(crate) fn system_prompt(
     } else {
         Vec::new()
     };
-    let flow_children = if flow.is_custom() && spawns {
+    let flow_children = if in_flow && spawns {
         flow.children_of(node).into_iter().map(|child| (child.def.name.clone(), child.def.description.clone())).collect()
     } else {
         Vec::new()
@@ -6610,9 +6707,9 @@ pub(crate) fn system_prompt(
         pick_models,
         roles,
         leads: lead,
-        flow: flow.is_custom(),
+        flow: in_flow,
         flow_children,
-        max_agents: flow.is_custom().then_some(flow.limits.max_agents),
+        max_agents: in_flow.then_some(flow.limits.max_agents),
         ..PromptInputs::discover(cwd, main, &home, &shared.agent_dir)
     };
     (build_system_prompt(&inputs), inputs.skill_warnings)
@@ -6784,7 +6881,11 @@ pub(crate) fn split_user_content(content: &[Content]) -> (String, Vec<Attachment
         let marked = |prefix: &str| text.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(']'));
         if let Some(path) = marked(ATTACHED_IMAGE).or_else(|| marked(ATTACHED_FILE)) {
             attachments.push(Attachment::from_path(path));
-        } else if marked(ATTACHMENT_FAILED).is_none() && !crate::prompt::digest::is_digest(text) && !crate::memory::is_memory(text) {
+        } else if marked(ATTACHMENT_FAILED).is_none()
+            && !crate::prompt::digest::is_digest(text)
+            && !crate::memory::is_memory(text)
+            && !aside::is_side_block(text)
+        {
             texts.push(text.as_str());
         }
     }
@@ -7129,8 +7230,9 @@ fn approval_detail(name: &str, args: &Json) -> Option<String> {
 }
 
 /// A message dove wrote for other agents or tasks, not the user's words.
-fn is_briefing(text: &str) -> bool {
-    text.trim_start().starts_with("<flock-briefing>")
+fn is_injected_message(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<flock-briefing>") || trimmed.starts_with("<system-reminder>") || trimmed.starts_with("<dove-guard>")
 }
 
 /// Paths a call names, before it runs. Reads and searches must name an

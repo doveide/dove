@@ -312,9 +312,10 @@ impl Shared {
         tools
     }
 
-    /// Local tools for a solo session with no flow (`FlowChoice::Off`): every
-    /// local tool the session allows (respecting `read_only`, `SessionBash`,
-    /// `browser`, `graph`, etc.), without `task`.
+    /// Local tools for a solo session with no flow (`FlowChoice::Off`) or an
+    /// unpromoted `/btw` side thread: every local tool the session allows
+    /// (respecting `read_only`, `SessionBash`, `browser`, `graph`, etc.),
+    /// without `task`.
     pub fn solo_tools(&self) -> Vec<Arc<dyn Tool>> {
         if self.settings.read_only {
             return self
@@ -603,6 +604,11 @@ impl Shared {
     /// thread).
     pub fn skip_memory_consolidation(&self) -> bool {
         self.settings.skip_memory_consolidation || self.unpromoted_side_thread.load(Ordering::Relaxed)
+    }
+
+    /// Whether this session is currently an unpromoted `/btw` side thread.
+    pub fn is_unpromoted_side_thread(&self) -> bool {
+        self.unpromoted_side_thread.load(Ordering::Relaxed)
     }
 
     /// Clear the unpromoted side-thread flag when promoted in place so idle

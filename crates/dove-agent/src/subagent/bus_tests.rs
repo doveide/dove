@@ -1310,8 +1310,31 @@ fn a_chats_lead_is_found_while_it_is_open() {
     main.join_child("Worker1", "worker", "m", None);
     assert_eq!(side.lead_of("s1").as_deref(), Some("Flock"));
     assert_eq!(side.lead_of("s3"), None);
+
+    // Live summary includes lead status and active workers, and meet_neighbors_except
+    // can skip the parent session so a side thread doesn't get duplicate neighbor noise.
+    main.set_presence(Presence::Working, None);
+    main.working_on("fixing the parser");
+    let snap = side.live_summary_of("s1").expect("live parent snapshot");
+    assert_eq!(&*snap.lead_name, "Flock");
+    assert_eq!(snap.status, "working");
+    assert_eq!(snap.workers.len(), 1);
+    assert_eq!(&*snap.workers[0].name, "Worker1");
+    assert_eq!(side.meet_neighbors_except(Some("s1")), None, "skips own parent task");
+
+    // Side threads stay invisible to Live Share teammate rosters, Live Share
+    // notices, and other local tasks' neighbor briefings until promoted.
+    side.set_side_thread(true);
+    let hub_agents = main.hub.local_agents(&one);
+    assert!(hub_agents.iter().all(|a| a.name != side.name()), "unpromoted /btw must not publish to Live Share: {hub_agents:?}");
+    side.set_presence(Presence::Working, None);
+    side.working_on("private side question");
+    assert_eq!(main.meet_neighbors(), None, "main task must not be told of its own unpromoted side thread");
+    side.set_side_thread(false);
+
     main.leave();
     assert_eq!(side.lead_of("s1"), None);
+    assert_eq!(side.live_summary_of("s1"), None);
 }
 
 #[test]

@@ -886,19 +886,23 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **MCP** — prompts advertised by connected MCP servers (`prompts/list` + `prompts/get`).
 - **`/btw` side threads** — typing `/btw [question]` in an open Flock task's composer forks the
   session's SQLite history into a lightweight side thread anchored to the root main task, even
-  while the main task is actively working (bypassing queueing and steering). Side threads inherit
-  the main session's full tool, MCP, approval mode, and per-session grant access while keeping
-  inherited messages collapsed behind a `Forked from <task> · N msgs · Show` divider (preserving
-  full context and prompt caching). The agent is told it is in a side thread: the earlier work, its
-  plan and any call still running are the main task's, so it answers the question and changes things
-  only when a message in the side thread asks for it. It knows the main task by name, so it can look
-  up what that is doing now and pass on what you ask it to. The header carries a live back-pill
+  while the main task is actively working (bypassing queueing and steering). An unpromoted `/btw`
+  side thread always runs as a single solo agent using the model, full reasoning effort, approval
+  mode, MCP servers, and per-session grants initialized for that chat—never launching the main
+  task's Flock flow, downstream nodes, auto-review, or subagents—while keeping inherited messages
+  collapsed behind a `Forked from <task> · N msgs · Show` divider (preserving full context and
+  prompt caching). An explicit side-conversation boundary sits before your `/btw` question so
+  inherited history, plans, and running calls stay strictly reference-only while the agent freely
+  inspects the live workspace to give thorough, code-grounded answers and changes things only when
+  explicitly asked. Before each `/btw` turn, a compact live update syncs new main-task progress
+  (status, touched files, active workers, flow nodes, and new turns) so the side thread stays
+  current while the main task keeps working. The header carries a live back-pill
   (`‹ ● <main task>`, `Alt+Left`) that reflects whether the main task is working, ready, or needs
   approval (with a `Jump back` alert strip when an approval arrives). Multiple `/btw` threads off the
   same task stay in a flat sibling switcher (`N btw ▾`) without cluttering the Tasks list or Agents
   board, and skip idle keep-warm pings and memory consolidation until promoted. Click `Split` to pop
   a side thread out beside the main chat (`Dock` returns it), or `Promote` to graduate it into a
-  standalone task.
+  standalone task with its full flow and multi-agent tools restored.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
   replay from `dove.db` and the chat goes on where it was (work dove closed during comes back
