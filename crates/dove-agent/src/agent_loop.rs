@@ -2001,6 +2001,12 @@ impl Agent {
             self.kept_warm = None;
             self.open_turn();
             self.add_user_input(input.clone());
+        } else {
+            // Ensure the SQLite session row and Flock bus session exist before
+            // building `Spawner` (which `FlowRun` freezes in a `OnceLock`) and
+            // binding the run, so pre-entry and post-entry isolated workers put
+            // worktrees, held merges, and saved patches under `worktrees/<id>/`.
+            self.ensure_session();
         }
         files.extend(input.attachments.iter().map(|attachment| attachment.path.to_string_lossy().replace('\\', "/")));
         let payload = Payload { from: None, text, data, files, ok: None, ..Payload::default() };
@@ -2017,9 +2023,6 @@ impl Agent {
         if let Some(flock) = &self.flock {
             flock.set_flow_run(Some(run.id.clone()));
         }
-        if !entry {
-            self.bind_run_session(&run);
-        }
         let Some(spawner) = self.spawner() else {
             self.notice(NoticeLevel::Error, "This agent can't start agents, so it can't run a flow.".into());
             if resumed.is_some() {
@@ -2028,6 +2031,7 @@ impl Agent {
             }
             return;
         };
+        self.bind_run_session(&run);
         self.set_status(Status::Working);
         match resumed {
             Some(_) => {
@@ -6181,50 +6185,61 @@ impl Agent {
         }));
     }
 
+    /// Create the SQLite session row on first persistence (model and thinking
+    /// level first), take ownership, update Flock's session ID, and announce
+    /// [`Event::SessionId`]. No-op if the session already exists or is
+    /// in-memory (subagents). Returns `false` only if creating the row failed.
+    fn ensure_session(&mut self) -> bool {
+        let Log::Store { store, cwd, session } = &mut self.log else { return true };
+        if session.is_some() {
+            return true;
+        }
+        match store.create(cwd) {
+            Ok(info) => {
+                let id = info.id;
+                let head = self
+                    .model
+                    .iter()
+                    .map(|model| EntryBody::ModelChange { model: model_id(model).to_string() })
+                    .chain([EntryBody::ThinkingLevelChange { level: self.effort }])
+                    .chain(self.auto.as_ref().map(|_| auto_effort::on_entry(self.effort)));
+                for entry in head {
+                    if let Err(error) = store.append(&id, entry) {
+                        log::warn!("can't save the session head: {error:#}");
+                    }
+                }
+                // The flow it runs, as it runs: a resumed chat runs this.
+                let flow = self.shared.session_flow();
+                if let Err(error) = store.set_session_flow(&id, &flow.compiled.flow, flow.chosen_by) {
+                    log::warn!("can't keep the session's Flock flow: {error:#}");
+                }
+                // And on the mode it was given before it was saved.
+                if let Some(mode) = self.policy.session_mode()
+                    && let Err(error) = store.set_approval_mode(&id, Some(mode.name()))
+                {
+                    log::warn!("can't keep the session's approval mode: {error:#}");
+                }
+                self.owned = owner::own(&self.shared.agent_dir, &id).ok();
+                if let Some(flock) = &self.flock {
+                    flock.set_session(&id);
+                }
+                (self.emit)(Event::SessionId(id.to_string().into()));
+                *session = Some(id);
+                true
+            }
+            Err(error) => {
+                let text = format!("Can't save the session: {error:#}");
+                self.notice(NoticeLevel::Error, text);
+                false
+            }
+        }
+    }
+
     /// Save an entry; the session itself is created with its first entry
     /// (model and thinking level first).
     fn persist(&mut self, body: EntryBody) {
-        if let Log::Store { store, cwd, session } = &mut self.log
-            && session.is_none()
-        {
-            match store.create(cwd) {
-                Ok(info) => {
-                    let id = info.id;
-                    let head = self
-                        .model
-                        .iter()
-                        .map(|model| EntryBody::ModelChange { model: model_id(model).to_string() })
-                        .chain([EntryBody::ThinkingLevelChange { level: self.effort }])
-                        .chain(self.auto.as_ref().map(|_| auto_effort::on_entry(self.effort)));
-                    for entry in head {
-                        if let Err(error) = store.append(&id, entry) {
-                            log::warn!("can't save the session head: {error:#}");
-                        }
-                    }
-                    // The flow it runs, as it runs: a resumed chat runs this.
-                    let flow = self.shared.session_flow();
-                    if let Err(error) = store.set_session_flow(&id, &flow.compiled.flow, flow.chosen_by) {
-                        log::warn!("can't keep the session's Flock flow: {error:#}");
-                    }
-                    // And on the mode it was given before it was saved.
-                    if let Some(mode) = self.policy.session_mode()
-                        && let Err(error) = store.set_approval_mode(&id, Some(mode.name()))
-                    {
-                        log::warn!("can't keep the session's approval mode: {error:#}");
-                    }
-                    self.owned = owner::own(&self.shared.agent_dir, &id).ok();
-                    if let Some(flock) = &self.flock {
-                        flock.set_session(&id);
-                    }
-                    (self.emit)(Event::SessionId(id.to_string().into()));
-                    *session = Some(id);
-                }
-                Err(error) => {
-                    let text = format!("Can't save the session: {error:#}");
-                    self.notice(NoticeLevel::Error, text);
-                    return;
-                }
-            }
+        if !self.ensure_session() {
+            return;
         }
         let result = match &mut self.log {
             Log::Store { store, session: Some(id), .. } => store.append(id, body).map(drop),
