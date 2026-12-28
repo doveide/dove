@@ -394,13 +394,47 @@ impl ChangesPage {
         self.observed.insert(set.entity_id(), subscription);
     }
 
+    /// Redraw when `session` updates (for held worker changes surfaced in the
+    /// Changes file list).
+    fn observe_session(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
+        if self.observed.contains_key(&session.entity_id()) {
+            return;
+        }
+        let subscription = cx.observe(session, |_, _, cx| cx.notify());
+        self.observed.insert(session.entity_id(), subscription);
+    }
+
+    /// Every held isolated worker change across tasks in this project.
+    pub(super) fn held_merges(&mut self, cx: &mut Context<Self>) -> Vec<(Entity<AgentSession>, dove_agent::isolation::HeldMerge)> {
+        let root = self.deps.project.read(cx).root().to_path_buf();
+        let in_project = tasks::in_project(&root);
+        let sessions: Vec<Entity<AgentSession>> = AgentStore::read_global(cx)
+            .sessions()
+            .iter()
+            .filter(|session| {
+                let s = session.read(cx);
+                !s.is_unpromoted_side_thread() && in_project(s.cwd()) && !s.held_merges().is_empty()
+            })
+            .cloned()
+            .collect();
+        let mut held = Vec::new();
+        for session in sessions {
+            self.observe_session(&session, cx);
+            for item in session.read(cx).held_merges().iter().cloned() {
+                held.push((session.clone(), item));
+            }
+        }
+        held
+    }
+
     /// Every task of the page's project with changes nobody kept or undone
     /// yet, newest first.
     fn groups(&mut self, cx: &mut Context<Self>) -> Vec<Group> {
         let mut groups = Vec::new();
         let root = self.deps.project.read(cx).root().to_path_buf();
         for task in tasks::tasks_of(Some(&root), cx) {
-            if task.files == 0 && sessions::existing(&task.session, cx).is_none() {
+            let has_worker_edits = !task.session.read(cx).worker_edits().is_empty();
+            if task.files == 0 && !has_worker_edits && sessions::existing(&task.session, cx).is_none() {
                 continue;
             }
             let set = sessions::of_session(&task.session, cx);

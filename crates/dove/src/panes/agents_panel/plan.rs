@@ -48,6 +48,11 @@ pub(super) enum Standing {
     Paused,
     /// Cut off when dove closed, waiting for Resume.
     Interrupted,
+    /// Isolated worker change kept for review (`clean: true`) or merge
+    /// conflict (`clean: false`), waiting for Review / Merge / Discard.
+    Held {
+        clean: bool,
+    },
 }
 
 impl Standing {
@@ -64,6 +69,8 @@ impl Standing {
             Standing::Failed => "failed".into(),
             Standing::Paused => "paused".into(),
             Standing::Interrupted => "interrupted".into(),
+            Standing::Held { clean: true } => "held for review".into(),
+            Standing::Held { clean: false } => "merge conflict".into(),
         }
     }
 }
@@ -86,20 +93,28 @@ fn step_name(ix: usize, who: Option<&str>, text: &str, standing: &str) -> String
     format!("Step {}: {}", ix + 1, parts.join(", "))
 }
 
-/// How agent `agent`'s step stands: it waits on you, has lines you haven't
-/// kept, is paused (`held`), works, is done (with what it changed), or
-/// waits for another.
+/// How agent `agent`'s step stands: it waits on you, has a held isolated
+/// change awaiting review or conflicting, has lines you haven't kept, is
+/// paused (`held`), works, is done (with what it changed), or waits for
+/// another.
+#[allow(clippy::too_many_arguments)] // Pure step-standing classifier taking the agent's status signals directly.
 pub(super) fn standing(
     agent: &Subagent,
     agents: &[Subagent],
     needs_you: bool,
     held: bool,
+    held_merge: Option<bool>,
     to_keep: usize,
     changed: (usize, usize),
     waits_on: Option<Role>,
 ) -> Standing {
     if needs_you {
         return Standing::NeedsYou;
+    }
+    if let Some(clean) = held_merge
+        && !crate::agents::is_running(&agent.status)
+    {
+        return Standing::Held { clean };
     }
     if to_keep > 0 {
         return Standing::ToKeep(to_keep);
@@ -198,9 +213,25 @@ impl TaskView {
                 };
                 let request = approval_of(session.approvals(), agent).cloned();
                 let to_keep = tasks::lines_to_keep(set, &agent.id);
-                let (added, removed) = agent_changes(session, agent, cx);
+                let held_merge = session.held_merge(&agent.id).or_else(|| session.held_merge(&agent.name));
+                let (mut added, mut removed) = agent_changes(session, agent, cx);
+                if (added, removed) == (0, 0)
+                    && let Some(merge) = held_merge
+                {
+                    added = merge.added;
+                    removed = merge.removed;
+                }
                 let held = paused.holds(&agent.name);
-                let standing = standing(agent, agents, request.is_some(), held, to_keep, (added, removed), waits_on);
+                let standing = standing(
+                    agent,
+                    agents,
+                    request.is_some(),
+                    held,
+                    held_merge.map(|merge| merge.clean),
+                    to_keep,
+                    (added, removed),
+                    waits_on,
+                );
                 let ran = matches!(agent.status, Status::Working)
                     .then(|| session.worker_session(&agent.name).and_then(|worker| last_ran(worker.read(cx))))
                     .flatten();
@@ -354,7 +385,8 @@ impl TaskView {
                 .text_size(px(12.))
                 .text_color(match standing {
                     Standing::ToKeep(_) | Standing::DoneChanged(..) | Standing::Working(_) => t.text_secondary,
-                    Standing::Failed => t.red,
+                    Standing::Held { clean: true } => t.yellow,
+                    Standing::Held { clean: false } | Standing::Failed => t.red,
                     _ => t.text_muted,
                 })
                 .child(SharedString::from(label))
@@ -752,10 +784,11 @@ impl TaskView {
         let done = steps.iter().filter(|step| step.finished).count();
         let total = steps.len();
         let needs = steps.iter().find(|step| step.standing == Standing::NeedsYou);
+        let held_step = steps.iter().find(|step| matches!(step.standing, Standing::Held { .. }));
         let working = steps.iter().find(|step| matches!(step.standing, Standing::Working(_)));
         let state: AnyElement =
-            match (needs, working) {
-                (Some(step), _) => h_flex()
+            match (needs, working, held_step) {
+                (Some(step), _, _) => h_flex()
                     .min_w_0()
                     .gap(px(7.))
                     .child(div().flex_none().size(px(6.)).rounded_full().bg(t.yellow))
@@ -763,7 +796,7 @@ impl TaskView {
                         SharedString::from(format!("{} needs you", step.who().unwrap_or(SharedString::new_static(Role::Worker.label())))),
                     ))
                     .into_any_element(),
-                (None, Some(step)) => {
+                (None, Some(step), _) => {
                     let role = step.role.unwrap_or(Role::Worker);
                     let activity = step
                         .agent
@@ -781,7 +814,27 @@ impl TaskView {
                         )))
                         .into_any_element()
                 }
-                (None, None) => div().into_any_element(),
+                (None, None, Some(step)) => {
+                    let clean = matches!(step.standing, Standing::Held { clean: true });
+                    let hue = if clean { t.yellow } else { t.red };
+                    let who = step.who().unwrap_or(SharedString::new_static(Role::Worker.label()));
+                    let text = if clean { format!("{who} ready for review") } else { format!("{who} has a merge conflict") };
+                    h_flex()
+                        .min_w_0()
+                        .gap(px(7.))
+                        .child(div().flex_none().size(px(6.)).rounded_full().bg(hue))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hue)
+                                .child(SharedString::from(text)),
+                        )
+                        .into_any_element()
+                }
+                (None, None, None) => div().into_any_element(),
             };
         let hover = t.surface_hover;
         v_flex()
@@ -851,12 +904,17 @@ impl TaskView {
             }));
             let changes = agent.clone();
             let review = session.clone();
+            let held_merge = session.read(cx).held_merge(&agent).cloned();
+            let has_changes = step.added + step.removed > 0 || held_merge.is_some();
             items.push(
                 MenuItem::new("Show its changes")
                     .icon(IconName::Columns2)
                     .detail(format!("+{} −{}", step.added, step.removed))
-                    .disabled(step.added + step.removed == 0)
-                    .on_select(move |window, cx| crate::pages::changes::review_task(review.clone(), Some(changes.clone()), window, cx)),
+                    .disabled(!has_changes)
+                    .on_select(move |window, cx| match &held_merge {
+                        Some(held) => super::held::open_held_review(&review, held, window, cx),
+                        None => crate::pages::changes::review_task(review.clone(), Some(changes.clone()), window, cx),
+                    }),
             );
             items.push(MenuItem::separator());
             let paused = matches!(step.standing, Standing::Paused | Standing::Interrupted);
@@ -1069,20 +1127,33 @@ mod tests {
         let tester = agent("Tester1", "runner", Status::Idle);
         let reviewer = agent("Reviewer1", "reviewer", Status::Working);
         let all = [worker.clone(), tester.clone(), reviewer.clone()];
-        assert_eq!(standing(&reviewer, &all, true, false, 0, (0, 0), None), Standing::NeedsYou);
-        assert_eq!(standing(&worker, &all, false, false, 4, (4, 0), None).label(), "4 lines to keep");
-        assert_eq!(standing(&reviewer, &all, false, false, 0, (0, 0), None).label(), "reviewing");
-        assert_eq!(standing(&reviewer, &all, false, true, 0, (0, 0), None).label(), "paused");
-        assert_eq!(standing(&reviewer, &all, true, true, 0, (0, 0), None), Standing::NeedsYou, "a paused agent's request still needs you");
-        assert_eq!(standing(&tester, &all, false, false, 0, (0, 0), Some(Role::Worker)).label(), "after Worker");
+        assert_eq!(standing(&reviewer, &all, true, false, None, 0, (0, 0), None), Standing::NeedsYou);
+        assert_eq!(standing(&worker, &all, false, false, None, 4, (4, 0), None).label(), "4 lines to keep");
+        assert_eq!(standing(&reviewer, &all, false, false, None, 0, (0, 0), None).label(), "reviewing");
+        assert_eq!(standing(&reviewer, &all, false, true, None, 0, (0, 0), None).label(), "paused");
+        assert_eq!(
+            standing(&reviewer, &all, true, true, None, 0, (0, 0), None),
+            Standing::NeedsYou,
+            "a paused agent's request still needs you"
+        );
+        assert_eq!(standing(&tester, &all, false, false, None, 0, (0, 0), Some(Role::Worker)).label(), "after Worker");
         let cut = agent("Reviewer1", "reviewer", Status::Interrupted);
         assert_eq!(
-            standing(&cut, &all, false, false, 0, (0, 0), None).label(),
+            standing(&cut, &all, false, false, None, 0, (0, 0), None).label(),
             "interrupted",
             "cut off by dove's closing, as the board says"
         );
         let done = agent("Worker1", "worker", Status::Done);
-        assert_eq!(standing(&done, &all, false, true, 0, (18, 2), None).label(), "done · +18 −2", "a finished step isn't paused");
+        assert_eq!(standing(&done, &all, false, true, None, 0, (18, 2), None).label(), "done · +18 −2", "a finished step isn't paused");
+        assert_eq!(standing(&done, &all, false, false, Some(true), 0, (18, 2), None), Standing::Held { clean: true });
+        assert_eq!(standing(&done, &all, false, false, Some(true), 0, (18, 2), None).label(), "held for review");
+        assert_eq!(standing(&done, &all, false, false, Some(false), 0, (18, 2), None), Standing::Held { clean: false });
+        assert_eq!(standing(&done, &all, false, false, Some(false), 0, (18, 2), None).label(), "merge conflict");
+        assert_eq!(
+            standing(&worker, &all, false, false, Some(true), 0, (0, 0), None).label(),
+            "working",
+            "a running worker shows working even before a stale held snapshot refreshes"
+        );
     }
 
     #[test]

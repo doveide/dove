@@ -28,6 +28,7 @@
 mod chat;
 pub(crate) mod first_chat;
 pub(crate) mod flow_pick;
+pub(crate) mod held;
 pub mod list;
 pub(crate) mod model_menu;
 mod new_task;

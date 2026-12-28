@@ -106,6 +106,9 @@ pub struct Orchestration {
     /// last look: the run's edits stream in, but only these move held
     /// changes.
     seen: (usize, usize),
+    /// Last `AgentSession::held_merges_revision()` observed, so merging or
+    /// discarding in `TaskView` or `ChangesView` syncs here immediately.
+    seen_held_rev: u64,
     last_refresh: Option<Instant>,
     /// What the user sent from the steer box, oldest first.
     steered: Vec<Steered>,
@@ -124,11 +127,17 @@ impl Orchestration {
             AgentSessionEvent::FlockChanged | AgentSessionEvent::StatusChanged => {
                 this.mark_delivered(cx);
                 this.replay_restored(cx);
-                let subagents = session.read(cx).subagents();
+                let session_ref = session.read(cx);
+                let subagents = session_ref.subagents();
                 let seen = (subagents.len(), subagents.iter().filter(|agent| finished(&agent.status)).count());
                 if seen != this.seen || matches!(event, AgentSessionEvent::StatusChanged) {
                     this.seen = seen;
                     this.dirty = true;
+                }
+                let held_rev = session_ref.held_merges_revision();
+                if held_rev != this.seen_held_rev {
+                    this.seen_held_rev = held_rev;
+                    this.held = session_ref.held_merges().to_vec();
                 }
                 cx.notify();
             }
@@ -158,6 +167,7 @@ impl Orchestration {
                 }
             }
         });
+        let seen_held_rev = session.read(cx).held_merges_revision();
         let mut this = Self {
             session,
             view: WorkerView::default(),
@@ -169,6 +179,7 @@ impl Orchestration {
             hold_review: None,
             dirty: true,
             seen: (0, 0),
+            seen_held_rev,
             last_refresh: None,
             steered: Vec::new(),
             replayed: HashSet::new(),
@@ -310,10 +321,14 @@ impl Orchestration {
                 };
                 if result.is_ok() {
                     this.held.retain(|held| held.worker != name);
-                    // Merged: the worker's edits are the session's change now.
+                    // Merged: the worker's edits are the session's change now;
+                    // discarded: clear its held entry and held edits everywhere.
                     if merge {
                         this.session.update(cx, |session, cx| session.worker_merged(&name, cx));
+                    } else {
+                        this.session.update(cx, |session, cx| session.worker_discarded(&name, cx));
                     }
+                    this.seen_held_rev = this.session.read(cx).held_merges_revision();
                 }
                 this.refresh(cx);
                 let _ = window_handle.update(cx, |_, window, cx| notify(window, cx, level, text));

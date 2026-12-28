@@ -743,6 +743,18 @@ pub struct WorkerEdit {
     /// for the user's review, or its merge didn't happen. No part of the
     /// session's change (its held change's view shows it) until merged.
     pub held: bool,
+    /// Which life/run of `agent` produced this edit: incremented when a
+    /// finished or stopped worker restarts (revives), so `Event::WorkerUnmerged`
+    /// only holds the current unmerged run's edits and leaves prior
+    /// cleanly-merged lives intact.
+    pub generation: u64,
+}
+
+/// An in-flight merge or discard of an isolated worker's held change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldMergeAction {
+    Merging,
+    Discarding,
 }
 
 /// A Flock worker's own transcript, kept as a session of its own (no
@@ -845,6 +857,23 @@ pub struct AgentSession {
     board: Vec<BoardTask>,
     /// Workers' file edits, by first arrival.
     worker_edits: Vec<WorkerEdit>,
+    /// Current life/run generation of each worker, bumped when a finished or
+    /// stopped worker starts running again.
+    worker_generations: HashMap<Arc<str>, u64>,
+    /// Isolated workers' changes currently held on disk for this session
+    /// (`merge: "review"` or merge conflicts), refreshed off the UI thread.
+    held_merges: Vec<dove_agent::isolation::HeldMerge>,
+    /// Monotonically bumped whenever [`Self::held_merges`] changes.
+    held_merges_revision: u64,
+    /// A refresh of [`Self::held_merges`] should run once the batch finishes.
+    held_merges_wanted: bool,
+    /// Another refresh was requested while one was already in flight, with
+    /// the agent directory to scan next.
+    held_merges_dirty: Option<PathBuf>,
+    /// Background refresh of [`Self::held_merges`].
+    held_merges_refresh: Option<Task<()>>,
+    /// Workers whose held change is currently being merged or discarded.
+    held_merges_busy: HashMap<String, HeldMergeAction>,
     /// Some worker's held change was merged into the tree: the task's
     /// changes are "Merged", not just kept.
     merged_held: bool,
@@ -1132,6 +1161,13 @@ impl AgentSession {
             messages: Vec::new(),
             board: Vec::new(),
             worker_edits: Vec::new(),
+            worker_generations: HashMap::new(),
+            held_merges: Vec::new(),
+            held_merges_revision: 0,
+            held_merges_wanted: false,
+            held_merges_dirty: None,
+            held_merges_refresh: None,
+            held_merges_busy: HashMap::new(),
             merged_held: false,
             session_id: None,
             side_thread: None,
@@ -1290,6 +1326,93 @@ impl AgentSession {
         &self.worker_edits
     }
 
+    /// Isolated workers' changes waiting on disk for the user to review,
+    /// merge, or discard (`merge: "review"` or merge conflicts).
+    pub fn held_merges(&self) -> &[dove_agent::isolation::HeldMerge] {
+        &self.held_merges
+    }
+
+    /// The held change of `worker`, if one is waiting.
+    pub fn held_merge(&self, worker: &str) -> Option<&dove_agent::isolation::HeldMerge> {
+        self.held_merges.iter().find(|held| held.worker == worker)
+    }
+
+    /// Revision counter bumped whenever [`Self::held_merges`] changes.
+    pub fn held_merges_revision(&self) -> u64 {
+        self.held_merges_revision
+    }
+
+    /// Whether `worker`'s held change is currently being merged or discarded.
+    pub fn held_merge_action(&self, worker: &str) -> Option<HeldMergeAction> {
+        self.held_merges_busy.get(worker).copied()
+    }
+
+    /// Re-read this session's held isolated worker changes off the UI thread.
+    pub fn refresh_held_merges(&mut self, cx: &mut Context<Self>) {
+        if self.lead.is_some() {
+            return;
+        }
+        if let Some(agent_dir) = dove_agents::native::agent_dir() {
+            self.refresh_held_merges_in(agent_dir, cx);
+        }
+    }
+
+    /// Re-read this session's held isolated worker changes under `agent_dir`
+    /// off the UI thread, coalescing overlapping requests.
+    pub(crate) fn refresh_held_merges_in(&mut self, agent_dir: PathBuf, cx: &mut Context<Self>) {
+        if self.lead.is_some() {
+            return;
+        }
+        let Some(session_id) = self.session_id.clone() else {
+            if !self.held_merges.is_empty() {
+                self.held_merges.clear();
+                self.held_merges_revision += 1;
+                cx.emit(AgentSessionEvent::FlockChanged);
+                cx.notify();
+            }
+            return;
+        };
+        if self.held_merges_refresh.is_some() {
+            self.held_merges_dirty = Some(agent_dir);
+            return;
+        }
+        self.held_merges_dirty = None;
+        let job = cx.background_executor().spawn({
+            let session_id = session_id.clone();
+            async move { dove_agent::isolation::held_merges(&agent_dir, &session_id) }
+        });
+        self.held_merges_refresh = Some(cx.spawn(async move |this, cx| {
+            let held = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.held_merges_refresh = None;
+                if this.set_held_merges_if_same(&session_id, held) {
+                    cx.emit(AgentSessionEvent::FlockChanged);
+                    cx.notify();
+                }
+                if let Some(next_dir) = this.held_merges_dirty.take() {
+                    this.refresh_held_merges_in(next_dir, cx);
+                }
+            });
+        }));
+    }
+
+    fn set_held_merges_if_same(&mut self, session_id: &str, held: Vec<dove_agent::isolation::HeldMerge>) -> bool {
+        if self.session_id.as_deref() != Some(session_id) || self.held_merges == held {
+            return false;
+        }
+        self.held_merges = held;
+        self.held_merges_revision += 1;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_held_merges_for_test(&mut self, held: Vec<dove_agent::isolation::HeldMerge>, cx: &mut Context<Self>) {
+        self.held_merges = held;
+        self.held_merges_revision += 1;
+        cx.emit(AgentSessionEvent::FlockChanged);
+        cx.notify();
+    }
+
     /// Whether a worker's held change was merged into the tree.
     pub fn merged_held(&self) -> bool {
         self.merged_held
@@ -1299,10 +1422,140 @@ impl AgentSession {
     /// the session's change now, after every edit before (an edit's place
     /// among the session's is its number for good).
     pub fn worker_merged(&mut self, worker: &str, cx: &mut Context<Self>) {
-        if self.merge_worker_edits(worker) {
+        self.apply_worker_merged(worker, dove_agents::native::agent_dir(), cx);
+    }
+
+    /// The user discarded `worker`'s held change: drop its held edits and
+    /// clear its held entry so the UI updates immediately.
+    pub fn worker_discarded(&mut self, worker: &str, cx: &mut Context<Self>) {
+        self.apply_worker_discarded(worker, dove_agents::native::agent_dir(), cx);
+    }
+
+    fn apply_worker_merged(&mut self, worker: &str, agent_dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        let edits_moved = self.merge_worker_edits(worker);
+        let before = self.held_merges.len();
+        self.held_merges.retain(|held| held.worker != worker);
+        let had_held = self.held_merges.len() != before;
+        if had_held {
+            self.held_merges_revision += 1;
+            self.merged_held = true;
+        }
+        if edits_moved || had_held {
             cx.emit(AgentSessionEvent::FlockChanged);
             cx.notify();
         }
+        // Merging one worker can turn another held worker's clean status into a conflict.
+        if !self.held_merges.is_empty()
+            && let Some(agent_dir) = agent_dir
+        {
+            self.refresh_held_merges_in(agent_dir, cx);
+        }
+    }
+
+    fn apply_worker_discarded(&mut self, worker: &str, agent_dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        let edits_removed = self.discard_worker_edits(worker);
+        let before = self.held_merges.len();
+        self.held_merges.retain(|held| held.worker != worker);
+        let had_held = self.held_merges.len() != before;
+        if had_held {
+            self.held_merges_revision += 1;
+        }
+        if edits_removed || had_held {
+            cx.emit(AgentSessionEvent::FlockChanged);
+            cx.notify();
+        }
+        if !self.held_merges.is_empty()
+            && let Some(agent_dir) = agent_dir
+        {
+            self.refresh_held_merges_in(agent_dir, cx);
+        }
+    }
+
+    /// Merge (`merge == true`) or discard (`merge == false`) `worker`'s held
+    /// isolated change on the background executor, updating session state and
+    /// showing a notice in `window`.
+    pub fn settle_held_merge(&mut self, worker: &str, merge: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent_dir) = dove_agents::native::agent_dir() else {
+            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, "No configuration folder for held changes");
+            return;
+        };
+        let window_handle = window.window_handle();
+        let name = worker.to_string();
+        self.settle_held_merge_in(agent_dir, worker, merge, cx, move |result, cx| {
+            let (level, text) = match (&result, merge) {
+                (Ok(files), true) => (
+                    crate::project::NoticeLevel::Success,
+                    format!(
+                        "Merged {name}'s change: {}",
+                        if files.len() == 1 { "1 file".into() } else { format!("{} files", files.len()) }
+                    ),
+                ),
+                (Ok(_), false) => (crate::project::NoticeLevel::Info, format!("Discarded {name}'s change")),
+                (Err(error), true) => (crate::project::NoticeLevel::Error, format!("Couldn't merge {name}'s change: {error}")),
+                (Err(error), false) => (crate::project::NoticeLevel::Error, format!("Couldn't discard {name}'s change: {error}")),
+            };
+            if result.is_ok()
+                && merge
+                && let Some(project) = cx.try_global::<PaneDeps>().map(|deps| deps.project.clone())
+            {
+                project.update(cx, |project, cx| {
+                    project.reindex(cx);
+                    project.refresh_git(cx);
+                });
+            }
+            let _ = window_handle.update(cx, |_, window, cx| crate::workspace::notify(window, cx, level, text));
+        });
+    }
+
+    /// Background-executor merge or discard of `worker`'s held change under
+    /// `agent_dir`, invoking `on_done` once finished on the foreground thread.
+    pub(crate) fn settle_held_merge_in(
+        &mut self,
+        agent_dir: PathBuf,
+        worker: &str,
+        merge: bool,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(Result<Vec<String>, String>, &mut App) + 'static,
+    ) {
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        let name = worker.to_string();
+        if self.held_merges_busy.contains_key(&name) {
+            return;
+        }
+        let action = if merge { HeldMergeAction::Merging } else { HeldMergeAction::Discarding };
+        self.held_merges_busy.insert(name.clone(), action);
+        cx.notify();
+        let job = cx.background_executor().spawn({
+            let name = name.clone();
+            let agent_dir = agent_dir.clone();
+            async move {
+                if merge {
+                    dove_agent::isolation::merge_held(&agent_dir, &session_id, &name)
+                } else {
+                    dove_agent::isolation::discard_held(&agent_dir, &session_id, &name).map(|()| Vec::new())
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.held_merges_busy.remove(&name);
+                if result.is_ok() {
+                    if merge {
+                        this.apply_worker_merged(&name, Some(agent_dir), cx);
+                    } else {
+                        this.apply_worker_discarded(&name, Some(agent_dir), cx);
+                    }
+                } else {
+                    this.refresh_held_merges_in(agent_dir, cx);
+                    cx.notify();
+                }
+                on_done(result, cx);
+            });
+        })
+        .detach();
     }
 
     /// [`Self::worker_merged`]'s bookkeeping; whether any edit moved.
@@ -1318,6 +1571,14 @@ impl AgentSession {
         self.merged_held |= moved;
         self.worker_edits.extend(merged);
         moved
+    }
+
+    /// [`Self::worker_discarded`]'s bookkeeping: drop `worker`'s held edits so
+    /// a later revival and merge never resurrects discarded edits.
+    fn discard_worker_edits(&mut self, worker: &str) -> bool {
+        let before = self.worker_edits.len();
+        self.worker_edits.retain(|edit| !(edit.held && &*edit.agent == worker));
+        self.worker_edits.len() != before
     }
 
     /// The id of the backend's saved session, once it has one (Native).
@@ -2106,7 +2367,10 @@ impl AgentSession {
         self.pump_queue();
         self.deliver_to_workers(cx);
         if std::mem::take(&mut self.worker_edits_wanted) {
+            self.held_merges_wanted = false;
             self.read_saved_worker_edits(cx);
+        } else if std::mem::take(&mut self.held_merges_wanted) {
+            self.refresh_held_merges(cx);
         }
         self.flush(cx);
     }
@@ -2122,23 +2386,29 @@ impl AgentSession {
         let agents: Vec<Arc<str>> = self.subagents.iter().map(|agent| agent.id.clone()).collect();
         // What a worker brought back to work saves from now on arrives live.
         let before = SystemTime::now();
+        let rev = self.held_merges_revision;
+        let read_session_id = session_id.clone();
         let read = cx.background_spawn(async move {
-            let held: Vec<String> = dove_agents::native::agent_dir()
-                .map(|dir| dove_agent::isolation::held_merges(&dir, &session_id).into_iter().map(|merge| merge.worker).collect())
-                .unwrap_or_default();
-            agents
+            let held_merges =
+                dove_agents::native::agent_dir().map(|dir| dove_agent::isolation::held_merges(&dir, &read_session_id)).unwrap_or_default();
+            let saved = agents
                 .into_iter()
                 .filter_map(|agent| {
-                    let items = dove_agents::native::worker_transcript(&session_id, &agent).ok()?;
-                    let held = held.iter().any(|worker| **worker == *agent);
+                    let items = dove_agents::native::worker_transcript(&read_session_id, &agent).ok()?;
+                    let held = held_merges.iter().any(|merge| *merge.worker == *agent);
                     Some(SavedWorkerEdits { agent, items, held })
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (held_merges, saved)
         });
         cx.spawn(async move |this, cx| {
-            let saved = read.await;
+            let (held_merges, saved) = read.await;
             let _ = this.update(cx, |this, cx| {
-                if this.restore_worker_edits(saved, before) {
+                let held_changed = this.held_merges_revision == rev
+                    && this.held_merges_refresh.is_none()
+                    && this.set_held_merges_if_same(&session_id, held_merges);
+                let edits_changed = this.restore_worker_edits(saved, before);
+                if held_changed || edits_changed {
                     this.outbox.push(AgentSessionEvent::FlockChanged);
                     this.flush(cx);
                 }
@@ -2154,6 +2424,7 @@ impl AgentSession {
     fn restore_worker_edits(&mut self, saved: Vec<SavedWorkerEdits>, before: SystemTime) -> bool {
         let mut restored: Vec<(SystemTime, WorkerEdit)> = Vec::new();
         for SavedWorkerEdits { agent, items, held } in saved {
+            let generation = self.worker_generations.get(&agent).copied().unwrap_or(0);
             for (item, at_ms) in items {
                 let Item::Tool(call) = item else { continue };
                 let at = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at_ms).unwrap_or_default());
@@ -2165,7 +2436,7 @@ impl AgentSession {
                     continue;
                 }
                 let after_item = self.times.iter().filter(|time| **time <= at).count();
-                restored.push((at, WorkerEdit { agent: agent.clone(), call, after_item, held }));
+                restored.push((at, WorkerEdit { agent: agent.clone(), call, after_item, held, generation }));
             }
         }
         if restored.is_empty() {
@@ -2362,7 +2633,24 @@ impl AgentSession {
             Event::Subagents(subagents) => {
                 if self.subagents != subagents {
                     let now = Instant::now();
+                    let mut topology_or_phase_changed = self.subagents.len() != subagents.len();
                     for agent in &subagents {
+                        let prev = self.subagents.iter().find(|known| known.id == agent.id);
+                        match prev {
+                            Some(known) => {
+                                if std::mem::discriminant(&known.status) != std::mem::discriminant(&agent.status) {
+                                    topology_or_phase_changed = true;
+                                }
+                                // A finished or stopped worker restarting is a new run/life:
+                                // advance its generation so a future `WorkerUnmerged` does not
+                                // retroactively hide earlier cleanly-merged edits. Resuming an
+                                // `Interrupted` worker stays in the same unmerged run.
+                                if !is_running(&known.status) && known.status != Status::Interrupted && is_running(&agent.status) {
+                                    *self.worker_generations.entry(agent.id.clone()).or_insert(0) += 1;
+                                }
+                            }
+                            None => topology_or_phase_changed = true,
+                        }
                         // One a resumed session lists again ran before.
                         let ran = Duration::from_millis(agent.ran_ms.unwrap_or_default());
                         let started = now.checked_sub(ran).unwrap_or(now);
@@ -2377,6 +2665,9 @@ impl AgentSession {
                         } else if span.1.is_none() {
                             span.1 = Some(now);
                         }
+                    }
+                    if topology_or_phase_changed {
+                        self.held_merges_wanted = true;
                     }
                     self.subagents = subagents;
                     applied.flock = true;
@@ -2409,22 +2700,35 @@ impl AgentSession {
                 if !self.workers.iter().any(|worker| worker.name == agent && worker.replayed) {
                     self.worker_inbox.push((agent.clone(), Event::ItemUpdated(Item::Tool(call.clone()))));
                 }
+                let generation = self.worker_generations.get(&agent).copied().unwrap_or(0);
                 // Item ids are each agent's own (`dove-tool-3` in every
-                // worker): the same call is the same agent's same id.
-                match self.worker_edits.iter_mut().find(|edit| edit.agent == agent && edit.call.id == call.id) {
+                // worker): the same call is the same agent's same life and id.
+                match self
+                    .worker_edits
+                    .iter_mut()
+                    .find(|edit| edit.agent == agent && edit.generation == generation && edit.call.id == call.id)
+                {
                     Some(edit) => edit.call = call,
-                    None => self.worker_edits.push(WorkerEdit { agent, call, after_item: self.items.len(), held }),
+                    None => self.worker_edits.push(WorkerEdit { agent, call, after_item: self.items.len(), held, generation }),
                 }
                 applied.flock = true;
             }
-            // Its change stayed out of the tree: so do its edits.
+            // Its current run stayed out of the tree: hold only edits from that run,
+            // leaving earlier cleanly-merged lives intact.
             Event::WorkerUnmerged { agent } => {
-                for edit in self.worker_edits.iter_mut().filter(|edit| edit.agent == agent) {
+                let generation = self.worker_generations.get(&agent).copied().unwrap_or(0);
+                for edit in self.worker_edits.iter_mut().filter(|edit| edit.agent == agent && edit.generation == generation) {
                     edit.held = true;
                 }
+                self.held_merges_wanted = true;
                 applied.flock = true;
             }
-            Event::SessionId(id) => self.session_id = Some(id),
+            Event::SessionId(id) => {
+                if self.session_id.as_ref() != Some(&id) {
+                    self.session_id = Some(id);
+                    self.held_merges_wanted = true;
+                }
+            }
             Event::SideThread(mut side) => {
                 if self.side_thread.as_ref().is_some_and(|current| current.promoted) {
                     side.promoted = true;
@@ -4192,6 +4496,308 @@ pub(crate) mod tests {
         assert_eq!(held(&session), pairs(&[("h1", true), ("l1", false), ("p1", false), ("p2", false)]));
         assert!(session.worker_edits()[2..].iter().all(|edit| edit.after_item == 1));
         assert!(!session.merge_worker_edits("Patch"), "once");
+    }
+
+    #[test]
+    fn worker_unmerged_after_revival_preserves_prior_cleanly_merged_edits() {
+        let mut session = session();
+        let edit_file = |id: &str, path: &str, old: Option<&str>, new: &str| ToolCall {
+            id: id.into(),
+            kind: ToolKind::Edit,
+            title: format!("Edit {path}"),
+            status: ToolStatus::Done,
+            output: String::new(),
+            locations: vec![PathBuf::from(path)],
+            diff: Some(Diff { path: PathBuf::from(path), old_text: old.map(str::to_owned), new_text: new.to_owned() }),
+            duration: None,
+            card: None,
+            input: None,
+            exit: None,
+        };
+
+        // Life #1: isolated worker edits a.rs and b.rs, then finishes cleanly (merged into tree).
+        apply(
+            &mut session,
+            vec![
+                Event::Subagents(vec![worker("Patch", Status::Working)]),
+                Event::WorkerTool { agent: "Patch".into(), call: edit_file("t1", "a.rs", Some("1\n"), "2\n"), held: false },
+                Event::WorkerTool { agent: "Patch".into(), call: edit_file("t2", "b.rs", Some("x\n"), "y\n"), held: false },
+                Event::Subagents(vec![worker("Patch", Status::Done)]),
+            ],
+        );
+        assert!(session.worker_edits().iter().all(|e| !e.held), "life #1 edits are cleanly merged");
+
+        // Life #2 (revival): worker restarts, edits c.rs and even reuses tool id "t1" on d.rs,
+        // then hits a merge conflict (`WorkerUnmerged`).
+        apply(
+            &mut session,
+            vec![
+                Event::Subagents(vec![worker("Patch", Status::Starting)]),
+                Event::Subagents(vec![worker("Patch", Status::Working)]),
+                Event::WorkerTool { agent: "Patch".into(), call: edit_file("t3", "c.rs", Some("m\n"), "n\n"), held: false },
+                Event::WorkerTool { agent: "Patch".into(), call: edit_file("t1", "d.rs", None, "new\n"), held: false },
+                Event::Subagents(vec![worker("Patch", Status::Done)]),
+                Event::WorkerUnmerged { agent: "Patch".into() },
+            ],
+        );
+
+        let states: Vec<(String, String, bool, u64)> = session
+            .worker_edits()
+            .iter()
+            .map(|e| {
+                let path = e.call.diff.as_ref().map(|d| d.path.to_string_lossy().into_owned()).unwrap_or_default();
+                (e.call.id.to_string(), path, e.held, e.generation)
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("t1".into(), "a.rs".into(), false, 0),
+                ("t2".into(), "b.rs".into(), false, 0),
+                ("t3".into(), "c.rs".into(), true, 1),
+                ("t1".into(), "d.rs".into(), true, 1),
+            ],
+            "WorkerUnmerged must hold ONLY life #2 edits and keep life #1 cleanly-merged edits visible"
+        );
+        assert!(session.held_merges_wanted, "WorkerUnmerged schedules a background held-merges refresh");
+
+        // Once the user merges life #2's held change, life #2's edits unmark `held = false`.
+        assert!(session.merge_worker_edits("Patch"));
+        assert!(session.worker_edits().iter().all(|e| !e.held));
+        assert_eq!(session.worker_edits().len(), 4);
+    }
+
+    #[test]
+    fn worker_unmerged_after_crash_resume_holds_pre_crash_unmerged_edits() {
+        let mut session = session();
+        let tool = |id: &str| match edit(id, ToolStatus::Done, Some("a\n"), "b\n") {
+            Item::Tool(call) => call,
+            _ => unreachable!(),
+        };
+        // Reopened session with an interrupted worker whose pre-crash edits were never merged.
+        apply(
+            &mut session,
+            vec![
+                Event::Subagents(vec![worker("Crash", Status::Interrupted)]),
+                Event::WorkerTool { agent: "Crash".into(), call: tool("before-crash"), held: false },
+            ],
+        );
+        // Resuming an Interrupted worker continues the same unmerged run (generation does not bump).
+        apply(
+            &mut session,
+            vec![
+                Event::Subagents(vec![worker("Crash", Status::Starting)]),
+                Event::Subagents(vec![worker("Crash", Status::Working)]),
+                Event::WorkerTool { agent: "Crash".into(), call: tool("after-resume"), held: false },
+                Event::Subagents(vec![worker("Crash", Status::Done)]),
+                Event::WorkerUnmerged { agent: "Crash".into() },
+            ],
+        );
+        assert!(
+            session.worker_edits().iter().all(|e| e.held),
+            "pre-crash unmerged edits stay in the same generation and are held on WorkerUnmerged"
+        );
+    }
+
+    #[test]
+    fn discard_worker_edits_drops_held_edits_so_future_revival_does_not_resurrect_them() {
+        let mut session = session();
+        let tool = |id: &str| match edit(id, ToolStatus::Done, Some("a\n"), "b\n") {
+            Item::Tool(call) => call,
+            _ => unreachable!(),
+        };
+        apply(
+            &mut session,
+            vec![
+                Event::Subagents(vec![worker("Patch", Status::Working)]),
+                Event::WorkerTool { agent: "Patch".into(), call: tool("discarded-1"), held: true },
+                Event::Subagents(vec![worker("Patch", Status::Done)]),
+            ],
+        );
+        assert!(session.discard_worker_edits("Patch"));
+        assert!(session.worker_edits().is_empty());
+
+        // Later revival produces a new held edit and user merges it: discarded-1 must stay gone.
+        apply(
+            &mut session,
+            vec![
+                Event::Subagents(vec![worker("Patch", Status::Starting)]),
+                Event::Subagents(vec![worker("Patch", Status::Working)]),
+                Event::WorkerTool { agent: "Patch".into(), call: tool("kept-2"), held: true },
+                Event::Subagents(vec![worker("Patch", Status::Done)]),
+            ],
+        );
+        assert!(session.merge_worker_edits("Patch"));
+        let ids: Vec<(&str, bool)> = session.worker_edits().iter().map(|e| (&*e.call.id, e.held)).collect();
+        assert_eq!(ids, [("kept-2", false)]);
+    }
+
+    #[test]
+    fn held_merges_refresh_merge_and_discard_round_trip() {
+        use std::sync::{Arc as StdArc, Mutex};
+
+        let root = std::env::temp_dir().join(format!("dove-held-merge-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main = root.join("repo");
+        let agent_dir = root.join("agent");
+        let session_id = "sess-held-1";
+        let worktrees = agent_dir.join("worktrees").join(session_id);
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&worktrees).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&main, &["init", "-q"]);
+        std::fs::write(main.join("review.txt"), "base\n").unwrap();
+        std::fs::write(main.join("conflict.txt"), "base\n").unwrap();
+        std::fs::write(main.join("discard.txt"), "base\n").unwrap();
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-q", "-m", "init"]);
+
+        let clean = |p: &Path| {
+            let canon = std::fs::canonicalize(p).unwrap();
+            canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(PathBuf::from).unwrap_or(canon)
+        };
+        let main_canon = clean(&main);
+        let wt_canon = clean(&worktrees);
+        let make_held = |name: &str, file: &str, content: &str| {
+            let copy = wt_canon.join(name);
+            dove_git::worktree::add_detached(&main_canon, &copy, "HEAD", true).unwrap();
+            let base = git(&copy, &["rev-parse", "HEAD"]);
+            std::fs::write(copy.join(file), content).unwrap();
+            let patch_path = wt_canon.join(format!("{name}.patch"));
+            let sidecar = wt_canon.join(format!("{name}.json"));
+            let json = serde_json::json!({
+                "map": { "main": main_canon, "copy": copy },
+                "cwd": copy,
+                "patch_path": patch_path,
+                "kind": { "Git": { "base": base } },
+                "name": name,
+            });
+            std::fs::write(&sidecar, serde_json::to_vec(&json).unwrap()).unwrap();
+        };
+
+        make_held("ReviewWorker", "review.txt", "from review worker\n");
+        make_held("ConflictWorker", "conflict.txt", "from conflict worker\n");
+        make_held("DiscardWorker", "discard.txt", "from discard worker\n");
+        // Modify conflict.txt in main so ConflictWorker's held change conflicts.
+        std::fs::write(main_canon.join("conflict.txt"), "local main edit\n").unwrap();
+
+        let cx = gpui_test::TestAppContext::single();
+        let tool = |id: &str, file: &str, new: &str| ToolCall {
+            id: id.into(),
+            kind: ToolKind::Edit,
+            title: format!("Edit {file}"),
+            status: ToolStatus::Done,
+            output: String::new(),
+            locations: vec![main_canon.join(file)],
+            diff: Some(Diff { path: main_canon.join(file), old_text: Some("base\n".into()), new_text: new.into() }),
+            duration: None,
+            card: None,
+            input: None,
+            exit: None,
+        };
+        let sess = cx.update(|cx| cx.new(|_| session()));
+        cx.update(|cx| {
+            feed(
+                &sess,
+                vec![
+                    Event::SessionId(session_id.into()),
+                    Event::WorkerTool { agent: "ReviewWorker".into(), call: tool("r1", "review.txt", "from review worker\n"), held: true },
+                    Event::WorkerTool {
+                        agent: "ConflictWorker".into(),
+                        call: tool("c1", "conflict.txt", "from conflict worker\n"),
+                        held: true,
+                    },
+                    Event::WorkerTool {
+                        agent: "DiscardWorker".into(),
+                        call: tool("d1", "discard.txt", "from discard worker\n"),
+                        held: true,
+                    },
+                ],
+                cx,
+            );
+            sess.update(cx, |s, cx| s.refresh_held_merges_in(agent_dir.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        // Background refresh populated all three held merges with accurate clean/conflict status.
+        let summary: Vec<(String, bool)> =
+            cx.update(|cx| sess.read(cx).held_merges().iter().map(|h| (h.worker.clone(), h.clean)).collect());
+        assert_eq!(summary, vec![("ConflictWorker".into(), false), ("DiscardWorker".into(), true), ("ReviewWorker".into(), true),]);
+
+        // 1. Merging ReviewWorker succeeds off the UI thread, lands file, removes held entry, unmarks held edit.
+        let outcome: StdArc<Mutex<Option<Result<Vec<String>, String>>>> = StdArc::default();
+        cx.update(|cx| {
+            let outcome = outcome.clone();
+            sess.update(cx, |s, cx| {
+                s.settle_held_merge_in(agent_dir.clone(), "ReviewWorker", true, cx, move |res, _| {
+                    *outcome.lock().unwrap() = Some(res);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(outcome.lock().unwrap().take().unwrap().unwrap(), vec!["review.txt"]);
+        assert_eq!(std::fs::read_to_string(main_canon.join("review.txt")).unwrap().replace("\r\n", "\n"), "from review worker\n");
+        cx.update(|cx| {
+            let s = sess.read(cx);
+            assert!(s.held_merge("ReviewWorker").is_none());
+            assert!(s.merged_held());
+            let edit = s.worker_edits().iter().find(|e| &*e.agent == "ReviewWorker").expect("ReviewWorker edit kept");
+            assert!(!edit.held, "merged worker's edit is unmarked held so it appears in Changes");
+        });
+
+        // 2. Attempting to merge ConflictWorker fails cleanly, keeps held entry and leaves main tree untouched.
+        cx.update(|cx| {
+            let outcome = outcome.clone();
+            sess.update(cx, |s, cx| {
+                s.settle_held_merge_in(agent_dir.clone(), "ConflictWorker", true, cx, move |res, _| {
+                    *outcome.lock().unwrap() = Some(res);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert!(outcome.lock().unwrap().take().unwrap().is_err(), "conflicting merge must fail");
+        assert_eq!(std::fs::read_to_string(main_canon.join("conflict.txt")).unwrap().replace("\r\n", "\n"), "local main edit\n");
+        cx.update(|cx| {
+            let s = sess.read(cx);
+            assert_eq!(s.held_merge("ConflictWorker").map(|h| h.clean), Some(false));
+            assert!(s.worker_edits().iter().find(|e| &*e.agent == "ConflictWorker").unwrap().held);
+        });
+
+        // 3. Discarding DiscardWorker succeeds, removes held entry, drops its held edit, leaves main untouched.
+        cx.update(|cx| {
+            let outcome = outcome.clone();
+            sess.update(cx, |s, cx| {
+                s.settle_held_merge_in(agent_dir.clone(), "DiscardWorker", false, cx, move |res, _| {
+                    *outcome.lock().unwrap() = Some(res);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert!(outcome.lock().unwrap().take().unwrap().is_ok());
+        assert_eq!(std::fs::read_to_string(main_canon.join("discard.txt")).unwrap().replace("\r\n", "\n"), "base\n");
+        cx.update(|cx| {
+            let s = sess.read(cx);
+            assert!(s.held_merge("DiscardWorker").is_none());
+            assert!(s.worker_edits().iter().all(|e| &*e.agent != "DiscardWorker"), "discarded held edit dropped");
+        });
+
+        // Clean up remaining worktree before deleting scratch directory.
+        let _ = dove_agent::isolation::discard_held(&agent_dir, session_id, "ConflictWorker");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn worker_event(agent: &str, event: Event) -> Event {
