@@ -50,7 +50,7 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::*;
 
 use crate::{
-    agents::{AgentSession, AgentStore},
+    agents::{AgentSession, AgentStore, FlowView},
     github,
 };
 
@@ -624,11 +624,72 @@ struct Trigger {
     armed: Armed,
 }
 
+/// A cached trigger session and the flow snapshot last started or synced onto it.
+struct CachedSession {
+    session: WeakEntity<AgentSession>,
+    synced: Arc<Flow>,
+}
+
+/// What [`Triggers::fire_session`] should do with a cached trigger session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedSessionAction {
+    /// Keep the session as-is: it already runs (or is loading) this snapshot.
+    Reuse,
+    /// Keep the session, calling `set_flow` first so the backend reloads the
+    /// edited flow snapshot before the new run starts.
+    SyncAndReuse,
+    /// Detach the session (closed, exited, or switched to another flow) and
+    /// start a fresh trigger session.
+    Replace,
+}
+
+struct SessionFlowState<'a> {
+    in_store: bool,
+    is_live: bool,
+    choice: Option<&'a FlowChoice>,
+    pending: Option<&'a FlowChoice>,
+    loaded: Option<&'a FlowView>,
+}
+
+/// Whether `a` and `b` target the same flow source (comparing file paths with
+/// the platform's path rules).
+fn same_choice(a: &FlowChoice, b: &FlowChoice) -> bool {
+    match (a, b) {
+        (FlowChoice::File(a), FlowChoice::File(b)) => dove_os::paths::same_path(a, b),
+        _ => a == b,
+    }
+}
+
+/// Decide whether a trigger's cached session can be reused directly, needs its
+/// flow reloaded via `set_flow`, or must be detached and replaced.
+fn cached_session_action(choice: &FlowChoice, target: &Flow, synced: &Flow, session: SessionFlowState<'_>) -> CachedSessionAction {
+    if !session.in_store || !session.is_live {
+        return CachedSessionAction::Replace;
+    }
+    if session.pending.is_some_and(|pending| !same_choice(pending, choice))
+        || session.choice.is_some_and(|current| !same_choice(current, choice))
+        || session.loaded.is_some_and(|loaded| &*loaded.id != target.id.as_str())
+    {
+        return CachedSessionAction::Replace;
+    }
+    if synced != target {
+        return CachedSessionAction::SyncAndReuse;
+    }
+    if session.pending.is_some() {
+        return CachedSessionAction::Reuse;
+    }
+    if session.loaded.is_some_and(|loaded| loaded.rev != target.rev || loaded.flow.as_deref() != Some(target)) {
+        return CachedSessionAction::SyncAndReuse;
+    }
+    CachedSessionAction::Reuse
+}
+
 pub struct Triggers {
     library: Entity<FlowLibrary>,
     triggers: Vec<Trigger>,
-    /// The session each trigger started, reused for its next firings.
-    sessions: HashMap<TriggerKey, WeakEntity<AgentSession>>,
+    /// The session each trigger started, reused for its next firings while it
+    /// stays live and on this trigger's flow.
+    sessions: HashMap<TriggerKey, CachedSession>,
     /// Re-reads the library and re-arms every [`REARM_EVERY`].
     _tick: Task<()>,
     rearm: Option<Task<()>>,
@@ -882,6 +943,9 @@ impl Triggers {
     }
 
     fn file_saved(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if dove_flow::project::is_flow_file(path) {
+            self.library.update(cx, |library, cx| library.refresh(cx));
+        }
         let mut due: Vec<TriggerKey> = Vec::new();
         for trigger in &mut self.triggers {
             let Armed::FileSave { glob, pending, .. } = &mut trigger.armed else { continue };
@@ -947,35 +1011,83 @@ impl Triggers {
     }
 
     /// Fire trigger `key` with `payload`: the session it started before
-    /// (the runtime queues the run), or a new headless one; a toast.
+    /// (syncing the flow when edited, or starting a fresh one if it exited or
+    /// was switched to another flow), and a toast.
     fn fire_now(&mut self, key: &TriggerKey, payload: TriggerPayload, what: String, cx: &mut Context<Self>) {
-        let Some(trigger) = self.triggers.iter().find(|trigger| trigger.key == *key) else { return };
-        let name = trigger.flow.name.clone();
+        let store = AgentStore::global(cx);
+        let Some((session, name)) = self.fire_session(
+            key,
+            payload,
+            &what,
+            |session, cx| store.read(cx).sessions().iter().any(|open| open == session),
+            |root, choice, cx| {
+                let Some(flock) = store.read(cx).startable().cloned() else {
+                    log::warn!("flow trigger {}: Flock can't start", key.node);
+                    return None;
+                };
+                Some(store.update(cx, |store, cx| store.start_with_flow(&flock, root, choice, cx)))
+            },
+            cx,
+        ) else {
+            return;
+        };
+        toast(format!("Flock flow ‘{name}’ started: {what}"), key.root.clone(), session, cx);
+    }
+
+    fn fire_session(
+        &mut self,
+        key: &TriggerKey,
+        payload: TriggerPayload,
+        what: &str,
+        is_open: impl Fn(&Entity<AgentSession>, &App) -> bool,
+        start: impl FnOnce(PathBuf, FlowChoice, &mut App) -> Option<Entity<AgentSession>>,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<AgentSession>, String)> {
+        let trigger = self.triggers.iter().find(|trigger| trigger.key == *key)?;
+        let flow = trigger.flow.clone();
         let choice = match &trigger.file {
             Some(file) => FlowChoice::File(file.clone()),
             None => FlowChoice::Saved(key.flow.as_str().into()),
         };
-        let store = AgentStore::global(cx);
-        let alive = self
-            .sessions
-            .get(key)
-            .and_then(WeakEntity::upgrade)
-            .filter(|session| store.read(cx).sessions().iter().any(|open| open == session));
-        let session = match alive {
-            Some(session) => session,
-            None => {
-                let Some(flock) = store.read(cx).startable().cloned() else {
-                    log::warn!("flow trigger {}: Flock can't start", key.node);
-                    return;
-                };
-                let session = store.update(cx, |store, cx| store.start_with_flow(&flock, key.root.clone(), choice, cx));
-                self.sessions.insert(key.clone(), session.downgrade());
+        let existing = self.sessions.get(key).and_then(|cached| {
+            let session = cached.session.upgrade()?;
+            let action = {
+                let in_store = is_open(&session, cx);
+                let read = session.read(cx);
+                cached_session_action(
+                    &choice,
+                    &flow,
+                    &cached.synced,
+                    SessionFlowState {
+                        in_store,
+                        is_live: read.is_live(),
+                        choice: read.flow_choice(),
+                        pending: read.pending_flow(),
+                        loaded: read.flow(),
+                    },
+                )
+            };
+            Some((session, action))
+        });
+        let session = match existing {
+            Some((session, CachedSessionAction::Reuse)) => session,
+            Some((session, CachedSessionAction::SyncAndReuse)) => {
+                session.update(cx, |session, cx| session.set_flow(choice, cx));
+                if let Some(cached) = self.sessions.get_mut(key) {
+                    cached.synced = flow.clone();
+                }
+                session
+            }
+            Some((_, CachedSessionAction::Replace)) | None => {
+                self.sessions.remove(key);
+                let session = start(key.root.clone(), choice, cx)?;
+                self.sessions.insert(key.clone(), CachedSession { session: session.downgrade(), synced: flow.clone() });
                 session
             }
         };
-        log::info!("flow trigger fired: {name} {} ({what})", key.node);
+        log::info!("flow trigger fired: {} {} ({what})", flow.name, key.node);
         session.update(cx, |session, cx| session.fire(key.node.as_str().into(), payload, cx));
-        toast(format!("Flock flow ‘{name}’ started: {what}"), key.root.clone(), session, cx);
+        Some((session, flow.name.clone()))
     }
 }
 
@@ -1124,5 +1236,425 @@ mod tests {
         assert!(compile_glob("*.rs").unwrap().is_match("src/net/auth.rs"));
         assert!(compile_glob("src/**/*.rs").unwrap().is_match("src/net/auth.rs"));
         assert!(!compile_glob("docs/*.md").unwrap().is_match("src/net/auth.rs"));
+    }
+
+    fn trigger_flow(id: &str, name: &str, rev: u32, instructions: &str) -> Arc<Flow> {
+        let mut flow = dove_flow::default_flow(&[], false);
+        flow.id = FlowId::new(id);
+        flow.name = name.into();
+        flow.rev = rev;
+        let trig = dove_flow::model::Node {
+            id: NodeId::new("trig"),
+            at: [0.0, 0.0],
+            kind: NodeKind::OnFileSave { pattern: "*.rs".into(), debounce_ms: 500 },
+            name: String::new(),
+            color: None,
+            off: false,
+        };
+        flow.graph.nodes.push(trig);
+        if let Some(node) = flow.graph.nodes.iter_mut().find(|node| matches!(node.kind, NodeKind::TeamLead(_) | NodeKind::Agent(_))) {
+            match &mut node.kind {
+                NodeKind::TeamLead(agent) | NodeKind::Agent(agent) => agent.instructions = instructions.into(),
+                _ => {}
+            }
+        }
+        Arc::new(flow)
+    }
+
+    fn loaded_view(flow: &Flow) -> FlowView {
+        FlowView::loaded(flow.id.as_str().into(), flow.name.clone(), flow.rev, dove_agents::ChosenBy::Chat, &dove_flow::to_json(flow))
+    }
+
+    #[test]
+    fn cached_session_action_covers_sync_switch_and_liveness() {
+        let v1 = trigger_flow("flow-a", "Reviewer", 1, "Check v1.");
+        let v2 = trigger_flow("flow-a", "Reviewer", 2, "Check v2.");
+        let v1_pulled = trigger_flow("flow-a", "Reviewer", 1, "Check pulled edit.");
+        let other = trigger_flow("flow-b", "Other", 1, "Other flow.");
+        let choice = FlowChoice::Saved("flow-a".into());
+        let other_choice = FlowChoice::Saved("flow-b".into());
+        let view_v1 = loaded_view(&v1);
+        let view_other = loaded_view(&other);
+
+        // Unchanged loaded flow: reuse directly.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v1,
+                &v1,
+                SessionFlowState { in_store: true, is_live: true, choice: Some(&choice), pending: None, loaded: Some(&view_v1) },
+            ),
+            CachedSessionAction::Reuse,
+        );
+
+        // Edited downstream prompt with bumped rev: sync before firing.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v2,
+                &v1,
+                SessionFlowState { in_store: true, is_live: true, choice: Some(&choice), pending: None, loaded: Some(&view_v1) },
+            ),
+            CachedSessionAction::SyncAndReuse,
+        );
+
+        // Edited content at the same rev (e.g. git pull): still syncs before firing.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v1_pulled,
+                &v1,
+                SessionFlowState { in_store: true, is_live: true, choice: Some(&choice), pending: None, loaded: Some(&view_v1) },
+            ),
+            CachedSessionAction::SyncAndReuse,
+        );
+
+        // Already syncing v2 while v1 is mid-run: reuse without a duplicate SetFlow.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v2,
+                &v2,
+                SessionFlowState { in_store: true, is_live: true, choice: Some(&choice), pending: Some(&choice), loaded: Some(&view_v1) },
+            ),
+            CachedSessionAction::Reuse,
+        );
+
+        // Startup race: synced recorded v2, pending cleared, but loaded is still v1.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v2,
+                &v2,
+                SessionFlowState { in_store: true, is_live: true, choice: Some(&choice), pending: None, loaded: Some(&view_v1) },
+            ),
+            CachedSessionAction::SyncAndReuse,
+        );
+
+        // User switched session to another flow (idle): detach and replace.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v1,
+                &v1,
+                SessionFlowState { in_store: true, is_live: true, choice: Some(&other_choice), pending: None, loaded: Some(&view_other) },
+            ),
+            CachedSessionAction::Replace,
+        );
+
+        // User switched session to another flow mid-run (pending_flow differs): detach and replace.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v1,
+                &v1,
+                SessionFlowState {
+                    in_store: true,
+                    is_live: true,
+                    choice: Some(&other_choice),
+                    pending: Some(&other_choice),
+                    loaded: Some(&view_v1),
+                },
+            ),
+            CachedSessionAction::Replace,
+        );
+
+        // User switched session to Default team: detach and replace.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v1,
+                &v1,
+                SessionFlowState {
+                    in_store: true,
+                    is_live: true,
+                    choice: Some(&FlowChoice::Builtin),
+                    pending: None,
+                    loaded: Some(&view_v1),
+                },
+            ),
+            CachedSessionAction::Replace,
+        );
+
+        // Session currently loaded on another flow even with pending switch back: detach and replace.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v1,
+                &v1,
+                SessionFlowState {
+                    in_store: true,
+                    is_live: true,
+                    choice: Some(&choice),
+                    pending: Some(&choice),
+                    loaded: Some(&view_other),
+                },
+            ),
+            CachedSessionAction::Replace,
+        );
+
+        // Exited or closed session: detach and replace.
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v1,
+                &v1,
+                SessionFlowState { in_store: true, is_live: false, choice: Some(&choice), pending: None, loaded: Some(&view_v1) },
+            ),
+            CachedSessionAction::Replace,
+        );
+        assert_eq!(
+            cached_session_action(
+                &choice,
+                &v1,
+                &v1,
+                SessionFlowState { in_store: false, is_live: true, choice: Some(&choice), pending: None, loaded: Some(&view_v1) },
+            ),
+            CachedSessionAction::Replace,
+        );
+    }
+
+    fn drain_commands(rx: &smol::channel::Receiver<dove_agents::Command>) -> Vec<dove_agents::Command> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn feed_loaded(session: &Entity<AgentSession>, flow: &Flow, cx: &mut App) {
+        crate::agents::tests::feed(
+            session,
+            vec![dove_agents::Event::Flow(dove_agents::FlowEvent::Loaded {
+                flow: flow.id.as_str().into(),
+                name: flow.name.clone(),
+                rev: flow.rev,
+                chosen_by: dove_agents::ChosenBy::Chat,
+                file: dove_flow::to_json(flow).into(),
+            })],
+            cx,
+        );
+    }
+
+    #[test]
+    fn reused_trigger_session_syncs_edited_flows_and_detaches_when_switched() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let root = PathBuf::from("/work/kestrel");
+            let v1 = trigger_flow("flow-a", "Reviewer", 1, "Review v1.");
+            let v2 = trigger_flow("flow-a", "Reviewer", 2, "Review v2.");
+            let choice = FlowChoice::Saved("flow-a".into());
+            let key = TriggerKey { root: root.clone(), flow: FlowId::new("flow-a"), node: NodeId::new("trig") };
+
+            let library = cx.new(|_| FlowLibrary::new());
+            library.update(cx, |lib, _| {
+                lib.flows = vec![library_flow(FlowId::new("flow-a"), "Reviewer".into(), 0, Some(v1.clone()))];
+            });
+            let triggers = cx.new(|cx| Triggers::new(library.clone(), cx));
+            triggers.update(cx, |triggers, cx| {
+                triggers.arm(vec![Armable { root: root.clone(), resolved: Some(FlowId::new("flow-a")), own: Vec::new(), asks: None }], cx);
+            });
+
+            let mut open: Vec<Entity<AgentSession>> = Vec::new();
+            let mut started: Vec<(Entity<AgentSession>, smol::channel::Receiver<dove_agents::Command>, FlowChoice)> = Vec::new();
+            let fire = |triggers: &Entity<Triggers>,
+                        open: &mut Vec<Entity<AgentSession>>,
+                        started: &mut Vec<(Entity<AgentSession>, smol::channel::Receiver<dove_agents::Command>, FlowChoice)>,
+                        label: &str,
+                        cx: &mut App| {
+                let open_snapshot = open.clone();
+                let mut newly_started = None;
+                let fired = triggers.update(cx, |triggers, cx| {
+                    triggers.fire_session(
+                        &key,
+                        TriggerPayload { text: label.into(), files: Vec::new(), data: None },
+                        label,
+                        |session, _| open_snapshot.iter().any(|known| known == session),
+                        |_root, choice, cx| {
+                            let (session, rx) = crate::agents::tests::live_session_with_flow(choice.clone());
+                            let entity = cx.new(|_| session);
+                            newly_started = Some((entity.clone(), rx, choice));
+                            Some(entity)
+                        },
+                        cx,
+                    )
+                });
+                if let Some((entity, rx, choice)) = newly_started {
+                    open.push(entity.clone());
+                    started.push((entity, rx, choice));
+                }
+                fired.expect("trigger fired").0
+            };
+
+            // Firing 1: starts S1 on flow-a and sends only Fire.
+            let s1 = fire(&triggers, &mut open, &mut started, "save 1", cx);
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].2, choice);
+            let cmds = drain_commands(&started[0].1);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(&cmds[0], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+            feed_loaded(&s1, &v1, cx);
+
+            // Firing 2 (unchanged): reuses S1 with only Fire.
+            let s1_again = fire(&triggers, &mut open, &mut started, "save 2", cx);
+            assert_eq!(s1_again, s1);
+            assert_eq!(started.len(), 1);
+            let cmds = drain_commands(&started[0].1);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(&cmds[0], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+
+            // Edit downstream instructions & bump rev (trigger node config unchanged), then re-arm.
+            library.update(cx, |lib, _| {
+                lib.flows = vec![library_flow(FlowId::new("flow-a"), "Reviewer".into(), 0, Some(v2.clone()))];
+            });
+            triggers.update(cx, |triggers, cx| {
+                triggers.arm(vec![Armable { root: root.clone(), resolved: Some(FlowId::new("flow-a")), own: Vec::new(), asks: None }], cx);
+            });
+
+            // Firing 3: reuses S1 and sends SetFlow(flow-a) BEFORE Fire so the updated revision runs.
+            let s1_sync = fire(&triggers, &mut open, &mut started, "save 3", cx);
+            assert_eq!(s1_sync, s1);
+            assert_eq!(started.len(), 1);
+            let cmds = drain_commands(&started[0].1);
+            assert_eq!(cmds.len(), 2, "expected SetFlow followed by Fire: {cmds:?}");
+            assert!(matches!(&cmds[0], dove_agents::Command::SetFlow { flow } if *flow == choice));
+            assert!(matches!(&cmds[1], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+            assert_eq!(s1.read(cx).pending_flow(), Some(&choice));
+
+            // Firing 4 while v2 SetFlow is still pending: reuses S1 without duplicating SetFlow.
+            let s1_pending = fire(&triggers, &mut open, &mut started, "save 4", cx);
+            assert_eq!(s1_pending, s1);
+            let cmds = drain_commands(&started[0].1);
+            assert_eq!(cmds.len(), 1, "pending sync must not emit a duplicate SetFlow: {cmds:?}");
+            assert!(matches!(&cmds[0], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+
+            // Once v2 loads, Firing 5 reuses S1 with only Fire.
+            feed_loaded(&s1, &v2, cx);
+            let s1_v2 = fire(&triggers, &mut open, &mut started, "save 5", cx);
+            assert_eq!(s1_v2, s1);
+            let cmds = drain_commands(&started[0].1);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(&cmds[0], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+
+            // User switches S1 to a different flow mid-run (pending_flow set, Loaded not yet arrived).
+            let other_choice = FlowChoice::Saved("other".into());
+            s1.update(cx, |session, cx| session.set_flow(other_choice.clone(), cx));
+            drain_commands(&started[0].1);
+
+            // Firing 6: must NOT touch S1; detaches S1 and spawns fresh S2 on flow-a.
+            let s2 = fire(&triggers, &mut open, &mut started, "save 6", cx);
+            assert_ne!(s2, s1);
+            assert_eq!(started.len(), 2);
+            assert!(drain_commands(&started[0].1).is_empty(), "user-switched session must not receive trigger commands");
+            assert_eq!(s1.read(cx).flow_choice(), Some(&other_choice));
+            let cmds = drain_commands(&started[1].1);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(&cmds[0], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+
+            // User switches S2 to Builtin while idle (Loaded arrives for Builtin).
+            feed_loaded(&s2, &v2, cx);
+            s2.update(cx, |session, cx| session.set_flow(FlowChoice::Builtin, cx));
+            drain_commands(&started[1].1);
+            let builtin = dove_flow::default_flow(&[], false);
+            feed_loaded(&s2, &builtin, cx);
+
+            // Firing 7: detaches S2 and spawns fresh S3.
+            let s3 = fire(&triggers, &mut open, &mut started, "save 7", cx);
+            assert_ne!(s3, s2);
+            assert_eq!(started.len(), 3);
+            assert!(drain_commands(&started[1].1).is_empty(), "builtin-switched session must not receive trigger commands");
+            assert_eq!(s2.read(cx).flow_choice(), Some(&FlowChoice::Builtin));
+            let cmds = drain_commands(&started[2].1);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(&cmds[0], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+
+            // S3 exits while still listed in open sessions: Firing 8 replaces it with fresh S4.
+            crate::agents::tests::feed(&s3, vec![dove_agents::Event::Exited { code: Some(0), error: None }], cx);
+            assert!(!s3.read(cx).is_live());
+            let s4 = fire(&triggers, &mut open, &mut started, "save 8", cx);
+            assert_ne!(s4, s3);
+            assert_eq!(started.len(), 4);
+            let cmds = drain_commands(&started[3].1);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(&cmds[0], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+        });
+    }
+
+    #[test]
+    fn project_flow_trigger_reuses_and_syncs_same_rev_edits() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let root = PathBuf::from("/work/kestrel");
+            let file = root.join(".dove").join("flows").join("triage.json");
+            let v1 = trigger_flow("0193c2e4-0000-7000-8000-000000001234", "Triage", 1, "Triage v1.");
+            let v1_pulled = trigger_flow("0193c2e4-0000-7000-8000-000000001234", "Triage", 1, "Triage pulled.");
+            let choice = FlowChoice::File(file.clone());
+            let key = TriggerKey { root: root.clone(), flow: dove_flow::project::reference(&file), node: NodeId::new("trig") };
+
+            let library = cx.new(|_| FlowLibrary::new());
+            let triggers = cx.new(|cx| Triggers::new(library, cx));
+            triggers.update(cx, |triggers, cx| {
+                triggers.arm(vec![Armable { root: root.clone(), resolved: None, own: vec![(file.clone(), v1.clone())], asks: None }], cx);
+            });
+
+            let mut open: Vec<Entity<AgentSession>> = Vec::new();
+            let mut started: Vec<(Entity<AgentSession>, smol::channel::Receiver<dove_agents::Command>, FlowChoice)> = Vec::new();
+            let fire = |triggers: &Entity<Triggers>,
+                        open: &mut Vec<Entity<AgentSession>>,
+                        started: &mut Vec<(Entity<AgentSession>, smol::channel::Receiver<dove_agents::Command>, FlowChoice)>,
+                        label: &str,
+                        cx: &mut App| {
+                let open_snapshot = open.clone();
+                let mut newly_started = None;
+                let fired = triggers.update(cx, |triggers, cx| {
+                    triggers.fire_session(
+                        &key,
+                        TriggerPayload { text: label.into(), files: Vec::new(), data: None },
+                        label,
+                        |session, _| open_snapshot.iter().any(|known| known == session),
+                        |_root, choice, cx| {
+                            let (session, rx) = crate::agents::tests::live_session_with_flow(choice.clone());
+                            let entity = cx.new(|_| session);
+                            newly_started = Some((entity.clone(), rx, choice));
+                            Some(entity)
+                        },
+                        cx,
+                    )
+                });
+                if let Some((entity, rx, choice)) = newly_started {
+                    open.push(entity.clone());
+                    started.push((entity, rx, choice));
+                }
+                fired.expect("project flow trigger fired").0
+            };
+
+            // Firing 1 starts S1 on the project file; Loaded reports the file's UUID, not `project:triage`.
+            let s1 = fire(&triggers, &mut open, &mut started, "save 1", cx);
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].2, choice);
+            drain_commands(&started[0].1);
+            feed_loaded(&s1, &v1, cx);
+
+            // Firing 2 (unchanged) must still reuse S1 despite `key.flow` being `project:triage`.
+            let s1_again = fire(&triggers, &mut open, &mut started, "save 2", cx);
+            assert_eq!(s1_again, s1);
+            assert_eq!(started.len(), 1);
+            let cmds = drain_commands(&started[0].1);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(&cmds[0], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+
+            // Re-arm with updated instructions at the same rev (git pull / external edit).
+            triggers.update(cx, |triggers, cx| {
+                triggers.arm(
+                    vec![Armable { root: root.clone(), resolved: None, own: vec![(file.clone(), v1_pulled.clone())], asks: None }],
+                    cx,
+                );
+            });
+
+            // Firing 3 syncs the updated project file before firing.
+            let s1_sync = fire(&triggers, &mut open, &mut started, "save 3", cx);
+            assert_eq!(s1_sync, s1);
+            assert_eq!(started.len(), 1);
+            let cmds = drain_commands(&started[0].1);
+            assert_eq!(cmds.len(), 2, "expected SetFlow followed by Fire: {cmds:?}");
+            assert!(matches!(&cmds[0], dove_agents::Command::SetFlow { flow } if *flow == choice));
+            assert!(matches!(&cmds[1], dove_agents::Command::Fire { trigger, .. } if &**trigger == "trig"));
+        });
     }
 }

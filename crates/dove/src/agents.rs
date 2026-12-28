@@ -3736,6 +3736,12 @@ pub(crate) mod tests {
         (session, sent)
     }
 
+    pub(crate) fn live_session_with_flow(flow: FlowChoice) -> (AgentSession, smol::channel::Receiver<Command>) {
+        let (mut session, sent) = live_session();
+        session.flow_choice = Some(flow);
+        (session, sent)
+    }
+
     /// End `session`'s backend as closing its agent block does.
     pub(crate) fn end(session: &Entity<AgentSession>, cx: &mut App) {
         session.update(cx, |session, cx| session.shut_down(cx));

@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dove_agent_model::{BudgetState, Command, Event, FlowChoice, FlowEvent, Session, StartOptions, Status};
+use dove_agent_model::{BudgetState, Command, Event, FlowChoice, FlowEvent, Session, StartOptions, Status, TriggerPayload};
 use dove_llm::{
     Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message, Model, Pricing,
     Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, Usage,
@@ -3389,4 +3389,184 @@ fn max_depth_zero_entry_post_agent_spawn_fails_cleanly_without_bricking_session(
         matches!(next_finished, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Success, .. })),
         "{next_finished:?}"
     );
+}
+
+/// Write a flow file at `path` with an explicit `rev` and validated graph.
+fn write_trigger_flow(path: &Path, id: &str, name: &str, rev: u32, nodes: Vec<Json>, wires: Vec<Json>) {
+    let file = json!({
+        "format": "dove-flow",
+        "version": 1,
+        "id": id,
+        "name": name,
+        "rev": rev,
+        "limits": { "budget": null, "maxAgents": 8, "maxDepth": 2 },
+        "talk": "wired",
+        "graph": { "nodes": nodes, "wires": wires },
+        "swarms": {}
+    });
+    let text = serde_json::to_string_pretty(&file).unwrap();
+    let flow = dove_flow::parse(&text).unwrap();
+    let errors: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errors.is_empty(), "test trigger flow is invalid: {errors:#?}");
+    std::fs::write(path, text).unwrap();
+}
+
+/// Sending `Command::SetFlow` followed by `Command::Fire` reloads the edited
+/// flow before running the trigger both while a conductor run is busy (without
+/// emitting a noisy "Will switch to" notice for a same-flow refresh) and while
+/// idle.
+#[test]
+fn set_flow_before_fire_applies_edited_flow_when_busy_conductor_and_idle() {
+    let dir = scratch();
+    let path = dir.join("SaveWatch.dove-flow");
+    let make = |rev: u32, instructions: &str| {
+        let mut worker = agent("w", "agent", "Worker", "Checks saved files.", &[], 1, None);
+        worker["instructions"] = json!(instructions);
+        let nodes =
+            vec![json!({ "id": "trig", "at": [0, 0], "kind": "onFileSave", "pattern": "*.rs", "debounceMs": 500 }), worker, report()];
+        let wires = vec![
+            wire("w1", "runsNext", ("trig", "then"), ("w", "start")),
+            wire("w2", "handsWorkTo", ("trig", "task"), ("w", "task")),
+            wire("w3", "runsNext", ("w", "then"), ("rep", "report")),
+        ];
+        write_trigger_flow(&path, "0193c2e4-0000-7000-8000-000000009231", "SaveWatch", rev, nodes, wires);
+    };
+    make(1, "Check v1 rules.");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path.clone())), None, move |ctx| {
+        if user_texts(ctx).iter().any(|text| text.contains("save 1"))
+            && let Some(tx) = entered.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        tool("yield", json!({ "result": "checked" }))
+    });
+    h.until("v1 loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { rev: 1, .. })));
+    h.until_idle();
+
+    // Firing 1 enters provider and pauses mid-run.
+    h.send(Command::Fire { trigger: "trig".into(), payload: TriggerPayload { text: "save 1".into(), files: Vec::new(), data: None } });
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("firing 1 entered provider");
+
+    // Edit the flow on disk while busy, then send SetFlow + Fire as flow_triggers does.
+    make(2, "Check v2 rules.");
+    h.send(Command::SetFlow { flow: FlowChoice::File(path.clone()) });
+    h.send(Command::Fire { trigger: "trig".into(), payload: TriggerPayload { text: "save 2".into(), files: Vec::new(), data: None } });
+    assert!(
+        !h.seen.iter().any(|event| matches!(event, Event::Flow(FlowEvent::Loaded { rev: 2, .. }))),
+        "updated flow must wait until firing 1 settles"
+    );
+
+    // Release firing 1: firing 1 finishes, v2 loads, then firing 2 runs on v2.
+    release_tx.send(()).unwrap();
+    h.until("firing 1 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    h.until("v2 loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { rev: 2, .. })));
+    h.until("firing 2 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    assert!(
+        !notices(&h).iter().any(|text| text.starts_with("Will switch to")),
+        "same-flow revision refresh should not emit a switch notice: {:?}",
+        notices(&h)
+    );
+
+    // Edit again while idle, then send SetFlow + Fire: v3 loads immediately before firing 3.
+    make(3, "Check v3 rules.");
+    h.send(Command::SetFlow { flow: FlowChoice::File(path.clone()) });
+    h.send(Command::Fire { trigger: "trig".into(), payload: TriggerPayload { text: "save 3".into(), files: Vec::new(), data: None } });
+    h.until("v3 loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { rev: 3, .. })));
+    h.until("firing 3 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    let worker_reqs: Vec<Context> =
+        h.provider.requests.lock().unwrap().iter().filter(|ctx| me(ctx).starts_with("Worker")).cloned().collect();
+    let find_req = |needle: &str| {
+        worker_reqs
+            .iter()
+            .find(|ctx| user_texts(ctx).iter().any(|text| text.contains(needle)))
+            .unwrap_or_else(|| panic!("missing worker request for {needle}"))
+    };
+    assert!(find_req("save 1").system.iter().any(|block| block.contains("Check v1 rules.")));
+    assert!(find_req("save 2").system.iter().any(|block| block.contains("Check v2 rules.")));
+    assert!(find_req("save 3").system.iter().any(|block| block.contains("Check v3 rules.")));
+}
+
+/// In an entry-mode flow whose entry turn already ended while a post-entry
+/// agent is still running (`flow_busy() == true` in `run_main`), `Command::SetFlow`
+/// followed by `Command::Fire` queues both until the post-entry run settles,
+/// installs the updated revision, and then runs the queued trigger on it.
+#[test]
+fn set_flow_before_fire_waits_for_entry_mode_post_entry_steps_before_switching() {
+    let dir = scratch();
+    let path = dir.join("EntryWatch.dove-flow");
+    let make = |rev: u32, lead_instructions: &str| {
+        let mut lead = agent("lead", "teamLead", "Orchestrator", "Handles saves.", &[], 1, None);
+        lead["instructions"] = json!(lead_instructions);
+        let reviewer = agent("rev", "agent", "Reviewer", "Reviews the save.", &[], 1, None);
+        let nodes = vec![
+            on_prompt(),
+            json!({ "id": "trig", "at": [0, 0], "kind": "onFileSave", "pattern": "*.rs", "debounceMs": 500 }),
+            lead,
+            reviewer,
+            report(),
+        ];
+        let wires = vec![
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "runsNext", ("trig", "then"), ("lead", "start")),
+            wire("w4", "handsWorkTo", ("trig", "task"), ("lead", "task")),
+            wire("w5", "runsNext", ("lead", "then"), ("rev", "start")),
+            wire("w6", "results", ("lead", "result"), ("rev", "inputs")),
+            wire("w7", "runsNext", ("rev", "then"), ("rep", "report")),
+        ];
+        write_trigger_flow(&path, "0193c2e4-0000-7000-8000-000000009232", "EntryWatch", rev, nodes, wires);
+    };
+    make(1, "Entry v1 rules.");
+
+    let (post_entered_tx, post_entered_rx) = std::sync::mpsc::channel();
+    let (post_release_tx, post_release_rx) = std::sync::mpsc::channel();
+    let post_entered = Mutex::new(Some(post_entered_tx));
+    let post_release = Mutex::new(Some(post_release_rx));
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path.clone())), None, move |ctx| match me(ctx).as_str() {
+        "Flock" => say("lead finished"),
+        name if name.starts_with("Reviewer") => {
+            if let Some(tx) = post_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+                if let Some(rx) = post_release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            tool("yield", json!({ "result": "reviewed" }))
+        }
+        other => panic!("unexpected agent: {other}"),
+    });
+    h.until("v1 loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { rev: 1, .. })));
+    h.until_idle();
+
+    // Firing 1: entry agent finishes immediately, then post-entry Reviewer1 pauses.
+    h.send(Command::Fire { trigger: "trig".into(), payload: TriggerPayload { text: "save 1".into(), files: Vec::new(), data: None } });
+    post_entered_rx.recv_timeout(Duration::from_secs(10)).expect("post-entry reviewer entered provider");
+    // Entry turn is done, so `run_main` is back at `idle_command` while `flow_busy()` is true.
+    h.until("entry turn done", |event| matches!(event, Event::Status(Status::Done)));
+
+    // Edit flow on disk and send SetFlow + Fire while post-entry step still runs.
+    make(2, "Entry v2 rules.");
+    h.send(Command::SetFlow { flow: FlowChoice::File(path.clone()) });
+    h.send(Command::Fire { trigger: "trig".into(), payload: TriggerPayload { text: "save 2".into(), files: Vec::new(), data: None } });
+
+    // Release post-entry reviewer: firing 1 settles, v2 loads, then firing 2 runs on v2.
+    post_release_tx.send(()).unwrap();
+    h.until("firing 1 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    h.until("v2 loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { rev: 2, .. })));
+    h.until("firing 2 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    let lead_reqs = h.requests_of("Flock");
+    let first = lead_reqs.iter().find(|ctx| user_texts(ctx).iter().any(|text| text.contains("save 1"))).expect("save 1 lead request");
+    let second = lead_reqs.iter().find(|ctx| user_texts(ctx).iter().any(|text| text.contains("save 2"))).expect("save 2 lead request");
+    assert!(first.system.iter().any(|block| block.contains("Entry v1 rules.")), "firing 1 should run v1: {:?}", first.system);
+    assert!(second.system.iter().any(|block| block.contains("Entry v2 rules.")), "firing 2 should run v2: {:?}", second.system);
 }
