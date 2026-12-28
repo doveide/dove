@@ -567,6 +567,7 @@ fn stress_16_agents_across_4_doves_deterministic_intent_arbitration_over_quic() 
         for a in 0..AGENTS_PER_DOVE {
             let claim = IntentClaim {
                 repo_fingerprint: repo_fp.clone(),
+                repo: None,
                 path: path.clone(),
                 line_range: contested_range,
                 peer_id: peer_id.clone(),
@@ -666,6 +667,7 @@ fn stress_16_agents_across_4_doves_deterministic_intent_arbitration_over_quic() 
         .enumerate()
         .map(|(i, node)| IntentClaim {
             repo_fingerprint: repo_fp.clone(),
+            repo: None,
             path: path.clone(),
             line_range: Some((i * 10, (i + 1) * 10)),
             peer_id: node.peer_id(),
