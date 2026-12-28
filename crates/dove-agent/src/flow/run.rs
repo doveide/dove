@@ -16,7 +16,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -212,6 +212,156 @@ pub(crate) struct FlowRun {
     /// the built-in flow's review are measured against it
     /// ([`Self::measure_from`]). `None` outside a repository.
     base: OnceLock<Option<crate::subagent::policy::Base>>,
+    /// Git repository context captured as the run began: working-tree root,
+    /// common git dir, starting branch, and starting `HEAD` commit.
+    git_origin: OnceLock<Option<GitOrigin>>,
+}
+
+/// Repository metadata captured when a [`FlowRun`] begins, used to prevent
+/// concurrent branch hijacking and cross-flow staging contamination.
+#[derive(Clone, Debug)]
+pub(super) struct GitOrigin {
+    pub repo_root: PathBuf,
+    pub common_dir: PathBuf,
+    pub start_branch: Option<String>,
+    pub start_head: Option<String>,
+}
+
+impl GitOrigin {
+    fn take(cwd: &Path) -> Option<Self> {
+        let top_raw = crate::subagent::isolation::git(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+        let repo_root = crate::tools::util::canonical_key(Path::new(top_raw.trim()));
+        let common_dir = crate::subagent::isolation::git(&repo_root, &["rev-parse", "--git-common-dir"])
+            .ok()
+            .map(|raw| {
+                let p = Path::new(raw.trim());
+                if p.is_absolute() { crate::tools::util::canonical_key(p) } else { crate::tools::util::canonical_key(&repo_root.join(p)) }
+            })
+            .unwrap_or_else(|| repo_root.clone());
+        let start_branch = crate::subagent::isolation::git(&repo_root, &["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .map(|branch| branch.trim().to_owned())
+            .filter(|branch| !branch.is_empty())
+            .or_else(|| {
+                crate::subagent::isolation::git(&repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .ok()
+                    .map(|branch| branch.trim().to_owned())
+                    .filter(|branch| !branch.is_empty())
+            });
+        let start_head = crate::subagent::isolation::git(&repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+            .ok()
+            .map(|sha| sha.trim().to_owned())
+            .filter(|sha| !sha.is_empty());
+        Some(Self { repo_root, common_dir, start_branch, start_head })
+    }
+}
+
+/// Tracks active overlapping flow runs per working tree so concurrent flows in
+/// the same repository do not stage and commit each other's unrelated edits.
+#[derive(Default)]
+struct RepoScope {
+    active: HashSet<RunId>,
+    touched: HashMap<RunId, HashSet<String>>,
+    overlapped: HashSet<RunId>,
+}
+
+static ACTIVE_REPO_RUNS: LazyLock<Mutex<HashMap<PathBuf, RepoScope>>> = LazyLock::new(Mutex::default);
+static REPO_GIT_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+static FLOW_BRANCH_BASES: LazyLock<Mutex<HashMap<(PathBuf, String), String>>> = LazyLock::new(Mutex::default);
+
+fn register_active_run(repo_root: &Path, run_id: &RunId) {
+    let mut map = ACTIVE_REPO_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let scope = map.entry(repo_root.to_path_buf()).or_default();
+    if scope.active.iter().any(|existing| existing != run_id) {
+        scope.overlapped.insert(run_id.clone());
+        let existing: Vec<RunId> = scope.active.iter().cloned().collect();
+        for other in existing {
+            if other != *run_id {
+                scope.overlapped.insert(other);
+            }
+        }
+    }
+    scope.active.insert(run_id.clone());
+    scope.touched.entry(run_id.clone()).or_default();
+}
+
+fn unregister_active_run(repo_root: &Path, run_id: &RunId) {
+    let mut map = ACTIVE_REPO_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(scope) = map.get_mut(repo_root) else { return };
+    scope.active.remove(run_id);
+    // Keep `touched` while sibling overlapping runs are still active so a run
+    // finishing early cannot have its uncommitted edits swept by another run.
+    if scope.active.is_empty() {
+        map.remove(repo_root);
+    }
+}
+
+fn record_touched_in_repo(repo_root: &Path, run_id: &RunId, folded_paths: &[String]) {
+    let mut map = ACTIVE_REPO_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(scope) = map.get_mut(repo_root) {
+        let entry = scope.touched.entry(run_id.clone()).or_default();
+        entry.extend(folded_paths.iter().cloned());
+    }
+}
+
+fn snapshot_repo_overlap(repo_root: &Path, run_id: &RunId) -> (bool, HashSet<String>, HashSet<String>) {
+    let map = ACTIVE_REPO_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(scope) = map.get(repo_root) else {
+        return (false, HashSet::new(), HashSet::new());
+    };
+    let overlapped = scope.overlapped.contains(run_id) || scope.active.iter().any(|id| id != run_id);
+    let mine = scope.touched.get(run_id).cloned().unwrap_or_default();
+    let mut others = HashSet::new();
+    for (other_id, paths) in &scope.touched {
+        if other_id != run_id {
+            others.extend(paths.iter().cloned());
+        }
+    }
+    (overlapped, mine, others)
+}
+
+/// Process-wide per-repository lock serializing git branch, index, commit, and
+/// push mutations across concurrent flows sharing a repository.
+pub(super) fn repo_git_lock(common_dir: &Path) -> Arc<Mutex<()>> {
+    let key = crate::tools::util::canonical_key(common_dir);
+    let mut map = REPO_GIT_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
+/// Record the base commit a `flow/*` PR branch was branched from so a subsequent
+/// run started while `HEAD` is still on that branch can branch cleanly from the
+/// same base even when `origin/HEAD` is unset.
+pub(super) fn remember_flow_branch_base(common_dir: &Path, branch: &str, base_sha: String) {
+    let key = (crate::tools::util::canonical_key(common_dir), branch.to_owned());
+    let mut map = FLOW_BRANCH_BASES.lock().unwrap_or_else(PoisonError::into_inner);
+    map.insert(key, base_sha);
+}
+
+/// Look up the base commit previously recorded for `branch` in `common_dir`.
+pub(super) fn flow_branch_base(common_dir: &Path, branch: &str) -> Option<String> {
+    let key = (crate::tools::util::canonical_key(common_dir), branch.to_owned());
+    let map = FLOW_BRANCH_BASES.lock().unwrap_or_else(PoisonError::into_inner);
+    map.get(&key).cloned()
+}
+
+/// Normalize `path` to a `/`-separated path relative to `repo_root`, or `None`
+/// if `path` lies outside `repo_root` or names `repo_root` itself.
+fn rel_to_repo(repo_root: &Path, path: &Path) -> Option<String> {
+    let root = crate::tools::util::canonical_key(repo_root);
+    let target =
+        if path.is_absolute() { crate::tools::util::canonical_key(path) } else { crate::tools::util::canonical_key(&root.join(path)) };
+    let full = crate::tools::util::slash(&target);
+    let base = crate::tools::util::slash(&root);
+    let base = base.trim_end_matches('/');
+    if full.len() > base.len()
+        && full.is_char_boundary(base.len())
+        && dove_os::paths::same_text_for(&root, &full[..base.len()], base)
+        && let Some(rest) = full[base.len()..].strip_prefix('/')
+        && !rest.is_empty()
+    {
+        return Some(rest.to_owned());
+    }
+    None
 }
 
 #[derive(Default)]
@@ -292,6 +442,14 @@ struct State {
     /// zero-token `p-ddmin` fault localization when a downstream `RunTests` fails.
     patch_base: BTreeMap<String, Vec<u8>>,
     worker_patches: BTreeMap<String, crate::tools::graph::patch::Patch>,
+    /// Case-folded repo-relative paths explicitly written/edited/deleted/merged
+    /// by this run (used to isolate staging when concurrent flows share a repo).
+    touched_paths: HashSet<String>,
+    /// True if this run executed a shell/external command in the shared working
+    /// tree whose file mutations aren't individually enumerated by edit tools.
+    untracked_mutation: bool,
+    /// `flow/*` PR branch created by this run's `OpenPullRequest` node, if any.
+    pr_branch: Option<String>,
 }
 
 /// One round of arrivals on a `WaitForAll` node, keyed by canonical lane index
@@ -520,6 +678,7 @@ impl FlowRun {
             record: OnceLock::new(),
             overrides: OnceLock::new(),
             base: OnceLock::new(),
+            git_origin: OnceLock::new(),
             compiled,
         })
     }
@@ -2344,6 +2503,7 @@ impl FlowRun {
         // `settled()` (e.g. deferred flow switches) cannot observe a finished
         // run or load the next flow before the first run's RunFinished goes out.
         self.lock().finished = true;
+        self.unregister_repo_run();
         self.changed.notify_all();
         (self.cx.wake)();
     }
@@ -2490,7 +2650,86 @@ impl FlowRun {
     /// project as it is now; set once, before the run starts.
     pub(crate) fn measure_from(&self, base: Option<String>) {
         use crate::subagent::policy::Base;
+        let _ = self.git_origin();
         let _ = self.base.set(base.as_deref().and_then(Base::from_text).or_else(|| Base::take(&self.cx.cwd)));
+    }
+
+    /// Repository context captured when this run began (initialized once and
+    /// registered in the active-runs tracker while the run is live).
+    pub(super) fn git_origin(&self) -> Option<&GitOrigin> {
+        self.git_origin
+            .get_or_init(|| {
+                let origin = GitOrigin::take(&self.cx.cwd)?;
+                if !self.settled() {
+                    register_active_run(&origin.repo_root, &self.id);
+                }
+                Some(origin)
+            })
+            .as_ref()
+    }
+
+    fn unregister_repo_run(&self) {
+        if let Some(Some(origin)) = self.git_origin.get() {
+            unregister_active_run(&origin.repo_root, &self.id);
+        }
+    }
+
+    /// Record files directly created, modified, deleted, or moved by this flow
+    /// run in the shared working tree.
+    pub(crate) fn record_touched_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(origin) = self.git_origin() else { return };
+        let rels: Vec<String> = paths.iter().filter_map(|p| rel_to_repo(&origin.repo_root, p)).collect();
+        self.record_touched_normalized(&origin.repo_root, &rels);
+    }
+
+    /// Record repository-relative file paths merged into `root` from an isolated
+    /// worker belonging to this flow run.
+    pub(crate) fn record_touched_rel_paths(&self, root: &Path, files: &[String]) {
+        if files.is_empty() {
+            return;
+        }
+        let Some(origin) = self.git_origin() else { return };
+        let rels: Vec<String> = files.iter().filter_map(|f| rel_to_repo(&origin.repo_root, &root.join(f))).collect();
+        self.record_touched_normalized(&origin.repo_root, &rels);
+    }
+
+    fn record_touched_normalized(&self, repo_root: &Path, rels: &[String]) {
+        if rels.is_empty() {
+            return;
+        }
+        let folded: Vec<String> = rels.iter().map(|rel| dove_os::paths::fold_case_for(repo_root, rel)).collect();
+        {
+            let mut state = self.lock();
+            state.touched_paths.extend(folded.iter().cloned());
+        }
+        record_touched_in_repo(repo_root, &self.id, &folded);
+    }
+
+    /// Mark that this flow run executed a shell/external command in the shared
+    /// working tree whose file mutations aren't individually enumerated by edit tools.
+    pub(crate) fn mark_untracked_mutation(&self) {
+        self.lock().untracked_mutation = true;
+    }
+
+    /// Whether `cwd` lies inside this run's main working tree (as opposed to an
+    /// isolated ephemeral worktree copy).
+    pub(super) fn is_in_main_repo(&self, cwd: &Path) -> bool {
+        let Some(origin) = self.git_origin() else { return true };
+        let cwd_key = crate::tools::util::canonical_key(cwd);
+        dove_os::paths::within(&origin.repo_root, &cwd_key)
+    }
+
+    /// The PR branch created by this flow run's `OpenPullRequest` node, if any.
+    pub(super) fn pr_branch(&self) -> Option<String> {
+        self.lock().pr_branch.clone()
+    }
+
+    /// Record the PR branch created by this flow run's `OpenPullRequest` node.
+    pub(super) fn set_pr_branch(&self, branch: String) {
+        self.lock().pr_branch = Some(branch);
     }
 
     /// What the project changed since the run began: its own work, new
@@ -2501,21 +2740,47 @@ impl FlowRun {
 
     /// Paths (relative to the repository root) created, modified, or deleted by
     /// this flow run since its baseline snapshot — never pre-existing untracked
-    /// or dirty files. Used by `Commit` and `OpenPullRequest` instead of blind
-    /// `git add -A`.
+    /// or dirty files, and never unrelated edits made by concurrently active
+    /// flow runs sharing the same working tree. Used by `Commit` and
+    /// `OpenPullRequest` instead of blind `git add -A`.
     pub(crate) fn flow_changed_paths(&self, repo_root: &Path) -> Result<Vec<String>, String> {
         use crate::subagent::policy::{Measure, UNTRACKED_MAX};
         if self.base.get().is_none() {
             self.measure_from(None);
         }
-        match Measure::since(repo_root, self.base.get().and_then(Option::as_ref)) {
-            Measure::Change(change) => Ok(change.paths),
-            Measure::TooManyUntracked(untracked) => Err(format!(
-                "Cannot safely stage flow changes: the repository has {untracked} untracked files (over {UNTRACKED_MAX}), \
-                 too many to diff against the run baseline. Add generated directories to .gitignore."
-            )),
-            Measure::Unmeasured => Err("Cannot determine flow changes: no git repository baseline is available.".to_owned()),
+        let paths = match Measure::since(repo_root, self.base.get().and_then(Option::as_ref)) {
+            Measure::Change(change) => change.paths,
+            Measure::TooManyUntracked(untracked) => {
+                return Err(format!(
+                    "Cannot safely stage flow changes: the repository has {untracked} untracked files (over {UNTRACKED_MAX}), \
+                     too many to diff against the run baseline. Add generated directories to .gitignore."
+                ));
+            }
+            Measure::Unmeasured => {
+                return Err("Cannot determine flow changes: no git repository baseline is available.".to_owned());
+            }
+        };
+        let Some(origin) = self.git_origin() else {
+            return Ok(paths);
+        };
+        let (overlapped, repo_mine, others) = snapshot_repo_overlap(&origin.repo_root, &self.id);
+        if !overlapped {
+            return Ok(paths);
         }
+        let (state_mine, untracked_mutation) = {
+            let state = self.lock();
+            (state.touched_paths.clone(), state.untracked_mutation)
+        };
+        let mut mine = repo_mine;
+        mine.extend(state_mine);
+        let filtered = paths
+            .into_iter()
+            .filter(|rel| {
+                let key = dove_os::paths::fold_case_for(&origin.repo_root, rel);
+                if !untracked_mutation { mine.contains(&key) } else { mine.contains(&key) || !others.contains(&key) }
+            })
+            .collect();
+        Ok(filtered)
     }
 
     /// The run has changed `files` so far (`Self::measure`'s count), what
@@ -3264,6 +3529,12 @@ impl FlowRun {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for FlowRun {
+    fn drop(&mut self) {
+        self.unregister_repo_run();
     }
 }
 

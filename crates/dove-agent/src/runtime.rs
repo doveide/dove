@@ -103,6 +103,10 @@ pub fn start(deps: RuntimeDeps, options: StartOptions) -> anyhow::Result<Session
     start_with(deps, options, Hooks::default())
 }
 
+/// Test seam replacing GitHub's `gh` CLI in `OpenPullRequest` tests.
+#[cfg(test)]
+pub(crate) type GhHook = Arc<dyn Fn(&Path, &[&str]) -> Result<String, String> + Send + Sync>;
+
 /// Seams the tests replace: the tool set, the retry delay, the cache
 /// refresh period, and a look at each cache refresh.
 pub(crate) struct Hooks {
@@ -131,6 +135,9 @@ pub(crate) struct Hooks {
     /// Override for how long a paused guard waits before continuing on its own
     /// in `GuardPauseMode::AutoContinue` (`None`: use `GuardSettings::pause_timeout_secs`).
     pub guard_auto_continue: Option<Duration>,
+    /// Test override for running GitHub's `gh` CLI (`OpenPullRequest` nodes).
+    #[cfg(test)]
+    pub gh: Option<GhHook>,
 }
 
 impl Default for Hooks {
@@ -145,6 +152,8 @@ impl Default for Hooks {
             pause_on_trouble: !cfg!(test),
             try_every: Duration::from_secs(60),
             guard_auto_continue: None,
+            #[cfg(test)]
+            gh: None,
         }
     }
 }

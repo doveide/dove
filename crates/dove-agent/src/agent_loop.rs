@@ -5421,6 +5421,23 @@ impl Agent {
                 flock.changed(&files);
             }
         }
+        if self.run_ctx.paths.is_none()
+            && let Some(run) = &self.flow_run
+        {
+            if !output.is_error {
+                let mut files: Vec<PathBuf> = diffs.iter().map(|diff| diff.path.clone()).collect();
+                if matches!(call.item.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) {
+                    files.extend(call.item.locations.iter().cloned());
+                }
+                if !files.is_empty() {
+                    run.record_touched_paths(&files);
+                }
+            }
+            let (effective_name, _) = self.effective_call(&call.name, &call.args);
+            if matches!(effective_name.as_str(), "bash" | "shell" | "exec" | "eval" | "python") || effective_name.starts_with("mcp__") {
+                run.mark_untracked_mutation();
+            }
+        }
         if self.guards.is_on() {
             self.ran_calls.push(RanCall {
                 id: call.id.clone(),
