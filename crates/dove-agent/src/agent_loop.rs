@@ -1952,6 +1952,7 @@ impl Agent {
             );
             return;
         }
+        self.apply_pending_flow();
         let compiled = self.shared.flow();
         if compiled.is_off() {
             self.notice(NoticeLevel::Info, "Flow is turned off for this task, so triggers don't run.".into());
@@ -2249,8 +2250,13 @@ impl Agent {
     /// it automatically once the turn settles.
     fn defer_flow(&mut self, choice: FlowChoice) {
         let is_off = matches!(&choice, FlowChoice::Off) || matches!(&choice, FlowChoice::Saved(id) if &**id == dove_flow::OFF_ID);
+        let same_choice = self.pending_flow.as_ref().is_none_or(|pending| same_flow_choice(pending, &choice))
+            && same_flow_choice(&self.shared.flow_choice(), &choice);
         let name = self.shared.flow_choice_name(&choice);
         self.pending_flow = Some(choice);
+        if same_choice {
+            return;
+        }
         let text = if is_off {
             "Will turn off the flow after this turn.".into()
         } else {
@@ -7351,6 +7357,15 @@ fn retryable_compaction_error(reply: &AssistantMessage) -> Option<&str> {
     }
     let error = reply.error_message.as_deref()?;
     (classify_error(None, error) == ErrorClass::Retryable).then_some(error)
+}
+
+/// Whether `a` and `b` target the same flow source (comparing file paths with
+/// the platform's path rules).
+fn same_flow_choice(a: &FlowChoice, b: &FlowChoice) -> bool {
+    match (a, b) {
+        (FlowChoice::File(a), FlowChoice::File(b)) => dove_os::paths::same_path(a, b),
+        _ => a == b,
+    }
 }
 
 /// The scratch directory for a session: `<tmp>/dove/<name>` for the owner, or
