@@ -167,7 +167,8 @@ fn trouble(error: &str, provider: &str) -> String {
 }
 
 /// A notice's frame: tinted `hue`, its icon and title, an optional line
-/// under it, then its buttons (6 apart, 2 below the text).
+/// under it, then its buttons (6 apart, 2 below the text), on more lines
+/// when one is too short.
 fn notice(hue: Hsla, icon: IconName, icon_size: f32, title: String, line: Option<String>, buttons: Vec<Btn>, t: &Tokens) -> AnyElement {
     v_flex()
         .w_full()
@@ -196,7 +197,7 @@ fn notice(hue: Hsla, icon: IconName, icon_size: f32, title: String, line: Option
                 ),
         )
         .children(line.map(|line| div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(line)))
-        .when(!buttons.is_empty(), |this| this.child(h_flex().pt(px(2.)).gap(px(6.)).children(buttons)))
+        .when(!buttons.is_empty(), |this| this.child(h_flex().flex_wrap().pt(px(2.)).gap(px(6.)).children(buttons)))
         .into_any_element()
 }
 
@@ -604,6 +605,43 @@ mod tests {
         assert_eq!((waiting.verb.to_string(), waiting.object), ("Asking you".into(), Object::Nothing));
         let answered = Asks.step(&call(ToolStatus::Done, "zero: Yes, 0 means off\nstore: SQLite"), step(End::Took(None)));
         assert_eq!((answered.verb.to_string(), answered.object), ("Asked you".into(), Object::Note("Yes, 0 means off · SQLite".into())));
+    }
+
+    /// Several stopped agents' Apply buttons go on to more lines instead of
+    /// off the card (#905).
+    #[test]
+    fn a_notices_buttons_stay_inside_it() {
+        const BUTTONS: [(&str, &str); 6] = [
+            ("notice-review", "Review"),
+            ("notice-undo", "Undo them"),
+            ("notice-apply-1", "Apply CClosureHeader's change"),
+            ("notice-apply-2", "Apply EnvGameProxy-2's change"),
+            ("notice-apply-3", "Apply NICallLuaTarget-2's change"),
+            ("notice-resume", "Resume"),
+        ];
+        struct Card(f32);
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let t = crate::theme::tokens(cx);
+                let buttons = BUTTONS.map(|(id, label)| Btn::new(id, label).debug_selector(|| id.into())).into();
+                let card = notice(t.text_secondary, IconName::CircleStop, 15., "Stopped by you".into(), None, buttons, &t);
+                div().size_full().child(div().w(px(self.0)).child(card))
+            }
+        }
+        for width in [625., 360.] {
+            let cx = gpui_test::TestAppContext::single();
+            let window = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Card(width))).expect("the test platform opens windows")
+            });
+            let mut cx = gpui_test::VisualTestContext::from_window(window.into(), &cx);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            for (id, _) in BUTTONS {
+                let button = cx.debug_bounds(id).expect("the button is drawn");
+                assert!(button.right() <= px(width - 10.), "width={width}: {id} runs off the card, {button:?}");
+            }
+        }
     }
 
     #[test]
