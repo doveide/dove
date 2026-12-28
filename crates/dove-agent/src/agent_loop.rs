@@ -3253,7 +3253,7 @@ impl Agent {
         if !self.ask_untrusted_mcp() {
             return TurnEnd::Aborted;
         }
-        let limit = self.shared.settings.max_turns.filter(|_| self.child.is_none());
+        let limit = self.shared.settings.max_turns.or_else(|| self.child.is_some().then_some(DEFAULT_SUBAGENT_MAX_TURNS));
         let mut turns = 0;
         // Ending with open plan items brings one reminder per turn.
         let mut reminded = false;
@@ -6653,6 +6653,10 @@ const MAX_LOOP_RESAMPLES: u32 = 2;
 /// How many times in a row a guard may rewind the same step before the turn
 /// stops cleanly instead of spinning forever on a rewind-only guard.
 const MAX_REWIND_RETRIES: u32 = 4;
+/// Safety turn ceiling for a subagent when no explicit `max_turns` is
+/// configured, so a spinning background or headless subagent cannot loop
+/// forever.
+const DEFAULT_SUBAGENT_MAX_TURNS: u32 = 200;
 
 /// The newest images a request keeps, at most, when a provider still
 /// refuses its images once they were made smaller: well under any

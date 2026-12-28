@@ -6206,3 +6206,134 @@ fn max_depth_zero_tool_only_conductor_flow_runs_and_switches_cleanly() {
     assert_eq!(h.until_finished(3), RunOutcome::Success, "{:#?}", h.flow());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Issue #939: Continuation retries (`cont_retry` / `rerun`) must accumulate
+/// subagent token and USD cost usage monotonically across attempts in
+/// `Registry` (`Event::Subagents`) and `Event::Worker`, instead of overwriting
+/// Attempt 1's usage when the fresh `Agent::child` starts counting from zero.
+#[test]
+fn continuation_retry_accumulates_subagent_usage_across_attempts() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            return match results(ctx).is_empty() {
+                true => tool(
+                    "task",
+                    json!({
+                        "context": "",
+                        "blocking": true,
+                        "tasks": [{ "name": "Worker", "agent": "worker", "task": "Fix the failing tests." }],
+                    }),
+                ),
+                false => answer("Worker fixed the tests."),
+            };
+        }
+        let name = me(ctx);
+        if name.starts_with("Worker") {
+            let retries = user_texts(ctx).iter().filter(|text| text.contains("said no after your change")).count();
+            // Attempt 1 takes 2 model requests (bash + yield); Attempts 2 and 3
+            // each take 1 model request (yield) -> 4 requests total.
+            if retries == 0 && results(ctx).is_empty() {
+                return tool("bash", json!({ "command": "echo draft" }));
+            }
+            return tool("yield", json!({ "result": format!("attempt {}", retries + 1) }));
+        }
+        panic!("unexpected agent: {name}");
+    };
+    let flow = small_flow(
+        "Retry usage accounting",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lead", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5", "purpose": "Delegates to Worker." },
+            { "id": "w", "at": [0, 0], "kind": "agent", "role": "Worker", "model": "anthropic/claude-opus-5-5", "tools": { "builtin": ["terminal"] }, "purpose": "Fixes tests." },
+            { "id": "t", "at": [0, 0], "kind": "runTests", "title": "Tests pass?", "command": "cargo test" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "handsWorkTo", ("lead", "hands"), ("w", "task")),
+            wire("w4", "runsNext", ("w", "then"), ("t", "check")),
+            { "id": "w5", "kind": "runsNext", "from": { "node": "t", "port": "no" }, "to": { "node": "w", "port": "start" }, "retry": 2 },
+            wire("w6", "runsNext", ("t", "yes"), ("r", "report")),
+            wire("w7", "results", ("lead", "result"), ("r", "results")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    setup.build = Arc::new(|_args, n| match n {
+        1 | 2 => (false, format!("test failed on run {n}")),
+        _ => (true, "all tests passed".into()),
+    });
+    let mut h = Harness::start(setup);
+    h.prompt("Make the tests pass.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    let worker_requests = h.requests().into_iter().filter(|ctx| me(ctx).starts_with("Worker")).count();
+    assert_eq!(worker_requests, 4, "Attempt 1 (2 requests) + Attempt 2 (1) + Attempt 3 (1)");
+
+    // Each Scripted reply reports 1000 input tokens, 200 output tokens, and
+    // $0.006 USD (`(1000 * 3.0 + 200 * 15.0) / 1e6`).
+    let subagent_snapshots: Vec<(u64, u64, f64)> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Subagents(list) => list
+                .iter()
+                .find(|s| s.id.starts_with("Worker"))
+                .map(|s| (s.usage.input_tokens, s.usage.output_tokens, s.usage.cost_usd.unwrap_or(0.0))),
+            _ => None,
+        })
+        .collect();
+    assert!(!subagent_snapshots.is_empty(), "expected Event::Subagents snapshots for Worker");
+    for pair in subagent_snapshots.windows(2) {
+        assert!(
+            pair[1].0 >= pair[0].0 && pair[1].1 >= pair[0].1 && pair[1].2 + 1e-12 >= pair[0].2,
+            "Event::Subagents usage regressed across retry: {:?} -> {:?} (all: {subagent_snapshots:?})",
+            pair[0],
+            pair[1],
+        );
+    }
+    let final_subagent = *subagent_snapshots.last().unwrap();
+    assert_eq!(final_subagent.0, 4_000, "cumulative input tokens across 3 attempts: {subagent_snapshots:?}");
+    assert_eq!(final_subagent.1, 800, "cumulative output tokens across 3 attempts: {subagent_snapshots:?}");
+    assert!(
+        (final_subagent.2 - 0.024).abs() < 1e-9,
+        "cumulative USD cost across 3 attempts should be $0.024, got {} ({subagent_snapshots:?})",
+        final_subagent.2
+    );
+
+    // Watched worker usage events also accumulate monotonically across retries.
+    let worker_usage_events: Vec<(u64, u64, f64)> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Worker { agent, event } if agent.starts_with("Worker") => match &**event {
+                Event::Usage(u) => Some((u.input_tokens, u.output_tokens, u.cost_usd.unwrap_or(0.0))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(worker_usage_events.len(), 4, "one Event::Usage per model request: {worker_usage_events:?}");
+    for pair in worker_usage_events.windows(2) {
+        assert!(
+            pair[1].0 >= pair[0].0 && pair[1].1 >= pair[0].1 && pair[1].2 + 1e-12 >= pair[0].2,
+            "Event::Worker usage regressed across retry: {:?} -> {:?}",
+            pair[0],
+            pair[1],
+        );
+    }
+    let final_worker = *worker_usage_events.last().unwrap();
+    assert_eq!(final_worker.0, 4_000);
+    assert_eq!(final_worker.1, 800);
+    assert!((final_worker.2 - 0.024).abs() < 1e-9, "got {}", final_worker.2);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -2928,6 +2928,150 @@ fn single_rewind_recovery_succeeds_within_max_turns() {
     assert_eq!(turn_requests.len(), 2, "one rewound attempt + one recovered reply within max_turns=2");
 }
 
+#[test]
+fn subagent_respects_max_turns_and_stops_cleanly() {
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let texts = user_texts(ctx);
+        let res = results(ctx);
+        if let Some(assignment) = texts.first().and_then(|first| first.strip_prefix("Your assignment:\n\n")) {
+            if assignment == "good" {
+                if res.is_empty() {
+                    reply(sink, vec![call("r-good", "read", json!({ "path": "a.txt" }))], StopReason::ToolUse);
+                } else {
+                    reply(sink, vec![call("y-good", "yield", json!({ "result": "finished in 2 turns" }))], StopReason::ToolUse);
+                }
+            } else {
+                // Endless tool loop: must stop at `max_turns`.
+                let n = res.len();
+                reply(sink, vec![call(&format!("r-spin-{n}"), "read", json!({ "path": "a.txt" }))], StopReason::ToolUse);
+            }
+            return;
+        }
+        if res.is_empty() {
+            let tasks = json!({
+                "context": "",
+                "blocking": true,
+                "tasks": [
+                    { "name": "Good", "task": "good" },
+                    { "name": "Spinner", "task": "spin" },
+                ],
+            });
+            reply(sink, vec![call("t1", "task", tasks)], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Lead finished.")], StopReason::Stop);
+        }
+    });
+    setup.overrides = Overrides { max_turns: Some(3), ..Overrides::default() };
+    let mut h = Harness::start_with_files(setup, &[("a.txt", "hello\n")]);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "delegate".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    let reqs = h.requests();
+    let count_for = |assignment: &str| {
+        reqs.iter()
+            .filter(|ctx| {
+                user_texts(ctx).first().and_then(|first| first.strip_prefix("Your assignment:\n\n")).is_some_and(|a| a == assignment)
+            })
+            .count()
+    };
+    assert_eq!(count_for("good"), 2, "normal multi-turn subagent under max_turns succeeds");
+    assert_eq!(count_for("spin"), 3, "spinning subagent stops at max_turns=3");
+
+    let Some(Event::Subagents(agents)) = h.seen.iter().rev().find(|e| matches!(e, Event::Subagents(_))) else {
+        panic!("expected Subagents event");
+    };
+    let good = agents.iter().find(|a| &*a.id == "Good").expect("Good subagent");
+    let spinner = agents.iter().find(|a| &*a.id == "Spinner").expect("Spinner subagent");
+    assert_eq!(good.status, Status::Done);
+    assert_eq!(spinner.status, Status::Failed("Stopped after 3 turns (the max-turns limit).".into()));
+
+    let lead_final = reqs.iter().rev().find(|ctx| !is_title(ctx) && !user_texts(ctx)[0].starts_with("Your assignment:")).unwrap();
+    let (_, report, _) = results(lead_final).into_iter().find(|(tool, _, _)| tool == "task").unwrap();
+    assert!(report.contains("from=\"Good\"") && report.contains("status=\"done\"") && report.contains("finished in 2 turns"), "{report}");
+    assert!(
+        report.contains("from=\"Spinner\"")
+            && report.contains("status=\"failed\"")
+            && report.contains("Stopped after 3 turns (the max-turns limit)."),
+        "{report}"
+    );
+}
+
+#[test]
+fn headless_subagent_without_max_turns_stops_at_default_cap() {
+    struct ProgressTool(AtomicUsize);
+    impl Tool for ProgressTool {
+        fn spec(&self) -> dove_llm::ToolSpec {
+            dove_llm::ToolSpec {
+                name: "edit".into(),
+                description: "edit a file".into(),
+                parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+                strict: false,
+            }
+        }
+        fn tier(&self, _args: &Json) -> ToolTier {
+            ToolTier { tier: Tier::Write, override_reason: None }
+        }
+        fn run(&self, _args: Json, _cx: &ToolCx) -> ToolOutput {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let mut out = text_output(format!("edited step_{n}.txt"), false);
+            out.details.diff = Some(dove_agent_model::Diff {
+                path: format!("step_{n}.txt").into(),
+                old_text: Some(format!("old {n}\n")),
+                new_text: format!("new {n}\n"),
+            });
+            out
+        }
+    }
+
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let texts = user_texts(ctx);
+        let res = results(ctx);
+        if texts.first().is_some_and(|first| first.starts_with("Your assignment:\n\n")) {
+            let n = res.len();
+            // Produce a distinct file diff on every step so loop/no-progress
+            // guards never fire; only the default subagent turn cap stops it.
+            reply(sink, vec![call(&format!("e-{n}"), "edit", json!({ "path": format!("step_{n}.txt") }))], StopReason::ToolUse);
+            return;
+        }
+        if res.is_empty() {
+            let tasks = json!({
+                "context": "",
+                "blocking": true,
+                "tasks": [{ "name": "Spinner", "task": "spin forever" }],
+            });
+            reply(sink, vec![call("t1", "task", tasks)], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        }
+    });
+    setup.tools =
+        Some(Box::new(|| vec![Arc::new(ProgressTool(AtomicUsize::new(0))) as Arc<dyn Tool>, Arc::new(TaskTool::new(&[], false))]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "delegate".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    let child_reqs = h
+        .requests()
+        .into_iter()
+        .filter(|ctx| user_texts(ctx).first().is_some_and(|first| first.starts_with("Your assignment:\n\n")))
+        .count();
+    assert_eq!(child_reqs, 200, "headless subagent must stop at default turn ceiling instead of looping forever");
+
+    let Some(Event::Subagents(agents)) = h.seen.iter().rev().find(|e| matches!(e, Event::Subagents(_))) else {
+        panic!("expected Subagents event");
+    };
+    let spinner = agents.iter().find(|a| &*a.id == "Spinner").expect("Spinner subagent");
+    assert_eq!(spinner.status, Status::Failed("Stopped after 200 turns (the max-turns limit).".into()));
+}
+
 fn tool_json(ctx: &Context) -> Vec<String> {
     ctx.tools.iter().map(|tool| serde_json::to_string(tool).unwrap()).collect()
 }
@@ -6322,10 +6466,11 @@ fn helpers_think_as_hard_as_an_auto_lead_does_when_they_start() {
 }
 
 /// An Auto lead at `low` hands out two tasks: one the lead marks `high`
-/// (the Discord run's WebClient ran all its requests at high that way),
-/// one with no effort. Both start at the lead's `low` and run their own
-/// Auto; the one that says it is stuck goes high for itself, the lead
-/// stays low.
+/// explicitly, and one with no effort. Both take two steps (the unspecified
+/// helper says it is stuck on step 1). Under Auto the explicit `high` holds
+/// from step 1, while the unspecified helper starts at the lead's `low` and
+/// runs its own Auto (escalating to `high` on step 2 without escalating the
+/// lead).
 fn auto_helpers(config: Json) -> Vec<(String, Option<dove_llm::Effort>)> {
     let efforts = Arc::new(Mutex::new(Vec::new()));
     let seen = efforts.clone();
@@ -6337,8 +6482,13 @@ fn auto_helpers(config: Json) -> Vec<(String, Option<dove_llm::Effort>)> {
         let replied = ctx.messages.iter().any(|message| matches!(message, Message::Assistant(_)));
         if let Some(assignment) = texts.first().and_then(|first| first.strip_prefix("Your assignment:\n\n")) {
             seen.lock().unwrap().push((assignment.to_owned(), opts.effort));
-            if assignment == "client" && !replied {
-                reply(sink, vec![text("I'm stuck: the protocol isn't in the context.")], StopReason::Stop);
+            if !replied {
+                let text_reply = if assignment == "docs" {
+                    "I'm stuck: the protocol isn't in the context."
+                } else {
+                    "Working through the subtle protocol state machine."
+                };
+                reply(sink, vec![text(text_reply)], StopReason::Stop);
             } else {
                 reply(sink, vec![call(&format!("y-{assignment}"), "yield", json!({ "result": "done" }))], StopReason::ToolUse);
             }
@@ -6366,24 +6516,87 @@ fn auto_helpers(config: Json) -> Vec<(String, Option<dove_llm::Effort>)> {
 }
 
 #[test]
-fn an_auto_leads_helpers_ask_no_more_than_it_thinks_and_run_their_own_auto() {
+fn an_auto_leads_explicit_effort_holds_and_unspecified_helpers_run_their_own_auto() {
     use dove_llm::Effort::{High, Low};
     let efforts = auto_helpers(json!({ "thinking": "auto" }));
     let of = |who: &str| efforts.iter().filter(|(name, _)| name == who).map(|(_, effort)| *effort).collect::<Vec<_>>();
-    assert_eq!(of("client"), [Some(Low), Some(High)], "capped at the lead's low, then its own escalation");
-    assert_eq!(of("docs"), [Some(Low)]);
+    assert_eq!(of("client"), [Some(High), Some(High)], "explicit effort: high holds under Auto");
+    assert_eq!(of("docs"), [Some(Low), Some(High)], "unspecified helper starts at lead's low, then escalates on its own");
     assert_eq!(of("lead"), [Some(Low), Some(Low)], "a helper's escalation is its own");
 }
 
 #[test]
 fn an_effort_the_user_pinned_holds_under_auto() {
-    use dove_llm::Effort::{Low, Max};
-    // The worker role's configured `:max` is the user's, not the lead's choice.
+    use dove_llm::Effort::{High, Low, Max};
+    // The worker role's configured `:max` holds for unspecified tasks; an
+    // explicit per-item `effort` still overrides the default.
     let efforts = auto_helpers(json!({ "thinking": "auto", "roles": { "worker": "fake/m1:max" } }));
     let of = |who: &str| efforts.iter().filter(|(name, _)| name == who).map(|(_, effort)| *effort).collect::<Vec<_>>();
-    assert_eq!(of("docs"), [Some(Max)]);
-    assert_eq!(of("client"), [Some(Max), Some(Max)], "pinned: no Auto of its own");
+    assert_eq!(of("docs"), [Some(Max), Some(Max)], "pinned: no Auto of its own");
+    assert_eq!(of("client"), [Some(High), Some(High)], "explicit per-item effort overrides role default");
     assert_eq!(of("lead"), [Some(Low), Some(Low)]);
+}
+
+#[test]
+fn an_auto_lead_honors_selector_suffix_downward_override_and_clamping() {
+    use dove_llm::Effort::{High, Low, Medium};
+    let efforts = Arc::new(Mutex::new(Vec::new()));
+    let seen = efforts.clone();
+    let mut setup = Setup::new(move |ctx, opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let texts = user_texts(ctx);
+        if let Some(assignment) = texts.first().and_then(|first| first.strip_prefix("Your assignment:\n\n")) {
+            seen.lock().unwrap().push((assignment.to_owned(), opts.effort));
+            reply(sink, vec![call(&format!("y-{assignment}"), "yield", json!({ "result": "done" }))], StopReason::ToolUse);
+            return;
+        }
+        seen.lock().unwrap().push(("lead".to_owned(), opts.effort));
+        if matches!(ctx.messages.last(), Some(Message::ToolResult(_))) {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        } else if texts.len() == 1 {
+            let tasks = json!({
+                "context": "",
+                "blocking": true,
+                "tasks": [
+                    { "name": "SuffixHigh", "task": "suffix-high", "model": "fake/m1:high" },
+                    { "name": "Clamped", "task": "clamped", "model": "fake/m-limited", "effort": "max" },
+                ],
+            });
+            reply(sink, vec![call("t1", "task", tasks)], StopReason::ToolUse);
+        } else {
+            let tasks = json!({
+                "context": "",
+                "blocking": true,
+                "tasks": [
+                    { "name": "DownwardLow", "task": "downward-low", "effort": "low" },
+                    { "name": "InheritedHigh", "task": "inherited-high" },
+                ],
+            });
+            reply(sink, vec![call("t2", "task", tasks)], StopReason::ToolUse);
+        }
+    });
+    let mut limited = effort_model();
+    limited.id = "m-limited".into();
+    limited.name = "m-limited".into();
+    limited.thinking = Some(dove_llm::ThinkingSpec { mode: dove_llm::ThinkingMode::Effort, efforts: vec![Low, Medium], budgets: None });
+    setup.models = vec![effort_model(), limited];
+    setup.config = Some(json!({ "thinking": "auto", "routing": "mixed" }));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(prompt("first batch while auto lead is low"));
+    h.until_status(Status::Done);
+    h.send(prompt("This is a hard bug; think deeply before you change anything."));
+    h.until_status(Status::Done);
+
+    let efforts = efforts.lock().unwrap().clone();
+    let of = |who: &str| efforts.iter().filter(|(name, _)| name == who).map(|(_, effort)| *effort).collect::<Vec<_>>();
+    assert_eq!(of("suffix-high"), [Some(High)], "selector :high suffix holds under Auto lead at low");
+    assert_eq!(of("clamped"), [Some(Medium)], "explicit effort: max clamps to model's supported max (medium)");
+    assert_eq!(of("downward-low"), [Some(Low)], "explicit effort: low holds when Auto lead is at high");
+    assert_eq!(of("inherited-high"), [Some(High)], "omitted effort inherits escalated Auto lead level");
+    assert_eq!(of("lead"), [Some(Low), Some(Low), Some(High), Some(High)]);
 }
 
 #[path = "edit_tests.rs"]
