@@ -1395,6 +1395,10 @@ struct State {
     /// Unanswered remote questions held by each local seat, for transitive
     /// cross-peer `ask_chain` propagation.
     incoming_ask_chains: HashMap<u64, Vec<IncomingAsk>>,
+    /// Finished agents currently being revived by `ask_agent`, keyed by
+    /// `(run, lower_name)`. Prevents concurrent callers from spawning duplicate
+    /// revivals of the same peer while waiting for its new live seat to join.
+    reviving: HashSet<(u64, String)>,
     /// Bumped by every message, answer and departure: waits look again.
     version: u64,
     /// Bumped whenever a local agent joins, leaves or changes what it does:
@@ -1570,6 +1574,7 @@ impl Hub {
         seat.node = node;
         let told = seat.told_to_stop.clone();
         st.seats.insert(key, seat);
+        st.version += 1;
         st.roster += 1;
         drop(st);
         self.changed.notify_all();
@@ -1583,6 +1588,49 @@ impl Hub {
             prompt: OnceLock::new(),
             held: Mutex::default(),
         })
+    }
+
+    /// Seat a revived worker under its exact saved `name`, refusing if a live
+    /// seat with that name (case-insensitively) is already running in the run.
+    fn try_join_revived(
+        self: &Arc<Self>,
+        parent: u64,
+        name: &str,
+        role: &str,
+        model: &str,
+        node: Option<NodePath>,
+    ) -> Result<Arc<Member>, String> {
+        let mut st = self.lock();
+        let run = st.seats.get(&parent).map_or(0, |seat| seat.run);
+        let base = crate::tools::util::sanitize_agent_name(name);
+        if let Some(existing) =
+            st.seats.values().find(|seat| seat.run == run && seat.presence != Presence::Done && seat.name.eq_ignore_ascii_case(&base))
+        {
+            return Err(format!("@{} is still running; message it instead.", existing.name));
+        }
+        st.next += 1;
+        let key = st.next;
+        let unique: Arc<str> = base.as_str().into();
+        // Back at work: its seat from before the restart goes.
+        st.seats.retain(|_, seat| !(seat.run == run && seat.earlier && seat.name.eq_ignore_ascii_case(&unique)));
+        let mut seat = seat(run, unique.clone(), role.into(), Some(parent), model);
+        seat.node = node;
+        let told = seat.told_to_stop.clone();
+        st.seats.insert(key, seat);
+        st.version += 1;
+        st.roster += 1;
+        drop(st);
+        self.changed.notify_all();
+        self.roster_changed.notify_all();
+        Ok(Arc::new(Member {
+            hub: self.clone(),
+            key,
+            name: unique,
+            left: AtomicBool::new(false),
+            told,
+            prompt: OnceLock::new(),
+            held: Mutex::default(),
+        }))
     }
 
     fn leave(&self, key: u64, end: End) {
@@ -1619,6 +1667,7 @@ impl Hub {
                 !edges.is_empty()
             });
             st.incoming_ask_chains.retain(|seat_key, _| !gone.contains(seat_key));
+            st.reviving.retain(|(revive_run, _)| *revive_run != run);
             st.roster += 1;
             roster_bumped = true;
         } else {
@@ -2021,6 +2070,28 @@ impl Drop for AskGuard {
             let mut st = self.hub.lock();
             Self::remove(&mut st, self.slot, &self.asker);
         }
+    }
+}
+
+/// RAII guard for an in-flight `ask_agent` revival thread: clears the
+/// `State::reviving` reservation, marks `finished`, bumps `version`, and wakes
+/// waiters on drop — even if `reviver` panics or thread spawning fails.
+struct ReviveGuard {
+    hub: Arc<Hub>,
+    key: (u64, String),
+    finished: Arc<AtomicBool>,
+}
+
+impl Drop for ReviveGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self.hub.lock();
+            st.reviving.remove(&self.key);
+            self.finished.store(true, Ordering::SeqCst);
+            // (So the asker's wait and any concurrent askers look again.)
+            st.version += 1;
+        }
+        self.hub.changed.notify_all();
     }
 }
 
@@ -2792,8 +2863,9 @@ impl State {
             _ => {}
         }
         let in_run = self.members(me.run);
-        // A live agent first: a finished one may share a revived agent's name.
-        let named = |live: bool| in_run.iter().find(|key| self.live(**key) == live && answers_to(&self.seats[*key], bare));
+        // A live agent first, then the newest finished seat: a revived agent
+        // leaves older `Done` seats behind under the same name.
+        let named = |live: bool| in_run.iter().rfind(|key| self.live(**key) == live && answers_to(&self.seats[*key], bare));
         if let Some(key) = named(true).or_else(|| named(false)) {
             let seat = &self.seats[key];
             if filtered && !self.may_talk(from, *key) {
@@ -3001,6 +3073,12 @@ impl Member {
     /// `node` when it is one.
     pub fn join_child(&self, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Arc<Member> {
         self.hub.join_child(self.key, name, role.trim().trim_start_matches('@'), model, node)
+    }
+
+    /// A revived worker of this agent rejoins under its saved `name`, failing
+    /// if a live seat with that name is already running in the run.
+    pub fn try_join_revived(&self, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Result<Arc<Member>, String> {
+        self.hub.try_join_revived(self.key, name, role.trim().trim_start_matches('@'), model, node)
     }
 
     /// This root's Flock flow: the node it is (the entry agent's; `None`:
@@ -3876,6 +3954,13 @@ impl Member {
         self.with_run(|store, session, _| store.saved_agents(session)).unwrap_or_default().into_iter().map(|agent| agent.name).collect()
     }
 
+    /// Names of all currently live seats (including the root lead) in this run.
+    pub fn live_names(&self) -> Vec<String> {
+        let st = self.hub.lock();
+        let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return Vec::new() };
+        st.seats.values().filter(|seat| seat.run == run && seat.presence != Presence::Done).map(|seat| seat.name.to_string()).collect()
+    }
+
     /// Every agent this run kept, oldest change first (empty outside a
     /// saved run): a resumed session lists them again.
     pub(crate) fn saved_agents(&self) -> Vec<SavedAgent> {
@@ -3892,14 +3977,25 @@ impl Member {
     /// An agent of this run that isn't running (it finished or was stopped)
     /// and its transcript, to revive it.
     pub fn saved(&self, name: &str) -> Result<(SavedAgent, Vec<Entry>), String> {
-        let agents = self.with_run(|store, session, _| store.saved_agents(session))?;
+        let (store, session, live_names) = {
+            let st = self.hub.lock();
+            let (me, run) = st.run_of(self.key)?;
+            let live_names: Vec<Arc<str>> = st
+                .seats
+                .values()
+                .filter(|seat| seat.run == me.run && seat.presence != Presence::Done)
+                .map(|seat| seat.name.clone())
+                .collect();
+            (run.store.clone(), run.session.clone(), live_names)
+        };
+        let agents = store.saved_agents(&session).map_err(db_error)?;
         let Some(agent) = agents.into_iter().find(|agent| same_name(&agent.name, name)) else {
             return Err(format!("No agent `{name}` ran in this session, so there is nothing to resume."));
         };
-        if agent.status == "running" {
+        if agent.status == "running" || live_names.iter().any(|live| same_name(live, &agent.name)) {
             return Err(format!("@{} is still running; message it instead.", agent.name));
         }
-        let rows = self.with_run(|store, session, _| store.entries(session, &agent.name))?;
+        let rows = store.entries(&session, &agent.name).map_err(db_error)?;
         let mut entries = parse_entries(&rows);
         close_open_calls(&mut entries);
         Ok((agent, entries))
@@ -4428,45 +4524,109 @@ impl Member {
             Failed(String),
             TargetGone,
         }
-        let (slot, target, target_name, revive, mut guard, relays) = {
-            let mut st = self.hub.lock();
-            let (target, revive) = match st.finished_peer(self.key, to) {
-                Some((key, reviver, revive)) => (key, Some((reviver, revive))),
-                None => match st.resolve(self.key, to, &[], true)? {
-                    Target::Direct(keys) if keys.len() == 1 => (keys[0], None),
-                    _ => return Err("Ask one agent (a name or @parent); for many, `message` a channel instead.".into()),
-                },
+        let deadline = Instant::now() + timeout;
+        let (slot, mut target, target_run, target_name, revive, mut guard, relays) = loop {
+            let wait_for_revive: Option<(u64, String, Arc<str>)> = {
+                let mut st = self.hub.lock();
+                if let Some((key, reviver, revive)) = st.finished_peer(self.key, to) {
+                    let target_seat = st.seat(key).ok_or("No such agent.")?;
+                    let target_run = target_seat.run;
+                    let target_name = target_seat.name.clone();
+                    let revive_key = (target_run, target_name.to_ascii_lowercase());
+                    if st.reviving.contains(&revive_key) {
+                        // Another caller is already reviving this finished peer;
+                        // wait for the revived live seat to join (or for that
+                        // revival to end) rather than spawning a duplicate.
+                        Some((target_run, revive_key.1, target_name))
+                    } else {
+                        let asker_node = st.wait_node(self.key).ok_or("You have left the Flock.")?;
+                        let target_node = revive_key.clone();
+                        if st.would_cycle(&asker_node, &target_node) {
+                            return Err(format!(
+                                "Cannot ask @{target_name}: @{target_name} is already waiting for an answer from you (cycle). \
+                                 Answer their pending question first, or send a `message` instead."
+                            ));
+                        }
+                        st.count_ask(self.key, key)?;
+                        let ask_chain = st.collect_upstream_chain(self.key);
+                        // A finished agent's mailbox is gone: the question is kept (and
+                        // shown) and goes to it as its instruction.
+                        let (sent, relays) = self.post_with(
+                            &mut st,
+                            Target::Direct(vec![key]),
+                            MessageKind::Question,
+                            question,
+                            None,
+                            false,
+                            true,
+                            &ask_chain,
+                        )?;
+                        let slot = (store_key(st.run_of(self.key)?.1), sent.id);
+                        st.asks.insert(slot, AskOutcome::Pending);
+                        st.waiting_on.entry(asker_node.clone()).or_default().push((slot, target_node));
+                        st.reviving.insert(revive_key.clone());
+                        let revive_guard =
+                            ReviveGuard { hub: self.hub.clone(), key: revive_key, finished: Arc::new(AtomicBool::new(false)) };
+                        let guard = AskGuard { hub: self.hub.clone(), slot, asker: asker_node, active: true };
+                        break (slot, key, target_run, target_name, Some((reviver, revive, revive_guard)), guard, relays);
+                    }
+                } else {
+                    let key = match st.resolve(self.key, to, &[], true)? {
+                        Target::Direct(keys) if keys.len() == 1 => keys[0],
+                        _ => return Err("Ask one agent (a name or @parent); for many, `message` a channel instead.".into()),
+                    };
+                    let asker_node = st.wait_node(self.key).ok_or("You have left the Flock.")?;
+                    let target_seat = st.seat(key).ok_or("No such agent.")?;
+                    let target_run = target_seat.run;
+                    let target_name = target_seat.name.clone();
+                    let target_node = (target_run, target_name.to_ascii_lowercase());
+                    if st.would_cycle(&asker_node, &target_node) {
+                        return Err(format!(
+                            "Cannot ask @{target_name}: @{target_name} is already waiting for an answer from you (cycle). \
+                             Answer their pending question first, or send a `message` instead."
+                        ));
+                    }
+                    st.count_ask(self.key, key)?;
+                    let ask_chain = st.collect_upstream_chain(self.key);
+                    let (sent, relays) = self.post_with(
+                        &mut st,
+                        Target::Direct(vec![key]),
+                        MessageKind::Question,
+                        question,
+                        None,
+                        false,
+                        false,
+                        &ask_chain,
+                    )?;
+                    let slot = (store_key(st.run_of(self.key)?.1), sent.id);
+                    st.asks.insert(slot, AskOutcome::Pending);
+                    st.waiting_on.entry(asker_node.clone()).or_default().push((slot, target_node));
+                    let guard = AskGuard { hub: self.hub.clone(), slot, asker: asker_node, active: true };
+                    break (slot, key, target_run, target_name, None, guard, relays);
+                }
             };
-            let asker_node = st.wait_node(self.key).ok_or("You have left the Flock.")?;
-            let target_seat = st.seat(target).ok_or("No such agent.")?;
-            let target_name = target_seat.name.clone();
-            let target_node = (target_seat.run, target_name.to_ascii_lowercase());
-            if st.would_cycle(&asker_node, &target_node) {
-                return Err(format!(
-                    "Cannot ask @{target_name}: @{target_name} is already waiting for an answer from you (cycle). \
-                     Answer their pending question first, or send a `message` instead."
-                ));
+            if let Some((run, lower, target_name)) = wait_for_revive {
+                let waited = self.hub.wait_for(self.key, deadline, abort, |st| {
+                    let live_now = st
+                        .seats
+                        .values()
+                        .any(|seat| seat.run == run && seat.presence != Presence::Done && seat.name.eq_ignore_ascii_case(&lower));
+                    (live_now || !st.reviving.contains(&(run, lower.clone()))).then_some(())
+                });
+                match waited {
+                    Waited::Got(()) => continue,
+                    Waited::TimedOut => return Err(format!("@{target_name} did not finish reviving in time.")),
+                    Waited::Aborted => return Err("Aborted.".into()),
+                }
             }
-            st.count_ask(self.key, target)?;
-            let ask_chain = st.collect_upstream_chain(self.key);
-            // A finished agent's mailbox is gone: the question is kept (and
-            // shown) and goes to it as its instruction.
-            let quiet = revive.is_some();
-            let (sent, relays) =
-                self.post_with(&mut st, Target::Direct(vec![target]), MessageKind::Question, question, None, false, quiet, &ask_chain)?;
-            let slot = (store_key(st.run_of(self.key)?.1), sent.id);
-            st.asks.insert(slot, AskOutcome::Pending);
-            st.waiting_on.entry(asker_node.clone()).or_default().push((slot, target_node));
-            let guard = AskGuard { hub: self.hub.clone(), slot, asker: asker_node, active: true };
-            (slot, target, target_name, revive, guard, relays)
         };
         // Dispatch remote relays AFTER releasing the hub lock and after
         // registering `st.asks` + `st.waiting_on`.
         dispatch_relays(relays);
         let qid = slot.1;
-        let mut revived =
-            revive.map(|(reviver, revive)| self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }));
-        let deadline = Instant::now() + timeout;
+        let mut revived = revive.map(|(reviver, revive, revive_guard)| {
+            self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }, revive_guard)
+        });
         let waited = loop {
             let waited = self.hub.wait_for(self.key, deadline, abort, |st| match st.asks.get(&slot) {
                 Some(AskOutcome::Answered(answer)) => Some(AskWait::Answered(*answer)),
@@ -4474,11 +4634,127 @@ impl Member {
                 _ if revived.as_ref().map_or(!st.live(target), |done| done.load(Ordering::SeqCst)) => Some(AskWait::TargetGone),
                 _ => None,
             });
-            // It was just finishing: it comes back to answer all the same.
+            // It was just finishing: it comes back to answer all the same (or
+            // re-delivers to a concurrent revival's live seat without racing).
             if matches!(waited, Waited::Got(AskWait::TargetGone)) && revived.is_none() {
-                let found = self.hub.lock().finished_peer(self.key, to);
-                if let Some((_, reviver, revive)) = found {
-                    revived = Some(self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }));
+                enum Recovery {
+                    Settled(Waited<AskWait>),
+                    Redelivered,
+                    Revive(Reviver, Revive, ReviveGuard),
+                    WaitForRevive(u64, String),
+                    Gone,
+                }
+                let mut recovered = None;
+                let mut retry_outer = false;
+                loop {
+                    let step = {
+                        let mut st = self.hub.lock();
+                        match st.asks.get(&slot) {
+                            Some(AskOutcome::Answered(answer)) => Recovery::Settled(Waited::Got(AskWait::Answered(*answer))),
+                            Some(AskOutcome::Failed(reason)) => Recovery::Settled(Waited::Got(AskWait::Failed(reason.clone()))),
+                            _ => {
+                                let lower = target_name.to_ascii_lowercase();
+                                let same_run = st.seat(self.key).is_some_and(|me| me.run == target_run);
+                                let live_key = same_run
+                                    .then(|| {
+                                        st.seats
+                                            .iter()
+                                            .find(|(key, seat)| {
+                                                **key != target
+                                                    && seat.run == target_run
+                                                    && seat.proxy.is_none()
+                                                    && seat.presence != Presence::Done
+                                                    && seat.name.eq_ignore_ascii_case(&lower)
+                                                    && st.may_talk(self.key, **key)
+                                            })
+                                            .map(|(key, _)| *key)
+                                    })
+                                    .flatten();
+                                if let Some(new_key) = live_key {
+                                    if let Some(seat) = st.seats.get_mut(&new_key) {
+                                        if !seat.pending.contains(&qid) {
+                                            seat.pending.push_back(qid);
+                                            seat.mail += 1;
+                                            seat.urgent += 1;
+                                        }
+                                        if let Some(notify) = &seat.notify {
+                                            notify();
+                                        }
+                                    }
+                                    st.version += 1;
+                                    target = new_key;
+                                    Recovery::Redelivered
+                                } else if let Some((peer_key, reviver, revive)) = st.finished_peer(self.key, to) {
+                                    let revive_key = (st.seats[&peer_key].run, revive.name.to_ascii_lowercase());
+                                    if st.reviving.contains(&revive_key) {
+                                        Recovery::WaitForRevive(revive_key.0, revive_key.1)
+                                    } else {
+                                        if let Ok((_, run)) = st.run_of(self.key) {
+                                            let _ = run.store.mark(&run.session, &revive.name, &[qid], Mark::Read, now_ms());
+                                        }
+                                        st.reviving.insert(revive_key.clone());
+                                        let revive_guard = ReviveGuard {
+                                            hub: self.hub.clone(),
+                                            key: revive_key,
+                                            finished: Arc::new(AtomicBool::new(false)),
+                                        };
+                                        Recovery::Revive(reviver, revive, revive_guard)
+                                    }
+                                } else {
+                                    Recovery::Gone
+                                }
+                            }
+                        }
+                    };
+                    match step {
+                        Recovery::Settled(outcome) => {
+                            recovered = Some(outcome);
+                            break;
+                        }
+                        Recovery::Redelivered => {
+                            self.hub.changed.notify_all();
+                            retry_outer = true;
+                            break;
+                        }
+                        Recovery::Revive(reviver, revive, revive_guard) => {
+                            revived =
+                                Some(self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }, revive_guard));
+                            retry_outer = true;
+                            break;
+                        }
+                        Recovery::WaitForRevive(run, lower) => {
+                            let wait = self.hub.wait_for(self.key, deadline, abort, |st| match st.asks.get(&slot) {
+                                Some(AskOutcome::Answered(_) | AskOutcome::Failed(_)) => Some(()),
+                                _ => {
+                                    let live_now = st.seats.iter().any(|(&key, seat)| {
+                                        key != target
+                                            && seat.run == run
+                                            && seat.proxy.is_none()
+                                            && seat.presence != Presence::Done
+                                            && seat.name.eq_ignore_ascii_case(&lower)
+                                    });
+                                    (live_now || !st.reviving.contains(&(run, lower.clone()))).then_some(())
+                                }
+                            });
+                            match wait {
+                                Waited::Got(()) => continue,
+                                Waited::TimedOut => {
+                                    recovered = Some(Waited::TimedOut);
+                                    break;
+                                }
+                                Waited::Aborted => {
+                                    recovered = Some(Waited::Aborted);
+                                    break;
+                                }
+                            }
+                        }
+                        Recovery::Gone => break,
+                    }
+                }
+                if let Some(outcome) = recovered {
+                    break outcome;
+                }
+                if retry_outer {
                     continue;
                 }
             }
@@ -4512,20 +4788,16 @@ impl Member {
 
     /// Run `revive` on a thread of its own (the revived agent answers on the
     /// bus; a late answer reaches the asker like any message); set once it
-    /// ended.
-    fn revive(&self, reviver: Reviver, revive: Revive) -> Arc<AtomicBool> {
-        let done = Arc::new(AtomicBool::new(false));
-        let (hub, finished, name) = (self.hub.clone(), done.clone(), revive.name.clone());
+    /// ended (or if `reviver` panics / thread spawn fails, via `guard`).
+    fn revive(&self, reviver: Reviver, revive: Revive, guard: ReviveGuard) -> Arc<AtomicBool> {
+        let done = guard.finished.clone();
+        let name = revive.name.clone();
         let spawned = std::thread::Builder::new().name("dove-flock-revive".into()).spawn(move || {
+            let _guard = guard;
             reviver(revive);
-            finished.store(true, Ordering::SeqCst);
-            // (So the asker's wait looks again.)
-            hub.lock().version += 1;
-            hub.changed.notify_all();
         });
         if let Err(error) = spawned {
             log::error!("flock: can't bring @{name} back to answer: {error}");
-            done.store(true, Ordering::SeqCst);
         }
         done
     }

@@ -556,6 +556,24 @@ fn append_extension(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Whether `dir` already holds an active `.live` sidecar (and copy directory)
+/// whose worker name matches `name` case-insensitively, protecting live
+/// worktrees from destruction on case-insensitive filesystems (APFS/NTFS).
+fn active_live_conflict(dir: &Path, name: &str) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("live"))
+            && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+            && stem.eq_ignore_ascii_case(name)
+            && dir.join(stem).exists()
+        {
+            return Some(stem.to_owned());
+        }
+    }
+    None
+}
+
 impl Isolation {
     /// A copy of the project around `cwd` for `name`, under `dir`
     /// (`agent_dir/worktrees/<session>`).
@@ -566,6 +584,9 @@ impl Isolation {
         let cwd = canonical_key(cwd);
         let dir = canonical_key(dir);
         let copy = checked_copy_path(&dir, name)?;
+        if let Some(existing) = active_live_conflict(&dir, name) {
+            return Err(format!("worker `{existing}` already has an active copy in {}", dir.display()));
+        }
         let patch_path = dir.join(format!("{name}.patch"));
         let repo = git(&cwd, &["rev-parse", "--show-toplevel"]).ok().map(|top| canonical_key(Path::new(top.trim())));
         let with_head = repo.filter(|root| git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok());

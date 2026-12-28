@@ -601,3 +601,391 @@ fn elsewhere_session_uses_isolated_scratch_and_preserves_live_owners_folder() {
     drop(owner_scratch);
     drop(owner_lock);
 }
+
+fn bus_name(ctx: &Context) -> String {
+    ctx.system
+        .iter()
+        .find_map(|block| block.split("You are @").nth(1))
+        .map(|rest| rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect())
+        .unwrap_or_default()
+}
+
+/// Calling `task` with `resume: "Worker1"` while `Worker1` is still running
+/// returns an error without mutating `Worker1`'s live `Registry` status, task,
+/// or model; and `resume: "TypoName"` adds zero phantom entries to `Registry`.
+#[test]
+fn failed_resume_does_not_clobber_live_worker_or_add_phantom_entries() {
+    let worker_live = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let worker_live_for_provider = worker_live.clone();
+    let respond = move |ctx: &Context, _opts: &StreamOptions, sink: Sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let who = bus_name(ctx);
+        let done = results(ctx);
+        if who == "Worker1" {
+            let (lock, cv) = &*worker_live_for_provider;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+            if done.is_empty() {
+                reply(sink, vec![call("w_inbox", "inbox", json!({ "wait_seconds": 60 }))], StopReason::ToolUse);
+            } else {
+                reply(sink, vec![call("w_yield", "yield", json!({ "result": "worker1 finished cleanly" }))], StopReason::ToolUse);
+            }
+            return;
+        }
+        // Lead script:
+        // 0: spawn Worker1 in background on fake/m2
+        // 1: once Worker1 is live, try blocking resume on live Worker1 + typo
+        // 2: try background resume on live Worker1 + typo
+        // 3: wake Worker1 so it finishes cleanly
+        // 4: wait_agents for Worker1
+        // 5: done
+        match done.len() {
+            0 => reply(
+                sink,
+                vec![call(
+                    "t_spawn",
+                    "task",
+                    json!({
+                        "context": "Live worker test",
+                        "tasks": [{ "name": "Worker1", "task": "stay live", "model": "fake/m2" }]
+                    }),
+                )],
+                StopReason::ToolUse,
+            ),
+            1 => {
+                let (lock, cv) = &*worker_live_for_provider;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+                reply(
+                    sink,
+                    vec![call(
+                        "t_resume_blocking",
+                        "task",
+                        json!({
+                            "context": "Failed resumes (blocking)",
+                            "blocking": true,
+                            "tasks": [
+                                { "resume": "Worker1", "task": "CLOBBERED_BLOCKING" },
+                                { "resume": "TypoName", "task": "PHANTOM_BLOCKING" }
+                            ]
+                        }),
+                    )],
+                    StopReason::ToolUse,
+                );
+            }
+            2 => reply(
+                sink,
+                vec![call(
+                    "t_resume_bg",
+                    "task",
+                    json!({
+                        "context": "Failed resumes (background)",
+                        "tasks": [
+                            { "resume": "Worker1", "task": "CLOBBERED_BG" },
+                            { "resume": "TypoBg", "task": "PHANTOM_BG" }
+                        ]
+                    }),
+                )],
+                StopReason::ToolUse,
+            ),
+            3 => reply(sink, vec![call("m_wake", "message", json!({ "to": "Worker1", "body": "please yield" }))], StopReason::ToolUse),
+            4 => reply(sink, vec![call("wait1", "wait_agents", json!({ "names": ["Worker1"] }))], StopReason::ToolUse),
+            _ => reply(sink, vec![text("All done.")], StopReason::Stop),
+        }
+    };
+
+    let mut setup = Setup::new(respond);
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    setup.models = vec![model(), Model { id: "m2".into(), name: "Fake Two".into(), ..model() }];
+    setup.tools = Some(Box::new(|| vec![Arc::new(TaskTool::new(&[], true)) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "run resume guard test".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    // Inspect the lead's tool results for both failed resume calls.
+    let lead_last = h.requests().into_iter().rev().find(|ctx| !is_title(ctx) && bus_name(ctx).starts_with("Flock")).expect("lead request");
+    let lead_results = results(&lead_last);
+    let (_, blocking_out, blocking_err) = &lead_results[1];
+    assert!(*blocking_err, "blocking failed resume should return error: {blocking_out}");
+    assert!(blocking_out.contains("@Worker1 is still running; message it instead."), "{blocking_out}");
+    assert!(blocking_out.contains("No agent `TypoName` ran in this session"), "{blocking_out}");
+
+    let (_, bg_out, bg_err) = &lead_results[2];
+    assert!(*bg_err, "background failed resume should return error: {bg_out}");
+    assert!(bg_out.contains("@Worker1 is still running; message it instead."), "{bg_out}");
+    assert!(bg_out.contains("No agent `TypoBg` ran in this session"), "{bg_out}");
+
+    // Inspect EVERY Event::Subagents emitted during the session.
+    let snapshots: Vec<&Vec<dove_agent_model::Subagent>> = h
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Subagents(list) => Some(list),
+            _ => None,
+        })
+        .collect();
+    assert!(!snapshots.is_empty(), "expected Event::Subagents updates");
+    for list in &snapshots {
+        assert_eq!(list.len(), 1, "phantom subagent leaked into Registry: {list:?}");
+        let w = &list[0];
+        assert_eq!(&*w.id, "Worker1");
+        assert_eq!(w.task, "stay live", "live Worker1 task was clobbered: {w:?}");
+        assert_eq!(w.model.as_deref(), Some("fake/m2"), "live Worker1 model was clobbered: {w:?}");
+        assert!(!matches!(w.status, Status::Failed(_)), "live Worker1 status was clobbered to Failed: {w:?}");
+    }
+    let last = snapshots.last().unwrap();
+    assert_eq!(last[0].status, Status::Done);
+}
+
+/// Spawning a batch with `[{name: "Fix", isolated: true}, {name: "fix", isolated: true}]`
+/// allocates distinct names (`"Fix"` and `"fix-2"`) identically across Registry,
+/// Bus, SQLite, and isolated git worktree directories so both workers run
+/// concurrently and merge cleanly without destroying `"Fix"`'s worktree.
+#[test]
+fn case_colliding_isolated_batch_allocates_distinct_names_and_preserves_worktrees() {
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let seen_bus_names = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (barrier_c, names_c) = (barrier.clone(), seen_bus_names.clone());
+
+    let respond = move |ctx: &Context, _opts: &StreamOptions, sink: Sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let who = bus_name(ctx);
+        let done = results(ctx);
+        if who == "Fix" || who == "fix-2" {
+            if done.is_empty() {
+                names_c.lock().unwrap().push(who.clone());
+                let (file, content) = if who == "Fix" { ("fix_upper.txt", "from Fix\n") } else { ("fix_lower.txt", "from fix-2\n") };
+                reply(sink, vec![call("w1", "write", json!({ "path": file, "content": content }))], StopReason::ToolUse);
+            } else {
+                // Synchronize after turn 0 (once both have passed the shared prompt-cache
+                // warmup gate and written inside their own worktrees) so neither worktree
+                // finishes or tears down before the sibling has also written its file.
+                barrier_c.wait();
+                reply(sink, vec![call("y1", "yield", json!({ "result": format!("written by {who}") }))], StopReason::ToolUse);
+            }
+            return;
+        }
+        if done.is_empty() {
+            reply(
+                sink,
+                vec![call(
+                    "t_batch",
+                    "task",
+                    json!({
+                        "context": "Isolated case-collision batch",
+                        "blocking": true,
+                        "tasks": [
+                            { "name": "Fix", "isolated": true, "task": "write fix_upper.txt" },
+                            { "name": "fix", "isolated": true, "task": "write fix_lower.txt" }
+                        ]
+                    }),
+                )],
+                StopReason::ToolUse,
+            );
+        } else {
+            reply(sink, vec![text("Both isolated workers finished.")], StopReason::Stop);
+        }
+    };
+
+    let mut setup = Setup::new(respond);
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(crate::tools::write::WriteTool) as Arc<dyn Tool>, Arc::new(TaskTool::new(&[], false))]));
+    let mut h = Harness::start(setup);
+    // Turn the test project into a real git repository so `Isolation::create`
+    // uses `create_worktree` (which deletes existing paths on collision).
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&h.cwd).output().expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(h.cwd.join("base.txt"), "base\n").unwrap();
+    git(&["add", "base.txt"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "run case-colliding isolated batch".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    // 1. Bus names matched `"Fix"` and `"fix-2"`.
+    let mut observed = seen_bus_names.lock().unwrap().clone();
+    observed.sort();
+    assert_eq!(observed, vec!["Fix".to_owned(), "fix-2".to_owned()]);
+
+    // 2. Registry / UI subagents match `"Fix"` and `"fix-2"`, both isolated and Done.
+    let final_list = h
+        .seen
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Subagents(list) => Some(list.clone()),
+            _ => None,
+        })
+        .expect("Event::Subagents emitted");
+    assert_eq!(final_list.len(), 2, "{final_list:?}");
+    assert_eq!((&*final_list[0].id, final_list[0].isolated, &final_list[0].status), ("Fix", true, &Status::Done));
+    assert_eq!((&*final_list[1].id, final_list[1].isolated, &final_list[1].status), ("fix-2", true, &Status::Done));
+
+    // 3. SQLite transcripts exist under both canonical names.
+    let session = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
+    assert!(!crate::worker_transcript(&h.store, &session, "Fix").unwrap().is_empty());
+    assert!(!crate::worker_transcript(&h.store, &session, "fix-2").unwrap().is_empty());
+
+    // 4. Both workers' isolated files merged cleanly into the lead's tree.
+    assert_eq!(std::fs::read_to_string(h.cwd.join("fix_upper.txt")).unwrap().replace("\r\n", "\n"), "from Fix\n");
+    assert_eq!(std::fs::read_to_string(h.cwd.join("fix_lower.txt")).unwrap().replace("\r\n", "\n"), "from fix-2\n");
+}
+
+/// Two workers concurrently calling `ask_agent` on the same finished worker
+/// end-to-end through `Spawner::answer_finished` never collide on `"still
+/// running"` or clobber the revived worker in `Registry`; both get answered.
+#[test]
+fn concurrent_ask_agent_to_finished_worker_end_to_end_answers_both_without_clobber() {
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let barrier_c = barrier.clone();
+    let answered_ids: Arc<Mutex<std::collections::HashSet<i64>>> = Arc::default();
+    let answered_c = answered_ids.clone();
+
+    let extract_questions = |texts: &[String]| -> Vec<i64> {
+        let mut ids = Vec::new();
+        for text in texts {
+            for marker in ["asks you (question #", "(question_id "] {
+                let mut rest = text.as_str();
+                while let Some((_, tail)) = rest.split_once(marker) {
+                    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+                    if let Ok(id) = digits.parse::<i64>()
+                        && !ids.contains(&id)
+                    {
+                        ids.push(id);
+                    }
+                    rest = tail;
+                }
+            }
+        }
+        ids
+    };
+
+    let respond = move |ctx: &Context, _opts: &StreamOptions, sink: Sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let who = bus_name(ctx);
+        let done = results(ctx);
+        match who.as_str() {
+            "Expert" => {
+                let users = user_texts(ctx);
+                let questions = extract_questions(&users);
+                if questions.is_empty() {
+                    reply(sink, vec![call("ey0", "yield", json!({ "result": "initial analysis" }))], StopReason::ToolUse);
+                } else {
+                    let next = {
+                        let answered = answered_c.lock().unwrap();
+                        questions.into_iter().find(|id| !answered.contains(id))
+                    };
+                    if let Some(qid) = next {
+                        answered_c.lock().unwrap().insert(qid);
+                        reply(
+                            sink,
+                            vec![call(
+                                &format!("ans_{qid}"),
+                                "answer",
+                                json!({ "question_id": qid, "text": format!("expert-answer-{qid}") }),
+                            )],
+                            StopReason::ToolUse,
+                        );
+                    } else {
+                        reply(sink, vec![call("ey_done", "yield", json!({ "result": "answered" }))], StopReason::ToolUse);
+                    }
+                }
+            }
+            "CallerA" | "CallerB" => {
+                match done.len() {
+                    // Turn 0 warms the shared prompt-cache prefix so turn 1 runs in parallel.
+                    0 => reply(sink, vec![call(&format!("warm_{who}"), "inbox", json!({ "wait_seconds": 0 }))], StopReason::ToolUse),
+                    1 => {
+                        // Synchronize both callers so they invoke `ask_agent` on finished `Expert` simultaneously.
+                        barrier_c.wait();
+                        reply(
+                            sink,
+                            vec![call(
+                                &format!("ask_{who}"),
+                                "ask_agent",
+                                json!({ "to": "Expert", "question": format!("question from {who}"), "timeout_seconds": 30 }),
+                            )],
+                            StopReason::ToolUse,
+                        );
+                    }
+                    _ => {
+                        let (_, ref answer_text, is_err) = done[1];
+                        let out = if is_err { format!("ERROR: {answer_text}") } else { format!("GOT: {answer_text}") };
+                        reply(sink, vec![call(&format!("y_{who}"), "yield", json!({ "result": out }))], StopReason::ToolUse);
+                    }
+                }
+            }
+            _ => match done.len() {
+                0 => reply(
+                    sink,
+                    vec![call(
+                        "t1",
+                        "task",
+                        json!({
+                            "context": "Phase 1",
+                            "blocking": true,
+                            "tasks": [{ "name": "Expert", "task": "analyze code" }]
+                        }),
+                    )],
+                    StopReason::ToolUse,
+                ),
+                1 => reply(
+                    sink,
+                    vec![call(
+                        "t2",
+                        "task",
+                        json!({
+                            "context": "Phase 2",
+                            "blocking": true,
+                            "tasks": [
+                                { "name": "CallerA", "task": "ask Expert A" },
+                                { "name": "CallerB", "task": "ask Expert B" }
+                            ]
+                        }),
+                    )],
+                    StopReason::ToolUse,
+                ),
+                _ => reply(sink, vec![text("Finished concurrent asks.")], StopReason::Stop),
+            },
+        }
+    };
+
+    let mut setup = Setup::new(respond);
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(TaskTool::new(&[], false)) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "run concurrent ask_agent test".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    let lead_last = h.requests().into_iter().rev().find(|ctx| !is_title(ctx) && bus_name(ctx).starts_with("Flock")).expect("lead request");
+    let (_, phase2_out, phase2_err) = &results(&lead_last)[1];
+    assert!(!phase2_err, "{phase2_out}");
+    assert!(!phase2_out.contains("ERROR:"), "neither caller may fail: {phase2_out}");
+    assert_eq!(phase2_out.matches("expert-answer-").count(), 2, "both callers must get Expert's answer: {phase2_out}");
+
+    // No subagent was ever clobbered to Failed in Registry.
+    for event in &h.seen {
+        if let Event::Subagents(list) = event {
+            for s in list {
+                assert!(!matches!(s.status, Status::Failed(_)), "unexpected Failed status in Registry: {s:?}");
+            }
+        }
+    }
+}

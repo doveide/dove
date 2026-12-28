@@ -954,3 +954,18 @@ fn ordered_merge_group_rechecks_abort_after_wait_turn_and_skips_merge() {
     let outcomes = group.outcomes();
     assert!(matches!(&outcomes[1].status, LaneMergeStatus::Unmerged { .. }), "{:?}", outcomes);
 }
+
+#[test]
+fn create_refuses_to_overwrite_active_live_worktree_with_different_case() {
+    let s = Scratch::repo();
+    let live = Isolation::create(&s.project(), &s.worktrees(), "Fix").unwrap();
+    edit(&live, "fix_work.txt", "live edits from Fix\n");
+
+    // Creating a second copy with a case-colliding name must refuse instead of
+    // removing `Fix`'s live worktree on case-insensitive filesystems (APFS/NTFS).
+    let err = Isolation::create(&s.project(), &s.worktrees(), "fix").map(|_| ()).unwrap_err();
+    assert!(err.contains("already has an active copy"), "{err}");
+    assert_eq!(fs::read_to_string(live.cwd().join("fix_work.txt")).unwrap(), "live edits from Fix\n");
+    assert!(matches!(live.finish(MergeMode::Patch, true), Merged::Clean { .. }));
+    assert_eq!(s.read("fix_work.txt"), "live edits from Fix\n");
+}
