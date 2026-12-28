@@ -11,6 +11,7 @@ use gpui_kit::*;
 
 use crate::{
     agents::AgentSession,
+    display_fmt::format_cost,
     kit::{Control as _, Role, role_icon},
     shell::popups::ShellPopups,
     theme::{Tokens, tokens},
@@ -22,7 +23,7 @@ use crate::{
 pub fn status_text(cx: &App) -> Option<SharedString> {
     let spent = super::today(cx);
     let unpriced = super::unpriced_today(cx);
-    let text = format!("{} today", super::usd(spent));
+    let text = format!("{} today", format_cost(spent));
     match unpriced {
         0 => (spent > 0.).then(|| text.into()),
         count => Some(format!("{text} · {}", super::not_priced(count)).into()),
@@ -65,7 +66,7 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
             .child(
                 div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(if muted { t.text_muted } else { t.text }).child(name),
             )
-            .child(div().flex_none().text_size(px(12.5)).text_color(if muted { t.text_muted } else { t.text }).child(super::usd(cost)))
+            .child(div().flex_none().text_size(px(12.5)).text_color(if muted { t.text_muted } else { t.text }).child(format_cost(cost)))
     };
     let mut rows: Vec<AnyElement> = tasks
         .iter()
@@ -114,7 +115,7 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
                                 .line_height(px(18.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.text)
-                                .child(format!("{} today", super::usd(spent))),
+                                .child(format!("{} today", format_cost(spent))),
                         )
                         .child(div().flex_1())
                         .children(limit.map(|limit| {
@@ -328,7 +329,7 @@ fn task_cost_card(session: &AgentSession, limit: Option<f64>, t: &Tokens, cx: &A
             .child(icon)
             .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(name))
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(model))
-            .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(super::usd(cost)))
+            .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(format_cost(cost)))
     });
     let share = limit.map_or(0., |limit| (total / limit).min(1.)) as f32;
     div()

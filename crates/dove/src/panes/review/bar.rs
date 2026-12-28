@@ -21,12 +21,6 @@ use crate::{
 /// The bar's height, under its hairline.
 const BAR_HEIGHT: f32 = 48.;
 
-/// "0:04", "12:30": how long since `since`.
-pub(crate) fn clock(since: std::time::Instant) -> String {
-    let seconds = since.elapsed().as_secs();
-    format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
 /// "1 comment", "2 comments".
 fn comments(count: usize) -> String {
     if count == 1 { "1 comment".to_string() } else { format!("{count} comments") }
@@ -79,7 +73,14 @@ impl ReviewThreads {
                     div().flex_none().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).child(format!("Sent {count} to {}", agent.name)),
                 )
                 .child(pill(pill_label, t.accent, &t))
-                .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(clock(*since)))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(crate::display_fmt::minute_clock(since.elapsed())),
+                )
                 .when(counts.to_check > 0, |this| this.child(pill(format!("{} to check", counts.to_check), t.warning, &t)))
         } else if counts.comments == 0 && drafts == 0 {
             h_flex()

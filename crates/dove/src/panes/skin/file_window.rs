@@ -10,8 +10,8 @@ use gpui_kit::*;
 
 use crate::{
     actions::CloseWindow,
-    chrome::top_strip::{caption_buttons, leading_inset},
     panes::{PaneDeps, file::FilePanel, file_icon},
+    shell::window_chrome::{caption_buttons, leading_inset, window_moves},
     theme::tokens,
     win_icon,
     workspace::window_options,
@@ -44,7 +44,7 @@ impl Render for FileWindow {
             .child(div().text_size(px(13.)).text_color(t.text_muted).child(self.project.clone()))
             .child(div().flex_1())
             .children(caption_buttons(window, cx, &t));
-        let bar = crate::chrome::top_strip::window_moves(bar, "dove-file-window-move", window, cx);
+        let bar = window_moves(bar, "dove-file-window-move", window, cx);
         // Its one file is its one pane: closing either closes the window
         // (the tab it came from keeps the file and its unsaved edits).
         v_flex()

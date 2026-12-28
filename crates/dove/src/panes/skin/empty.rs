@@ -137,13 +137,7 @@ fn recent_row(ix: usize, path: PathBuf, shown: PathBuf, workspace: &WeakEntity<W
 
 /// "2m", "1h", "3d": how long ago the file changed.
 fn age(modified: SystemTime) -> SharedString {
-    let secs = modified.elapsed().map_or(0, |elapsed| elapsed.as_secs());
-    match secs {
-        0..60 => "now".into(),
-        60..3600 => format!("{}m", secs / 60).into(),
-        3600..86_400 => format!("{}h", secs / 3600).into(),
-        _ => format!("{}d", secs / 86_400).into(),
-    }
+    crate::display_fmt::minute_age(modified.elapsed().unwrap_or_default()).into()
 }
 
 fn shortcut_row(

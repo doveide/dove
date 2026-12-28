@@ -92,8 +92,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   fit in the window, the projects scroll and the rest stays in view. A toast with Switch says when
   an agent in another project finishes or needs you. **All projects** shows every project
   live: approvals, agents' rings and progress, a finished agent's changes to review, recent
-  agent activity, builds, tests and spend, as Live / Grid / List. The open projects and the
-  shown one are restored on launch, every window's (settings from before projects open their
+  agent activity, builds, tests and spend, as Live / Grid / List. It uses the same top bar
+  as the project views. Choose a view tab to open it in the current project, or use
+  **Back to project** (Esc) to return to the last view. **Running agents** and **Project notices**
+  are in the dashboard header; the top-bar bell still opens the global inbox. The open projects
+  and the shown one are restored on launch, every window's (settings from before projects open their
   last folder); each keeps its own layout file. Ctrl+O opens a folder as a new project.
 - **Ctrl K** — the command field's dropdown under the top bar. Just opened, it lists what
   needs you (an agent's request, with Allow), where you were and what you run often. Typing

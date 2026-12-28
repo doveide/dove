@@ -16,8 +16,8 @@ use gpui_kit::*;
 
 use super::{GlobalIndicator, Who, card, who};
 use crate::{
-    chrome::agent_stack::flock_tile,
     desktop_dock::ring::{Sweep, ring},
+    kit::brand::flock_tile,
     theme::tokens,
 };
 

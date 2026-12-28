@@ -22,6 +22,7 @@ use gpui_kit::*;
 
 use super::{model, ui};
 use crate::{
+    display_fmt::{ago, seconds_since},
     kit::{self, Menu, MenuEvent, MenuItem},
     settings::registry::Page,
     theme::{Tokens, tokens, with_alpha},
@@ -465,7 +466,7 @@ impl StartScreen {
                         .w(px(90.))
                         .text_size(px(12.))
                         .text_color(t.text_muted)
-                        .child(row.opened.map(|opened| model::ago(opened, now)).unwrap_or_default()),
+                        .child(row.opened.map(|opened| ago(seconds_since(opened, now))).unwrap_or_default()),
                 )
                 .into_any_element()
         };

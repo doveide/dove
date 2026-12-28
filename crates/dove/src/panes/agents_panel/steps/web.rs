@@ -734,7 +734,7 @@ fn cost_label(cost: f64) -> Option<String> {
     } else if cost < 0.005 {
         Some("<$0.01".to_string())
     } else {
-        Some(format!("${cost:.2}"))
+        Some(crate::display_fmt::format_cost(cost))
     }
 }
 

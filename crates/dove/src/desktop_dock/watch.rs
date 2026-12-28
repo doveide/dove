@@ -14,8 +14,8 @@ use gpui_kit::*;
 
 use super::model::{AgentKey, AgentSnap, AgentState, ApprovalSnap, EditStamp};
 use crate::{
-    agents::{AgentSession, AgentStore},
-    chrome::{agent_stack::activity_line, workers},
+    agents::{AgentSession, AgentStore, workers},
+    kit::agent::activity_line,
     panes::agent::flock::plain_line,
 };
 

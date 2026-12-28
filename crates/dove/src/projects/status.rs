@@ -14,8 +14,8 @@ use gpui_kit::*;
 
 use super::model;
 use crate::{
-    agents::{AgentSession, AgentStore},
-    chrome::{agent_stack::activity_line, workers},
+    agents::{AgentSession, AgentStore, workers},
+    kit::agent::activity_line,
     panes::{build, tests as test_panes},
     project::Project,
     settings,

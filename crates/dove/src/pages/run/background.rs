@@ -591,17 +591,6 @@ fn port_owner(port: u16) -> Option<PortOwner> {
     })
 }
 
-/// "3 h", "12 min", "40 s": how long, coarsely.
-pub fn coarse(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    match secs {
-        0..60 => format!("{secs} s"),
-        60..3600 => format!("{} min", secs / 60),
-        3600..86400 => format!("{} h", secs / 3600),
-        _ => format!("{} d", secs / 86400),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,9 +645,11 @@ mod tests {
 
     #[test]
     fn durations_read_coarsely() {
-        assert_eq!(coarse(Duration::from_secs(3 * 3600 + 5)), "3 h");
-        assert_eq!(coarse(Duration::from_secs(150)), "2 min");
-        assert_eq!(coarse(Duration::from_secs(40)), "40 s");
+        use crate::display_fmt::coarse_elapsed;
+
+        assert_eq!(coarse_elapsed(Duration::from_secs(3 * 3600 + 5)), "3 h");
+        assert_eq!(coarse_elapsed(Duration::from_secs(150)), "2 min");
+        assert_eq!(coarse_elapsed(Duration::from_secs(40)), "40 s");
     }
 
     /// A task's card finds the servers its agents started whichever run of

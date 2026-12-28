@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Instant,
 };
 
 use gpui_kit::assets::IconName;
@@ -980,7 +979,8 @@ fn more_button(
                 for (path, at) in closed.into_iter().take(5) {
                     let name: SharedString = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
                     let workspace = workspace.clone();
-                    items.push(MenuItem::new(name).icon(IconName::RotateCcwClock).detail(ago(at)).on_select(move |window, cx| {
+                    let age = crate::display_fmt::compact_ago(at.elapsed());
+                    items.push(MenuItem::new(name).icon(IconName::RotateCcwClock).detail(age).on_select(move |window, cx| {
                         let path = path.clone();
                         let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
                     }));
@@ -1026,17 +1026,6 @@ fn parent_label(path: &Path, root: Option<&Path>) -> Option<SharedString> {
     let parent = path.parent()?;
     let parts: Vec<String> = parent.components().rev().take(2).map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
     (!parts.is_empty()).then(|| parts.into_iter().rev().collect::<Vec<_>>().join("/").into())
-}
-
-/// "2m ago", "just now".
-fn ago(at: Instant) -> SharedString {
-    let secs = at.elapsed().as_secs();
-    match secs {
-        0..60 => "just now".into(),
-        60..3600 => format!("{}m ago", secs / 60).into(),
-        3600..86_400 => format!("{}h ago", secs / 3600).into(),
-        _ => format!("{}d ago", secs / 86_400).into(),
-    }
 }
 
 /// The card under an agent's mark: who changed the file and what waits,

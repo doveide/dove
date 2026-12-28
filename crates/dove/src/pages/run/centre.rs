@@ -1004,8 +1004,8 @@ impl RunPage {
         };
         let name = program_name(program);
         let title = match super::program::ended_words(ended) {
-            Some(words) => format!("{name} crashed after {} ({words})", super::sidebar::long_age(after)),
-            None => format!("{name} crashed after {}", super::sidebar::long_age(after)),
+            Some(words) => format!("{name} crashed after {} ({words})", crate::display_fmt::coarse_elapsed(after)),
+            None => format!("{name} crashed after {}", crate::display_fmt::coarse_elapsed(after)),
         };
         let says = panic.as_ref().map(|panic| {
             let message = if panic.message.is_empty() { "it panicked".to_owned() } else { panic.message.to_string() };
@@ -1587,7 +1587,7 @@ impl RunPage {
         let program = self.program.read(cx);
         let reading = program.history.last().copied();
         let running_for = match program.phase() {
-            ProgramPhase::Running { started, .. } => Some(super::inspector::uptime(started.elapsed())),
+            ProgramPhase::Running { started, .. } => Some(crate::display_fmt::format_spaced_elapsed(started.elapsed())),
             _ => None,
         };
         give::RunSnapshot {

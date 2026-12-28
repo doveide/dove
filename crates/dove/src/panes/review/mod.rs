@@ -75,7 +75,6 @@ use crate::{
         diff_surface::{DiffSurface, HostLine, HostSlots, KeepEverything, LaneCell},
     },
 };
-pub(crate) use bar::clock;
 pub(crate) use card::{SPLIT_CODE, Tone, UNIFIED_CODE, action, badge};
 pub(crate) use doc::{DocEvent, ReviewDoc, agent_store, has_threads};
 use lanes::{LaneIndex, marker_line};

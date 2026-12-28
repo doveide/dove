@@ -481,11 +481,9 @@ pub(crate) fn tick_step(total: Duration) -> Duration {
 pub(crate) fn tick_label(duration: Duration) -> String {
     let secs = duration.as_secs();
     match secs {
-        0..60 => format!("{secs}s"),
         60..3600 if secs.is_multiple_of(60) => format!("{}m", secs / 60),
-        60..3600 => format!("{}m{:02}", secs / 60, secs % 60),
-        _ if secs.is_multiple_of(3600) => format!("{}h", secs / 3600),
-        _ => format!("{}h{:02}", secs / 3600, secs % 3600 / 60),
+        3600.. if secs.is_multiple_of(3600) => format!("{}h", secs / 3600),
+        _ => span_label(duration),
     }
 }
 
@@ -496,16 +494,6 @@ pub(crate) fn span_label(duration: Duration) -> String {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m{:02}", secs / 60, secs % 60),
         _ => format!("{}h{:02}", secs / 3600, secs % 3600 / 60),
-    }
-}
-
-/// `4m 12s`, `58s`, `1h 05m`: the working line's clock.
-pub(crate) fn clock_label(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
     }
 }
 
@@ -866,7 +854,7 @@ mod tests {
         assert_eq!(tick_label(Duration::from_secs(3900)), "1h05");
         assert_eq!(span_label(Duration::from_secs(182)), "3m02");
         assert_eq!(span_label(Duration::from_secs(58)), "58s");
-        assert_eq!(clock_label(Duration::from_secs(252)), "4m 12s");
+        assert_eq!(crate::display_fmt::format_spaced_elapsed(Duration::from_secs(252)), "4m 12s");
     }
 
     #[test]

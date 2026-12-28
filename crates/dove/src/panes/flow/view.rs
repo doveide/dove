@@ -14,8 +14,8 @@ use super::{
 };
 use crate::{
     agents::{AgentSession, is_running},
-    chrome::agent_stack::{agent_logo, session_color},
     github::board::{Check, CheckState, PrState},
+    kit::{agent::session_color, brand::agent_logo},
     panes::file_icon,
     theme::Tokens,
 };

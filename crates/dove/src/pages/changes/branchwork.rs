@@ -121,12 +121,12 @@ pub fn merged_when<Tz: chrono::TimeZone>(at: chrono::DateTime<chrono::Utc>, now:
 where
     Tz::Offset: std::fmt::Display,
 {
-    let (day, today) = (at.with_timezone(zone).date_naive(), now.with_timezone(zone).date_naive());
-    match (today - day).num_days() {
-        days if days <= 0 => model::ago((now - at).num_seconds()),
+    let local = at.with_timezone(zone);
+    match crate::display_fmt::calendar_days_between(&local, &now.with_timezone(zone)) {
+        0 => model::ago((now - at).num_seconds()),
         1 => "yesterday".into(),
-        days if days < 7 => at.with_timezone(zone).format("%a").to_string(),
-        _ => at.with_timezone(zone).format("%b %-d").to_string(),
+        days if days < 7 => local.format("%a").to_string(),
+        _ => local.format("%b %-d").to_string(),
     }
 }
 
@@ -640,7 +640,7 @@ impl ChangesPage {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(t.text_muted)
-                                    .child(format!("{} \u{b7} {files}", stash_age(now - stash.time))),
+                                    .child(format!("{} \u{b7} {files}", stash_age(now.saturating_sub(stash.time)))),
                             ),
                     )
                     .child(

@@ -14,6 +14,7 @@ use gpui_kit::*;
 
 use super::{Day, Entry, Kind, Pause};
 use crate::{
+    display_fmt::notification_time,
     kit::{Btn, Control as _, Menu, MenuEvent, MenuItem, menu_overlay},
     shell::popups::ShellPopups,
     theme::{Tokens, tokens, with_alpha},
@@ -76,9 +77,8 @@ fn open_menu(items: Vec<MenuItem>, position: Point<Pixels>, window: &mut Window,
 
 /// Settings › Notifications.
 pub fn open_settings(window: &mut Window, cx: &mut App) {
-    let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
-    window.defer(cx, move |window, cx| {
-        workspace.update(cx, |workspace, cx| workspace.open_settings_page(crate::settings::registry::Page::Notifications, window, cx));
+    crate::projects::with_shown_workspace(window, cx, |workspace, window, cx| {
+        workspace.open_settings_page(crate::settings::registry::Page::Notifications, window, cx);
     });
 }
 
@@ -461,7 +461,7 @@ fn row(
                         .when(!notice.detail.is_empty(), |this| {
                             this.child(div().min_w_0().truncate().text_color(t.text_muted).child(notice.detail.clone()))
                         })
-                        .child(div().flex_none().text_color(t.text_faint).child(format!("· {}", super::ago(entry.at, now)))),
+                        .child(div().flex_none().text_color(t.text_faint).child(format!("· {}", notification_time(entry.at, now)))),
                 )
                 .when(!actions.is_empty(), |this| this.child(div().flex().items_center().gap(px(6.)).pt(px(3.)).children(actions))),
         )

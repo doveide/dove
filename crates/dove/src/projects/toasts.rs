@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use super::{ProjectShell, avatar, dashboard::progress_bar};
 use crate::{
-    chrome::agent_stack::agent_logo,
+    kit::brand::agent_logo,
     motion,
     theme::{Tokens, tokens},
 };

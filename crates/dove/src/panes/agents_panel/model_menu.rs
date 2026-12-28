@@ -10,8 +10,7 @@ use dove_agents::{Item, Usage};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::chat::format_tokens;
-use crate::{ai::picker, theme::Tokens};
+use crate::{ai::picker, display_fmt::format_rounded_tokens, theme::Tokens};
 
 /// The model picker as the chat box opens it: over its model pill
 /// (`anchor`), its left edge 143px left of the pill's (33355 "Model
@@ -67,7 +66,7 @@ fn compaction_note(compact_at: Option<f32>, window_size: Option<u64>) -> String 
     match (compact_at, window_size) {
         (Some(at), Some(size)) if at.is_finite() && at > 0.0 && size > 0 => format!(
             "Auto-compacts around {}. Summarizes older turns into handoff notes; the plan, touched files and latest messages stay verbatim.",
-            format_tokens((size as f64 * f64::from(at)).round() as u64)
+            format_rounded_tokens((size as f64 * f64::from(at)).round() as u64)
         ),
         _ => "Summarizes older turns into handoff notes; the plan, touched files and latest messages stay verbatim.".to_owned(),
     }
@@ -90,7 +89,7 @@ impl<'a> ContextCard<'a> {
         let window_size = self.usage.context_window;
         let total = self.usage.context_tokens.or_else(|| Some((window_size? as f32 * used) as u64));
         let headline = match (total, window_size) {
-            (Some(total), Some(size)) => format!("{} of {}", format_tokens(total), format_tokens(size)),
+            (Some(total), Some(size)) => format!("{} of {}", format_rounded_tokens(total), format_rounded_tokens(size)),
             _ => format!("{}%", (used * 100.).round() as u32),
         };
         let filling = filling(&self.usage, self.items);
@@ -114,7 +113,7 @@ impl<'a> ContextCard<'a> {
                 .child(div().size(px(7.)).rounded_full().bg(*color))
                 .child(div().text_size(px(12.)).text_color(t.text).child(*label))
                 .child(div().flex_1())
-                .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format_tokens(*tokens))))
+                .child(div().text_size(px(12.)).text_color(t.text_muted).child(format_rounded_tokens(*tokens)))
         });
         let card = v_flex()
             .id("context-card")

@@ -4,29 +4,31 @@
 //! agent's changes to review, its latest agent activity, its build and
 //! tests, what it spent — and the quiet ones line up under Idle with "Open
 //! or clone a project". Live, Grid and List lay the same projects out
-//! differently. Clicking a project switches to it; the flight bar's
-//! project chip (or Esc) goes back to the shown one.
+//! differently. Clicking a project switches to it; Back to project (or
+//! Escape) returns to the currently selected project.
 
-use std::{path::PathBuf, rc::Rc};
+use std::path::PathBuf;
 
 use dove_agents::ApprovalKind;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{
+    Icon, h_flex,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
     ProjectShell, ProjectSwitcher, avatar,
-    model::{self, DashboardView},
+    model::DashboardView,
     status::{AgentRow, AgentState, ProjectStatus, secs_since},
 };
 use crate::{
-    actions::{CommandPalette, ShowAgents},
-    chrome::{
-        agent_stack::{AgentStack, AgentStackEvent, agent_logo, format_cost},
-        flight_bar::{BlockChip, ChipIcon, FlightBar, key_chip},
-        top_strip::{TopStrip, TopStripInfo},
-    },
+    actions::ShowAgents,
+    display_fmt::{ago, format_cost, seconds_since, short_ago},
+    kit::{Btn, brand::agent_logo},
+    project::{NoticeLevel, Project},
     theme::{Tokens, tokens},
 };
 
@@ -39,34 +41,15 @@ const IDLE_WIDTH: f32 = 290.;
 const IDLE_GAP: f32 = 10.;
 /// Activity rows on a card.
 const EVENTS: usize = 4;
-/// The chips of the dashboard's flight bar.
-const CHIP_ALL: u64 = 1;
-const CHIP_PROJECT: u64 = 2;
 
 pub struct Dashboard {
     shell: WeakEntity<ProjectShell>,
     focus_handle: FocusHandle,
-    agent_stack: Entity<AgentStack>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl Dashboard {
-    pub fn new(shell: WeakEntity<ProjectShell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let agent_stack = cx.new(AgentStack::new);
-        let subscriptions = vec![cx.subscribe_in(&agent_stack, window, |this, _, event: &AgentStackEvent, window, cx| {
-            if matches!(event, AgentStackEvent::Open { .. }) {
-                this.in_project(Box::new(ShowAgents), window, cx);
-            }
-        })];
-        Self { shell, focus_handle: cx.focus_handle(), agent_stack, _subscriptions: subscriptions }
-    }
-
-    /// Go back to the shown project and run `action` there.
-    fn in_project(&mut self, action: Box<dyn Action>, window: &mut Window, cx: &mut Context<Self>) {
-        let shell = self.shell.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = shell.update(cx, |shell, cx| shell.run_in_project(action, window, cx));
-        });
+    pub fn new(shell: WeakEntity<ProjectShell>, cx: &mut Context<Self>) -> Self {
+        Self { shell, focus_handle: cx.focus_handle() }
     }
 }
 
@@ -77,58 +60,19 @@ impl Focusable for Dashboard {
 }
 
 /// Switch to the project at `root` (open it when it is a recent one).
-fn go(shell: &WeakEntity<ProjectShell>, root: PathBuf, window: &mut Window, cx: &mut App) {
-    let shell = shell.clone();
-    window.defer(cx, move |window, cx| {
-        let _ = shell.update(cx, |shell, cx| match shell.set.position(&root) {
-            Some(ix) => shell.activate(ix, window, cx),
-            None => shell.open(root, window, cx),
-        });
-    });
-}
-
-/// Switch to the project at `root`, then do `then` in its workspace.
-fn in_project(
-    shell: &WeakEntity<ProjectShell>,
-    root: PathBuf,
-    window: &mut Window,
-    cx: &mut App,
-    then: impl FnOnce(&mut crate::workspace::Workspace, &mut Window, &mut Context<crate::workspace::Workspace>) + 'static,
-) {
-    let shell = shell.clone();
-    window.defer(cx, move |window, cx| {
-        let _ = shell.update(cx, |shell, cx| {
-            match shell.set.position(&root) {
-                Some(ix) => shell.activate(ix, window, cx),
-                None => shell.open(root, window, cx),
-            }
-            let workspace = shell.shown_workspace().clone();
-            workspace.update(cx, |workspace, cx| then(workspace, window, cx));
-        });
-    });
+fn go(root: PathBuf, window: &mut Window, cx: &mut App) {
+    super::open_project_content(root, window, cx, |_, _, _| {});
 }
 
 /// Switch to the project at `root` and open `session`'s block there.
-fn open_session(
-    shell: &WeakEntity<ProjectShell>,
-    root: PathBuf,
-    session: Entity<crate::agents::AgentSession>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    in_project(shell, root, window, cx, move |workspace, window, cx| workspace.open_session(session, window, cx));
+fn open_session(root: PathBuf, session: Entity<crate::agents::AgentSession>, window: &mut Window, cx: &mut App) {
+    super::open_project_content(root, window, cx, move |workspace, window, cx| workspace.open_session(session, window, cx));
 }
 
 /// Switch to the project at `root` and show `session`'s change in its
 /// Changes view, where it is reviewed.
-fn review_session(
-    shell: &WeakEntity<ProjectShell>,
-    root: PathBuf,
-    session: Entity<crate::agents::AgentSession>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    in_project(shell, root, window, cx, move |workspace, window, cx| {
+fn review_session(root: PathBuf, session: Entity<crate::agents::AgentSession>, window: &mut Window, cx: &mut App) {
+    super::open_project_content(root, window, cx, move |workspace, window, cx| {
         workspace.open_agent_changes(session, crate::changes::Who::Everyone, crate::changes::Span::Session, window, cx)
     });
 }
@@ -139,101 +83,38 @@ impl Render for Dashboard {
         let Some(shell) = self.shell.upgrade() else {
             return Empty.into_any_element();
         };
-        let (statuses, view, shown_ix, project) = {
-            let shell = shell.read(cx);
-            (shell.statuses.clone(), shell.view, shell.set.active(), shell.shown_project().clone())
-        };
-        let weak = self.shell.clone();
+        let shell = shell.read(cx);
+        let (statuses, view, shown_ix) = (&shell.statuses, shell.view, shell.set.active());
 
-        let strip = {
-            let project_ref = project.read(cx);
-            let (bell, clear) = (project.clone(), project.clone());
-            TopStrip::new(TopStripInfo {
-                crumbs: vec!["Projects".into()],
-                notices: project_ref.notices().to_vec(),
-                unread: project_ref.unread(),
-                on_bell: Rc::new(move |cx| bell.update(cx, |project, cx| project.mark_read(cx))),
-                on_clear: Rc::new(move |cx| clear.update(cx, |project, cx| project.clear_notices(cx))),
-                right: Vec::new(),
-                layout_buttons: false,
-            })
-        };
-
-        let bar_top = t.dock_bar_bottom + t.dock_bar_height;
-        let width = f32::from(window.viewport_size().width) - 2. * GUTTER;
+        let width = (f32::from(window.viewport_size().width) - 2. * GUTTER).max(0.);
         let body = match view {
-            DashboardView::Live => live(&statuses, shown_ix, width, &weak, &t, cx),
-            DashboardView::Grid => grid(&statuses, shown_ix, width, &weak, &t, cx),
-            DashboardView::List => list_view(&statuses, shown_ix, &weak, &t, cx),
+            DashboardView::Live => live(statuses, shown_ix, width, &t, cx),
+            DashboardView::Grid => grid(statuses, shown_ix, width, &t, cx),
+            DashboardView::List => list_view(statuses, shown_ix, &t, cx),
         };
 
-        let shown_name = statuses.get(shown_ix).map(|status| status.name.clone()).unwrap_or_default();
-        let bar = {
-            let chip = self.shell.clone();
-            let input = self.shell.clone();
-            FlightBar::new(vec![
-                BlockChip {
-                    id: EntityId::from(CHIP_ALL),
-                    icon: ChipIcon::Lucide(IconName::LayoutGrid),
-                    label: "All projects".into(),
-                    tooltip: None,
-                    active: true,
-                    badge: None,
-                    live: false,
-                    workers: Vec::new(),
-                },
-                BlockChip {
-                    id: EntityId::from(CHIP_PROJECT),
-                    icon: ChipIcon::Lucide(IconName::FolderOpen),
-                    label: shown_name.clone(),
-                    tooltip: Some(format!("Back to {shown_name}").into()),
-                    active: false,
-                    badge: None,
-                    live: false,
-                    workers: Vec::new(),
-                },
-            ])
-            .agents(Some(self.agent_stack.clone().into_any_element()))
-            .on_chip(move |id, _, _, window, cx| {
-                if id == EntityId::from(CHIP_PROJECT) {
-                    let shell = chip.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = shell.update(cx, |shell, cx| shell.toggle_dashboard(window, cx));
-                    });
-                }
-            })
-            .on_input(move |window, cx| {
-                let shell = input.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ = shell.update(cx, |shell, cx| shell.run_in_project(Box::new(CommandPalette), window, cx));
-                });
-            })
-        };
-
-        let summary = header_summary(&statuses);
-        let view_shell = self.shell.clone();
+        let summary = header_summary(statuses);
         let header = h_flex()
             .flex_none()
             .w_full()
             .h(px(44.))
             .gap(px(10.))
             .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Projects"))
-            .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(summary))
-            .child(div().flex_1())
-            .child(segmented(view, &view_shell, &t))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text_secondary).child(summary))
+            .child(segmented(view, &self.shell, &t))
+            .child(project_notices(shell.shown_project(), cx))
             .child(
-                h_flex()
-                    .id("dove-dashboard-switcher-keys")
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ProjectSwitcher), cx))
-                    .child(key_chip(crate::actions::secondary_name!(), &t))
-                    .child(key_chip("Shift", &t))
-                    .child(key_chip("Space", &t)),
+                Btn::new("dove-dashboard-running", "Running agents")
+                    .small()
+                    .icon(IconName::Bot)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowAgents), cx)),
+            )
+            .child(
+                Btn::new("dove-dashboard-back", "Back to project")
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(super::AllProjects), cx)),
             );
-
-        let under_bar = super::overlays(true, window, cx);
-        let over_bar = super::overlays(false, window, cx);
         div()
             .id("dove-dashboard")
             .key_context("DoveProjectsDashboard")
@@ -244,35 +125,55 @@ impl Render for Dashboard {
             .text_color(t.text)
             .font_family(t.ui_font.clone())
             .line_height(relative(1.21))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let sheet_open = this.shell.upgrade().is_some_and(|shell| shell.read(cx).picker_shown(cx));
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && !sheet_open {
-                    let shell = this.shell.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = shell.update(cx, |shell, cx| shell.toggle_dashboard(window, cx));
-                    });
-                }
-            }))
             .child(
-                v_flex().size_full().child(strip).child(
-                    v_flex()
-                        .id("dove-dashboard-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px(px(GUTTER))
-                        .pt(px(12.))
-                        .pb(bar_top + px(GUTTER))
-                        .gap(px(16.))
-                        .child(header)
-                        .child(body),
-                ),
+                v_flex()
+                    .id("dove-dashboard-body")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p(px(GUTTER))
+                    .pt(px(12.))
+                    .gap(px(16.))
+                    .child(header)
+                    .child(body),
             )
-            .children(under_bar)
-            .child(div().absolute().left_0().right_0().bottom(t.dock_bar_bottom).flex().justify_center().child(bar))
-            .children(over_bar)
             .into_any_element()
     }
+}
+
+/// The project's command notices are separate from the shell's global Inbox.
+fn project_notices(project: &Entity<Project>, cx: &App) -> impl IntoElement {
+    let unread = project.read(cx).unread();
+    let label = if unread == 0 { "Project notices".into() } else { format!("Project notices ({unread})") };
+    let project = project.clone();
+    Btn::new("dove-dashboard-project-notices", label).small().icon(IconName::Bell).dropdown_menu(move |menu, _, cx| {
+        project.update(cx, |project, cx| project.mark_read(cx));
+        let t = tokens(cx);
+        let mut menu = menu.min_w(px(320.)).max_h(px(400.)).scrollable(true);
+        let notices = project.read(cx).notices();
+        if notices.is_empty() {
+            return menu.label("No project notices");
+        }
+        for notice in notices.iter().rev() {
+            let (icon, color) = match notice.level {
+                NoticeLevel::Info => (IconName::Info, t.text_secondary),
+                NoticeLevel::Success => (IconName::CircleCheck, t.git_added),
+                NoticeLevel::Error => (IconName::CircleAlert, t.danger),
+            };
+            let text = notice.text.clone();
+            menu = menu.item(PopupMenuItem::element(move |_, _| {
+                h_flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .max_w(px(420.))
+                    .child(Icon::new(icon).size(px(14.)).text_color(color))
+                    .child(div().flex_1().min_w_0().whitespace_normal().child(text.clone()))
+            }));
+        }
+        let project = project.clone();
+        menu.separator().item(PopupMenuItem::new("Clear project notices").on_click(move |_, _, cx| {
+            project.update(cx, |project, cx| project.clear_notices(cx));
+        }))
+    })
 }
 
 /// "3 with agents running · 1 needs you · $7.88 today".
@@ -332,7 +233,7 @@ fn split(statuses: &[ProjectStatus], shown_ix: usize) -> (Vec<usize>, Vec<usize>
     (busy, idle)
 }
 
-fn live(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, width: f32, shell: &WeakEntity<ProjectShell>, t: &Tokens, cx: &App) -> AnyElement {
+fn live(statuses: &[ProjectStatus], shown_ix: usize, width: f32, t: &Tokens, cx: &App) -> AnyElement {
     let (busy, idle) = split(statuses, shown_ix);
     let columns = (((width + GUTTER) / (CARD_WIDTH + GUTTER)).floor() as usize).max(1);
     let card_width = ((width - GUTTER * (columns - 1) as f32) / columns as f32).max(280.);
@@ -345,13 +246,13 @@ fn live(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, width: f32, shell: &Wea
             row = h_flex().w_full().gap(px(GUTTER)).items_start();
             in_row = 0;
         }
-        row = row.child(card(&statuses[ix], shown_ix, card_width, shell, t, cx));
+        row = row.child(card(&statuses[ix], shown_ix, card_width, t, cx));
         in_row += 1;
     }
     // The idle projects take the rest of the last row, or a row of their own.
     let free = columns - in_row;
     let idle_width = if in_row > 0 && free > 0 { free as f32 * card_width + (free - 1) as f32 * GUTTER } else { width };
-    let idle_block = idle_section(statuses, &idle, idle_width, shell, t);
+    let idle_block = idle_section(statuses, &idle, idle_width, t);
     if in_row > 0 && free > 0 {
         row = row.child(idle_block);
         rows = rows.child(row);
@@ -364,7 +265,7 @@ fn live(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, width: f32, shell: &Wea
     rows.into_any_element()
 }
 
-fn idle_section(statuses: &[ProjectStatus], idle: &[usize], width: f32, shell: &WeakEntity<ProjectShell>, t: &Tokens) -> Div {
+fn idle_section(statuses: &[ProjectStatus], idle: &[usize], width: f32, t: &Tokens) -> Div {
     let per_row = (((width + IDLE_GAP) / (IDLE_WIDTH + IDLE_GAP)).floor() as usize).max(1);
     let tile_width = (width - IDLE_GAP * (per_row - 1) as f32) / per_row as f32;
     let mut section = v_flex().flex_none().w(px(width)).gap(px(8.));
@@ -372,7 +273,7 @@ fn idle_section(statuses: &[ProjectStatus], idle: &[usize], width: f32, shell: &
         section = section.child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child("Idle"));
         let mut grid = h_flex().w_full().flex_wrap().gap(px(IDLE_GAP));
         for ix in idle {
-            grid = grid.child(idle_tile(&statuses[*ix], tile_width, shell, t));
+            grid = grid.child(idle_tile(&statuses[*ix], tile_width, t));
         }
         section = section.child(grid);
     }
@@ -395,9 +296,8 @@ fn idle_section(statuses: &[ProjectStatus], idle: &[usize], width: f32, shell: &
     )
 }
 
-fn idle_tile(status: &ProjectStatus, width: f32, shell: &WeakEntity<ProjectShell>, t: &Tokens) -> impl IntoElement + use<> {
+fn idle_tile(status: &ProjectStatus, width: f32, t: &Tokens) -> impl IntoElement + use<> {
     let root = status.root.clone();
-    let shell = shell.clone();
     h_flex()
         .id(SharedString::from(format!("dove-dashboard-idle-{}", status.root.display())))
         .flex_none()
@@ -411,7 +311,7 @@ fn idle_tile(status: &ProjectStatus, width: f32, shell: &WeakEntity<ProjectShell
         .border_color(t.border)
         .cursor_pointer()
         .hover(|style| style.border_color(t.border_strong))
-        .on_click(move |_, window, cx| go(&shell, root.clone(), window, cx))
+        .on_click(move |_, window, cx| go(root.clone(), window, cx))
         .child(avatar::tile(status, 28., t))
         .child(
             v_flex()
@@ -427,20 +327,13 @@ fn idle_detail(status: &ProjectStatus) -> String {
         return "no blocks yet".into();
     }
     match status.last_change {
-        Some(when) => format!("idle · {}", model::ago(when, super::status::now_secs())),
+        Some(when) => format!("idle · {}", ago(seconds_since(when, super::status::now_secs()))),
         None => "idle".into(),
     }
 }
 
 /// A project's live card.
-fn card(
-    status: &ProjectStatus,
-    shown_ix: usize,
-    width: f32,
-    shell: &WeakEntity<ProjectShell>,
-    t: &Tokens,
-    cx: &App,
-) -> impl IntoElement + use<> {
+fn card(status: &ProjectStatus, shown_ix: usize, width: f32, t: &Tokens, cx: &App) -> impl IntoElement + use<> {
     let shown = status.open == Some(shown_ix);
     let needs = status.agents.iter().find(|agent| agent.approval.is_some()).cloned();
     let (border, border_width, shadow) = if needs.is_some() {
@@ -451,7 +344,6 @@ fn card(
         (t.border_strong, 1., t.drop_shadow(6., 16., 0x66))
     };
     let root = status.root.clone();
-    let click_shell = shell.clone();
     let mut card = v_flex()
         .id(SharedString::from(format!("dove-dashboard-card-{}", status.root.display())))
         .flex_none()
@@ -467,11 +359,11 @@ fn card(
         .shadow(vec![shadow])
         .overflow_hidden()
         .cursor_pointer()
-        .on_click(move |_, window, cx| go(&click_shell, root.clone(), window, cx))
+        .on_click(move |_, window, cx| go(root.clone(), window, cx))
         .child(card_header(status, shown, t));
 
     if let Some(agent) = needs {
-        card = card.children(approval_block(status, &agent, shell, t));
+        card = card.children(approval_block(status, &agent, t));
         card = card.children(status.agents.iter().filter(|agent| agent.state.is_running()).take(3).map(|agent| progress_row(agent, t)));
     } else if !status.agents.is_empty() {
         card = card.child(
@@ -484,7 +376,7 @@ fn card(
     if status.running == 0
         && let Some(done) = status.agents.iter().find(|agent| agent.state == AgentState::Done && agent.changes.0 > 0)
     {
-        card = card.child(done_block(status, done, shell, t));
+        card = card.child(done_block(status, done, t));
     }
     card = card.children(build_line(status, t));
     for (ix, event) in status.events.iter().take(EVENTS).enumerate() {
@@ -516,14 +408,14 @@ fn card(
                         .font_family(t.mono_font.clone())
                         .text_size(px(11.))
                         .text_color(t.line_number)
-                        .child(model::short_ago(secs_since(event.time))),
+                        .child(short_ago(std::time::Duration::from_secs(secs_since(event.time)))),
                 ),
         );
     }
     if status.agents.is_empty() && status.events.is_empty() {
-        card = card.child(div().text_size(px(12.)).text_color(t.text_muted).child("No agents here yet. Start one from the flight bar."));
+        card = card.child(div().text_size(px(12.)).text_color(t.text_muted).child("No agents here yet. Start one in the Agents view."));
     }
-    card.child(div().flex_1()).child(card_footer(status, shown, shell, t))
+    card.child(div().flex_1()).child(card_footer(status, shown, t))
 }
 
 fn card_header(status: &ProjectStatus, shown: bool, t: &Tokens) -> Div {
@@ -586,10 +478,10 @@ fn rings_label(status: &ProjectStatus) -> String {
     format!("{count} {noun} · {state}")
 }
 
-fn approval_block(status: &ProjectStatus, agent: &AgentRow, shell: &WeakEntity<ProjectShell>, t: &Tokens) -> Option<Div> {
+fn approval_block(status: &ProjectStatus, agent: &AgentRow, t: &Tokens) -> Option<Div> {
     let approval = agent.approval.clone()?;
     let (deny, allow) = (agent.clone(), agent.clone());
-    let (open_shell, root, session) = (shell.clone(), status.root.clone(), agent.session.clone());
+    let (root, session) = (status.root.clone(), agent.session.clone());
     // Dark ink on the amber button in Dusk, as in the frame; light in Ivory.
     let on_warning = if t.dark { t.raised_bg } else { t.on_primary };
     Some(
@@ -638,7 +530,7 @@ fn approval_block(status: &ProjectStatus, agent: &AgentRow, shell: &WeakEntity<P
                     .child(avatar::button("dove-dashboard-open", "Open", t.raised_bg, t.text, None, false, t).on_click(
                         move |_, window, cx| {
                             cx.stop_propagation();
-                            open_session(&open_shell, root.clone(), session.clone(), window, cx);
+                            open_session(root.clone(), session.clone(), window, cx);
                         },
                     ))
                     .child(div().flex_1())
@@ -682,9 +574,9 @@ fn progress_row(agent: &AgentRow, t: &Tokens) -> Div {
         )
 }
 
-fn done_block(status: &ProjectStatus, agent: &AgentRow, shell: &WeakEntity<ProjectShell>, t: &Tokens) -> Div {
+fn done_block(status: &ProjectStatus, agent: &AgentRow, t: &Tokens) -> Div {
     let (files, added, removed) = agent.changes;
-    let (shell, root, session) = (shell.clone(), status.root.clone(), agent.session.clone());
+    let (root, session) = (status.root.clone(), agent.session.clone());
     v_flex()
         .flex_none()
         .w_full()
@@ -710,7 +602,7 @@ fn done_block(status: &ProjectStatus, agent: &AgentRow, shell: &WeakEntity<Proje
         .child(h_flex().w_full().child(div().flex_1()).child(
             avatar::button("dove-dashboard-review", "Review diff", t.raised_bg, t.text, None, false, t).on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                review_session(&shell, root.clone(), session.clone(), window, cx);
+                review_session(root.clone(), session.clone(), window, cx);
             }),
         ))
 }
@@ -745,7 +637,7 @@ fn build_line(status: &ProjectStatus, t: &Tokens) -> Option<Div> {
     any.then_some(row)
 }
 
-fn card_footer(status: &ProjectStatus, shown: bool, shell: &WeakEntity<ProjectShell>, t: &Tokens) -> Div {
+fn card_footer(status: &ProjectStatus, shown: bool, t: &Tokens) -> Div {
     let left = if status.unseen > 0 && !shown {
         let finished = status
             .agents
@@ -761,7 +653,6 @@ fn card_footer(status: &ProjectStatus, shown: bool, shell: &WeakEntity<ProjectSh
         div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} today", format_cost(status.cost_today)))
     };
     let root = status.root.clone();
-    let shell = shell.clone();
     h_flex().flex_none().w_full().child(left).child(div().flex_1()).child(if shown {
         div().text_size(px(11.5)).text_color(t.accent).child("current").into_any_element()
     } else {
@@ -776,14 +667,14 @@ fn card_footer(status: &ProjectStatus, shown: bool, shell: &WeakEntity<ProjectSh
         )
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            go(&shell, root.clone(), window, cx);
+            go(root.clone(), window, cx);
         })
         .into_any_element()
     })
 }
 
 /// Grid: every project as a compact card.
-fn grid(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, width: f32, shell: &WeakEntity<ProjectShell>, t: &Tokens, cx: &App) -> AnyElement {
+fn grid(statuses: &[ProjectStatus], shown_ix: usize, width: f32, t: &Tokens, cx: &App) -> AnyElement {
     let per_row = (((width + IDLE_GAP) / (IDLE_WIDTH + IDLE_GAP)).floor() as usize).max(1);
     let tile_width = (width - IDLE_GAP * (per_row - 1) as f32) / per_row as f32;
     let (mut order, idle) = split(statuses, shown_ix);
@@ -792,7 +683,6 @@ fn grid(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, width: f32, shell: &Wea
     for ix in order {
         let status = &statuses[ix];
         let root = status.root.clone();
-        let click = shell.clone();
         let shown = status.open == Some(shown_ix);
         grid = grid.child(
             v_flex()
@@ -814,7 +704,7 @@ fn grid(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, width: f32, shell: &Wea
                     t.border
                 })
                 .cursor_pointer()
-                .on_click(move |_, window, cx| go(&click, root.clone(), window, cx))
+                .on_click(move |_, window, cx| go(root.clone(), window, cx))
                 .child(
                     h_flex()
                         .gap(px(10.))
@@ -855,14 +745,13 @@ fn grid(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, width: f32, shell: &Wea
 }
 
 /// List: one row per project.
-fn list_view(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, shell: &WeakEntity<ProjectShell>, t: &Tokens, cx: &App) -> AnyElement {
+fn list_view(statuses: &[ProjectStatus], shown_ix: usize, t: &Tokens, cx: &App) -> AnyElement {
     let (mut order, idle) = split(statuses, shown_ix);
     order.extend(idle);
     let mut list = v_flex().w_full().gap(px(2.));
     for ix in order {
         let status = &statuses[ix];
         let root = status.root.clone();
-        let click = shell.clone();
         list = list.child(
             h_flex()
                 .id(SharedString::from(format!("dove-dashboard-row-{}", status.root.display())))
@@ -874,7 +763,7 @@ fn list_view(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, shell: &WeakEntity
                 .when(status.needs_you > 0, |row| row.bg(t.warning.opacity(0.08)))
                 .cursor_pointer()
                 .hover(|style| style.bg(t.hover_bg))
-                .on_click(move |_, window, cx| go(&click, root.clone(), window, cx))
+                .on_click(move |_, window, cx| go(root.clone(), window, cx))
                 .child(avatar::tile_with_badge(status, 28., 18., t.panel_bg, t))
                 .child(
                     div()

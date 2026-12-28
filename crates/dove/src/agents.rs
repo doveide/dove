@@ -20,13 +20,14 @@
 
 mod delivery;
 mod flow_view;
+pub(crate) mod workers;
 
 pub use delivery::Route;
 #[cfg(test)]
 pub use delivery::{Delivery, Sent};
 #[cfg(test)]
 pub use flow_view::Finished;
-pub use flow_view::{FlowView, RunView, clock, usd};
+pub use flow_view::{FlowView, RunView, usd};
 
 use delivery::Deliveries;
 
@@ -98,7 +99,7 @@ pub enum AgentStoreEvent {
     Changed,
     /// A session did something worth surfacing (a tool started or ended, it
     /// asked for approval, a turn ended). It is now first in its group.
-    Activity(EntityId),
+    Activity,
     /// A saved chat was deleted from the chat history (its open session,
     /// if any, closed with it): lists of chats read them again.
     ChatDeleted,
@@ -240,10 +241,10 @@ impl AgentStore {
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
         let session = cx.new(|cx| AgentSession::new_acp(agent.clone(), cwd, model, cx));
-        let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| {
+        let subscription = cx.subscribe(&session, |this, _, event: &AgentSessionEvent, cx| {
             if matches!(event, AgentSessionEvent::Activity | AgentSessionEvent::NeedsYouChanged | AgentSessionEvent::StatusChanged) {
                 this.sort_sessions(cx);
-                cx.emit(AgentStoreEvent::Activity(session.entity_id()));
+                cx.emit(AgentStoreEvent::Activity);
                 cx.notify();
             }
         });
@@ -437,11 +438,11 @@ impl AgentStore {
             session.resumes_itself = resumes_itself;
             session
         });
-        let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| {
+        let subscription = cx.subscribe(&session, |this, _, event: &AgentSessionEvent, cx| {
             match event {
                 AgentSessionEvent::Activity => {
                     this.sort_sessions(cx);
-                    cx.emit(AgentStoreEvent::Activity(session.entity_id()));
+                    cx.emit(AgentStoreEvent::Activity);
                     cx.notify();
                 }
                 AgentSessionEvent::NeedsYouChanged => {

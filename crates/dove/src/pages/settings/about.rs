@@ -98,9 +98,7 @@ fn external(url: &'static str, cx: &mut App) -> AnyElement {
 
 /// "checked 2 hours ago".
 fn checked_ago(checked: SystemTime) -> String {
-    let secs = SystemTime::now().duration_since(checked).map_or(0, |elapsed| elapsed.as_secs() as i64);
-    let now = crate::projects::status::now_secs();
-    crate::projects::model::ago(now - secs, now)
+    crate::display_fmt::ago(checked.elapsed().unwrap_or_default())
 }
 
 /// The update line under the version: what the last check or install attempt found.

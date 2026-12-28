@@ -111,7 +111,7 @@ pub fn init(cx: &mut App) {
     look(cx);
     let store = AgentStore::global(cx);
     let store_sub = cx.subscribe(&store, |_, event: &AgentStoreEvent, cx| {
-        if matches!(event, AgentStoreEvent::Changed | AgentStoreEvent::Activity(_)) {
+        if matches!(event, AgentStoreEvent::Changed | AgentStoreEvent::Activity) {
             schedule_look(cx);
         }
     });

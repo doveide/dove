@@ -10,10 +10,10 @@ use serde_json::json;
 
 use crate::{
     actions::{DecreaseTextSize, IncreaseTextSize, ResetTextSize},
-    chrome::top_strip,
     panes::skin::file_window::FileWindow,
     projects::ProjectShell,
     settings::store::{self, Changed, Scope},
+    shell::window_chrome,
 };
 
 /// The setting (declared on the Appearance page).
@@ -77,7 +77,7 @@ pub fn apply_all(cx: &mut App) {
 /// strip at that size.
 fn apply(window: &mut Window, zoom: f32, cx: &mut App) {
     window.set_ui_zoom(zoom, cx);
-    top_strip::place_window_buttons(window);
+    window_chrome::place_window_buttons(window);
 }
 
 /// Each new window whose root is a `V` opens at the size and follows it.

@@ -15,8 +15,8 @@ use serde_json::Value;
 use super::rows;
 use crate::kit;
 use crate::{
+    display_fmt::{ago, seconds_since},
     panes::PaneDeps,
-    projects::model::ago,
     settings::{
         registry::{Choice, Control, Def, Page, PageDef, Setting},
         store::{self, RowCx, Scope},
@@ -162,7 +162,11 @@ fn project_list(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .children(projects.into_iter().enumerate().map(|(ix, (path, opened))| {
             let current = shown.as_deref().is_some_and(|shown| same_path(shown, &path));
             let name = rows::project_name(&path);
-            let when = if current { "now".to_string() } else { opened.map_or_else(|| "open".to_string(), |opened| ago(opened, now)) };
+            let when = if current {
+                "now".to_string()
+            } else {
+                opened.map_or_else(|| "open".to_string(), |opened| ago(seconds_since(opened, now)))
+            };
             let place = crate::panes::home_relative(&path);
             let changes = store::project_values(&path).len();
             let open_path = path.clone();

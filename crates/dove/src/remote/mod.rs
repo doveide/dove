@@ -496,27 +496,13 @@ impl SessionGroup {
             return format!("{blocks} · idle").into();
         }
         let up = Duration::from_millis(now_ms.saturating_sub(self.started_ms));
-        format!("{blocks} · up {}", format_age(up)).into()
-    }
-}
-
-/// "45 s", "12 min", "5 h", "3 d".
-pub(crate) fn format_age(age: Duration) -> String {
-    let secs = age.as_secs();
-    if secs < 60 {
-        format!("{secs} s")
-    } else if secs < 3600 {
-        format!("{} min", secs / 60)
-    } else if secs < 86_400 {
-        format!("{} h", secs / 3600)
-    } else {
-        format!("{} d", secs / 86_400)
+        format!("{blocks} · up {}", crate::display_fmt::coarse_elapsed(up)).into()
     }
 }
 
 /// "2.1 s", "48 s", "3 min", "2 h", "4 d".
 pub(crate) fn format_offline(offline: Duration) -> String {
-    if offline < Duration::from_secs(10) { format!("{:.1} s", offline.as_secs_f64()) } else { format_age(offline) }
+    if offline < Duration::from_secs(10) { format!("{:.1} s", offline.as_secs_f64()) } else { crate::display_fmt::coarse_elapsed(offline) }
 }
 
 /// The icon a host is drawn with.
@@ -794,7 +780,7 @@ mod tests {
         assert_eq!(format_offline(Duration::from_millis(2_100)), "2.1 s");
         assert_eq!(format_offline(Duration::from_secs(48)), "48 s");
         assert_eq!(format_offline(Duration::from_secs(185)), "3 min");
-        assert_eq!(format_age(Duration::from_secs(7_300)), "2 h");
+        assert_eq!(format_offline(Duration::from_secs(7_300)), "2 h");
     }
 
     #[test]

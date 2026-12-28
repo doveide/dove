@@ -37,7 +37,7 @@ use super::{
     models, ui,
 };
 use crate::{
-    chrome::flight_bar::bounds_probe,
+    kit::bounds::bounds_probe,
     tasks::{self, ModelChoice},
     theme::{Tokens, tokens, with_alpha},
 };

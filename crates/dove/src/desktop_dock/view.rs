@@ -39,7 +39,8 @@ use super::{
 use crate::panes::agent::composer::{Composer, ComposerDeps, ComposerEvent, SteerBox};
 use crate::{
     agents::AgentStore,
-    chrome::agent_stack::{agent_logo, format_cost, format_elapsed},
+    display_fmt::{format_cost, format_elapsed},
+    kit::brand::agent_logo,
     motion,
     panes::PaneDeps,
     theme::{Tokens, tokens},
@@ -1280,7 +1281,7 @@ impl DockView {
             ))
         };
         let age = self.approvals_seen.get(&question.id).map(|seen| seen.elapsed()).unwrap_or_default();
-        let age: SharedString = if age < Duration::from_secs(60) { "now".into() } else { format_elapsed(age) };
+        let age: SharedString = if age < Duration::from_secs(60) { "now".into() } else { format_elapsed(age).into() };
         let title: SharedString = if toast { format!("{} needs you", snap.label).into() } else { question.title.clone() };
         let detail = if toast { Some(question.notice()) } else { question.detail.clone() };
         let header = h_flex()
@@ -1400,7 +1401,7 @@ impl DockView {
         let hover = t.text.opacity(0.05);
         let second = match snap.progress {
             Some(progress) => model::percent(progress),
-            None => snap.elapsed.map(format_elapsed).unwrap_or_default(),
+            None => snap.elapsed.map(format_elapsed).unwrap_or_default().into(),
         };
         h_flex()
             .id(("dock-row", ix))
@@ -1465,7 +1466,7 @@ impl DockView {
             sub.push(branch.to_string());
         }
         sub.push(format!("{agents} {}", plural(agents, "agent")));
-        sub.push(format_cost(model.cost).to_string());
+        sub.push(format_cost(model.cost));
         let header = h_flex()
             .w_full()
             .gap(px(8. * k))

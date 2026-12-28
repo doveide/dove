@@ -22,15 +22,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    Orchestration, WORKERS_PANEL, WorkerView, dump, files_label, header_title,
+    Orchestration, WORKERS_PANEL, WorkerView, files_label, header_title,
     model::{self, CARD_W, NODE_H, NODE_W, Phase, Progress},
-    phase_color, remove_later,
+    phase_color,
 };
 use crate::{
     agents::AgentSession,
-    chrome::agent_stack::{flock_logo, format_cost},
+    display_fmt::{format_cost, format_spaced_elapsed},
+    kit::brand::flock_logo,
     motion,
-    panes::{PaneDeps, SELECT_EASE, ease, ease_id, mix},
+    panes::{PaneDeps, SELECT_EASE, common::remove_later, ease, ease_id, mix},
     theme::{Tokens, tokens},
 };
 
@@ -144,7 +145,7 @@ impl WorkersPanel {
                         }
                         parts.push(format!("{edits} edited"));
                         if let Some(cost) = cost {
-                            parts.push(cost.to_string());
+                            parts.push(cost);
                         }
                         parts.join(" · ")
                     }
@@ -405,7 +406,7 @@ impl WorkersPanel {
                 )
         });
         let now_line = running.then(|| div().absolute().top_0().bottom_0().right(px(0.)).w(px(1.5)).bg(t.accent.opacity(0.7)));
-        let total = model::clock_label(timeline.total);
+        let total = format_spaced_elapsed(timeline.total);
         v_flex()
             .w_full()
             .p(px(10.))
@@ -682,7 +683,7 @@ impl BasePanel for WorkersPanel {
     }
 
     fn dump(&self, _: &App) -> PanelState {
-        dump(WORKERS_PANEL)
+        PanelState::new(WORKERS_PANEL)
     }
 }
 

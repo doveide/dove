@@ -26,18 +26,18 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    NEEDS_PANEL, Orchestration, action_button, avatar_of, dump, files_label, header_title,
+    NEEDS_PANEL, Orchestration, avatar_of, files_label, header_title,
     model::{self, Need},
-    remove_later,
 };
 use crate::{
     agents::AgentSession,
     changes::ChangeSet,
-    chrome::agent_stack::agent_logo,
+    kit::{brand::agent_logo, panel::action_button},
     motion,
     panes::{
         PaneDeps,
         agent::composer::{Composer, ComposerDeps, ComposerEvent, SteerBox},
+        common::remove_later,
     },
     theme::{Tokens, tokens},
 };
@@ -764,7 +764,7 @@ impl BasePanel for NeedsPanel {
     }
 
     fn dump(&self, _: &App) -> PanelState {
-        dump(NEEDS_PANEL)
+        PanelState::new(NEEDS_PANEL)
     }
 }
 

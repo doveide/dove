@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
     agents::AgentSession,
+    display_fmt::format_spaced_elapsed,
     kit::{Btn, Control as _, MenuItem, Role},
     panes::debug::{
         self as debugger,
@@ -1055,7 +1056,7 @@ impl RunPage {
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Running"))
             .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(format!("pid {pid}")))
             .child(div().flex_1())
-            .child(div().text_size(px(12.)).text_color(t.text_muted).child(uptime(started.elapsed())));
+            .child(div().text_size(px(12.)).text_color(t.text_muted).child(format_spaced_elapsed(started.elapsed())));
         let cpu: Vec<f32> = history.readings.iter().map(|reading| reading.cpu).collect();
         let memory: Vec<f32> = history.readings.iter().map(|reading| reading.memory as f32).collect();
         let stat = |label: &'static str, value: String, values: Vec<f32>, color: Hsla, floor: f32| {
@@ -1281,16 +1282,6 @@ fn live_tasks(cx: &App) -> Vec<(Entity<AgentSession>, Role)> {
         .collect()
 }
 
-/// "2m 14s", "45s", "1h 03m".
-pub(crate) fn uptime(elapsed: Duration) -> String {
-    let secs = elapsed.as_secs();
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        _ => format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60),
-    }
-}
-
 /// `spawn::{closure}` for `dove_git::gutter::GutterWatcher::spawn::{{closure}}`:
 /// the function and what it is in, without the module path. Generic
 /// arguments are left out, and a closure reads `{closure}` however the
@@ -1454,9 +1445,9 @@ mod tests {
 
     #[test]
     fn uptime_reads_like_a_clock() {
-        assert_eq!(uptime(Duration::from_secs(134)), "2m 14s");
-        assert_eq!(uptime(Duration::from_secs(45)), "45s");
-        assert_eq!(uptime(Duration::from_secs(3780)), "1h 03m");
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(134)), "2m 14s");
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(45)), "45s");
+        assert_eq!(format_spaced_elapsed(Duration::from_secs(3780)), "1h 03m");
     }
 
     #[test]

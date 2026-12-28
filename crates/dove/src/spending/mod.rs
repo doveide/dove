@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    display_fmt::format_cost,
     notify::{self, Kind, Notice},
     settings::store::{self, Scope},
 };
@@ -662,11 +663,6 @@ fn merge_live_tasks(
     tasks
 }
 
-/// Dollars with cents: "$3.12".
-pub fn usd(amount: f64) -> String {
-    format!("${:.2}", amount + 0.)
-}
-
 /// Dollars as a limit reads: "$5", "$2.50".
 pub fn usd_short(amount: f64) -> String {
     format!("${}", crate::ai::budget::money(amount))
@@ -690,7 +686,7 @@ pub fn check(cx: &mut App) {
             notify::post(
                 Notice::new(Kind::Spending, "spend:limit", format!("Today's {} limit is reached", usd_short(limit)))
                     .detail(detail)
-                    .note(format!("{} spent today. {}.", usd(spent), detail))
+                    .note(format!("{} spent today. {}.", format_cost(spent), detail))
                     .open(page::open)
                     .action("Raise for today", |_, cx| raise_for_today(cx)),
                 cx,
@@ -698,7 +694,7 @@ pub fn check(cx: &mut App) {
         } else if spent >= warn && spent < limit && !warned && warn_at < 100 {
             cx.global_mut::<Spend>().warned = Some(today_date);
             notify::post(
-                Notice::new(Kind::Spending, "spend:warn", format!("{} of today's {} used", usd(spent), usd_short(limit)))
+                Notice::new(Kind::Spending, "spend:warn", format!("{} of today's {} used", format_cost(spent), usd_short(limit)))
                     .detail("Spending")
                     .note(format!(
                         "Agents keep going. They'll {} at {}.",
@@ -881,6 +877,17 @@ mod tests {
         assert_eq!(flows[1].tasks, 2);
         assert_eq!(breakdown(&uses, today, By::Projects)[0].name, "dove");
         assert_eq!(project_name("/code/dove/.dove/worktrees/task-1"), "dove");
+    }
+
+    #[test]
+    fn half_cent_cost_agrees_with_session_chip() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let uses = [used(10, "a", None, "opus", 0.125)];
+        let lines = breakdown(&uses, today, By::Models);
+        assert_eq!(page::breakdown_cost(&lines[0]).as_ref(), "$0.13");
+        assert_eq!(crate::tasks::spent(std::time::Duration::from_secs(600), Some(0.125)), "10m · $0.13");
+        assert_eq!(format_cost(-0.125), "$-0.13");
+        assert_eq!(format_cost(-0.0), "$0.00");
     }
 
     #[test]

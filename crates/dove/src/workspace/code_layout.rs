@@ -279,6 +279,7 @@ impl Workspace {
     /// Show the Code view's agents panel (made and placed if there is none,
     /// shown if hidden) and give it back.
     pub(crate) fn reveal_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<AgentsPanel>> {
+        crate::projects::leave_start(self.weak.entity_id(), cx);
         self.enter_code(window, cx);
         if !self.code_layout.agents_panel {
             self.toggle_agents_panel(window, cx);

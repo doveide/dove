@@ -2579,7 +2579,7 @@ fn task_state(task: &TaskSummary) -> String {
 /// "today", "yesterday", "3 days ago", "last week", "3 weeks ago": how long
 /// before `now` something `elapsed` ago was, in calendar days.
 fn when<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, elapsed: Duration) -> String {
-    let days = crate::pages::changes::gitkit::days_back_from(now, elapsed.as_secs() as i64);
+    let days = crate::display_fmt::calendar_days_ago(now, Duration::from_secs(elapsed.as_secs()));
     match days {
         0 => "today".into(),
         1 => "yesterday".into(),

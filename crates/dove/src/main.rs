@@ -34,6 +34,7 @@ mod commands;
 mod crash;
 mod desktop_dock;
 mod diagram;
+mod display_fmt;
 mod driving;
 mod elevate;
 mod first_run;

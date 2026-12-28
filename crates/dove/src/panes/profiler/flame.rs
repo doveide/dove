@@ -39,7 +39,7 @@ use gpui_kit::*;
 
 use super::{Loaded, Mode, Phase, Profiler, Request, View, store};
 use crate::{
-    chrome::flight_bar::bounds_probe,
+    kit::bounds::bounds_probe,
     motion,
     panes::{PaneDeps, SELECT_EASE, build, ease, ease_id, mix, problems::tile},
     theme::{Tokens, tokens},

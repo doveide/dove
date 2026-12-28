@@ -40,17 +40,18 @@ use dove_agent::isolation::{self, HeldMerge, MergeMode};
 use dove_agents::{Attachment, Command, Status, Subagent};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon,
-    dock::{PanelState, panel_handle, register_panel},
+    dock::{panel_handle, register_panel},
     h_flex,
 };
 use gpui_kit::*;
 
 use crate::{
     agents::{AgentSession, AgentSessionEvent, AgentStore, is_running},
-    chrome::agent_stack::flock_logo,
+    flow_editor::run_view::{FLOW_PANEL, FlowRunPanel},
+    kit::{brand::flock_logo, panel::header_tile},
     panes::{PaneDeps, Tool, Tools},
     project::NoticeLevel,
+    settings::review_hold::{HOLD_REVIEW, holding_for_review, save_hold_review},
     theme::Tokens,
     workspace::notify,
 };
@@ -60,8 +61,6 @@ use model::{Held, Phase, Steered};
 pub const LEAD_PANEL: &str = "dove.orchestration.lead";
 pub const WORKERS_PANEL: &str = "dove.orchestration.workers";
 pub const NEEDS_PANEL: &str = "dove.orchestration.needs";
-/// The live run of the session's Flock flow (`flow_editor::run_view`).
-pub const FLOW_PANEL: &str = "dove.orchestration.flow";
 
 /// Clocks and live bars redraw this often while anything runs.
 const TICK: Duration = Duration::from_secs(1);
@@ -594,20 +593,7 @@ pub fn register(cx: &mut App) {
     });
     register_panel(cx, FLOW_PANEL, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
-        panel_handle(cx.new(|cx| crate::flow_editor::run_view::FlowRunPanel::new(deps, None, window, cx)))
-    });
-}
-
-/// A block's saved state: only its kind (it removes itself when restored).
-pub(crate) fn dump(name: &'static str) -> PanelState {
-    PanelState::new(name)
-}
-
-/// Remove `panel` from the dock once the current update is through.
-pub(crate) fn remove_later<P: gpui_kit::component::dock::Panel>(deps: &PaneDeps, panel: Entity<P>, window: &mut Window, cx: &mut App) {
-    let workspace = deps.workspace.clone();
-    window.defer(cx, move |window, cx| {
-        let _ = workspace.update(cx, |workspace, cx| workspace.remove_panel(panel, window, cx));
+        panel_handle(cx.new(|cx| FlowRunPanel::new(deps, None, window, cx)))
     });
 }
 
@@ -630,19 +616,6 @@ pub(crate) fn avatar_of(subagents: &[Subagent], name: &str, size: f32, t: &Token
     subagents.iter().any(|agent| agent.name == name).then(|| flock_logo(px(size), t))
 }
 
-/// A block header's icon tile (`tile-workflow`): a 22px raised square.
-pub(crate) fn header_tile(icon: IconName, t: &Tokens) -> Div {
-    div()
-        .flex_none()
-        .size(px(22.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .bg(t.raised_bg)
-        .child(Icon::new(icon).size(px(14.)).text_color(t.text_secondary))
-}
-
 /// A block header's title: the tile, the name and its muted meta line.
 pub(crate) fn header_title(icon: IconName, name: &'static str, meta: Option<SharedString>, t: &Tokens) -> Div {
     h_flex()
@@ -654,50 +627,6 @@ pub(crate) fn header_title(icon: IconName, name: &'static str, meta: Option<Shar
         .children(meta.map(|meta| {
             div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).text_color(t.text_muted).child(meta)
         }))
-}
-
-/// The queue's and cards' buttons: raised (`b-deny`), or filled clay for
-/// the one that settles it (`b-allow-once`, `b-merge`).
-pub(crate) fn action_button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool, t: &Tokens) -> Stateful<Div> {
-    let (bg, fg) = if primary { (t.primary, t.on_primary) } else { (t.raised_bg, t.text) };
-    let hover = if primary { t.primary.opacity(0.88) } else { t.hover_bg };
-    h_flex()
-        .id(id)
-        .flex_none()
-        .px(px(11.))
-        .py(px(5.))
-        .rounded(px(8.))
-        .bg(bg)
-        .text_size(px(12.))
-        .font_weight(if primary { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-        .whitespace_nowrap()
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover))
-        .child(label.into())
-}
-
-/// Whether `status` is a finished one (done, idle, exited).
-/// The switch for Flock's `isolation.merge` setting.
-pub(crate) const HOLD_REVIEW: &str = "Hold isolated changes for review";
-
-/// Whether isolated workers' changes wait for review (`isolation.merge:
-/// review` in the agents' `config.json`).
-pub(crate) fn holding_for_review() -> bool {
-    dove_agents::native::agent_dir().is_some_and(|dir| isolation::default_merge(&dir) == MergeMode::Review)
-}
-
-/// Save whether isolated workers' changes wait for review, saying so when
-/// it can't be saved.
-pub(crate) fn save_hold_review(hold: bool, window: &mut Window, cx: &mut App) {
-    let Some(agent_dir) = dove_agents::native::agent_dir() else {
-        notify(window, cx, NoticeLevel::Error, "No configuration folder for Flock's review setting");
-        return;
-    };
-    let mode = if hold { MergeMode::Review } else { MergeMode::Patch };
-    if let Err(error) = isolation::set_default_merge(&agent_dir, mode) {
-        notify(window, cx, NoticeLevel::Error, format!("Couldn't save the review setting: {error:#}"));
-    }
 }
 
 /// The view's tools at the top of each block's ⋯ menu, run or no run:

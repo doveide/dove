@@ -96,6 +96,10 @@ mod tests {
         assert_eq!(duration(Duration::from_millis(12)), "12ms");
         assert_eq!(duration(Duration::from_millis(4_830)), "4.8s");
         assert_eq!(duration(Duration::from_secs(65)), "1m 05s");
+        assert_eq!(duration(Duration::from_millis(600)), "600ms");
+        assert_eq!(duration(Duration::from_secs(12)), "12.0s");
+        assert_eq!(duration(Duration::from_secs(180)), "3m 00s");
+        assert_eq!(duration(Duration::from_secs(3659)), "60m 59s");
     }
 
     #[test]

@@ -48,6 +48,7 @@ use crate::{
     agents::AgentSession,
     chrome::hover_card::{CodeLine, highlight_lines},
     diagram::Diagram,
+    display_fmt::format_rounded_tokens,
     kit::{Btn, Control as _, Role, SelectableStyledText, flatten_code_lines, ring},
     panes::agent::{
         code_context::{self, Quote, Source},
@@ -1205,15 +1206,6 @@ pub(super) fn lowercase_first(text: &str) -> String {
             first.to_lowercase().chain(text[first.len_utf8()..].chars()).collect()
         }
         _ => text.to_string(),
-    }
-}
-
-/// `950`, `6k`, `188k`, `1.2M`.
-pub(super) fn format_tokens(tokens: u64) -> String {
-    match tokens {
-        0..1_000 => tokens.to_string(),
-        1_000..1_000_000 => format!("{}k", (tokens + 500) / 1_000),
-        _ => format!("{:.1}M", tokens as f64 / 1_000_000.),
     }
 }
 
@@ -2881,9 +2873,9 @@ fn compacted_label(before: u64, after: u64, grouped: Option<usize>) -> String {
         None => "Compacted".to_owned(),
     };
     if before > 0 && after > 0 {
-        format!("{prefix} · {} → {}", format_tokens(before), format_tokens(after))
+        format!("{prefix} · {} → {}", format_rounded_tokens(before), format_rounded_tokens(after))
     } else if before > 0 {
-        format!("{prefix} · {} tokens", format_tokens(before))
+        format!("{prefix} · {} tokens", format_rounded_tokens(before))
     } else {
         prefix
     }
@@ -2903,10 +2895,10 @@ fn compacted_group_label(compactions: &[crate::agents::Compaction], indices: &[u
         .or_else(|| indices.last().and_then(|&ix| compactions.get(ix)));
     match latest {
         Some(compaction) if compaction.before > 0 && compaction.after > 0 => {
-            format!("Compacted {count}× · {} → {}", format_tokens(compaction.before), format_tokens(compaction.after))
+            format!("Compacted {count}× · {} → {}", format_rounded_tokens(compaction.before), format_rounded_tokens(compaction.after))
         }
         Some(compaction) if compaction.before > 0 => {
-            format!("Compacted {count}× · {} tokens", format_tokens(compaction.before))
+            format!("Compacted {count}× · {} tokens", format_rounded_tokens(compaction.before))
         }
         _ => format!("Compacted {count}×"),
     }
@@ -3090,12 +3082,12 @@ mod tests {
         edit::{DiffRow, dedent, diff_rows},
         group_line, groups, header, is_intent,
         read::lines_read,
-        search, tallies, took_label,
+        search, tallies,
     };
     use super::{
-        Diagram, From, Inputs, Row, Span, block_label, build, fence_label, format_tokens, retry_delay, said_in, spans, split_quote,
-        without_selection,
+        Diagram, From, Inputs, Row, Span, block_label, build, fence_label, retry_delay, said_in, spans, split_quote, without_selection,
     };
+    use crate::display_fmt::{format_precise_elapsed, format_rounded_tokens};
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
@@ -3455,7 +3447,10 @@ mod tests {
         // Blank thinking is no step.
         assert_eq!(steps.len(), 2);
         assert_eq!((steps[0].verb.as_ref(), &steps[0].object), ("Thought", &Object::Note("The gutter is refreshed from spawn.".into())));
-        assert_eq!((steps[0].end.clone(), took_label(Duration::from_secs(4))), (End::Took(Some(Duration::from_secs(4))), "4s".to_string()));
+        assert_eq!(
+            (steps[0].end.clone(), format_precise_elapsed(Duration::from_secs(4))),
+            (End::Took(Some(Duration::from_secs(4))), "4s".to_string())
+        );
         // Its last words came at 2.6 s, before what followed: 3 s.
         let ended = |id: &ItemId| (id.as_ref() == "a").then(|| at(0) + Duration::from_millis(2600));
         let facts = Facts { items: &items, times: &times, working: false, waiting: &[], ended: &ended, began: &|_| None };
@@ -3492,12 +3487,12 @@ mod tests {
         assert_eq!(tallies(&steps[5..], &items), ["2 steps"]);
         assert_eq!(clock(Duration::from_secs(372)), "6m 12s");
         // A step too fast to read as tenths says so, rather than "0.0s".
-        assert_eq!(took_label(Duration::from_millis(3)), "<0.1s");
-        assert_eq!(took_label(Duration::from_millis(60)), "0.1s");
-        assert_eq!(took_label(Duration::from_millis(300)), "0.3s");
-        assert_eq!(took_label(Duration::from_millis(1140)), "1.1s");
-        assert_eq!(took_label(Duration::from_millis(12_400)), "12s");
-        assert_eq!(took_label(Duration::from_secs(100)), "1m 40s");
+        assert_eq!(format_precise_elapsed(Duration::from_millis(3)), "<0.1s");
+        assert_eq!(format_precise_elapsed(Duration::from_millis(60)), "0.1s");
+        assert_eq!(format_precise_elapsed(Duration::from_millis(300)), "0.3s");
+        assert_eq!(format_precise_elapsed(Duration::from_millis(1140)), "1.1s");
+        assert_eq!(format_precise_elapsed(Duration::from_millis(12_400)), "12s");
+        assert_eq!(format_precise_elapsed(Duration::from_secs(100)), "1m 40s");
     }
 
     /// #727: a model reading a long conversation takes half a minute to its
@@ -3841,9 +3836,9 @@ mod tests {
         assert_eq!(retry_delay("nothing"), None);
         assert_eq!(retry_delay("x. Retrying in 1m 30s (attempt 2 of 5)."), Some(Duration::from_secs(90)));
         assert_eq!(retry_delay("x. Retrying in 1h 05m (attempt 2 of 5)."), Some(Duration::from_secs(3900)));
-        assert_eq!(format_tokens(6_200), "6k");
-        assert_eq!(format_tokens(188_400), "188k");
-        assert_eq!(format_tokens(950), "950");
+        assert_eq!(format_rounded_tokens(6_200), "6k");
+        assert_eq!(format_rounded_tokens(188_400), "188k");
+        assert_eq!(format_rounded_tokens(950), "950");
     }
 
     #[test]

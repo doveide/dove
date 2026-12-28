@@ -1354,7 +1354,7 @@ impl Render for RunsView {
                 let elapsed = s_ref
                     .flow()
                     .and_then(|f| f.run.as_ref())
-                    .map(|r| crate::agents::clock(r.elapsed(std::time::Instant::now())))
+                    .map(|r| crate::display_fmt::format_spaced_elapsed(r.elapsed(std::time::Instant::now())))
                     .unwrap_or_default();
                 let cost = s_ref.flow().and_then(|f| f.run.as_ref()).map(|r| r.spent_usd).unwrap_or(0.);
                 let meta = if cost > 0. { format!("{elapsed} · {}", runs::money(cost)) } else { elapsed };

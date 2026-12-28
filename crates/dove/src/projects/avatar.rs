@@ -10,8 +10,8 @@ use gpui_kit::*;
 
 use super::status::{AgentRow, AgentState, ProjectStatus};
 use crate::{
-    chrome::agent_stack::agent_logo,
     desktop_dock::ring::{Sweep, ring},
+    kit::brand::agent_logo,
     theme::Tokens,
 };
 

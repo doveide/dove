@@ -22,16 +22,17 @@ use gpui_kit::*;
 use crate::{
     actions::{CommandPalette, OpenSettings, ShowAgentsView, ShowBranches, ShowChangesView, ShowCodeView, ShowRunView},
     app_menu,
-    chrome::top_strip::{caption_buttons, leading_inset, window_moves},
     kit::{self, Control as _, Segmented, Tone},
     lean, motion,
     projects::ProjectSwitcher,
-    shell::popups::{Anchors, Popup, ShellPopups, Slot, probe},
+    shell::{
+        popups::{Anchors, Popup, ShellPopups, Slot, probe},
+        window_chrome::{caption_buttons, leading_inset, window_moves},
+    },
     theme::{Tokens, tokens, with_alpha},
 };
 
-/// The bar's height and the space between its parts.
-pub const HEIGHT: Pixels = px(44.);
+pub(crate) use super::window_chrome::HEIGHT;
 const GAP: Pixels = px(10.);
 /// The command field's width (376 since the bell came in).
 const FIELD_WIDTH: Pixels = px(376.);

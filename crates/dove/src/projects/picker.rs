@@ -17,6 +17,7 @@ use gpui_kit::*;
 
 use super::{ProjectShell, clone::CloneView, model, shell_of, status::ProjectStatus};
 use crate::{
+    display_fmt::{picker_age, seconds_since},
     fuzzy,
     kit::{self, IconBtn, Tone},
     panes::home_relative,
@@ -156,7 +157,7 @@ pub fn status_text(status: &ProjectStatus, shown: bool, elsewhere: bool, opened:
     }
     if status.open.is_none() && !elsewhere {
         let text = match opened {
-            Some(then) => format!("closed {}", short_ago(then, now)),
+            Some(then) => format!("closed {}", picker_age(seconds_since(then, now))),
             None => "closed".into(),
         };
         return Status { text, dot: None, needs: false };
@@ -173,19 +174,6 @@ pub fn status_text(status: &ProjectStatus, shown: bool, elsewhere: bool, opened:
         return Status { text, dot: None, needs: false };
     }
     Status { text: "idle".into(), dot: None, needs: false }
-}
-
-/// "2d ago", "5m ago", "just now": short, as the row's right side fits.
-fn short_ago(then: i64, now: i64) -> String {
-    let secs = (now - then).max(0);
-    match secs {
-        s if s < 60 => "just now".into(),
-        s if s < 3600 => format!("{}m ago", s / 60),
-        s if s < 86_400 => format!("{}h ago", s / 3600),
-        s if s < 14 * 86_400 => format!("{}d ago", s / 86_400),
-        s if s < 60 * 86_400 => format!("{}w ago", s / (7 * 86_400)),
-        s => format!("{}mo ago", s / (30 * 86_400)),
-    }
 }
 
 /// `root` as the picker prints it: home as `~`, forward slashes.

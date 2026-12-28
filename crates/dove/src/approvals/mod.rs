@@ -96,12 +96,7 @@ fn waited_so_far(session: &Entity<AgentSession>, approval: &Approval, cx: &App) 
 
 /// "just now" under a minute, else "2 min" / "1 h".
 fn ago(waited: Duration) -> String {
-    let minutes = waited.as_secs() / 60;
-    match minutes {
-        0 => "just now".to_owned(),
-        1..60 => format!("{minutes} min"),
-        _ => format!("{} h", minutes / 60),
-    }
+    crate::display_fmt::recent_age(waited, "just now")
 }
 
 /// Who asks: the agent's role and name (the lead when no agent is named).

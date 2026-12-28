@@ -555,7 +555,7 @@ impl ChangesPage {
             (true, None) => "you".into(),
             (false, None) => commit.author.clone(),
         };
-        let when = model::ago(now - commit.time);
+        let when = model::ago(now.saturating_sub(commit.time));
         let labels: Vec<String> = snapshot
             .refs
             .by_commit
@@ -1010,7 +1010,7 @@ impl ChangesPage {
                 } else if branch.ahead > 0 {
                     format!("\u{2191}{} to push", branch.ahead)
                 } else {
-                    model::age(now - branch.time)
+                    model::age(now.saturating_sub(branch.time))
                 };
                 let id: SharedString = format!("branch:{}", branch.name).into();
                 let hovered = self.side.hovered.as_ref() == Some(&id);

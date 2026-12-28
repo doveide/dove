@@ -13,17 +13,6 @@
 //! arrangement the next time they open, from the state their panes read
 //! (the repository, the tasks, the debugger, the profiler, the board).
 
-use std::any::TypeId;
-
-use crate::{
-    pages::{agents::AgentsPage, run::RunPage},
-    panes::{
-        flow::{FlowCardPanel, FlowPanel},
-        orchestration::{lead::LeadPanel, needs::NeedsPanel, workers::WorkersPanel},
-        profiler::{flame::ProfilePanel, source::HotSourcePanel, top::TopFunctionsPanel},
-    },
-};
-
 /// One of a project's views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewKind {
@@ -75,31 +64,6 @@ impl ViewKind {
             ViewKind::Orchestration => "dove-view-orchestration",
             ViewKind::Settings => "dove-view-settings",
         }
-    }
-}
-
-/// The view a pane of type `pane` belongs in: its tool's view for the
-/// panes a tool view is built from, else Code (files, terminals, agents,
-/// the debugger, disassembly, tests and problems: their frames show them in
-/// the code layout).
-pub fn home_of(pane: TypeId) -> ViewKind {
-    let is = |types: &[TypeId]| types.contains(&pane);
-    if is(&[TypeId::of::<crate::pages::changes::ChangesPage>()]) {
-        ViewKind::Changes
-    } else if is(&[TypeId::of::<AgentsPage>()]) {
-        ViewKind::Agents
-    } else if is(&[TypeId::of::<RunPage>()]) {
-        ViewKind::Run
-    } else if is(&[TypeId::of::<crate::pages::settings::SettingsView>()]) {
-        ViewKind::Settings
-    } else if is(&[TypeId::of::<FlowPanel>(), TypeId::of::<FlowCardPanel>()]) {
-        ViewKind::Flow
-    } else if is(&[TypeId::of::<ProfilePanel>(), TypeId::of::<TopFunctionsPanel>(), TypeId::of::<HotSourcePanel>()]) {
-        ViewKind::Profiler
-    } else if is(&[TypeId::of::<LeadPanel>(), TypeId::of::<WorkersPanel>(), TypeId::of::<NeedsPanel>()]) {
-        ViewKind::Orchestration
-    } else {
-        ViewKind::Code
     }
 }
 
@@ -257,36 +221,6 @@ mod tests {
         let kinds: Vec<ViewKind> = views.iter().map(|(kind, _)| kind).collect();
         assert_eq!(kinds, [ViewKind::Code, ViewKind::Changes, ViewKind::Orchestration]);
         assert_eq!(views.find(|slot| *slot == "run 2"), Some(ViewKind::Orchestration));
-    }
-
-    #[test]
-    fn panes_belong_to_their_tools_view() {
-        assert_eq!(home_of(TypeId::of::<crate::pages::changes::ChangesPage>()), ViewKind::Changes);
-        assert_eq!(home_of(TypeId::of::<AgentsPage>()), ViewKind::Agents);
-        assert_eq!(home_of(TypeId::of::<RunPage>()), ViewKind::Run);
-        assert_eq!(home_of(TypeId::of::<FlowPanel>()), ViewKind::Flow);
-        assert_eq!(home_of(TypeId::of::<FlowCardPanel>()), ViewKind::Flow);
-        assert_eq!(home_of(TypeId::of::<ProfilePanel>()), ViewKind::Profiler);
-        assert_eq!(home_of(TypeId::of::<TopFunctionsPanel>()), ViewKind::Profiler);
-        assert_eq!(home_of(TypeId::of::<HotSourcePanel>()), ViewKind::Profiler);
-        assert_eq!(home_of(TypeId::of::<LeadPanel>()), ViewKind::Orchestration);
-        assert_eq!(home_of(TypeId::of::<WorkersPanel>()), ViewKind::Orchestration);
-        assert_eq!(home_of(TypeId::of::<NeedsPanel>()), ViewKind::Orchestration);
-        // Their frames show these inside the code layout.
-        use crate::panes::{
-            debug::panel::DebugPanel, disasm::asm::AsmPanel, file::FilePanel, problems::ProblemsPanel, terminal::TerminalPanel,
-            tests::explorer::TestsPanel,
-        };
-        for pane in [
-            TypeId::of::<FilePanel>(),
-            TypeId::of::<TerminalPanel>(),
-            TypeId::of::<DebugPanel>(),
-            TypeId::of::<AsmPanel>(),
-            TypeId::of::<TestsPanel>(),
-            TypeId::of::<ProblemsPanel>(),
-        ] {
-            assert_eq!(home_of(pane), ViewKind::Code);
-        }
     }
 
     #[test]
