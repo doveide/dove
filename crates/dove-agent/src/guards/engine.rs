@@ -248,6 +248,44 @@ impl Guards {
         self.on && self.guards.iter().any(|compiled| compiled.guard.detector == Some(detector) && compiled.applies_to(&self.who).is_ok())
     }
 
+    /// Whether any active guard could inspect or block a `tool` call before it
+    /// runs: a stream hit already held on this response, any pattern or judge
+    /// guard whose scope admits `tool`, or any pattern guard on text/thinking
+    /// whose next rung can rewind or pause the step.
+    pub fn has_before_tool_guard(&self, tool: &str) -> bool {
+        if !self.on {
+            return false;
+        }
+        if !self.held.is_empty() {
+            return true;
+        }
+        self.guards.iter().any(|compiled| {
+            if !self.may_fire(compiled, "") {
+                return false;
+            }
+            match compiled.guard.kind {
+                GuardKind::Pattern => {
+                    compiled.admits(GuardStream::Tool, Some(tool), None)
+                        || self.can_block_stream(compiled, GuardStream::Text)
+                        || self.can_block_stream(compiled, GuardStream::Thinking)
+                }
+                GuardKind::Judge => compiled.guard.judge.is_some() && compiled.admits(GuardStream::Tool, Some(tool), None),
+                GuardKind::Behaviour => false,
+            }
+        })
+    }
+
+    fn can_block_stream(&self, compiled: &Compiled, stream: GuardStream) -> bool {
+        if !compiled.admits(stream, None, None) {
+            return false;
+        }
+        match self.rung(compiled, "") {
+            GuardResponse::Rewind => compiled.may_interrupt(stream),
+            GuardResponse::Pause => self.pause_mode != GuardPauseMode::Nudge,
+            GuardResponse::Nudge => false,
+        }
+    }
+
     pub fn set_session(&mut self, session: Option<String>) {
         self.session = session;
     }

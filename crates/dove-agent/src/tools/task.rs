@@ -427,11 +427,12 @@ fn parse_item(index: usize, task: &Json, all_blocking: bool) -> Result<(TaskSpec
 
 /// The agent `tasks[index]` starts while its call is still streaming, if
 /// it may: it runs in the background (`all_blocking`: the call's
-/// `blocking` as far as it has arrived), isn't a `resume` and passes the
-/// checks of [`parse_tasks`].
+/// `blocking` as far as it has arrived), isn't a `resume`, won't be
+/// flipped to `isolated` by [`auto_isolate_overlaps`] once sibling items
+/// arrive, and passes the checks of [`parse_tasks`].
 pub(crate) fn early_item(index: usize, task: &Json, all_blocking: bool) -> Option<TaskSpec> {
     match parse_item(index, task, all_blocking) {
-        Ok((spec, false)) if spec.resume.is_none() => Some(spec),
+        Ok((spec, false)) if spec.resume.is_none() && (spec.isolated || spec.owns.is_empty()) => Some(spec),
         _ => None,
     }
 }
@@ -1106,5 +1107,28 @@ mod tests {
         let spawned = spawner.spawned.lock().unwrap();
         let names: Vec<_> = spawned[0].1.iter().map(|spec| spec.name.as_deref().unwrap()).collect();
         assert_eq!(names, ["Worker1", "Auth-Fix", "worker_a", "Worker1"]);
+    }
+
+    #[test]
+    fn early_item_defers_non_isolated_items_with_owns_for_auto_isolate_overlaps() {
+        // Non-isolated items declaring `owns` wait for the full `tasks[]` array so
+        // `auto_isolate_overlaps` cannot flip `isolated` after the worker already
+        // edited the lead's working tree.
+        assert!(early_item(0, &json!({"name": "A", "task": "edit lib", "owns": ["src/lib.rs"]}), false).is_none());
+        assert!(early_item(0, &json!({"name": "A", "task": "edit lib", "owns": ["src/lib.rs"], "isolated": false}), false).is_none());
+
+        // Explicitly isolated items with `owns` cannot be flipped by
+        // `auto_isolate_overlaps` and may still start early.
+        let isolated = early_item(0, &json!({"name": "A", "task": "edit lib", "owns": ["src/lib.rs"], "isolated": true}), false)
+            .expect("explicitly isolated item with owns may start early");
+        assert!(isolated.isolated);
+        assert_eq!(isolated.owns, ["src/lib.rs"]);
+
+        // Non-isolated items without `owns` are never flipped by
+        // `auto_isolate_overlaps` and continue to start early.
+        let unowned =
+            early_item(0, &json!({"name": "B", "task": "read lib"}), false).expect("non-isolated item without owns may start early");
+        assert!(!unowned.isolated);
+        assert!(unowned.owns.is_empty());
     }
 }

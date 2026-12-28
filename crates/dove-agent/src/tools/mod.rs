@@ -171,6 +171,12 @@ pub trait Tool: Send + Sync {
     fn for_model(&self, _model_id: Option<&str>) -> Option<Arc<dyn Tool>> {
         None
     }
+
+    /// Whether this tool is a placeholder for a listed tool this agent wasn't
+    /// granted (`gateway::Refused`): calling it always returns a refusal.
+    fn is_refused(&self) -> bool {
+        false
+    }
 }
 
 /// What a running call can reach.

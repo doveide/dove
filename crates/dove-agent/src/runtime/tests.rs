@@ -4561,6 +4561,254 @@ fn a_call_never_runs_more_than_max_concurrency_agents_at_once_early_ones_include
     assert_eq!((state.asked.len(), state.most), (MAX_CONCURRENCY + 2, MAX_CONCURRENCY));
 }
 
+#[test]
+fn a_task_call_after_a_mutating_or_stateful_tool_does_not_start_early() {
+    let script = Arc::new(Script::default());
+    let cwd_slot: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let seen_types: Arc<Mutex<Option<String>>> = Arc::default();
+
+    let lead_script = script.clone();
+    let child_cwd = cwd_slot.clone();
+    let child_seen = seen_types.clone();
+
+    let mut setup = Setup::new(move |ctx, opts, sink| {
+        if title_reply(ctx, sink) || roster_reply(ctx, sink) {
+            return;
+        }
+        if let Some(task) = assignment(ctx) {
+            if task == "read types" {
+                let path = child_cwd.lock().unwrap().as_ref().unwrap().join("src/types.rs");
+                *child_seen.lock().unwrap() = std::fs::read_to_string(&path).ok();
+            }
+            return lead_script.child(ctx, opts, sink);
+        }
+        let prompt_at = ctx
+            .messages
+            .iter()
+            .rposition(|m| matches!(m, Message::User(u) if matches!(own_text(&u.content).as_str(), "write" | "brief" | "board" | "read")))
+            .filter(|&at| !ctx.messages[at..].iter().any(|m| matches!(m, Message::ToolResult(_))));
+        let Some(at) = prompt_at else { return lead_waits(ctx, sink) };
+        let Message::User(user) = &ctx.messages[at] else { unreachable!() };
+        let case = own_text(&user.content);
+        let (first_id, first_name, first_args, task_id, task_chunks) = match case.as_str() {
+            "write" => (
+                "w1",
+                "write",
+                json!({ "path": "src/types.rs", "content": "pub struct Config;\n" }),
+                "t-write",
+                parts(&[r#"{"context":"Types","tasks":[{"name":"Impl","task":"read types"}]"#, "}"]),
+            ),
+            "brief" => (
+                "m1",
+                "message",
+                json!({ "to": "#brief", "body": "schema: v2" }),
+                "t-brief",
+                parts(&[r#"{"context":"Brief","tasks":[{"name":"BriefWorker","task":"use brief"}]"#, "}"]),
+            ),
+            "board" => (
+                "b1",
+                "task_add",
+                json!({ "title": "Implement parser" }),
+                "t-board",
+                parts(&[r#"{"context":"Board","tasks":[{"name":"BoardWorker","task":"claim board"}]"#, "}"]),
+            ),
+            "read" => (
+                "r1",
+                "read",
+                json!({ "path": "existing.txt" }),
+                "t-read",
+                parts(&[r#"{"context":"Read","tasks":[{"name":"ReadWorker","task":"after read"}]"#, "}"]),
+            ),
+            _ => unreachable!("{case}"),
+        };
+        // Stream the earlier tool call at block 0, then the `task` call at block 1
+        // held mid-stream after its item closes.
+        let _ = sink(StreamEvent::ToolCallStart { index: 0, id: first_id.into(), name: first_name.into() });
+        let _ = sink(StreamEvent::ToolCallDelta { index: 0, partial_json: first_args.to_string() });
+        let _ = sink(StreamEvent::ToolCallStart { index: 1, id: task_id.into(), name: "task".into() });
+        for (n, chunk) in task_chunks.iter().enumerate() {
+            let _ = sink(StreamEvent::ToolCallDelta { index: 1, partial_json: chunk.clone() });
+            if n + 1 < task_chunks.len() && !lead_script.hold(&opts.abort) {
+                let _ = sink(StreamEvent::Done(message(Vec::new(), StopReason::Aborted, Some("Request was aborted"))));
+                return;
+            }
+        }
+        let task_args: Json = serde_json::from_str(&task_chunks.concat()).unwrap();
+        let _ = sink(StreamEvent::Done(message(
+            vec![call(first_id, first_name, first_args), call(task_id, "task", task_args)],
+            StopReason::ToolUse,
+            None,
+        )));
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    setup.tools = Some(Box::new(|| {
+        vec![
+            Arc::new(crate::tools::read::ReadTool) as Arc<dyn Tool>,
+            Arc::new(crate::tools::write::WriteTool) as Arc<dyn Tool>,
+            Arc::new(TaskTool::new(&[], false)) as Arc<dyn Tool>,
+        ]
+    }));
+
+    let mut h = Harness::start_with_files(setup, &[("existing.txt", "hello\n")]);
+    *cwd_slot.lock().unwrap() = Some(h.cwd.clone());
+    h.until_status(Status::Idle);
+    script.finish();
+
+    // Mutating / stateful earlier tools (`write`, `message`, `task_add`) must block early start.
+    for (hold_n, case) in ["write", "brief", "board"].into_iter().enumerate() {
+        let (from, asked) = (h.seen.len(), script.state().asked.len());
+        h.send(prompt(case));
+        script.until_held(hold_n + 1);
+        assert_none_started(&mut h, &script, from, asked, case);
+        script.release();
+        h.until_status(Status::Done);
+        assert_eq!(script.state().asked.len(), asked + 1, "{case}: worker runs once batch executes");
+    }
+    assert_eq!(
+        seen_types.lock().unwrap().as_deref(),
+        Some("pub struct Config;\n"),
+        "Impl must observe src/types.rs written by the earlier write tool"
+    );
+
+    // Purely read-only earlier tool (`read`) still permits early start.
+    h.send(prompt("read"));
+    script.until_held(4);
+    assert!(
+        script.wait(None, |s| s.asked.iter().any(|t| t == "after read")),
+        "task after purely read-only tool may still start early: {:?}",
+        script.state().asked
+    );
+    script.release();
+    h.until_status(Status::Done);
+}
+
+#[test]
+fn overlapping_owns_tasks_defer_early_start_so_auto_isolate_overlaps_isolates_both() {
+    let script = Arc::new(Script::default());
+    let call_chunks = parts(&[
+        r#"{"context":"Shared lib","tasks":[{"name":"A","task":"edit a","owns":["src/lib.rs"]},"#,
+        r#"{"name":"B","task":"edit b","owns":["src/lib.rs"]}]}"#,
+    ]);
+    let mut setup = streaming_lead(&script, vec![call_chunks]);
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    let mut h = Harness::start_with_files(setup, &[("src/lib.rs", "pub fn initial() {}\n")]);
+    h.until_status(Status::Idle);
+
+    let from = h.seen.len();
+    h.send(prompt("0"));
+    script.until_held(1);
+    // Item 0 declared `owns` with `isolated: false`, so it must NOT start early before item 1 arrives.
+    assert_none_started(&mut h, &script, from, 0, "non-isolated item declaring owns");
+
+    script.finish();
+    script.release();
+    h.until_status(Status::Done);
+
+    // Both items ran exactly once (no discard/restart), and auto_isolate_overlaps isolated both.
+    let mut asked = script.state().asked;
+    asked.sort();
+    assert_eq!(asked, ["edit a", "edit b"]);
+    let list = last_list(&h.seen);
+    let a = list.iter().find(|s| s.name == "A").expect("A listed");
+    let b = list.iter().find(|s| s.name == "B").expect("B listed");
+    assert!(a.isolated && b.isolated, "auto_isolate_overlaps must isolate both A and B: {list:?}");
+}
+
+#[test]
+fn refused_task_tool_and_before_tool_guard_never_start_early() {
+    // Part A: A non-spawning worker (depth 1 in the built-in flow where max_depth = 2)
+    // has `task` wrapped in `gateway::Refused`. Streaming a `task` call must never spawn early
+    // nested subagents or flash ghosts in `Event::Subagents`.
+    let script = Arc::new(Script::default());
+    let lead_script = script.clone();
+    let worker_task_result: Arc<Mutex<Option<String>>> = Arc::default();
+    let capture = worker_task_result.clone();
+    let mut h = Harness::start(Setup::new(move |ctx, opts, sink| {
+        if title_reply(ctx, sink) || roster_reply(ctx, sink) {
+            return;
+        }
+        if let Some(task) = assignment(ctx) {
+            if task == "try nested spawn" {
+                if let Some((_, text, is_error)) = results(ctx).into_iter().find(|(tool, _, _)| tool == "task") {
+                    assert!(is_error, "refused task tool must return an error: {text}");
+                    *capture.lock().unwrap() = Some(text);
+                    reply(sink, vec![call("y1", "yield", json!({ "result": "handled refusal" }))], StopReason::ToolUse);
+                    return;
+                }
+                let chunks = parts(&[r#"{"context":"Nested","tasks":[{"name":"Ghost","task":"ghost work"}]"#, "}"]);
+                if let Some(args) = stream_task(sink, opts, &lead_script, "nested-1", &chunks) {
+                    let _ = sink(StreamEvent::Done(message(vec![call("nested-1", "task", args)], StopReason::ToolUse, None)));
+                }
+                return;
+            }
+            // Any nested child request would be a bug!
+            lead_script.update(|s| s.asked.push(task));
+            reply(sink, vec![call("yg", "yield", json!({ "result": "unexpected" }))], StopReason::ToolUse);
+            return;
+        }
+        if results(ctx).is_empty() {
+            let args = json!({ "context": "Run", "tasks": [{ "name": "LeafWorker", "agent": "worker", "task": "try nested spawn" }] });
+            reply(sink, vec![call("t0", "task", args)], StopReason::ToolUse);
+        } else {
+            lead_waits(ctx, sink);
+        }
+    }));
+    h.until_status(Status::Idle);
+    h.send(prompt("go"));
+    script.until_held(1);
+    std::thread::sleep(Duration::from_millis(300));
+    h.drain();
+    assert!(script.state().asked.is_empty(), "Refused task tool must not start any nested worker early");
+    assert!(
+        !h.seen.iter().any(|e| matches!(e, Event::Subagents(list) if list.iter().any(|s| s.name == "Ghost"))),
+        "Refused task tool must not flash a ghost subagent: {:#?}",
+        h.seen
+    );
+    script.release();
+    h.until_status(Status::Done);
+    assert!(
+        worker_task_result.lock().unwrap().as_deref().is_some_and(|text| text.contains("can't start other agents")),
+        "expected refusal message: {:?}",
+        *worker_task_result.lock().unwrap()
+    );
+    assert!(script.state().asked.is_empty(), "no nested subagent ever started");
+
+    // Part B: An active before-tool Dove Guard scoped to `task` prevents early start while the
+    // `task` call streams, so nothing runs before `guard_response` rewinds the step.
+    let guard_script = Arc::new(Script::default());
+    let g_lead = guard_script.clone();
+    let retried = Arc::new(AtomicUsize::new(0));
+    let g_retried = retried.clone();
+    let guard_md = "---\nscope: tool:task\ncondition: forbidden\nladder: [rewind]\n---\nDo not spawn forbidden tasks.\n";
+    let setup = Setup::new(move |ctx, opts, sink| {
+        if title_reply(ctx, sink) || roster_reply(ctx, sink) {
+            return;
+        }
+        if assignment(ctx).is_some() {
+            return g_lead.child(ctx, opts, sink);
+        }
+        if g_retried.fetch_add(1, Ordering::SeqCst) == 0 {
+            let chunks =
+                parts(&[r#"{"context":"Guarded","tasks":[{"name":"First","task":"alpha"},"#, r#"{"name":"Second","task":"forbidden"}]}"#]);
+            if let Some(args) = stream_task(sink, opts, &g_lead, "tg1", &chunks) {
+                let _ = sink(StreamEvent::Done(message(vec![call("tg1", "task", args)], StopReason::ToolUse, None)));
+            }
+        } else {
+            reply(sink, vec![text("Done without spawning.")], StopReason::Stop);
+        }
+    });
+    let mut h = Harness::start_with_files(setup, &[(".dove/guards/block-task.md", guard_md)]);
+    h.until_status(Status::Idle);
+    let from = h.seen.len();
+    h.send(prompt("run guarded"));
+    guard_script.until_held(1);
+    assert_none_started(&mut h, &guard_script, from, 0, "before-tool guard on task");
+    guard_script.release();
+    h.until_status(Status::Done);
+    assert!(guard_script.state().asked.is_empty(), "guarded task must never spawn any worker");
+    assert!(last_list(&h.seen).is_empty(), "no ghost worker listed after guard rewind");
+}
+
 /// A provider that searches on its own servers.
 struct SearchingProvider;
 

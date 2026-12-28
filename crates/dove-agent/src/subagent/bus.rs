@@ -2888,6 +2888,12 @@ impl Member {
         self.leave_as(End::Stopped);
     }
 
+    /// Leave as failed without posting a result envelope: for a worker whose
+    /// OS thread could not be started after its seat was registered.
+    pub fn fail(&self) {
+        self.leave_as(End::Failed);
+    }
+
     /// Leave without a trace, for a worker that should never have run (its
     /// `task` call didn't): it tells nobody, and its seat, saved row,
     /// transcript and messages go.

@@ -56,9 +56,18 @@ use crate::{
 /// How many agents of one `task` call run at once outside a flow run (a
 /// run's gates hold its copies at once and agents at once instead).
 pub(crate) const MAX_CONCURRENCY: usize = 32;
-/// How often an agent waiting for a slot, or started early, looks at its
-/// abort signals.
+/// How often an agent waiting for a slot looks at its abort signal.
 const POLL: Duration = Duration::from_millis(50);
+
+/// Aborts its signal on drop so any linked cancellation observers notice
+/// worker exit even if the worker thread panics.
+struct AbortOnDrop(AbortSignal);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Subagents' approval requests, relayed to the session's UI (the IDE's
 /// approval card, the CLI's prompt) one at a time, first come first
@@ -526,7 +535,7 @@ struct Early {
     edits: bool,
     /// Stops it alone; its parent's cancel and end fire it too.
     abort: AbortSignal,
-    thread: Option<thread::JoinHandle<TaskResult>>,
+    thread: thread::JoinHandle<TaskResult>,
 }
 
 /// Spawns the children of one agent, from a snapshot of its state when the
@@ -594,19 +603,7 @@ impl SubagentSpawner for Spawner {
     }
 
     fn spawn_batch(&self, call: &str, context: &str, tasks: Vec<TaskSpec>) -> Vec<Started> {
-        let jobs = self.prepare(tasks);
-        let started = jobs.iter().map(started_of).collect();
-        let (slots, editing) = self.call_slots(call);
-        let spawner = self.clone();
-        let context = context.to_owned();
-        let spawned = thread::Builder::new().name("dove-flock-batch".into()).spawn(move || {
-            let abort = spawner.background_abort.clone();
-            spawner.run_jobs(&jobs, &context, &slots, editing, &abort, false);
-        });
-        if let Err(error) = spawned {
-            log::error!("can't start the background batch: {error}");
-        }
-        started
+        self.spawn_batch_with(call, context, tasks, |run| thread::Builder::new().name("dove-flock-batch".into()).spawn(run))
     }
 
     fn adopt(&self, call: &str, context: &str, tasks: &[TaskSpec]) -> Vec<Option<Started>> {
@@ -666,12 +663,27 @@ impl Spawner {
     /// Whether another agent of the call will edit the lead's tree too
     /// isn't known yet, so one that edits it is told it shares it.
     pub fn start_early(&self, call: &str, context: &str, index: usize, spec: TaskSpec) {
+        self.start_early_with(call, context, index, spec, |run| thread::Builder::new().name("dove-flock-early".into()).spawn(run));
+    }
+
+    fn start_early_with(
+        &self,
+        call: &str,
+        context: &str,
+        index: usize,
+        spec: TaskSpec,
+        spawn: impl FnOnce(Box<dyn FnOnce() -> TaskResult + Send>) -> std::io::Result<thread::JoinHandle<TaskResult>>,
+    ) {
         // One the call will refuse (not an agent this one hands work to, or
         // a review it declines) never starts.
         if self.agent_name(&self.shared.flow(), index, &spec).is_err() || self.declined(std::slice::from_ref(&spec)).is_some() {
             return;
         }
         let Some(job) = self.prepare(vec![spec.clone()]).pop() else { return };
+        if job.plan.is_err() {
+            self.registry.remove(&job.id);
+            return;
+        }
         let (started, edits, id, seat) = (started_of(&job), edits_lead_tree(&job), job.id.clone(), job.seat.clone());
         if let Some(seat) = &seat {
             seat.hold();
@@ -684,26 +696,86 @@ impl Spawner {
             }
             entry.slots.clone()
         };
-        let abort = AbortSignal::default();
+        let abort = self.background_abort.linked();
         let (spawner, own, context) = (self.clone(), abort.clone(), context.to_owned());
-        let spawned = thread::Builder::new().name("dove-flock-early".into()).spawn(move || {
-            let (relayed, parent) = (own.clone(), spawner.background_abort.clone());
-            thread::spawn(move || {
-                while !relayed.is_aborted() {
-                    if parent.is_aborted() {
-                        relayed.abort();
-                    }
-                    thread::sleep(POLL);
-                }
-            });
-            let result = spawner.run_seated(&job, &context, &slots, true, &own, false);
-            // Ends the relay.
-            own.abort();
-            result
-        });
-        let thread = spawned.map_err(|error| log::error!("can't start {id} early: {error}")).ok();
+        let job = Arc::new(job);
+        let run_job = Arc::clone(&job);
+        let spawned = spawn(Box::new(move || {
+            let _abort_on_drop = AbortOnDrop(own.clone());
+            spawner.run_seated(&run_job, &context, &slots, true, &own, false)
+        }));
+        let thread = match spawned {
+            Ok(thread) => thread,
+            Err(error) => {
+                log::error!("can't start {id} early: {error}");
+                self.discard_unspawned(&job, &format!("could not start thread: {error}"));
+                return;
+            }
+        };
         let early = Early { index, spec, started, id, seat, edits, abort, thread };
         self.calls.lock().entry(call.to_owned()).or_default().early.push(early);
+    }
+
+    fn spawn_batch_with(
+        &self,
+        call: &str,
+        context: &str,
+        tasks: Vec<TaskSpec>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
+    ) -> Vec<Started> {
+        let jobs = Arc::new(self.prepare(tasks));
+        let mut started: Vec<Started> = jobs.iter().map(started_of).collect();
+        let (slots, editing) = self.call_slots(call);
+        let spawner = self.clone();
+        let context = context.to_owned();
+        let run_jobs = Arc::clone(&jobs);
+        let spawned = spawn(Box::new(move || {
+            let abort = spawner.background_abort.clone();
+            spawner.run_jobs(&run_jobs, &context, &slots, editing, &abort, false);
+        }));
+        if let Err(error) = spawned {
+            log::error!("can't start the background batch: {error}");
+            self.fail_unspawned(&jobs, &mut started, &error);
+        }
+        started
+    }
+
+    /// Clean up an early job whose OS thread could not be started: leave no
+    /// ghost entry in the registry or live seat on the bus so the finished
+    /// `task` call tries normally (or drops cleanly if the call never runs).
+    fn discard_unspawned(&self, job: &Job, reason: &str) {
+        self.registry.remove(&job.id);
+        if let Some(ticket) = job.merge_ticket.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            ticket.skip(job.id.to_string(), reason.to_owned());
+        }
+        if let Some(seat) = &job.seat {
+            seat.discard();
+        }
+    }
+
+    /// Clean up prepared jobs whose background OS thread failed to spawn so
+    /// neither `Registry` nor the Flock bus is left with a permanent
+    /// `Status::Starting` ghost seat, and reflect the error in `started`.
+    fn fail_unspawned(&self, jobs: &[Job], started: &mut [Started], error: &std::io::Error) {
+        let reason = format!("could not start thread: {error}");
+        for (job, entry) in jobs.iter().zip(started.iter_mut()) {
+            if job.plan.is_err() {
+                continue;
+            }
+            if entry.error.is_none() {
+                entry.error = Some(reason.clone());
+            }
+            self.registry.update(&job.id, |subagent| subagent.status = Status::Failed(reason.as_str().into()));
+            if let (Some(run), Ok(plan)) = (&self.run, &job.plan) {
+                run.copy_state(&plan.node, &job.id, NodeState::Failed(reason.as_str().into()));
+            }
+            if let Some(ticket) = job.merge_ticket.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                ticket.skip(job.id.to_string(), reason.clone());
+            }
+            if let Some(seat) = &job.seat {
+                seat.fail();
+            }
+        }
     }
 
     /// The call's id changed (it was made unique) after its agents started.
@@ -732,7 +804,7 @@ impl Spawner {
             }
             agent.abort.abort();
         }
-        let used: Vec<Usage> = agents.into_iter().filter_map(|agent| agent.thread?.join().ok()).map(|result| result.usage).collect();
+        let used: Vec<Usage> = agents.into_iter().filter_map(|agent| agent.thread.join().ok()).map(|result| result.usage).collect();
         self.calls.dropped.lock().unwrap_or_else(PoisonError::into_inner).extend(used);
     }
 
@@ -871,6 +943,14 @@ impl Spawner {
     /// and each bringing back the ones it had started in turn. The rest
     /// (their parent isn't coming back) stay stopped.
     pub fn resume(&self, cut: Vec<SavedAgent>) -> Vec<Started> {
+        self.resume_with(cut, |run| thread::Builder::new().name("dove-flock-resume".into()).spawn(run))
+    }
+
+    fn resume_with(
+        &self,
+        cut: Vec<SavedAgent>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
+    ) -> Vec<Started> {
         let (own, _) = resuming::split(cut, self.parent.as_deref());
         if own.is_empty() {
             return Vec::new();
@@ -883,16 +963,18 @@ impl Spawner {
                 (spec, Some(below))
             })
             .collect();
-        let jobs = self.prepare_items(tasks, None);
-        let started = jobs.iter().map(started_of).collect();
+        let jobs = Arc::new(self.prepare_items(tasks, None));
+        let mut started: Vec<Started> = jobs.iter().map(started_of).collect();
         let (slots, editing) = self.call_slots(&format!("resume-{}", uuid::Uuid::now_v7()));
         let spawner = self.clone();
-        let spawned = thread::Builder::new().name("dove-flock-resume".into()).spawn(move || {
+        let run_jobs = Arc::clone(&jobs);
+        let spawned = spawn(Box::new(move || {
             let abort = spawner.background_abort.clone();
-            spawner.run_jobs(&jobs, "", &slots, editing, &abort, false);
-        });
+            spawner.run_jobs(&run_jobs, "", &slots, editing, &abort, false);
+        }));
         if let Err(error) = spawned {
             log::error!("can't start the resumed agents: {error}");
+            self.fail_unspawned(&jobs, &mut started, &error);
         }
         started
     }
@@ -903,6 +985,16 @@ impl Spawner {
     /// from its own transcript in the background with `text` as its next
     /// instruction, its result going to its parent as before.
     pub fn send_on(&self, name: &str, node: Option<&NodePath>, text: String) -> Started {
+        self.send_on_with(name, node, text, |run| thread::Builder::new().name("dove-flock-send-on".into()).spawn(run))
+    }
+
+    fn send_on_with(
+        &self,
+        name: &str,
+        node: Option<&NodePath>,
+        text: String,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
+    ) -> Started {
         let name = name.trim_start_matches('@');
         // Its list row keeps the assignment it was started with.
         let assignment = self.registry.get(name).map(|agent| agent.task);
@@ -916,22 +1008,25 @@ impl Spawner {
                 self.registry.update(&job.id, |subagent| subagent.task = task);
             }
         }
-        let started = jobs.iter().map(started_of).next().unwrap_or_else(|| Started {
+        let jobs = Arc::new(jobs);
+        let mut started: Vec<Started> = jobs.iter().map(started_of).collect();
+        let (slots, editing) = self.call_slots(&format!("message-{}", uuid::Uuid::now_v7()));
+        let spawner = self.clone();
+        let run_jobs = Arc::clone(&jobs);
+        let spawned = spawn(Box::new(move || {
+            let abort = spawner.background_abort.clone();
+            spawner.run_jobs(&run_jobs, "", &slots, editing, &abort, false);
+        }));
+        if let Err(error) = spawned {
+            log::error!("can't start @{name} again: {error}");
+            self.fail_unspawned(&jobs, &mut started, &error);
+        }
+        started.into_iter().next().unwrap_or_else(|| Started {
             id: name.to_owned(),
             agent: DEFAULT_AGENT.to_owned(),
             model: None,
             error: Some("It could not be started again.".to_owned()),
-        });
-        let (slots, editing) = self.call_slots(&format!("message-{}", uuid::Uuid::now_v7()));
-        let spawner = self.clone();
-        let spawned = thread::Builder::new().name("dove-flock-send-on".into()).spawn(move || {
-            let abort = spawner.background_abort.clone();
-            spawner.run_jobs(&jobs, "", &slots, editing, &abort, false);
-        });
-        if let Err(error) = spawned {
-            log::error!("can't start @{name} again: {error}");
-        }
-        started
+        })
     }
 
     /// The agent `spec` (item `index`) names among this spawner's node's
@@ -963,18 +1058,27 @@ impl Spawner {
         let next = AtomicUsize::new(0);
         // A run's gates queue its copies (each listed as queued meanwhile).
         let workers = if self.run.is_some() { jobs.len() } else { jobs.len().min(MAX_CONCURRENCY) };
-        thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        let index = next.fetch_add(1, Ordering::SeqCst);
-                        let Some(job) = jobs.get(index) else { return };
-                        let result = self.run_seated(job, context, slots, shared_tree, abort, quiet);
-                        *results[index].lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-                    }
-                });
+        let run_worker = || {
+            loop {
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                let Some(job) = jobs.get(index) else { return };
+                let result = self.run_seated(job, context, slots, shared_tree, abort, quiet);
+                *results[index].lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
             }
-        });
+        };
+        if workers <= 1 {
+            run_worker();
+        } else {
+            thread::scope(|scope| {
+                for _ in 1..workers {
+                    if let Err(error) = thread::Builder::new().name("dove-flock-worker".into()).spawn_scoped(scope, run_worker) {
+                        log::error!("can't start a flock worker thread (continuing on remaining threads): {error}");
+                        break;
+                    }
+                }
+                run_worker();
+            });
+        }
         results.into_iter().map(|result| result.into_inner().unwrap_or_else(PoisonError::into_inner).expect("every task ran")).collect()
     }
 
@@ -1999,5 +2103,191 @@ mod tests {
             if list[1].status == Status::Done && list[0].role.as_deref() == Some("runner")
                 && list[0].parent.is_none() && list[1].parent.as_deref() == Some("Runner1")
                 && list[0].agent.as_deref() == Some("runner") && list[1].agent.as_deref() == Some("reviewer")));
+    }
+
+    #[test]
+    fn abort_on_drop_aborts_signal_on_normal_drop_and_panic() {
+        // Normal drop aborts `own` and any signal linked to it, without aborting `parent`.
+        let parent = AbortSignal::default();
+        let own = parent.linked();
+        let nested = own.linked();
+        {
+            let _guard = AbortOnDrop(own.clone());
+            assert!(!own.is_aborted() && !nested.is_aborted() && !parent.is_aborted());
+        }
+        assert!(own.is_aborted(), "normal drop must abort signal");
+        assert!(nested.is_aborted(), "signal linked to own must observe abort");
+        assert!(!parent.is_aborted(), "dropping child guard must not abort parent");
+
+        // Parent abort propagates directly through `linked()` without needing a relay thread.
+        let parent2 = AbortSignal::default();
+        let linked = parent2.linked();
+        assert!(!linked.is_aborted());
+        parent2.abort();
+        assert!(linked.is_aborted());
+
+        // Panic unwind still runs `AbortOnDrop::drop` so observers never hang.
+        let panic_sig = AbortSignal::default();
+        let observer = panic_sig.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = AbortOnDrop(panic_sig);
+            panic!("simulated worker panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(observer.is_aborted(), "panic unwind must fire AbortOnDrop");
+    }
+
+    struct DummyCreds;
+
+    impl dove_llm::CredentialSource for DummyCreds {
+        fn resolve(&self, _provider: &str) -> anyhow::Result<Option<dove_llm::ResolvedAuth>> {
+            Ok(None)
+        }
+
+        fn report_failure(&self, _credential_id: i64, _class: dove_llm::ErrorClass) {}
+    }
+
+    fn test_spawner(name: &str) -> (PathBuf, Spawner, Arc<Member>) {
+        use std::sync::atomic::AtomicUsize;
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("dove-spawner-{name}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cwd = dir.join("project");
+        let agent_dir = dir.join("agent");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let model = Model {
+            provider: "fake".into(),
+            id: "m1".into(),
+            name: "Fake".into(),
+            api: dove_llm::Api::AnthropicMessages,
+            base_url: "http://fake.invalid".into(),
+            context_window: 100_000,
+            max_tokens: 4096,
+            images: false,
+            thinking: None,
+            pricing: dove_llm::Pricing { input: 1.0, output: 1.0, cache_read: 0.1, cache_write: 1.0 },
+            compat: dove_llm::Compat::default(),
+            headers: Vec::new(),
+        };
+        let sessions = Arc::new(crate::session::SessionStore::open(&agent_dir).unwrap());
+        let deps = crate::runtime::RuntimeDeps {
+            providers: Arc::new(dove_llm::Providers::default()),
+            catalog: Arc::new(dove_llm::Catalog::from_models(vec![model.clone()])),
+            creds: Arc::new(DummyCreds),
+            sessions: sessions.clone(),
+            mcp: None,
+            agent_dir: agent_dir.clone(),
+            overrides: crate::runtime::Overrides::default(),
+        };
+        let options = dove_agent_model::StartOptions { cwd: cwd.clone(), model: None, resume: None, flow: None };
+        let shared = crate::runtime::test_prepare(deps, &options).unwrap();
+        let emit: Emit = Arc::new(|_| {});
+        let hub = super::super::bus::Hub::new();
+        let lead = hub.join_root(Some(sessions), Some("sess-spawn-fail"), emit.clone());
+        let spawner = Spawner {
+            shared,
+            cwd,
+            model: Some(model),
+            effort: None,
+            auto: None,
+            policy: ApprovalPolicy::new(crate::approval::ApprovalMode::Yolo),
+            depth: 0,
+            registry: Registry::new(emit),
+            snapshots: Arc::new(EditStore::default()),
+            artifacts_dir: dir.join("artifacts"),
+            scratch: Arc::new(Scratch::new(&dir, "sess-spawn-fail")),
+            flock: Some(lead.clone()),
+            background_abort: AbortSignal::default(),
+            desk: None,
+            parent: None,
+            session: "sess-spawn-fail".into(),
+            calls: Arc::default(),
+            node: Some("lead".into()),
+            run: None,
+            seat: None,
+            static_block: None,
+            review_asked: false,
+            solo_asked: false,
+        };
+        (dir, spawner, lead)
+    }
+
+    #[test]
+    fn thread_spawn_failures_clean_up_registry_and_bus_without_ghost_agents() {
+        let (dir, spawner, lead) = test_spawner("cleanup");
+        let spawn_err = || std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit reached");
+
+        // 1. `spawn_batch_with` failure marks Registry as Failed, releases the bus seat so
+        //    `wait_agents` returns immediately, and surfaces the error in `Started.error`.
+        let batch_spec = TaskSpec { name: Some("BatchWorker".into()), task: "do work".into(), ..TaskSpec::default() };
+        let started = spawner.spawn_batch_with("call-batch", "ctx", vec![batch_spec], |_| Err(spawn_err()));
+        assert_eq!(started.len(), 1);
+        assert!(
+            started[0].error.as_deref().is_some_and(|e| e.contains("could not start thread")),
+            "expected thread spawn error in Started: {:?}",
+            started[0]
+        );
+        let entry = spawner.registry.get(&started[0].id).expect("failed batch worker remains visible as Failed");
+        assert!(matches!(entry.status, Status::Failed(ref msg) if msg.contains("could not start thread")), "{:?}", entry.status);
+        assert_eq!(lead.running_descendants(), 0, "failed batch worker must not leave a live bus seat");
+        let waited = lead.wait_agents(&[], Duration::from_secs(5), &AbortSignal::default()).unwrap();
+        assert!(!waited.timed_out && waited.running.is_empty(), "wait_agents must not hang on failed spawn");
+
+        // 2. `start_early_with` failure removes the transient Registry entry + bus seat and
+        //    never registers a threadless Early handle for adoption.
+        let early_spec = TaskSpec { name: Some("EarlyWorker".into()), task: "do early work".into(), ..TaskSpec::default() };
+        spawner.start_early_with("call-early", "ctx", 0, early_spec.clone(), |_| Err(spawn_err()));
+        assert!(spawner.registry.get("EarlyWorker").is_none(), "failed early worker must leave no Registry ghost");
+        assert_eq!(lead.running_descendants(), 0, "failed early worker must leave no live bus seat");
+        let adopted = spawner.adopt("call-early", "ctx", &[early_spec]);
+        assert_eq!(adopted, vec![None], "failed early worker must not be adopted");
+
+        // 3. `send_on_with` failure on a previously finished saved agent marks Registry as Failed,
+        //    releases its live seat, returns Started.error, and preserves its saved transcript.
+        let saved_seat = lead.join_child("SavedWorker", "worker", "fake/m1", Some("worker".into()));
+        saved_seat.record_start("worker", None, "original task");
+        saved_seat.save_entry(&Entry {
+            id: "e1".into(),
+            parent_id: None,
+            seq: 1,
+            created_at: 1,
+            body: crate::session::EntryBody::Message {
+                message: dove_llm::Message::User(dove_llm::UserMessage {
+                    content: vec![dove_llm::Content::Text { text: "hi".into(), text_signature: None }],
+                    timestamp: 1,
+                }),
+            },
+        });
+        saved_seat.finish("done", true, End::Done);
+        assert_eq!(lead.running_descendants(), 0);
+
+        let send_started = spawner.send_on_with("SavedWorker", Some(&"worker".into()), "follow up".into(), |_| Err(spawn_err()));
+        assert!(
+            send_started.error.as_deref().is_some_and(|e| e.contains("could not start thread")),
+            "expected thread spawn error in send_on Started: {send_started:?}"
+        );
+        let entry = spawner.registry.get("SavedWorker").expect("SavedWorker in registry");
+        assert!(matches!(entry.status, Status::Failed(ref msg) if msg.contains("could not start thread")), "{:?}", entry.status);
+        assert_eq!(lead.running_descendants(), 0, "failed send_on must not leave a live bus seat");
+        let (saved_meta, saved_entries) = lead.saved("SavedWorker").expect("saved transcript must be preserved on send_on spawn failure");
+        assert_eq!(saved_meta.name, "SavedWorker");
+        assert_eq!(saved_entries.len(), 1, "existing saved entries must not be deleted");
+
+        // 4. `resume_with` failure behaves identically: Failed in Registry, no live seat,
+        //    Started.error populated, and saved history intact.
+        let resumed = spawner.resume_with(vec![saved_meta], |_| Err(spawn_err()));
+        assert_eq!(resumed.len(), 1);
+        assert!(
+            resumed[0].error.as_deref().is_some_and(|e| e.contains("could not start thread")),
+            "expected thread spawn error in resume Started: {:?}",
+            resumed[0]
+        );
+        let entry = spawner.registry.get("SavedWorker").expect("SavedWorker in registry after resume fail");
+        assert!(matches!(entry.status, Status::Failed(ref msg) if msg.contains("could not start thread")), "{:?}", entry.status);
+        assert_eq!(lead.running_descendants(), 0, "failed resume must not leave a live bus seat");
+        assert!(lead.saved("SavedWorker").is_ok(), "saved history preserved on resume spawn failure");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

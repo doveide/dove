@@ -3867,6 +3867,9 @@ impl Agent {
         // The `task` calls followed as they stream: id, arguments so far,
         // items looked at.
         let mut launching: BTreeMap<usize, (String, TaskStream, usize)> = BTreeMap::new();
+        // Whether an earlier tool call in this response may mutate state or
+        // block before a later `task` call runs (disabling early start).
+        let mut prior_stateful_tool = false;
         loop {
             if self.abort.is_aborted() {
                 request_abort.abort();
@@ -3952,8 +3955,11 @@ impl Agent {
                     }
                     StreamEvent::ToolCallStart { index, id, name } => {
                         self.guard_tool_start(index, &name);
-                        if name == "task" && self.may_start_early() {
+                        if name == "task" && !prior_stateful_tool && self.may_start_early() {
                             launching.insert(index, (id.clone(), TaskStream::default(), 0));
+                        }
+                        if !self.is_read_only_prior_tool(&name) {
+                            prior_stateful_tool = true;
                         }
                         if shown {
                             if let Some(old) = blocks.remove(&index) {
@@ -4009,12 +4015,45 @@ impl Agent {
         }
     }
 
-    /// Whether the agents of a `task` call may start while it streams: it
-    /// would run without asking, and this agent can start agents. Makes
-    /// the spawner they start with, which the calls then run with.
+    /// Whether an earlier tool call named `name` in the same assistant
+    /// response is strictly read-only and auto-allowed, so a later `task`
+    /// call may still start early while streaming without racing its side
+    /// effects or waiting behind an approval prompt.
+    fn is_read_only_prior_tool(&self, name: &str) -> bool {
+        let canonical = crate::tools::current_name(name);
+        if !matches!(
+            canonical,
+            "read" | "search" | "files" | "graph" | "agents" | "tasks" | "memory_recall" | "memory_read" | "show_image" | "tools"
+        ) {
+            return false;
+        }
+        let Some(tool) = self.callable(canonical) else {
+            return false;
+        };
+        if tool.is_refused() {
+            return false;
+        }
+        let tier = tool.tier(&Json::Null);
+        tier.tier == Tier::Read
+            && tier.override_reason.is_none()
+            && tool.concurrency(&Json::Null) == Concurrency::Shared
+            && matches!(self.policy.decide(canonical, &tier), Decision::Allow)
+    }
+
+    /// Whether the agents of a `task` call may start while it streams: the
+    /// tool is granted (not a [`gateway::Refused`] placeholder), allowed
+    /// without asking, not watched by an active before-tool guard, and this
+    /// agent can start agents. Makes the spawner they start with, which the
+    /// calls then run with.
     fn may_start_early(&mut self) -> bool {
+        if self.guards.has_before_tool_guard("task") {
+            return false;
+        }
         if self.early.is_none() {
             let Some(tool) = self.find_tool("task") else { return false };
+            if tool.is_refused() {
+                return false;
+            }
             if !matches!(self.policy.decide("task", &tool.tier(&Json::Null)), Decision::Allow) {
                 return false;
             }

@@ -907,6 +907,11 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 /// a settings warning.
 type Prepared = (Arc<Shared>, Option<SessionInfo>, Option<String>);
 
+#[cfg(test)]
+pub(crate) fn test_prepare(deps: RuntimeDeps, options: &StartOptions) -> anyhow::Result<Arc<Shared>> {
+    Ok(prepare(deps, options, Hooks::default())?.0)
+}
+
 fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::Result<Prepared> {
     fs::create_dir_all(&deps.agent_dir).with_context(|| format!("can't create the agent directory {}", deps.agent_dir.display()))?;
     let resume = match &options.resume {
