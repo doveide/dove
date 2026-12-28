@@ -3773,3 +3773,433 @@ fn set_flow_between_flows_with_matching_node_ids_isolates_bus_state() {
     assert!(ask.2 && ask.1.contains("No agent `Analyst1`"), "Flow A worker must not be revivable in Flow B: {ask:?}");
     assert_eq!(h.requests_of("Analyst1").len(), 3, "Flow A's Analyst1 must never be revived in Flow B");
 }
+
+fn warnings(h: &Harness) -> Vec<String> {
+    h.seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::ItemAdded(dove_agent_model::Item::Notice {
+                level: dove_agent_model::NoticeLevel::Warning | dove_agent_model::NoticeLevel::Error,
+                text,
+                ..
+            }) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Cancelling a running worker with `Command::Cancel` stops its `FlowRun`,
+/// but continuing the worker with `Command::Message` runs a fresh LLM turn
+/// instead of immediately aborting against the stale `FlowRun` — both on
+/// Default team and on a custom flow with a budget, `ask_limit`, and
+/// post-worker continuation. After a normally finished custom flow run,
+/// ad-hoc user revivals also detach from the settled `FlowRun` so they
+/// neither trip `ask_limit` nor re-run downstream continuations.
+#[test]
+fn continuing_a_stopped_worker_after_cancel_runs_on_default_team_and_custom_flow() {
+    // Part A: Default team (background worker cancelled while lead is held).
+    {
+        let dir = scratch();
+        let script = |ctx: &Context| {
+            let done = results(ctx);
+            let continued = user_texts(ctx).iter().any(|t| t.starts_with(crate::subagent::registry::USER_WROTE));
+            match me(ctx).as_str() {
+                "Flock" if done.is_empty() && !user_texts(ctx).iter().any(|t| t.contains("continued-default")) => tool(
+                    "task",
+                    json!({
+                        "context": "",
+                        "blocking": false,
+                        "tasks": [{ "agent": "worker", "task": "wait then finish", "name": "Worker1" }]
+                    }),
+                ),
+                "Flock" if user_texts(ctx).iter().any(|t| t.contains("continued-default")) => say("lead received continued worker"),
+                "Flock" => say("worker started"),
+                "Worker1" if continued => tool("yield", json!({ "result": "continued-default" })),
+                "Worker1" => tool("inbox", json!({ "wait_seconds": 60 })),
+                other => panic!("unexpected agent: {other}"),
+            }
+        };
+        let mut h = Harness::start(dir, None, None, script);
+        h.until_idle();
+        h.prompt("start background worker");
+        until_waiting(&mut h, 1);
+        let before_cancel = h.seen.len();
+        h.send(Command::Cancel);
+        loop {
+            let finished = h.seen[before_cancel..]
+                .iter()
+                .any(|e| matches!(e, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Stopped, .. })));
+            let idle = h.seen[before_cancel..].iter().any(|e| matches!(e, Event::Status(Status::Idle)));
+            if finished && idle {
+                break;
+            }
+            h.until("stopped and idle after cancel", |_| true);
+        }
+
+        let before = h.seen.len();
+        h.send(Command::Message { to: "Worker1".into(), text: "continue now".into(), attachments: Vec::new() });
+        h.until("continued worker result", |e| {
+            matches!(
+                e,
+                Event::AgentMessage { kind: dove_agent_model::MessageKind::Result, from, body, .. }
+                    if &**from == "Worker1" && body.contains("continued-default")
+            )
+        });
+        h.until("lead done after wake", |e| matches!(e, Event::Status(Status::Done)));
+
+        assert_eq!(h.requests_of("Worker1").len(), 2, "worker made a fresh LLM call after cancel");
+        let after = &h.seen[before..];
+        assert!(after.iter().any(|e| matches!(e, Event::Status(Status::Working))), "lead went Working while worker ran: {after:#?}");
+        assert!(after.iter().any(|e| matches!(e, Event::Held(true))), "lead held while worker ran: {after:#?}");
+        assert!(after.iter().any(|e| matches!(e, Event::Held(false))), "lead released hold when done: {after:#?}");
+        assert!(warnings(&h).is_empty(), "no warnings expected: {:?}", warnings(&h));
+    }
+
+    // Part B: Custom Entry flow with budget, ask_limit = 1, and a continuation command.
+    {
+        let dir = scratch();
+        allow_everything(&dir);
+        let nodes = vec![
+            agent("lead", "teamLead", "Orchestrator", "Plans the work.", &[], 1, None),
+            agent("wrk", "agent", "Worker", "Does the work.", &[], 1, None),
+            json!({ "id": "cont", "at": [0, 0], "kind": "runCommand", "title": "After", "command": "echo ran >> cont.txt" }),
+        ];
+        let mut hand = wire("w3", "handsWorkTo", ("lead", "hands"), ("wrk", "task"));
+        hand["ask"] = json!({ "purpose": "delegate", "max": 1, "bothWays": false });
+        let wires = vec![hand, wire("w4", "runsNext", ("wrk", "then"), ("cont", "run"))];
+        let path = flow_file(&dir, "CustomCancel", nodes, wires, json!({ "budget": 10.0, "maxAgents": 8, "maxDepth": 2 }));
+        let script = |ctx: &Context| {
+            let done = results(ctx);
+            let continued = user_texts(ctx).iter().any(|t| t.starts_with(crate::subagent::registry::USER_WROTE));
+            let latest_user = user_texts(ctx).last().cloned().unwrap_or_default();
+            match me(ctx).as_str() {
+                "Flock" if latest_user.contains("second prompt") && done.len() < 2 => tool(
+                    "task",
+                    json!({
+                        "context": "",
+                        "blocking": true,
+                        "tasks": [{ "agent": "worker", "task": "finish immediately", "name": "Worker2" }]
+                    }),
+                ),
+                "Flock" if done.is_empty() && !latest_user.contains("continued-custom") => tool(
+                    "task",
+                    json!({
+                        "context": "",
+                        "blocking": false,
+                        "tasks": [{ "agent": "worker", "task": "wait for cancel", "name": "Worker1" }]
+                    }),
+                ),
+                "Flock" => say("ok"),
+                "Worker1" if continued => tool("yield", json!({ "result": "continued-custom" })),
+                "Worker1" => tool("inbox", json!({ "wait_seconds": 60 })),
+                "Worker2" if continued => tool("yield", json!({ "result": "followup-after-settled" })),
+                "Worker2" => tool("yield", json!({ "result": "initial-done" })),
+                other => panic!("unexpected agent: {other}"),
+            }
+        };
+        let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, script);
+        h.until_idle();
+        h.prompt("first prompt");
+        until_waiting(&mut h, 1);
+        let before_cancel = h.seen.len();
+        h.send(Command::Cancel);
+        loop {
+            let finished = h.seen[before_cancel..]
+                .iter()
+                .any(|e| matches!(e, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Stopped, .. })));
+            let idle = h.seen[before_cancel..].iter().any(|e| matches!(e, Event::Status(Status::Idle)));
+            if finished && idle {
+                break;
+            }
+            h.until("stopped and idle after custom cancel", |_| true);
+        }
+
+        // Reviving the cancelled worker succeeds without aborting or running the dead continuation.
+        h.send(Command::Message { to: "Worker1".into(), text: "continue after cancel".into(), attachments: Vec::new() });
+        h.until("custom continued result", |e| {
+            matches!(
+                e,
+                Event::AgentMessage { kind: dove_agent_model::MessageKind::Result, from, body, .. }
+                    if &**from == "Worker1" && body.contains("continued-custom")
+            )
+        });
+        h.until("lead done after custom wake", |e| matches!(e, Event::Status(Status::Done)));
+        assert_eq!(h.requests_of("Worker1").len(), 2, "custom flow worker ran a fresh LLM call after cancel");
+        assert!(!dir.join("project/cont.txt").exists(), "revival after cancel must not run the dead flow continuation");
+
+        // Now run a normal finished custom flow (hitting ask_limit = 1 and running `cont` once),
+        // then revive Worker2 via Command::Message: must neither fail ask_limit nor re-run `cont`.
+        let before_second = h.seen.len();
+        h.prompt("second prompt");
+        loop {
+            let finished = h.seen[before_second..]
+                .iter()
+                .any(|e| matches!(e, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Success, .. })));
+            let done = h.seen[before_second..].iter().any(|e| matches!(e, Event::Status(Status::Done)));
+            if finished && done {
+                break;
+            }
+            h.until("normal custom run finished and done", |_| true);
+        }
+        let cont_lines = std::fs::read_to_string(dir.join("project/cont.txt")).unwrap().lines().count();
+        assert_eq!(cont_lines, 1, "continuation ran once during the real flow run");
+
+        h.send(Command::Message { to: "Worker2".into(), text: "one more tweak".into(), attachments: Vec::new() });
+        h.until("followup result after settled run", |e| {
+            matches!(
+                e,
+                Event::AgentMessage { kind: dove_agent_model::MessageKind::Result, from, body, .. }
+                    if &**from == "Worker2" && body.contains("followup-after-settled")
+            )
+        });
+        h.until("lead done after settled revival", |e| matches!(e, Event::Status(Status::Done)));
+        assert_eq!(h.requests_of("Worker2").len(), 2, "reviving after a settled run executes cleanly past ask_limit");
+        let cont_lines_after = std::fs::read_to_string(dir.join("project/cont.txt")).unwrap().lines().count();
+        assert_eq!(cont_lines_after, 1, "ad-hoc revival after a settled run must not re-run the continuation");
+        assert!(warnings(&h).is_empty(), "no warnings expected: {:?}", warnings(&h));
+    }
+}
+
+/// Reviving a finished worker via `Command::Message` while the lead is idle
+/// puts the lead into `Status::Working` + `Event::Held(true)` for the duration
+/// of the revived worker's run, then cleanly settles back to `Event::Held(false)`
+/// + `Status::Done` in both Entry/Default and Conductor modes.
+#[test]
+fn idle_send_on_holds_lead_working_until_worker_finishes_in_entry_and_conductor_modes() {
+    // Part A: Default team (Entry mode) with a gated revived worker.
+    {
+        let dir = scratch();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let script = move |ctx: &Context| {
+            let done = results(ctx);
+            let revived = user_texts(ctx).iter().any(|t| t.starts_with(crate::subagent::registry::USER_WROTE));
+            match me(ctx).as_str() {
+                "Flock" if done.is_empty() && !user_texts(ctx).iter().any(|t| t.contains("entry-revived-done")) => tool(
+                    "task",
+                    json!({
+                        "context": "",
+                        "blocking": true,
+                        "tasks": [{ "agent": "worker", "task": "initial", "name": "Quick" }]
+                    }),
+                ),
+                "Flock" => say("all set"),
+                "Quick" if revived => {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    tool("yield", json!({ "result": "entry-revived-done" }))
+                }
+                "Quick" => tool("yield", json!({ "result": "initial-done" })),
+                other => panic!("unexpected agent: {other}"),
+            }
+        };
+        let mut h = Harness::start(dir, None, None, script);
+        h.until_idle();
+        h.prompt("go");
+        h.until("initial turn done", |e| matches!(e, Event::Status(Status::Done)));
+
+        let before = h.seen.len();
+        h.send(Command::Message { to: "Quick".into(), text: "second pass".into(), attachments: Vec::new() });
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("revived worker started LLM call");
+        h.until("lead held while entry worker runs", |e| matches!(e, Event::Held(true)));
+        assert!(
+            h.seen[before..].iter().any(|e| matches!(e, Event::Status(Status::Working))),
+            "lead must transition to Working while revived worker runs"
+        );
+        assert!(
+            !h.seen[before..].iter().any(|e| matches!(e, Event::Status(Status::Done))),
+            "lead must stay Working until revived worker finishes"
+        );
+
+        let _ = release_tx.send(());
+        h.until("entry lead done after revived worker", |e| matches!(e, Event::Status(Status::Done)));
+        assert!(h.seen[before..].iter().any(|e| matches!(e, Event::Held(false))), "lead must emit Held(false) when settling back to Done");
+    }
+
+    // Part B: Conductor mode (no entry agent) with a gated revived worker + cancel + continue again.
+    {
+        let dir = scratch();
+        let nodes = vec![
+            on_prompt(),
+            agent("a", "agent", "Alpha", "Does alpha work.", &[], 1, None),
+            agent("b", "agent", "Beta", "Does beta work.", &[], 1, None),
+            report(),
+        ];
+        let wires = vec![
+            wire("w1", "runsNext", ("p", "then"), ("a", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("a", "task")),
+            wire("w3", "runsNext", ("p", "then"), ("b", "start")),
+            wire("w4", "handsWorkTo", ("p", "task"), ("b", "task")),
+            wire("w5", "runsNext", ("a", "then"), ("rep", "report")),
+            wire("w6", "runsNext", ("b", "then"), ("rep", "report")),
+        ];
+        let path = whole_flow_file(&dir, "ConductorHold", nodes, wires);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let script = move |ctx: &Context| {
+            let texts = user_texts(ctx);
+            let latest = texts.last().map(String::as_str).unwrap_or("");
+            if me(ctx) == "Alpha1" && latest.contains("second pass") {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                tool("yield", json!({ "result": "conductor-revived-done" }))
+            } else if me(ctx) == "Alpha1" && latest.contains("wait for cancel") {
+                tool("inbox", json!({ "wait_seconds": 60 }))
+            } else if me(ctx) == "Alpha1" && latest.contains("after second cancel") {
+                tool("yield", json!({ "result": "conductor-after-cancel-done" }))
+            } else {
+                tool("yield", json!({ "result": "conductor-initial-done" }))
+            }
+        };
+        let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, script);
+        h.until_idle();
+        h.prompt("go");
+        h.until("conductor run done", |e| matches!(e, Event::Status(Status::Done)));
+
+        // Revive Alpha1 while conductor is idle: must hold Working/Held(true), then release Held(false)/Done.
+        let before = h.seen.len();
+        h.send(Command::Message { to: "Alpha1".into(), text: "second pass".into(), attachments: Vec::new() });
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("revived conductor worker started LLM call");
+        if !h.seen[before..].iter().any(|e| matches!(e, Event::Held(true))) {
+            h.until("conductor held while worker runs", |e| matches!(e, Event::Held(true)));
+        }
+        assert!(
+            h.seen[before..].iter().any(|e| matches!(e, Event::Status(Status::Working))),
+            "conductor must transition to Working while revived worker runs"
+        );
+        assert!(
+            !h.seen[before..].iter().any(|e| matches!(e, Event::Status(Status::Done))),
+            "conductor must stay Working until revived worker finishes"
+        );
+
+        let _ = release_tx.send(());
+        h.until("conductor released to Done", |e| matches!(e, Event::Status(Status::Done)));
+        assert!(
+            h.seen[before..].iter().any(|e| matches!(e, Event::Held(false))),
+            "conductor must emit Held(false) when revived worker finishes"
+        );
+        assert!(h.requests_of("Flock").is_empty(), "conductor runs no model of its own");
+
+        // Cancel a revived conductor worker while held, then continue it again.
+        h.send(Command::Message { to: "Alpha1".into(), text: "wait for cancel".into(), attachments: Vec::new() });
+        h.until("Alpha1 waiting on inbox", |e| {
+            matches!(
+                e,
+                Event::Subagents(list)
+                    if list.iter().any(|a| a.name == "Alpha1" && a.activity.as_deref().is_some_and(|act| act.starts_with("inbox")))
+            )
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let before_cancel = h.seen.len();
+        h.send(Command::Cancel);
+        h.until("conductor idle after cancelling revived worker", |e| matches!(e, Event::Status(Status::Idle)));
+        assert!(
+            h.seen[before_cancel..].iter().any(|e| matches!(e, Event::Held(false))),
+            "cancelling held conductor worker releases Held(false)"
+        );
+
+        h.send(Command::Message { to: "Alpha1".into(), text: "after second cancel".into(), attachments: Vec::new() });
+        h.until("conductor revived after cancel result", |e| {
+            matches!(
+                e,
+                Event::AgentMessage { kind: dove_agent_model::MessageKind::Result, from, body, .. }
+                    if &**from == "Alpha1" && body.contains("conductor-after-cancel-done")
+            )
+        });
+        if !h.seen[before_cancel..].iter().any(|e| matches!(e, Event::Status(Status::Done))) {
+            h.until("conductor done after second cancel revival", |e| matches!(e, Event::Status(Status::Done)));
+        }
+        assert!(h.requests_of("Flock").is_empty(), "conductor still runs no model of its own");
+        assert!(warnings(&h).is_empty(), "no warnings expected: {:?}", warnings(&h));
+    }
+}
+
+/// Reopening a Conductor-mode flow session from SQLite restores each worker's
+/// flow node (`flock_agents.node`), so messaging an ended worker revives it
+/// from its saved transcript instead of failing with "you hand work to nobody".
+#[test]
+fn restored_conductor_session_revives_ended_worker_with_persisted_node() {
+    let dir = scratch();
+    let nodes = vec![
+        on_prompt(),
+        agent("a", "agent", "Alpha", "Does alpha.", &[], 1, None),
+        agent("b", "agent", "Beta", "Does beta.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("a", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("a", "task")),
+        wire("w3", "runsNext", ("p", "then"), ("b", "start")),
+        wire("w4", "handsWorkTo", ("p", "task"), ("b", "task")),
+        wire("w5", "runsNext", ("a", "then"), ("rep", "report")),
+        wire("w6", "runsNext", ("b", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "RestoredConductor", nodes, wires);
+    let script = |ctx: &Context| {
+        let revived = user_texts(ctx).iter().any(|t| t.starts_with(crate::subagent::registry::USER_WROTE));
+        match me(ctx).as_str() {
+            "Alpha1" if revived => tool("yield", json!({ "result": "alpha-revived-from-sqlite" })),
+            "Alpha1" => tool("yield", json!({ "result": "alpha-first" })),
+            "Beta1" => tool("yield", json!({ "result": "beta-first" })),
+            // ReportToYou's summary request runs outside any agent seat.
+            "" => say("both halves finished"),
+            other => panic!("unexpected agent: {other}"),
+        }
+    };
+
+    let mut first = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, script);
+    first.until_idle();
+    first.prompt("run both halves");
+    first.until("first conductor run done", |e| matches!(e, Event::Status(Status::Done)));
+    let session = session_of(&first);
+    close_keeping_profile(first);
+
+    let mut second = Harness::start(dir, None, Some(session), script);
+    assert_eq!(reopened(&mut second), Status::Idle);
+    let listed = second
+        .seen
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Subagents(list) => Some(list.clone()),
+            _ => None,
+        })
+        .expect("restored subagents emitted");
+    assert_eq!(
+        listed.iter().find(|agent| agent.name == "Alpha1").and_then(|agent| agent.node.as_deref()),
+        Some("a"),
+        "Alpha1's flow node must be restored from SQLite: {listed:?}"
+    );
+    assert_eq!(
+        listed.iter().find(|agent| agent.name == "Beta1").and_then(|agent| agent.node.as_deref()),
+        Some("b"),
+        "Beta1's flow node must be restored from SQLite: {listed:?}"
+    );
+
+    let before = second.seen.len();
+    second.send(Command::Message { to: "Alpha1".into(), text: "check one more case".into(), attachments: Vec::new() });
+    second.until("restored Alpha1 result", |e| {
+        matches!(
+            e,
+            Event::AgentMessage { kind: dove_agent_model::MessageKind::Result, from, body, .. }
+                if &**from == "Alpha1" && body.contains("alpha-revived-from-sqlite")
+        )
+    });
+    if !second.seen[before..].iter().any(|e| matches!(e, Event::Status(Status::Done))) {
+        second.until("restored conductor settled to Done", |e| matches!(e, Event::Status(Status::Done)));
+    }
+
+    let after = &second.seen[before..];
+    assert!(after.iter().any(|e| matches!(e, Event::Status(Status::Working))), "conductor transitioned to Working: {after:#?}");
+    assert!(after.iter().any(|e| matches!(e, Event::Held(true))), "conductor held while restored worker ran: {after:#?}");
+    assert!(after.iter().any(|e| matches!(e, Event::Held(false))), "conductor released hold after worker finished: {after:#?}");
+    let alpha_reqs = second.requests_of("Alpha1");
+    assert_eq!(alpha_reqs.len(), 1, "restored Alpha1 ran one fresh LLM turn");
+    let texts = user_texts(&alpha_reqs[0]);
+    assert!(texts.iter().any(|t| t.contains("run both halves")), "restored Alpha1 kept its saved transcript from session 1: {texts:?}");
+    assert_eq!(texts.last().map(String::as_str), Some(format!("{}check one more case", crate::subagent::registry::USER_WROTE).as_str()));
+    assert!(second.requests_of("Flock").is_empty(), "conductor runs no model of its own");
+    assert!(warnings(&second).is_empty(), "no warnings (e.g. 'you hand work to nobody') expected: {:?}", warnings(&second));
+}

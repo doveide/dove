@@ -1255,10 +1255,9 @@ impl Agent {
             let Some(message) = self.next(None) else { break };
             match message {
                 Inbox::Ui(command) => self.idle_command(command),
-                // A conductor runs no model, a flow-off solo session has no bus,
-                // and an unpromoted `/btw` side thread never wakes on unsolicited bus mail.
-                Inbox::Flock
-                    if self.is_unpromoted_side_thread() || matches!(self.shared.flow().mode, RunMode::Conductor | RunMode::Off) => {}
+                // A flow-off solo session has no bus, and an unpromoted `/btw`
+                // side thread never wakes on unsolicited bus mail.
+                Inbox::Flock if self.is_unpromoted_side_thread() || self.shared.flow().mode == RunMode::Off => {}
                 Inbox::Flock => self.flock_wake(),
                 Inbox::Lapsing => self.lapse(),
                 Inbox::Flow => self.flow_wake(),
@@ -1710,7 +1709,7 @@ impl Agent {
         if self.child.is_some() || self.shared.flow().is_off() || self.is_unpromoted_side_thread() {
             return;
         }
-        let Some(run) = self.flow_run.clone() else { return };
+        let Some(run) = self.active_flow_run() else { return };
         let measured = run.measure();
         if let Some(change) = measured.change() {
             run.note_changed(change.files);
@@ -1744,8 +1743,11 @@ impl Agent {
     /// End a turn with `status`, or keep `Working` while agents it started
     /// run on (their results wake it, or the last one's end settles it).
     fn settle(&mut self, status: Status) {
+        let conductor = self.shared.flow().mode == RunMode::Conductor;
         // Mail that came in as the turn ended wakes it again at once.
-        let busy = |flock: &Arc<Member>| flock.running_descendants() > 0 || (flock.wakes() && flock.has_pending());
+        let busy = |flock: &Arc<Member>| {
+            flock.running_descendants() > 0 || (!conductor && self.interrupted.is_none() && flock.wakes() && flock.has_pending())
+        };
         if self.flock.as_ref().is_some_and(busy) {
             self.set_status(Status::Working);
             self.set_held(Some(status));
@@ -2150,9 +2152,9 @@ impl Agent {
 
     /// A run that this agent conducted finished: its report is the answer.
     fn conducted(&mut self, run: &Arc<FlowRun>) {
-        self.stop_kept_commands();
+        self.clear_settled_flow_run();
         let Some(report) = run.report() else {
-            self.set_status(Status::Idle);
+            self.settle(Status::Idle);
             return;
         };
         let answer = report.summary.trim();
@@ -2165,7 +2167,7 @@ impl Agent {
             RunOutcome::Failure(reason) => Status::Failed(reason),
             RunOutcome::Stopped => Status::Idle,
         };
-        self.set_status(status);
+        self.settle(status);
         self.request_title();
     }
 
@@ -2196,6 +2198,33 @@ impl Agent {
         self.bind_run_session(&run);
         let ok = self.status == Some(Status::Done);
         run.entry_done(EntryOutcome { ok, answer: self.last_assistant_text() });
+        self.clear_settled_flow_run();
+    }
+
+    /// Detach a settled flow run so later ad-hoc turns and revivals never
+    /// inherit a finished or stopped run.
+    fn clear_settled_flow_run(&mut self) {
+        if self.flow_run.as_ref().is_some_and(|run| run.settled()) {
+            self.flow_run = None;
+            if let Some(flock) = &self.flock {
+                flock.set_flow_run(None);
+            }
+        }
+    }
+
+    /// The session's flow run while it is still active (neither settled nor
+    /// stopped).
+    fn active_flow_run(&self) -> Option<Arc<FlowRun>> {
+        self.flow_run.as_ref().filter(|run| !run.settled() && !run.budget().stopped()).cloned()
+    }
+
+    /// The flow run this agent's current turn belongs to (`None` once settled,
+    /// or for the lead once a user-stopped run's entry turn has ended).
+    fn turn_flow_run(&self) -> Option<Arc<FlowRun>> {
+        self.flow_run
+            .as_ref()
+            .filter(|run| !run.settled() && (self.child.is_some() || !run.budget().stopped_by_you() || run.is_entry_busy()))
+            .cloned()
     }
 
     /// The run is saved with the session (once the session exists).
@@ -2386,6 +2415,7 @@ impl Agent {
     /// The run moved on while this agent idles: a retry back-edge into it
     /// is its next turn.
     fn flow_wake(&mut self) {
+        self.clear_settled_flow_run();
         let Some(instruction) = self.flow_run.as_ref().and_then(|run| run.take_entry_retry()) else { return };
         self.prompt(UserInput::text(instruction), false);
     }
@@ -2427,7 +2457,7 @@ impl Agent {
                 self.flock_wake();
             }
             Command::SetApprovalMode { mode } => self.set_approval_mode(mode.as_deref()),
-            command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command),
+            command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command, true),
             Command::Close => {
                 self.closed = true;
                 self.stop_children();
@@ -2525,7 +2555,7 @@ impl Agent {
             }
             Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
             Command::HoldForBudget { held } => self.shared.hold.set_budget(held),
-            command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command),
+            command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command, false),
             Command::Close => {
                 self.closed = true;
                 self.abort.abort();
@@ -3450,7 +3480,7 @@ impl Agent {
     /// estimated as this agent's average so far (else up to 4,096 tokens).
     /// `None`: no run, nothing to hold.
     fn reserve_spend(&mut self, model: &Model, context: &Context) -> Result<Option<crate::flow::budget::Reservation>, Box<Step>> {
-        let Some(run) = self.flow_run.clone() else { return Ok(None) };
+        let Some(run) = self.turn_flow_run() else { return Ok(None) };
         run.budget().note_unpriced(model, self.task_budget);
         let replies = self.requests.max(1);
         let output = if self.usage.output > 0 { self.usage.output / replies } else { u64::from(model.max_tokens).min(4096) };
@@ -3487,7 +3517,7 @@ impl Agent {
     /// user whether it goes on. `Some`: how its turn ends instead. `steps`:
     /// the requests it made so far.
     fn flow_budget(&mut self, steps: u32) -> Option<TurnEnd> {
-        let run = self.flow_run.clone()?;
+        let run = self.turn_flow_run()?;
         let budget = run.budget();
         if budget.paused() && !budget.stopped() {
             self.set_status(Status::NeedsYou);
@@ -5090,7 +5120,7 @@ impl Agent {
                 .unwrap_or_else(|| self.log.session().map_or_else(|| self.cache_key.clone(), |id| id.to_string())),
             calls: Arc::default(),
             node: self.node.clone(),
-            run: self.flow_run.clone(),
+            run: self.active_flow_run(),
             seat: self.seat.clone(),
             static_block: self.system.first().cloned(),
             review_asked: self.review_asked,
@@ -5888,15 +5918,21 @@ impl Agent {
         self.flock.as_ref()?.briefing()
     }
 
-    /// Idle with mail: run a turn on it, unless wake-ups are off.
+    /// Idle with mail: run a turn on it, unless wake-ups are off (or this
+    /// session is a conductor, which runs no model and only releases its hold
+    /// once its last background worker ends).
     fn flock_wake(&mut self) {
+        self.clear_settled_flow_run();
         let Some(flock) = self.flock.clone() else { return };
-        // What dove's closing cut off waits for the user's Resume: mail
-        // doesn't go on without it.
-        if self.closed || self.interrupted.is_some() {
+        if self.closed {
             return;
         }
-        if flock.wakes()
+        let conductor = self.shared.flow().mode == RunMode::Conductor;
+        // What dove's closing cut off waits for the user's Resume: mail
+        // doesn't go on without it.
+        if !conductor
+            && self.interrupted.is_none()
+            && flock.wakes()
             && let Some(briefing) = flock.briefing()
         {
             self.prompt(UserInput::text(briefing), false);
@@ -5914,11 +5950,13 @@ impl Agent {
 
     /// The user speaks on the Flock bus as this agent: answers a question
     /// asked of it, or writes to an agent or channel.
-    fn speak(&mut self, command: Command) {
+    fn speak(&mut self, command: Command, idle: bool) {
+        self.clear_settled_flow_run();
         let Some(flock) = self.flock.clone() else {
             self.notice(NoticeLevel::Warning, "This session has no Flock to talk to.".into());
             return;
         };
+        let mut revived = false;
         let result = match command {
             Command::Answer { question, text, attachments } => match parse_message_ref(&question) {
                 Some(id) => flock.answer(id, &bus_body(&text, &attachments)).map(drop),
@@ -5930,7 +5968,10 @@ impl Agent {
                 Some((id, node)) => match self.spawner() {
                     Some(spawner) => match spawner.send_on(&id, node.as_ref(), bus_body(&text, &attachments)).error {
                         Some(error) => Err(format!("@{id} could not be started again: {error}")),
-                        None => Ok(()),
+                        None => {
+                            revived = true;
+                            Ok(())
+                        }
                     },
                     None => Err(format!("@{id} has finished and can't be started again here.")),
                 },
@@ -5940,6 +5981,12 @@ impl Agent {
         };
         if let Err(error) = result {
             self.notice(NoticeLevel::Warning, error);
+        } else if revived && idle {
+            self.stop_asked = false;
+            let done = if self.interrupted.is_some() { Status::Interrupted } else { Status::Done };
+            self.set_status(Status::Working);
+            self.set_held(Some(done));
+            let _ = self.tx.send(Inbox::Flock);
         }
     }
 
@@ -6438,9 +6485,10 @@ impl Agent {
         // What it spent since it last reported goes to its Flock flow run
         // (none: spent outside a run, charged to none).
         let delta = self.usage.cost.total - self.charged;
+        let turn_run = self.turn_flow_run();
         if delta > 0.0 {
             self.charged = self.usage.cost.total;
-            if let Some(run) = &self.flow_run {
+            if let Some(run) = &turn_run {
                 // Saved with the chat from the lead's first spend on (a
                 // worker's transcript is no chat), so what it spent is kept
                 // should dove close before it ends.
@@ -6453,7 +6501,7 @@ impl Agent {
         // And its tokens to its step (the replay's "18.2K in · 2.4K out").
         let counted = (self.usage.input + self.usage.cache_read + self.usage.cache_write, self.usage.output);
         if counted != self.tokens_counted
-            && let (Some(run), Some(node)) = (&self.flow_run, &self.node)
+            && let (Some(run), Some(node)) = (&turn_run, &self.node)
         {
             run.count_tokens(node, counted.0.saturating_sub(self.tokens_counted.0), counted.1.saturating_sub(self.tokens_counted.1));
             self.tokens_counted = counted;

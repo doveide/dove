@@ -345,6 +345,9 @@ pub(crate) struct SavedAgent {
     /// merge mode, as JSON), which a revival starts it with again; `None`
     /// in a row saved before that was kept.
     pub spec: Option<String>,
+    /// The flow node it was a copy of; `None` in a row saved before nodes
+    /// were kept (or outside a flow node).
+    pub node: Option<NodePath>,
     /// When its row last changed (ms since the epoch): its start, its last
     /// activity or its end.
     pub updated_at: i64,
@@ -444,6 +447,7 @@ CREATE TABLE IF NOT EXISTS flock_agents (
     parent     TEXT,
     spec       TEXT,
     findings   TEXT,
+    node       TEXT,
     PRIMARY KEY (session_id, name)
 );
 
@@ -506,6 +510,7 @@ fn create_schema(db: &Connection) -> rusqlite::Result<()> {
         ("flock_agents", "parent"),
         ("flock_agents", "spec"),
         ("flock_agents", "findings"),
+        ("flock_agents", "node"),
         ("flock_tasks", "cut_from"),
     ];
     for (table, column) in newer {
@@ -745,6 +750,7 @@ impl Store {
 
     /// An agent of the run started (or was revived) under `parent` (`None`:
     /// the lead): `running`.
+    #[allow(clippy::too_many_arguments)] // Persists every column of one `flock_agents` start row directly.
     fn agent_started(
         &self,
         session: &str,
@@ -753,13 +759,15 @@ impl Store {
         role: Option<&str>,
         task: &str,
         parent: Option<&str>,
+        node: Option<&str>,
         at: i64,
     ) -> anyhow::Result<()> {
         self.db().execute(
-            "INSERT INTO flock_agents (session_id, name, agent, role, task, status, updated_at, parent) \
-             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7) \
-             ON CONFLICT (session_id, name) DO UPDATE SET agent = ?3, role = ?4, task = ?5, status = 'running', updated_at = ?6, parent = ?7",
-            params![session, name, agent, role, task, at, parent],
+            "INSERT INTO flock_agents (session_id, name, agent, role, task, status, updated_at, parent, node) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8) \
+             ON CONFLICT (session_id, name) DO UPDATE SET agent = ?3, role = ?4, task = ?5, status = 'running', updated_at = ?6, \
+             parent = ?7, node = COALESCE(?8, flock_agents.node)",
+            params![session, name, agent, role, task, at, parent, node],
         )?;
         Ok(())
     }
@@ -829,7 +837,7 @@ impl Store {
     fn saved_agents(&self, session: &str) -> anyhow::Result<Vec<SavedAgent>> {
         let db = self.db();
         let mut statement = db.prepare_cached(
-            "SELECT name, agent, role, task, status, activity, files, preamble, peers, parent, spec, updated_at FROM flock_agents \
+            "SELECT name, agent, role, task, status, activity, files, preamble, peers, parent, spec, node, updated_at FROM flock_agents \
              WHERE session_id = ?1 ORDER BY updated_at",
         )?;
         let rows = statement.query_map([session], |row| {
@@ -845,7 +853,8 @@ impl Store {
                 peers: row.get(8)?,
                 parent: row.get(9)?,
                 spec: row.get(10)?,
-                updated_at: row.get(11)?,
+                node: row.get::<_, Option<String>>(11)?.map(NodePath::from),
+                updated_at: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -2231,6 +2240,7 @@ impl State {
             let mut seat = seat(run, agent.name.as_str().into(), role.into(), Some(parent), "");
             seat.presence = Presence::Done;
             seat.earlier = true;
+            seat.node = agent.node.clone();
             self.seats.insert(key, seat);
         }
     }
@@ -3265,19 +3275,20 @@ impl Member {
     /// This agent started (or was revived) on `task` as `agent`.
     pub fn record_start(&self, agent: &str, role: Option<&str>, task: &str) {
         let recorded = (|| {
-            let (store, session, parent) = {
+            let (store, session, parent, node) = {
                 let st = self.hub.lock();
                 let (_, run) = st.run_of(self.key)?;
+                let seat = st.seat(self.key);
                 // The lead's own agents have no parent to name.
-                let parent = st
-                    .seat(self.key)
+                let parent = seat
                     .and_then(|seat| seat.parent)
                     .and_then(|parent| st.seat(parent))
                     .filter(|parent| parent.parent.is_some())
                     .map(|parent| parent.name.clone());
-                (run.store.clone(), run.session.clone(), parent)
+                let node = seat.and_then(|seat| seat.node.clone());
+                (run.store.clone(), run.session.clone(), parent, node)
             };
-            store.agent_started(&session, &self.name, agent, role, task, parent.as_deref(), now_ms()).map_err(db_error)
+            store.agent_started(&session, &self.name, agent, role, task, parent.as_deref(), node.as_deref(), now_ms()).map_err(db_error)
         })();
         if let Err(error) = recorded {
             log::warn!("flock: can't record @{}: {error}", self.name);

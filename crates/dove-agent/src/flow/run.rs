@@ -3326,6 +3326,11 @@ impl FlowRun {
         self.lock().finished
     }
 
+    /// Whether the entry agent's turn for this run is currently open.
+    pub fn is_entry_busy(&self) -> bool {
+        self.lock().entry_busy
+    }
+
     /// Copies the flow started that run now: a follow-up while the run runs
     /// goes to them.
     pub fn steer_targets(&self) -> Vec<Arc<str>> {
