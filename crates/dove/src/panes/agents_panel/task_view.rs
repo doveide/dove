@@ -4062,4 +4062,165 @@ mod tests {
         assert_eq!(scroll_y, -max_y, "scrollbar sits at the bottom");
         assert!(final_rendered, "the newly arrived final reply is now rendered in view");
     }
+
+    #[test]
+    fn a_running_turn_after_approval_stays_live_instead_of_showing_stopped_by_you() {
+        const CHILD: &str = "DOVE_TASK_VIEW_APPROVAL_TURN_TEST_CHILD";
+        let Some(_home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-task-view-approval-turn-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "panes::agents_panel::task_view::tests::a_running_turn_after_approval_stays_live_instead_of_showing_stopped_by_you",
+                    "--nocapture",
+                ])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(ScrollMotion { smooth: false });
+            crate::theme::init(crate::theme::ThemeKey::light(), cx);
+            crate::agents::tests::install_store(cx);
+        });
+
+        let session = cx.update(|cx| cx.new(|_| crate::agents::tests::session()));
+        let bounds = Bounds { origin: Point::default(), size: size(px(520.), px(640.)) };
+        let (handle, view) = cx.update(|cx| {
+            let mut task_view = None;
+            let handle = cx
+                .open_window(
+                    WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..WindowOptions::default() },
+                    |window, cx| {
+                        let view = cx.new(|cx| super::TaskView::new(session.clone(), super::Host::CodePanel, window, cx));
+                        task_view = Some(view.clone());
+                        cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+                    },
+                )
+                .expect("the test platform opens windows");
+            (handle, task_view.expect("TaskView built"))
+        });
+
+        let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+        let draw = |vcx: &mut gpui_test::VisualTestContext| {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        // Turn 1 finishes, then a flow approval asks and the user approves.
+        let approval = dove_agents::Approval {
+            id: "flow-ask-plan".into(),
+            request: None,
+            expires_at: None,
+            title: "Approve plan?".into(),
+            detail: None,
+            tool: None,
+            options: vec![dove_agents::ApprovalOption {
+                id: "approve".into(),
+                label: "Approve".into(),
+                kind: dove_agents::ApprovalKind::AllowOnce,
+            }],
+        };
+        let edit_call = dove_agents::ToolCall {
+            id: "tool-edit".into(),
+            kind: dove_agents::ToolKind::Edit,
+            title: "Edit core.cpp".into(),
+            status: dove_agents::ToolStatus::Done,
+            output: "Edited core.cpp".into(),
+            locations: vec![std::path::PathBuf::from("core.cpp")],
+            diff: Some(dove_agents::Diff {
+                path: std::path::PathBuf::from("core.cpp"),
+                old_text: Some("a\nb\n".into()),
+                new_text: "a\n".into(),
+            }),
+            duration: Some(Duration::from_millis(100)),
+            card: None,
+            input: None,
+            exit: None,
+        };
+        let build_call = dove_agents::ToolCall {
+            id: "tool-build".into(),
+            kind: dove_agents::ToolKind::Execute,
+            title: "$ cmake --build build --config Release".into(),
+            status: dove_agents::ToolStatus::Running,
+            output: String::new(),
+            locations: Vec::new(),
+            diff: None,
+            duration: None,
+            card: None,
+            input: None,
+            exit: None,
+        };
+
+        vcx.update(|_, cx| {
+            crate::agents::tests::feed(
+                &session,
+                vec![
+                    dove_agents::Event::Status(dove_agents::Status::Working),
+                    dove_agents::Event::ItemAdded(Item::User {
+                        id: "u1".into(),
+                        text: "Fix recurring white screen".into(),
+                        attachments: Vec::new(),
+                    }),
+                    dove_agents::Event::ItemAdded(Item::Assistant { id: "a1".into(), text: "Plan ready.".into() }),
+                    dove_agents::Event::Status(dove_agents::Status::Done),
+                    dove_agents::Event::ApprovalRequested(approval),
+                    dove_agents::Event::ApprovalResolved { id: "flow-ask-plan".into() },
+                ],
+                cx,
+            );
+        });
+        draw(&mut vcx);
+
+        // Turn 2 starts after approval: edits core.cpp and runs a build command.
+        vcx.update(|_, cx| {
+            crate::agents::tests::feed(
+                &session,
+                vec![
+                    dove_agents::Event::Status(dove_agents::Status::Working),
+                    dove_agents::Event::ItemAdded(Item::Tool(edit_call)),
+                    dove_agents::Event::ItemAdded(Item::Tool(build_call)),
+                ],
+                cx,
+            );
+        });
+        draw(&mut vcx);
+
+        vcx.update(|_, cx| {
+            use crate::panes::agents_panel::{chat::From as LogFrom, steps::End};
+
+            assert!(super::turn_runs(session.read(cx)), "turn_runs must be true while Turn 2 runs after approval");
+            let (range, run_stopped) = {
+                let v = view.read(cx);
+                let live_log = v.rows.iter().rev().find_map(|row| match row {
+                    super::Row::Log { from: LogFrom::Shown, range, live } => Some((range.clone(), *live)),
+                    _ => None,
+                });
+                let (range, live) = live_log.expect("active work log row exists");
+                assert!(live, "active work log must be live");
+                let cached = v.log_cache.get(&(LogFrom::Shown, range.start)).expect("active work log is cached");
+                assert!(cached.live, "cached log must be live");
+                assert!(!cached.stopped && !cached.run_stopped, "running turn must not be marked stopped");
+                let last_step = cached.steps.last().expect("running build step exists");
+                assert_eq!(last_step.end, End::Running, "running build command must read Running, not Stopped");
+                (range, cached.run_stopped)
+            };
+
+            let t = crate::theme::tokens(cx);
+            let card = view.update(cx, |v, cx| v.stopped_card(LogFrom::Shown, range.clone(), run_stopped, &t, cx));
+            assert!(card.is_none(), "Stopped by you card must not render while the turn is running");
+        });
+    }
 }

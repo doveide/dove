@@ -43,8 +43,8 @@ use std::{
 
 use dove_agents::{
     AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, FlowEvent, GuardAnswer,
-    GuardFiring, InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel, RunId, SideThread, StartOptions,
-    Status, Subagent, ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
+    GuardFiring, InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel, RunId, RunOutcome, SideThread,
+    StartOptions, Status, Subagent, ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
     auto_resume::AutoResumed,
     mcp::{self, McpServer},
 };
@@ -2261,6 +2261,9 @@ impl AgentSession {
                 }
             }
             Event::ItemAdded(item) => {
+                if is_live_turn_item(&item) && self.ensure_turn_started() {
+                    applied.status = true;
+                }
                 if let Some(&ix) = self.index.get(item.id()) {
                     applied.activity = self.replace_item(ix, item, added_from);
                 } else {
@@ -2288,34 +2291,44 @@ impl AgentSession {
                     }
                 }
             }
-            Event::TextDelta { id, delta } => match self.index.get(&id) {
-                Some(&ix) => match &mut self.items[ix] {
-                    Item::Assistant { text, .. } | Item::Thinking { text, .. } => {
-                        text.push_str(&delta);
-                        if let Item::Thinking { id, .. } = &self.items[ix] {
-                            self.thought_ends.insert(id.clone(), SystemTime::now());
-                        }
-                        if ix < added_from {
-                            self.mark_changed(ix, false);
-                        }
-                    }
-                    other => log::warn!("text delta for non-text item {:?}", other.id()),
-                },
-                // A delta before its item: start an assistant message.
-                None => {
-                    self.push_item(Item::Assistant { id, text: delta });
+            Event::TextDelta { id, delta } => {
+                if self.ensure_turn_started() {
+                    applied.status = true;
                 }
-            },
-            Event::ItemUpdated(item) => match self.index.get(item.id()) {
-                Some(&ix) => applied.activity = self.replace_item(ix, item, added_from),
-                None => {
-                    if let Item::Tool(call) = &item {
-                        self.tool_started.insert(call.id.clone(), Instant::now());
-                        applied.activity = true;
+                match self.index.get(&id) {
+                    Some(&ix) => match &mut self.items[ix] {
+                        Item::Assistant { text, .. } | Item::Thinking { text, .. } => {
+                            text.push_str(&delta);
+                            if let Item::Thinking { id, .. } = &self.items[ix] {
+                                self.thought_ends.insert(id.clone(), SystemTime::now());
+                            }
+                            if ix < added_from {
+                                self.mark_changed(ix, false);
+                            }
+                        }
+                        other => log::warn!("text delta for non-text item {:?}", other.id()),
+                    },
+                    // A delta before its item: start an assistant message.
+                    None => {
+                        self.push_item(Item::Assistant { id, text: delta });
                     }
-                    self.push_item(item);
                 }
-            },
+            }
+            Event::ItemUpdated(item) => {
+                if is_live_turn_item(&item) && self.ensure_turn_started() {
+                    applied.status = true;
+                }
+                match self.index.get(item.id()) {
+                    Some(&ix) => applied.activity = self.replace_item(ix, item, added_from),
+                    None => {
+                        if let Item::Tool(call) = &item {
+                            self.tool_started.insert(call.id.clone(), Instant::now());
+                            applied.activity = true;
+                        }
+                        self.push_item(item);
+                    }
+                }
+            }
             Event::ApprovalRequested(approval) => {
                 // A wait that retries by itself (rate limited, sheet 151912)
                 // asks nothing of you: the task stays Working.
@@ -2500,12 +2513,39 @@ impl AgentSession {
             }
             // A Flock flow's snapshot and its run's live state (flow-design.md §3.11).
             Event::Flow(event) => {
+                let finished_outcome = match &event {
+                    FlowEvent::RunFinished { outcome, .. } => Some(outcome.clone()),
+                    _ => None,
+                };
                 let cleared_pending = matches!(event, FlowEvent::Loaded { .. }) && self.pending_flow.take().is_some();
                 let needed_you = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(RunView::needs_you);
                 applied.flow = FlowView::apply(&mut self.flow, event, Instant::now()) || cleared_pending;
                 let needs_you = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(RunView::needs_you);
                 // A paused budget or an Ask me first is something to look at.
                 applied.activity |= needs_you != needed_you;
+                // After an entry agent's turn ends (`turn_started == None`), resolving
+                // a downstream flow approval optimistically sets `Status::Working`. If
+                // the run then finishes without waking the entry agent again, the
+                // backend's status never changes to emit a fresh `Event::Status`, so
+                // settle from the run outcome rather than leaving the task stuck Working.
+                let replayed = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(|run| run.replayed);
+                if let Some(outcome) = finished_outcome
+                    && applied.flow
+                    && !replayed
+                    && self.status == Status::Working
+                    && !self.held
+                    && self.turn_started.is_none()
+                {
+                    let status = match outcome {
+                        RunOutcome::Success => Status::Done,
+                        RunOutcome::Stopped => Status::Idle,
+                        RunOutcome::Failure(reason) => Status::Failed(reason),
+                    };
+                    let settled = self.set_status(status);
+                    applied.status |= settled.status;
+                    applied.activity |= settled.activity;
+                    applied.queue |= settled.queue;
+                }
             }
             Event::Guard(firing) => {
                 match self.guards.iter_mut().find(|known| known.id == firing.id) {
@@ -2604,22 +2644,43 @@ impl AgentSession {
         activity
     }
 
+    /// Start the turn clock when the session is already `Status::Working` and
+    /// not held for subagents (for example after `Event::ApprovalResolved`
+    /// optimistically moved `NeedsYou` to `Working` before a new turn began).
+    fn ensure_turn_started(&mut self) -> bool {
+        if self.status == Status::Working && !self.held && self.turn_started.is_none() {
+            self.turn_started = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
     fn set_status(&mut self, status: Status) -> Applied {
         let mut applied = Applied::default();
         // The backend answered the prompt sent last: its turn started (or
         // ended or failed already).
         let answered = std::mem::take(&mut self.prompt_pending);
         if self.status == status {
+            // `Event::ApprovalResolved` moves `NeedsYou` to `Working` before
+            // the backend reports the turn that follows (e.g. a flow resuming
+            // its entry agent after an approval gate). Start the turn clock
+            // when the backend's own `Status::Working` arrives so `turn_runs`
+            // tracks the live turn.
+            let started_turn = status == Status::Working && self.ensure_turn_started();
             // Said again (a Resume the backend couldn't start): what waited
             // on its answer shows again.
-            applied.status = answered;
+            applied.status = answered || started_turn;
             return applied;
         }
         let was_working = self.is_working();
         match &status {
-            Status::Working if self.turn_started.is_none() => self.turn_started = Some(Instant::now()),
+            Status::Working if !self.held && self.turn_started.is_none() => self.turn_started = Some(Instant::now()),
             Status::Working | Status::NeedsYou => {}
-            _ => self.turn_started = None,
+            _ => {
+                self.turn_started = None;
+                self.held = false;
+            }
         }
         // A turn ending (done, failed) or the agent asking is an activity.
         applied.activity = (was_working && matches!(status, Status::Done | Status::Idle | Status::Failed(_))) || status == Status::NeedsYou;
@@ -2636,6 +2697,12 @@ impl AgentSession {
         }
         applied
     }
+}
+
+/// Whether `item` is live work from an active turn of this agent (never a
+/// replayed item or a conductor's final answer).
+fn is_live_turn_item(item: &Item) -> bool {
+    matches!(item, Item::Thinking { .. } | Item::Tool(ToolCall { status: ToolStatus::Pending | ToolStatus::Running, .. }))
 }
 
 /// Whether an agent with `status` is still at it: starting, working or
@@ -4740,5 +4807,151 @@ pub(crate) mod tests {
             assert_eq!(exited.read(cx).flow_choice(), None);
             assert_eq!(exited.read(cx).pending_flow(), None);
         });
+    }
+
+    #[test]
+    fn a_turn_started_after_an_approval_resolves_starts_the_turn_clock() {
+        let mut s = session();
+        // Turn 1 ends, clearing turn_started.
+        apply(&mut s, vec![Event::Status(Status::Working)]);
+        assert!(s.turn_started().is_some());
+        apply(&mut s, vec![Event::Status(Status::Done)]);
+        assert!(s.turn_started().is_none());
+
+        // A downstream flow approval asks, then the user approves: status
+        // moves optimistically to Working while turn_started stays None.
+        let approval = Approval {
+            id: "flow-ask-1".into(),
+            request: None,
+            expires_at: None,
+            title: "Approve plan?".into(),
+            detail: None,
+            tool: None,
+            options: vec![ApprovalOption { id: "approve".into(), label: "Approve".into(), kind: ApprovalKind::AllowOnce }],
+        };
+        apply(&mut s, vec![Event::ApprovalRequested(approval)]);
+        assert_eq!(s.status(), &Status::NeedsYou);
+        assert!(s.turn_started().is_none());
+
+        apply(&mut s, vec![Event::ApprovalResolved { id: "flow-ask-1".into() }]);
+        assert_eq!(s.status(), &Status::Working);
+        assert!(s.turn_started().is_none());
+
+        // The entry agent starts Turn 2: backend Status::Working must start
+        // the turn clock even though ApprovalResolved already set Working.
+        let events = apply(&mut s, vec![Event::Status(Status::Working)]);
+        let started = s.turn_started().expect("turn_started must be set when the new turn starts");
+        assert!(events.contains(&AgentSessionEvent::StatusChanged));
+
+        // A duplicate Status::Working while the turn is already clocked keeps
+        // the original turn start without emitting a spurious status change.
+        let dup = apply(&mut s, vec![Event::Status(Status::Working)]);
+        assert_eq!(s.turn_started(), Some(started));
+        assert!(!dup.contains(&AgentSessionEvent::StatusChanged));
+    }
+
+    #[test]
+    fn live_turn_items_after_approval_start_turn_clock_unless_held() {
+        let approval = || Approval {
+            id: "flow-ask-2".into(),
+            request: None,
+            expires_at: None,
+            title: "Continue?".into(),
+            detail: None,
+            tool: None,
+            options: vec![ApprovalOption { id: "approve".into(), label: "Approve".into(), kind: ApprovalKind::AllowOnce }],
+        };
+
+        // Tool running arriving without a fresh Status::Working still clocks the turn.
+        let mut s = session();
+        apply(
+            &mut s,
+            vec![Event::Status(Status::Done), Event::ApprovalRequested(approval()), Event::ApprovalResolved { id: "flow-ask-2".into() }],
+        );
+        assert_eq!(s.status(), &Status::Working);
+        assert!(s.turn_started().is_none());
+        let events = apply(&mut s, vec![Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        assert!(s.turn_started().is_some());
+        assert!(events.contains(&AgentSessionEvent::StatusChanged));
+
+        // Streaming text delta arriving without a fresh Status::Working also clocks the turn.
+        let mut streaming = session();
+        apply(
+            &mut streaming,
+            vec![Event::Status(Status::Done), Event::ApprovalRequested(approval()), Event::ApprovalResolved { id: "flow-ask-2".into() }],
+        );
+        let events = apply(&mut streaming, vec![Event::TextDelta { id: "a1".into(), delta: "working".into() }]);
+        assert!(streaming.turn_started().is_some());
+        assert!(events.contains(&AgentSessionEvent::StatusChanged));
+
+        // While held for subagents, Status::Working must not start the lead's turn clock.
+        let mut held = session();
+        apply(&mut held, vec![Event::Status(Status::Working), Event::Held(true)]);
+        assert!(held.is_held() && held.turn_started().is_none());
+        apply(&mut held, vec![Event::ApprovalRequested(approval()), Event::ApprovalResolved { id: "flow-ask-2".into() }]);
+        let events = apply(&mut held, vec![Event::Status(Status::Working)]);
+        assert!(held.is_held());
+        assert!(held.turn_started().is_none());
+        assert!(!events.contains(&AgentSessionEvent::StatusChanged));
+    }
+
+    #[test]
+    fn a_non_working_status_clears_held_for_the_next_turn() {
+        let mut s = session();
+        apply(&mut s, vec![Event::Status(Status::Working), Event::Held(true)]);
+        assert!(s.is_held());
+        // Settling to Idle without an explicit Held(false) must clear held.
+        apply(&mut s, vec![Event::Status(Status::Idle)]);
+        assert!(!s.is_held());
+        apply(&mut s, vec![Event::Status(Status::Working)]);
+        assert!(!s.is_held(), "a new turn after Idle must not inherit stale held state");
+        assert!(s.turn_started().is_some());
+    }
+
+    #[test]
+    fn a_finished_flow_settles_optimistic_working_status_after_approval() {
+        let run_start = |id: &str| Event::Flow(FlowEvent::RunStarted { run: id.into(), trigger: "prompt".into(), at: 0, budget_usd: None });
+        let run_end = |id: &str, outcome: RunOutcome| {
+            Event::Flow(FlowEvent::RunFinished { run: id.into(), outcome, cost_usd: 0., duration_ms: 10, files: None })
+        };
+        let approval = |id: &str| Approval {
+            id: id.into(),
+            request: None,
+            expires_at: None,
+            title: "Proceed?".into(),
+            detail: None,
+            tool: None,
+            options: vec![ApprovalOption { id: "approve".into(), label: "Approve".into(), kind: ApprovalKind::AllowOnce }],
+        };
+
+        for (outcome, expected) in [
+            (RunOutcome::Success, Status::Done),
+            (RunOutcome::Stopped, Status::Idle),
+            (RunOutcome::Failure("check failed".into()), Status::Failed("check failed".into())),
+        ] {
+            let mut s = session();
+            apply(
+                &mut s,
+                vec![
+                    Event::Status(Status::Done),
+                    run_start("r1"),
+                    Event::ApprovalRequested(approval("a1")),
+                    Event::ApprovalResolved { id: "a1".into() },
+                ],
+            );
+            assert_eq!(s.status(), &Status::Working);
+            assert!(s.turn_started().is_none());
+            let events = apply(&mut s, vec![run_end("r1", outcome)]);
+            assert_eq!(s.status(), &expected);
+            assert!(events.contains(&AgentSessionEvent::StatusChanged));
+        }
+
+        // While the agent's own turn is running (turn_started is Some), RunFinished
+        // leaves status to the backend's own Status event.
+        let mut active = session();
+        apply(&mut active, vec![Event::Status(Status::Working), run_start("r2")]);
+        assert!(active.turn_started().is_some());
+        apply(&mut active, vec![run_end("r2", RunOutcome::Success)]);
+        assert_eq!(active.status(), &Status::Working);
     }
 }
