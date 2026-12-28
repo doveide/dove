@@ -33,6 +33,8 @@ pub struct Harness {
     pub env: Vec<(String, String)>,
     /// Declared ownership globs enforced on write/edit/bash calls in tests.
     pub owns: Vec<String>,
+    /// Additional narrowing ownership globs enforced alongside `owns`.
+    pub owns_narrow: Vec<String>,
 }
 
 impl ToolUi for Harness {
@@ -69,6 +71,7 @@ impl Harness {
             cards: Mutex::new(Vec::new()),
             env: Vec::new(),
             owns: Vec::new(),
+            owns_narrow: Vec::new(),
         }
     }
 
@@ -111,6 +114,7 @@ impl Harness {
             checks: &self.checks,
             commit_check: None,
             owns: &self.owns,
+            owns_narrow: &self.owns_narrow,
         }
     }
 

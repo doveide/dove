@@ -1849,3 +1849,168 @@ fn a_chat_another_dove_has_open_offers_nothing_to_resume() {
     let mut third = Harness::open(image, None, Some(session), dig(true), lead_tools);
     assert_eq!(reopened(&mut third), Status::Interrupted);
 }
+
+/// A subagent spawned via `task` with `owns: ["src/auth/"]` must have its
+/// `TaskSpec::owns` enforced at runtime by `ToolCx::check_owns`: writes/edits
+/// outside `src/auth/` are blocked while writes inside `src/auth/` succeed.
+#[test]
+fn task_spec_owns_is_enforced_at_runtime_on_spawned_subagents() {
+    let dir = scratch();
+    std::fs::write(dir.join("agent/config.json"), json!({ "approvals": { "mode": "full" } }).to_string()).unwrap();
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/billing.rs"), "pub fn untouched() {}\n").unwrap();
+
+    let tools = || -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(TaskTool::new(&[], false)),
+            Arc::new(crate::tools::write::WriteTool),
+            Arc::new(crate::tools::edit::EditTool::default()),
+        ]
+    };
+    let mut h = Harness::start(
+        dir,
+        None,
+        |ctx| match me(ctx).as_str() {
+            "AuthWorker" => match results(ctx).len() {
+                0 => tool("write", json!({ "path": "src/billing.rs", "content": "hacked\n", "overwrite": true })),
+                1 => tool("edit", json!({ "path": "src/billing.rs", "old": "untouched", "new": "hacked" })),
+                2 => tool("write", json!({ "path": "src/auth/login.rs", "content": "pub fn login() {}\n" })),
+                _ => {
+                    let res = results(ctx);
+                    let blocked = res.iter().filter(|(_, text, err)| *err && text.contains("Ownership boundary violation:")).count();
+                    tool("yield", json!({ "result": format!("blocked={blocked}") }))
+                }
+            },
+            _ if !ran(ctx, "task") => tool(
+                "task",
+                json!({
+                    "context": "Scoped worker test",
+                    "blocking": true,
+                    "tasks": [{
+                        "name": "AuthWorker",
+                        "task": "Update auth login",
+                        "owns": ["src/auth/"]
+                    }]
+                }),
+            ),
+            _ => say("done"),
+        },
+        tools,
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    assert_eq!(std::fs::read_to_string(project.join("src/billing.rs")).unwrap(), "pub fn untouched() {}\n");
+    assert_eq!(std::fs::read_to_string(project.join("src/auth/login.rs")).unwrap(), "pub fn login() {}\n");
+    let worker_reqs = h.requests_of("AuthWorker");
+    let last_worker = worker_reqs.last().expect("AuthWorker ran");
+    let res = results(last_worker);
+    assert!(res[0].2 && res[0].1.contains("Ownership boundary violation:"), "write to src/billing.rs must be blocked: {:?}", res[0]);
+    assert!(res[1].2 && res[1].1.contains("Ownership boundary violation:"), "edit to src/billing.rs must be blocked: {:?}", res[1]);
+    assert!(!res[2].2, "write to src/auth/login.rs must succeed: {:?}", res[2]);
+}
+
+/// A second `task` call whose `owns` overlaps an already-running non-isolated
+/// background worker automatically promotes the overlapping new worker to
+/// `isolated: true`, while disjoint workers remain non-isolated and a later
+/// call after the first worker finishes is not isolated either.
+#[test]
+fn task_auto_isolates_when_overlapping_an_already_running_background_worker() {
+    let dir = scratch();
+    let gate = Arc::new(Gate::default());
+    let worker_a_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_a_running_tool = worker_a_running.clone();
+    let gate_for_tool = gate.clone();
+    let gate_for_script = gate.clone();
+
+    struct SignallingGateRead {
+        gate: Arc<Gate>,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Tool for SignallingGateRead {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "read".into(),
+                description: "Read a file".into(),
+                parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+                strict: false,
+            }
+        }
+        fn tier(&self, _args: &Json) -> ToolTier {
+            ToolTier { tier: Tier::Read, override_reason: None }
+        }
+        fn run(&self, _args: Json, cx: &ToolCx) -> ToolOutput {
+            self.entered.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.gate.wait(cx.abort);
+            util::ok("contents")
+        }
+    }
+
+    let tools = move || -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(TaskTool::new(&[], false)),
+            Arc::new(SignallingGateRead { gate: gate_for_tool.clone(), entered: worker_a_running_tool.clone() }),
+        ]
+    };
+
+    let mut h = Harness::start(
+        dir,
+        None,
+        move |ctx| {
+            let batches = results(ctx).iter().filter(|(tool, _, _)| tool == "task").count();
+            match me(ctx).as_str() {
+                "WorkerA" if !ran(ctx, "read") => tool("read", json!({ "path": "src/auth/mod.rs" })),
+                "WorkerA" | "WorkerB" | "WorkerC" | "WorkerD" => tool("yield", json!({ "result": "ok" })),
+                _ if batches == 0 => tool(
+                    "task",
+                    json!({
+                        "context": "Phase 1",
+                        "tasks": [{ "name": "WorkerA", "task": "hold auth", "owns": ["src/auth/"] }]
+                    }),
+                ),
+                _ if batches == 1 => {
+                    // Wait briefly until WorkerA has entered its gated tool call so it is actively running.
+                    while !worker_a_running.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    tool(
+                        "task",
+                        json!({
+                            "context": "Phase 2",
+                            "tasks": [
+                                { "name": "WorkerB", "task": "touch login", "owns": ["src/auth/login.rs"] },
+                                { "name": "WorkerC", "task": "touch billing", "owns": ["src/billing/"] }
+                            ]
+                        }),
+                    )
+                }
+                _ if batches == 2 && !ran(ctx, "wait_agents") => {
+                    gate_for_script.open();
+                    tool("wait_agents", json!({ "timeout_seconds": 30 }))
+                }
+                _ if batches == 2 => tool(
+                    "task",
+                    json!({
+                        "context": "Phase 3 (after WorkerA finished)",
+                        "blocking": true,
+                        "tasks": [{ "name": "WorkerD", "task": "touch login again", "owns": ["src/auth/login.rs"] }]
+                    }),
+                ),
+                _ => say("done"),
+            }
+        },
+        tools,
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    let final_list = subagent_lists(&h).pop().expect("subagent events published");
+    let isolated_of = |name: &str| final_list.iter().find(|s| &*s.id == name).map(|s| s.isolated);
+    assert_eq!(isolated_of("WorkerA"), Some(false), "WorkerA started alone: {final_list:#?}");
+    assert_eq!(isolated_of("WorkerB"), Some(true), "WorkerB overlapped active WorkerA and must auto-isolate: {final_list:#?}");
+    assert_eq!(isolated_of("WorkerC"), Some(false), "WorkerC was disjoint from WorkerA: {final_list:#?}");
+    assert_eq!(isolated_of("WorkerD"), Some(false), "WorkerD ran after WorkerA finished: {final_list:#?}");
+}

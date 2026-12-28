@@ -314,22 +314,48 @@ fn missing_note(cwd: &Path, specs: &[TaskSpec]) -> Option<String> {
         .then(|| format!("Not in the project: {}. Unless the agent is to create it, `message` it the right path.", missing.join(", ")))
 }
 
-/// Auto-enable `isolated = true` on concurrent tasks whose declared `owns` paths overlap.
-fn auto_isolate_overlaps(specs: &mut [TaskSpec]) {
-    let overlaps = |a: &str, b: &str| {
-        let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
-        a == "." || b == "." || a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
-    };
+/// Whether two ownership patterns (globs, directory prefixes, or file paths)
+/// may match any common project-relative path.
+pub(crate) fn owns_pattern_overlaps(a: &str, b: &str) -> bool {
+    if dove_flow::verify::globs_may_overlap(a, b) {
+        return true;
+    }
+    // Conservatively treat a bare directory prefix without trailing slash
+    // (e.g. `src/auth` vs `src/auth/login.rs`) as overlapping.
+    let (pa, pb) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+    !pa.is_empty() && !pb.is_empty() && (pa.starts_with(&format!("{pb}/")) || pb.starts_with(&format!("{pa}/")))
+}
+
+/// Whether `candidate` overlaps an active worker whose effective ownership is
+/// the conjunction of `primary` and `narrow` (an empty layer is unrestricted).
+pub(crate) fn owns_overlaps_scope(candidate: &[String], primary: &[String], narrow: &[String]) -> bool {
+    if candidate.is_empty() || (primary.is_empty() && narrow.is_empty()) {
+        return false;
+    }
+    candidate.iter().any(|pat| {
+        let hits_primary = primary.is_empty() || primary.iter().any(|p| owns_pattern_overlaps(pat, p));
+        let hits_narrow = narrow.is_empty() || narrow.iter().any(|n| owns_pattern_overlaps(pat, n));
+        hits_primary && hits_narrow
+    })
+}
+
+/// Auto-enable `isolated = true` on concurrent tasks whose declared `owns`
+/// paths/globs overlap either a sibling in this batch or an already-running
+/// non-isolated worker.
+fn auto_isolate_overlaps(specs: &mut [TaskSpec], active: &[(Vec<String>, Vec<String>)]) {
     let mut mark = vec![false; specs.len()];
     for i in 0..specs.len() {
         if specs[i].owns.is_empty() {
             continue;
         }
+        if active.iter().any(|(primary, narrow)| owns_overlaps_scope(&specs[i].owns, primary, narrow)) {
+            mark[i] = true;
+        }
         for j in (i + 1)..specs.len() {
             if specs[j].owns.is_empty() {
                 continue;
             }
-            if specs[i].owns.iter().any(|a| specs[j].owns.iter().any(|b| overlaps(a, b))) {
+            if specs[i].owns.iter().any(|a| specs[j].owns.iter().any(|b| owns_pattern_overlaps(a, b))) {
                 mark[i] = true;
                 mark[j] = true;
             }
@@ -340,6 +366,47 @@ fn auto_isolate_overlaps(specs: &mut [TaskSpec]) {
             spec.isolated = true;
         }
     }
+}
+
+/// Parse and validate `tasks[index].owns` globs, preserving trailing `/` on
+/// directory prefixes so `glob_matches_path` treats `"src/auth/"` as `"src/auth/**"`.
+fn parse_owns(index: usize, task: &Json) -> Result<Vec<String>, String> {
+    let Some(items) = task.get("owns").and_then(Json::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for raw in items.iter().filter_map(Json::as_str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = trimmed.replace('\\', "/");
+        let normalized = if norm == "." || norm == "./" {
+            ".".to_owned()
+        } else if norm.starts_with('/') {
+            // Preserve leading slash so `validate_ownership_glob` rejects absolute paths
+            // instead of silently turning `/` into `.`.
+            norm
+        } else {
+            let mut s = norm.as_str();
+            while let Some(rest) = s.strip_prefix("./") {
+                s = rest;
+            }
+            if s.is_empty() || s == "." {
+                ".".to_owned()
+            } else if s.ends_with('/') {
+                let body = s.trim_end_matches('/');
+                if body.is_empty() { ".".to_owned() } else { format!("{body}/") }
+            } else {
+                s.to_owned()
+            }
+        };
+        if let Err(reason) = dove_flow::verify::validate_ownership_glob(&normalized) {
+            return Err(format!("tasks[{index}].owns `{raw}` is invalid: {reason}"));
+        }
+        out.push(normalized);
+    }
+    Ok(out)
 }
 
 /// `tasks[index]`, and whether it blocks the call (`all_blocking`: the
@@ -419,7 +486,7 @@ fn parse_item(index: usize, task: &Json, all_blocking: bool) -> Result<(TaskSpec
                 ),
             },
             files: string_list("files"),
-            owns: string_list("owns"),
+            owns: parse_owns(index, task)?,
         },
         blocking,
     ))
@@ -617,8 +684,10 @@ impl Tool for TaskTool {
             Err(message) => return util::err(message),
         };
         let (mut specs, blocks): (Vec<TaskSpec>, Vec<bool>) = specs.into_iter().unzip();
-        // Auto-isolate any concurrent siblings whose declared `owns` paths overlap.
-        auto_isolate_overlaps(&mut specs);
+        let active_owns = spawner.active_owns(cx.call_id);
+        // Auto-isolate any concurrent siblings whose declared `owns` paths/globs
+        // overlap each other or an already-running non-isolated worker.
+        auto_isolate_overlaps(&mut specs, &active_owns);
         // A `resume` without `agent` continues whichever agent that was.
         if let Some(roster) = &self.roster
             && let Some(error) = specs.iter().enumerate().find_map(|(index, spec)| {
@@ -696,11 +765,19 @@ mod tests {
         output: String,
         /// Items started while the call streamed.
         early: Vec<usize>,
+        /// Active non-isolated workers' `(primary, narrow)` ownership scopes.
+        active_owns: Vec<(Vec<String>, Vec<String>)>,
     }
 
     impl FakeSpawner {
         fn new(output: &str) -> Self {
-            Self { seen: Mutex::new(Vec::new()), spawned: Mutex::new(Vec::new()), output: output.into(), early: Vec::new() }
+            Self {
+                seen: Mutex::new(Vec::new()),
+                spawned: Mutex::new(Vec::new()),
+                output: output.into(),
+                early: Vec::new(),
+                active_owns: Vec::new(),
+            }
         }
     }
 
@@ -745,6 +822,10 @@ mod tests {
 
         fn adopt(&self, _call: &str, _context: &str, tasks: &[TaskSpec]) -> Vec<Option<Started>> {
             (0..tasks.len()).map(|index| self.early.contains(&index).then(|| started(&tasks[index]))).collect()
+        }
+
+        fn active_owns(&self, _call: &str) -> Vec<(Vec<String>, Vec<String>)> {
+            self.active_owns.clone()
         }
     }
 
@@ -1130,5 +1211,105 @@ mod tests {
             early_item(0, &json!({"name": "B", "task": "read lib"}), false).expect("non-isolated item without owns may start early");
         assert!(!unowned.isolated);
         assert!(unowned.owns.is_empty());
+    }
+
+    #[test]
+    fn owns_preserves_trailing_slash_validates_globs_and_auto_isolates_glob_and_active_overlaps() {
+        let harness = Harness::new();
+
+        // 1. Trailing slashes are preserved (so `src/auth/` matches `src/auth/login.rs`),
+        //    and disjoint globs stay non-isolated.
+        let spawner = FakeSpawner::new("ok");
+        let output = harness.run_with_spawner(
+            &TaskTool::new(&[], false),
+            &spawner,
+            json!({"context": "c", "tasks": [
+                {"name": "Auth", "task": "a", "owns": ["./src/auth//"]},
+                {"name": "Billing", "task": "b", "owns": ["src/billing/"]},
+                {"name": "PyOnly", "task": "c", "owns": ["scripts/*.py"]},
+                {"name": "ShOnly", "task": "d", "owns": ["scripts/*.sh"]}
+            ]}),
+        );
+        assert!(!output.is_error, "{}", harness.text(&output));
+        let spawned = spawner.spawned.lock().unwrap();
+        assert_eq!(spawned[0].1[0].owns, vec!["src/auth/"]);
+        assert_eq!(spawned[0].1[1].owns, vec!["src/billing/"]);
+        assert!(spawned[0].1.iter().all(|s| !s.isolated), "disjoint globs must not auto-isolate: {:?}", spawned[0].1);
+
+        // 2. Glob overlaps between siblings (`src/*.rs` vs `src/main.rs`,
+        //    `src/**/*.rs` vs `src/auth/login.rs`) auto-isolate both siblings.
+        let spawner = FakeSpawner::new("ok");
+        let output = harness.run_with_spawner(
+            &TaskTool::new(&[], false),
+            &spawner,
+            json!({"context": "c", "tasks": [
+                {"name": "RootGlob", "task": "a", "owns": ["src/*.rs"]},
+                {"name": "RootFile", "task": "b", "owns": ["src/main.rs"]},
+                {"name": "DeepGlob", "task": "c", "owns": ["crates/**/*.rs"]},
+                {"name": "DeepFile", "task": "d", "owns": ["crates/auth/login.rs"]},
+                {"name": "Disjoint", "task": "e", "owns": ["docs/"]}
+            ]}),
+        );
+        assert!(!output.is_error, "{}", harness.text(&output));
+        let spawned = spawner.spawned.lock().unwrap();
+        let iso: Vec<(&str, bool)> = spawned[0].1.iter().map(|s| (s.name.as_deref().unwrap(), s.isolated)).collect();
+        assert_eq!(iso, [("RootGlob", true), ("RootFile", true), ("DeepGlob", true), ("DeepFile", true), ("Disjoint", false)]);
+
+        // 3. Overlaps against an already-running non-isolated background worker auto-isolate.
+        let mut spawner = FakeSpawner::new("ok");
+        spawner.active_owns = vec![
+            (vec!["src/auth/".into()], Vec::new()),
+            // Narrowed active worker: owns `crates/** ∩ crates/core/**` -> only `crates/core/**`.
+            (vec!["crates/**".into()], vec!["crates/core/**".into()]),
+        ];
+        let output = harness.run_with_spawner(
+            &TaskTool::new(&[], false),
+            &spawner,
+            json!({"context": "c", "tasks": [
+                {"name": "HitsAuth", "task": "a", "owns": ["src/auth/login.rs"]},
+                {"name": "HitsAuthGlob", "task": "b", "owns": ["src/auth/**/*.rs"]},
+                {"name": "HitsCore", "task": "c", "owns": ["crates/core/lib.rs"]},
+                {"name": "MissesCore", "task": "d", "owns": ["crates/ui/view.rs"]},
+                {"name": "HitsBilling", "task": "e", "owns": ["src/billing/"]}
+            ]}),
+        );
+        assert!(!output.is_error, "{}", harness.text(&output));
+        let iso: Vec<(String, bool)> = {
+            let spawned = spawner.spawned.lock().unwrap();
+            spawned[0].1.iter().map(|s| (s.name.clone().unwrap(), s.isolated)).collect()
+        };
+        assert_eq!(
+            iso,
+            [
+                ("HitsAuth".into(), true),
+                ("HitsAuthGlob".into(), true),
+                ("HitsCore".into(), true),
+                ("MissesCore".into(), false),
+                ("HitsBilling".into(), false),
+            ]
+        );
+        // A broad glob (`src/**/*.rs`) in its own call also overlaps active `src/auth/`.
+        let output = harness.run_with_spawner(
+            &TaskTool::new(&[], false),
+            &spawner,
+            json!({"context": "c", "tasks": [
+                {"name": "BroadGlob", "task": "f", "owns": ["src/**/*.rs"]}
+            ]}),
+        );
+        assert!(!output.is_error, "{}", harness.text(&output));
+        assert!(spawner.spawned.lock().unwrap()[1].1[0].isolated);
+
+        // 4. Invalid ownership globs (traversal, absolute path, malformed syntax) are refused.
+        let spawner = FakeSpawner::new("ok");
+        for bad in ["../escape/**", "/etc/passwd", "/", "src/[unclosed.rs"] {
+            let output = harness.run_with_spawner(
+                &TaskTool::new(&[], false),
+                &spawner,
+                json!({"context": "c", "tasks": [{"task": "a", "owns": [bad]}]}),
+            );
+            assert!(output.is_error, "expected invalid owns `{bad}` to be refused");
+            assert!(harness.text(&output).contains("tasks[0].owns"), "{}", harness.text(&output));
+        }
+        assert!(spawner.spawned.lock().unwrap().is_empty());
     }
 }

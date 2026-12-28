@@ -239,6 +239,10 @@ struct Change {
     base: Option<Vec<u8>>,
     base_hash: Option<u64>,
     theirs: Option<Vec<u8>>,
+    #[cfg(unix)]
+    base_exec: Option<bool>,
+    #[cfg(unix)]
+    theirs_mode: Option<u32>,
 }
 
 /// How a worker's changes went back.
@@ -249,8 +253,9 @@ pub(crate) enum Merged {
     /// Applied: the files it changed, relative to `root`.
     Clean { root: PathBuf, files: Vec<String> },
     /// Both sides changed `files`. With `markers` they carry conflict
-    /// markers in the lead's tree; otherwise the tree is untouched and the
-    /// whole change is in `patch`. The worker's copy stays at `copy`.
+    /// markers in the lead's tree and the worker's copy is cleaned up;
+    /// otherwise the tree is untouched, the whole change is in `patch`,
+    /// and the worker's copy stays at `copy`.
     Conflict { root: PathBuf, files: Vec<String>, patch: PathBuf, copy: PathBuf, markers: bool },
     /// The worker didn't finish: nothing was merged; its changes, if any,
     /// are in `patch`.
@@ -271,13 +276,9 @@ impl Merged {
         match self {
             Merged::Nothing => "Isolated: it changed no files.".to_owned(),
             Merged::Clean { root, files } => format!("Isolated: merged its changes cleanly into {}.", list(root, files)),
-            Merged::Conflict { root, files, patch, copy, markers: true } => format!(
-                "Isolated: its changes conflicted with yours. Merged with conflict markers in {}; resolve them. Its \
-                 whole change is also saved as {}, and its copy of the project stays at {}.",
-                list(root, files),
-                patch.display(),
-                copy.display()
-            ),
+            Merged::Conflict { root, files, markers: true, .. } => {
+                format!("Isolated: its changes conflicted with yours. Merged with conflict markers in {}; resolve them.", list(root, files),)
+            }
             Merged::Conflict { root, files, patch, copy, markers: false } => format!(
                 "Isolated: its changes conflict with yours in {}. Your tree is untouched. Its whole change is the patch \
                  {} (apply it with `git apply --3way`, or merge by hand); its copy of the project stays at {}.",
@@ -770,11 +771,23 @@ impl Isolation {
 
     /// Merge the worker's changes back (`finished`), hold them for review,
     /// or save them (it failed), then remove its copy unless a conflict or
-    /// a review needs it.
+    /// a review needs it. Never leaves an orphaned `.live` sidecar behind.
     pub fn finish(self, mode: MergeMode, finished: bool) -> Merged {
         let (changes, patch) = match self.changes() {
             Ok(found) => found,
-            Err(error) => return Merged::Failed(error),
+            Err(error) => {
+                // Never leave `.live` orphaned: keep the copy via `.json` if it
+                // still exists, or clean up metadata/sidecars if the copy is gone.
+                if self.map.copy.is_dir() {
+                    if let Err(keep) = self.keep() {
+                        log::warn!("can't describe the kept copy of {}: {keep}", self.name);
+                        let _ = fs::remove_file(self.patch_path.with_extension("live"));
+                    }
+                } else {
+                    self.remove();
+                }
+                return Merged::Failed(error);
+            }
         };
         if changes.is_empty() {
             self.remove();
@@ -785,6 +798,7 @@ impl Isolation {
             // for the user to merge or discard.
             if let Err(keep) = self.keep() {
                 log::warn!("can't describe the kept copy of {}: {keep}", self.name);
+                let _ = fs::remove_file(self.patch_path.with_extension("live"));
             }
             return Merged::Failed(format!("{error}; its copy of the project stays at {}", self.map.copy.display()));
         }
@@ -799,7 +813,12 @@ impl Isolation {
                     files: changes.into_iter().map(|change| change.rel).collect(),
                     patch: self.patch_path.clone(),
                 },
-                Err(error) => Merged::Failed(error),
+                Err(error) => {
+                    // `save_patch` already verified `<worker>.patch`: drop the copy
+                    // and `.live` so `saved_changes()` surfaces the patch cleanly.
+                    self.remove();
+                    Merged::Failed(error)
+                }
             };
         }
         let merged = {
@@ -807,12 +826,29 @@ impl Isolation {
             self.merge(&changes, mode)
         };
         match merged {
-            Merged::Conflict { .. } => {
+            Merged::Conflict { markers: false, .. } => {
                 if let Err(error) = self.keep() {
-                    log::warn!("can't describe the kept copy of {}: {error}", self.name);
+                    log::warn!("can't describe the kept copy of {}: {error}; falling back to saved patch", self.name);
+                    self.remove();
                 }
             }
-            Merged::Failed(_) => {}
+            Merged::Conflict { markers: true, .. } => {
+                // Conflict markers are already written into the lead's tree:
+                // clean up the copy, `.live`, `.json`, and `.patch` so neither
+                // `held_merges()` nor `saved_changes()` double-applies on top of markers.
+                let _ = fs::remove_file(&self.patch_path);
+                self.remove();
+            }
+            Merged::Failed(_) => {
+                // Preserve the failed merge via `<worker>.json` so `held_merges()`
+                // surfaces it (removing `.live`); if `.json` cannot be written,
+                // fall back to `self.remove()` so `saved_changes()` surfaces the
+                // verified `<worker>.patch` without an orphaned `.live`.
+                if let Err(error) = self.keep() {
+                    log::warn!("can't describe the kept copy of {}: {error}; falling back to saved patch", self.name);
+                    self.remove();
+                }
+            }
             _ => {
                 let _ = fs::remove_file(&self.patch_path);
                 self.remove();
@@ -873,11 +909,23 @@ impl Isolation {
                 let patch = git_bytes(copy, &["diff", "--cached", "--binary", "--no-renames", base])?;
                 let changes = split_z(&names)
                     .into_iter()
-                    .map(|rel| Change {
-                        base: git_bytes(copy, &["cat-file", "--filters", &format!("{base}:{rel}")]).ok(),
-                        base_hash: None,
-                        theirs: fs::read(copy.join(&rel)).ok(),
-                        rel,
+                    .map(|rel| {
+                        #[cfg(unix)]
+                        let base_exec = git(copy, &["ls-tree", base, "--", &rel])
+                            .ok()
+                            .and_then(|line| line.split_whitespace().next().map(|mode| mode == "100755"));
+                        #[cfg(unix)]
+                        let theirs_mode = unix_file_mode(&copy.join(&rel));
+                        Change {
+                            base: git_bytes(copy, &["cat-file", "--filters", &format!("{base}:{rel}")]).ok(),
+                            base_hash: None,
+                            theirs: fs::read(copy.join(&rel)).ok(),
+                            #[cfg(unix)]
+                            base_exec,
+                            #[cfg(unix)]
+                            theirs_mode,
+                            rel,
+                        }
                     })
                     .collect();
                 Ok((changes, patch))
@@ -894,7 +942,16 @@ impl Isolation {
                     let theirs = fs::read(copy.join(rel)).ok();
                     let ours = fs::read(self.map.main.join(rel)).ok();
                     patch.push_str(&unified_diff(rel, ours.as_deref(), theirs.as_deref()));
-                    changes.push(Change { rel: rel.clone(), base: None, base_hash: base.get(rel).copied(), theirs });
+                    changes.push(Change {
+                        rel: rel.clone(),
+                        base: None,
+                        base_hash: base.get(rel).copied(),
+                        theirs,
+                        #[cfg(unix)]
+                        base_exec: None,
+                        #[cfg(unix)]
+                        theirs_mode: unix_file_mode(&copy.join(rel)),
+                    });
                 }
                 Ok((changes, patch.into_bytes()))
             }
@@ -914,14 +971,36 @@ impl Isolation {
         let mut writes = Vec::new();
         let mut conflicts = Vec::new();
         for change in changes {
-            let ours = fs::read(root.join(&change.rel)).ok();
+            let ours_path = root.join(&change.rel);
+            let ours = fs::read(&ours_path).ok();
             match self.resolve(change, ours) {
-                Resolution::Keep => {}
-                Resolution::Take(content) => writes.push((change.rel.clone(), content)),
+                Resolution::Keep =>
+                {
+                    #[cfg(unix)]
+                    if let Some(mode) = unix_mode_only_change(&ours_path, change) {
+                        writes.push(WriteOp { rel: change.rel.clone(), action: WriteAction::Chmod(mode) });
+                    }
+                }
+                Resolution::Take(Some(content)) => writes.push(WriteOp {
+                    rel: change.rel.clone(),
+                    action: WriteAction::Write {
+                        content,
+                        #[cfg(unix)]
+                        mode: merged_unix_mode(&ours_path, change),
+                    },
+                }),
+                Resolution::Take(None) => writes.push(WriteOp { rel: change.rel.clone(), action: WriteAction::Remove }),
                 Resolution::Conflict(marked) => {
                     conflicts.push(change.rel.clone());
                     if let Some(marked) = marked {
-                        writes.push((change.rel.clone(), Some(marked)));
+                        writes.push(WriteOp {
+                            rel: change.rel.clone(),
+                            action: WriteAction::Write {
+                                content: marked,
+                                #[cfg(unix)]
+                                mode: merged_unix_mode(&ours_path, change),
+                            },
+                        });
                     }
                 }
             }
@@ -948,11 +1027,35 @@ impl Isolation {
                 markers: false,
             };
         }
-        for (rel, content) in plan.writes {
-            let path = root.join(rel);
-            let written = match content {
-                Some(content) => path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, content)),
-                None => fs::remove_file(&path).or_else(|error| if path.exists() { Err(error) } else { Ok(()) }),
+        for op in plan.writes {
+            let path = root.join(op.rel);
+            let written = match op.action {
+                WriteAction::Write {
+                    content,
+                    #[cfg(unix)]
+                    mode,
+                } => path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| {
+                    #[cfg(unix)]
+                    {
+                        let existing = unix_file_mode(&path);
+                        fs::write(&path, content)?;
+                        if let Some(target_mode) = mode.or(existing) {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            fs::set_permissions(&path, fs::Permissions::from_mode(target_mode & 0o7777))?;
+                        }
+                        Ok(())
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::write(&path, content)
+                    }
+                }),
+                WriteAction::Remove => fs::remove_file(&path).or_else(|error| if path.exists() { Err(error) } else { Ok(()) }),
+                #[cfg(unix)]
+                WriteAction::Chmod(target_mode) => {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(target_mode & 0o7777))
+                }
             };
             if let Err(error) = written {
                 return Merged::Failed(format!("can't write {}: {error}", path.display()));
@@ -1018,9 +1121,60 @@ impl Isolation {
 struct Plan {
     /// `git apply` takes the patch as it is.
     apply_patch: bool,
-    /// Otherwise: each file's merged content (`None`: delete it).
-    writes: Vec<(String, Option<Vec<u8>>)>,
+    /// Otherwise: each file's merged write/delete/chmod action.
+    writes: Vec<WriteOp>,
     conflicts: Vec<String>,
+}
+
+struct WriteOp {
+    rel: String,
+    action: WriteAction,
+}
+
+enum WriteAction {
+    Write {
+        content: Vec<u8>,
+        #[cfg(unix)]
+        mode: Option<u32>,
+    },
+    Remove,
+    #[cfg(unix)]
+    Chmod(u32),
+}
+
+#[cfg(unix)]
+fn unix_file_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::symlink_metadata(path).ok().filter(|meta| meta.file_type().is_file()).map(|meta| meta.permissions().mode())
+}
+
+#[cfg(unix)]
+fn merged_unix_mode(ours_path: &Path, change: &Change) -> Option<u32> {
+    let theirs_mode = change.theirs_mode?;
+    let ours_mode = unix_file_mode(ours_path);
+    let theirs_exec = theirs_mode & 0o111 != 0;
+    match ours_mode {
+        None => Some(theirs_mode),
+        Some(om) => {
+            if let Some(base_exec) = change.base_exec {
+                if theirs_exec != base_exec { Some(theirs_mode) } else { Some(om) }
+            } else if theirs_exec {
+                Some(theirs_mode)
+            } else {
+                Some(om)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_mode_only_change(ours_path: &Path, change: &Change) -> Option<u32> {
+    let theirs_mode = change.theirs_mode?;
+    let ours_mode = unix_file_mode(ours_path)?;
+    let base_exec = change.base_exec?;
+    let theirs_exec = theirs_mode & 0o111 != 0;
+    let ours_exec = ours_mode & 0o111 != 0;
+    (theirs_exec != base_exec && theirs_exec != ours_exec).then_some(theirs_mode)
 }
 
 /// An isolated agent's finished change, kept for the user: held for review
@@ -1236,6 +1390,60 @@ enum Resolution {
     Conflict(Option<Vec<u8>>),
 }
 
+/// Copy one uncommitted entry from `root` into `copy`, preserving symlinks on
+/// Unix and handling broken symlinks cleanly without crashing or deleting.
+fn copy_worktree_entry(from: &Path, to: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(from) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(to_meta) = fs::symlink_metadata(to)
+                && !to_meta.file_type().is_dir()
+            {
+                let _ = fs::remove_file(to);
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(format!("can't inspect {}: {error}", from.display())),
+    };
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(from).map_err(|error| format!("can't read symlink {}: {error}", from.display()))?;
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|error| format!("can't create {}: {error}", parent.display()))?;
+            }
+            if let Ok(to_meta) = fs::symlink_metadata(to) {
+                if to_meta.file_type().is_dir() {
+                    let _ = fs::remove_dir_all(to);
+                } else {
+                    let _ = fs::remove_file(to);
+                }
+            }
+            std::os::unix::fs::symlink(&target, to).map_err(|error| format!("can't symlink {}: {error}", to.display()))?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            // On non-Unix platforms, only dereference valid symlinks pointing to regular
+            // files; skip broken or directory symlinks cleanly without crashing or deleting.
+            if !from.is_file() {
+                return Ok(());
+            }
+        }
+    } else if !meta.file_type().is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("can't create {}: {error}", parent.display()))?;
+    }
+    // Replace an existing symlink at `to` rather than writing through it.
+    if fs::symlink_metadata(to).is_ok_and(|to_meta| to_meta.file_type().is_symlink()) {
+        let _ = fs::remove_file(to);
+    }
+    fs::copy(from, to).map_err(|error| format!("can't copy {}: {error}", from.display()))?;
+    Ok(())
+}
+
 /// A worktree of `root`'s `HEAD` at `copy`, with the lead's uncommitted
 /// changes committed on top; returns that commit.
 fn create_worktree(root: &Path, worktrees_dir: &Path, copy: &Path) -> Result<String, String> {
@@ -1249,17 +1457,16 @@ fn create_worktree(root: &Path, worktrees_dir: &Path, copy: &Path) -> Result<Str
         worktree::add_detached(root, copy, "HEAD", false).map_err(|error| format!("{error:#}"))?;
     }
     git(copy, &[NO_HOOKS[0], NO_HOOKS[1], "reset", "--hard", "-q"])?;
-    let changed = git_bytes(root, &["diff", "HEAD", "--name-only", "--no-renames", "-z"])?;
-    let untracked = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    for rel in split_z(&changed).into_iter().chain(split_z(&untracked).into_iter().filter(|r| !is_untracked_build_dir(r))) {
-        let (from, to) = (root.join(&rel), copy.join(&rel));
-        if from.is_file() {
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent).map_err(|error| format!("can't create {}: {error}", parent.display()))?;
-            }
-            fs::copy(&from, &to).map_err(|error| format!("can't copy {}: {error}", from.display()))?;
-        } else if !from.exists() {
-            let _ = fs::remove_file(&to);
+    // Serialize the uncommitted snapshot/copy from `root` against concurrently
+    // finishing isolated workers merging back into `root`. `WORKTREE_ADD` is
+    // already released above, so lock ordering cannot deadlock.
+    {
+        let _merging = MERGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = git_bytes(root, &["diff", "HEAD", "--name-only", "--no-renames", "-z"])?;
+        let untracked = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        for rel in split_z(&changed).into_iter().chain(split_z(&untracked).into_iter().filter(|r| !is_untracked_build_dir(r))) {
+            let (from, to) = (root.join(&rel), copy.join(&rel));
+            copy_worktree_entry(&from, &to)?;
         }
     }
     stage_worktree(copy)?;
@@ -1280,6 +1487,7 @@ fn create_copy(root: &Path, worktrees_dir: &Path, copy: &Path) -> Result<BTreeMa
     }
     fs::create_dir_all(copy).map_err(|error| format!("can't create {}: {error}", copy.display()))?;
     let mut base = BTreeMap::new();
+    let _merging = MERGE.lock().unwrap_or_else(PoisonError::into_inner);
     for (rel, path) in tree_files(root, Some(copy)) {
         let bytes = fs::read(&path).map_err(|error| format!("can't read {}: {error}", path.display()))?;
         let to = copy.join(&rel);
@@ -1287,6 +1495,11 @@ fn create_copy(root: &Path, worktrees_dir: &Path, copy: &Path) -> Result<BTreeMa
             fs::create_dir_all(parent).map_err(|error| format!("can't create {}: {error}", parent.display()))?;
         }
         fs::write(&to, &bytes).map_err(|error| format!("can't copy {}: {error}", path.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_file_mode(&path) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&to, fs::Permissions::from_mode(mode & 0o7777));
+        }
         base.insert(rel, xxh64(&bytes, 0));
     }
     Ok(base)

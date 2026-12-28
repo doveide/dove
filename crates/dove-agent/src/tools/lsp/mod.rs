@@ -1075,7 +1075,7 @@ impl<'a> Call<'a> {
 }
 
 fn check_resource_op_owns(cx: &ToolCx, operation: &lsp::ResourceOp) -> Result<(), String> {
-    if cx.owns.is_empty() {
+    if !cx.has_owns() {
         return Ok(());
     }
     let path = |uri: &lsp::Uri| uri_to_path(uri).ok_or_else(|| format!("{} is not a file.", uri.as_str()));

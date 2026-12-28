@@ -172,11 +172,31 @@ pub(crate) struct Registry {
     emit: Emit,
     list: Mutex<Vec<Subagent>>,
     running: Mutex<HashMap<Arc<str>, mpsc::Sender<Inbox>>>,
+    /// Effective `(primary, narrow)` ownership scopes of currently active
+    /// non-isolated workers, keyed by worker id, so later `task` calls
+    /// overlapping a running worker auto-isolate too.
+    active_owns: Mutex<HashMap<Arc<str>, (Vec<String>, Vec<String>)>>,
 }
 
 impl Registry {
     pub fn new(emit: Emit) -> Arc<Self> {
-        Arc::new(Self { emit, list: Mutex::new(Vec::new()), running: Mutex::default() })
+        Arc::new(Self { emit, list: Mutex::new(Vec::new()), running: Mutex::default(), active_owns: Mutex::default() })
+    }
+
+    fn set_active_owns(&self, id: &Arc<str>, primary: Vec<String>, narrow: Vec<String>) {
+        if primary.is_empty() && narrow.is_empty() {
+            return;
+        }
+        self.active_owns.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), (primary, narrow));
+    }
+
+    fn clear_active_owns(&self, id: &str) {
+        self.active_owns.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+    }
+
+    fn active_owns_except(&self, exclude: &[Arc<str>]) -> Vec<(Vec<String>, Vec<String>)> {
+        let active = self.active_owns.lock().unwrap_or_else(PoisonError::into_inner);
+        active.iter().filter(|(id, _)| !exclude.iter().any(|skip| skip == *id)).map(|(_, scope)| scope.clone()).collect()
     }
 
     /// The user stops running agent `id`'s turn ([`Command::StopWorker`]),
@@ -337,6 +357,7 @@ impl Registry {
 
     /// Forget `id` (an agent that leaves no trace) and publish.
     fn remove(&self, id: &str) {
+        self.clear_active_owns(id);
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         list.retain(|subagent| &*subagent.id != id);
         (self.emit)(Event::Subagents(list.clone()));
@@ -420,6 +441,38 @@ struct Job {
     flow_copy: bool,
     /// Optional canonical lane-order merge ticket from a `Parallel` fan-out.
     merge_ticket: Mutex<Option<LaneMergeTicket>>,
+    /// RAII guard removing this worker's entry from `Registry::active_owns`
+    /// when it finishes, is refused, aborts, or drops.
+    owns_guard: Mutex<Option<ActiveOwnsGuard>>,
+}
+
+/// Clears a non-isolated worker's active `owns` entry on drop so panics,
+/// aborts, or thread-spawn failures can never leave stale ownership scopes.
+struct ActiveOwnsGuard {
+    registry: Arc<Registry>,
+    id: Arc<str>,
+}
+
+impl Drop for ActiveOwnsGuard {
+    fn drop(&mut self) {
+        self.registry.clear_active_owns(&self.id);
+    }
+}
+
+/// Combine a flow node's static `owns` with the lead's per-task `spec.owns`.
+///
+/// - When only one is non-empty, it becomes the primary `owns` list.
+/// - When both are non-empty and differ, both are kept so runtime checks
+///   require every mutated path to satisfy BOTH allow-lists (intersection:
+///   neither layer can broaden the other).
+pub(crate) fn combine_owns(node_owns: &[String], spec_owns: &[String]) -> (Vec<String>, Vec<String>) {
+    match (node_owns.is_empty(), spec_owns.is_empty()) {
+        (true, true) => (Vec::new(), Vec::new()),
+        (false, true) => (node_owns.to_vec(), Vec::new()),
+        (true, false) => (spec_owns.to_vec(), Vec::new()),
+        (false, false) if node_owns == spec_owns => (node_owns.to_vec(), Vec::new()),
+        (false, false) => (node_owns.to_vec(), spec_owns.to_vec()),
+    }
 }
 
 /// Held concurrency seat (flow gate or batch slot), dropped once the agent
@@ -475,6 +528,9 @@ struct StartedAs {
     isolated: bool,
     /// How its change goes back, as fixed when it started ([`MergeMode::name`]).
     merge: Option<String>,
+    /// Project-relative ownership globs passed on its `task` item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owns: Vec<String>,
 }
 
 impl StartedAs {
@@ -485,6 +541,7 @@ impl StartedAs {
             output_schema: spec.output_schema.clone(),
             isolated: spec.isolated || def_isolated,
             merge: Some(merge.name().to_owned()),
+            owns: spec.owns.clone(),
         }
     }
 
@@ -495,6 +552,9 @@ impl StartedAs {
         spec.output_schema = spec.output_schema.take().or(self.output_schema);
         spec.isolated |= self.isolated;
         spec.merge = spec.merge.or_else(|| self.merge.as_deref().and_then(MergeMode::parse));
+        if spec.owns.is_empty() {
+            spec.owns = self.owns;
+        }
     }
 }
 
@@ -671,6 +731,14 @@ impl SubagentSpawner for Spawner {
         // The run's own change: what was uncommitted before it isn't its.
         policy::review_declined(tasks, self.review_asked, || self.run.as_ref().and_then(|run| run.measure().into_change()))
     }
+
+    fn active_owns(&self, call: &str) -> Vec<(Vec<String>, Vec<String>)> {
+        let exclude: Vec<Arc<str>> = {
+            let calls = self.calls.lock();
+            calls.get(call).map(|entry| entry.early.iter().map(|early| early.id.clone()).collect()).unwrap_or_default()
+        };
+        self.registry.active_owns_except(&exclude)
+    }
 }
 
 /// What `spawn_batch` reports of `job`.
@@ -702,13 +770,19 @@ impl Spawner {
         call: &str,
         context: &str,
         index: usize,
-        spec: TaskSpec,
+        mut spec: TaskSpec,
         spawn: impl FnOnce(Box<dyn FnOnce() -> TaskResult + Send>) -> std::io::Result<thread::JoinHandle<TaskResult>>,
     ) {
         // One the call will refuse (not an agent this one hands work to, or
         // a review it declines) never starts.
         if self.agent_name(&self.shared.flow(), index, &spec).is_err() || self.declined(std::slice::from_ref(&spec)).is_some() {
             return;
+        }
+        if !spec.isolated && !spec.owns.is_empty() {
+            let active = self.registry.active_owns_except(&[]);
+            if active.iter().any(|(primary, narrow)| crate::tools::task::owns_overlaps_scope(&spec.owns, primary, narrow)) {
+                spec.isolated = true;
+            }
         }
         let Some(job) = self.prepare(vec![spec.clone()]).pop() else { return };
         if job.plan.is_err() {
@@ -1000,7 +1074,30 @@ impl Spawner {
                         seat.reclaim();
                     }
                 }
-                Job { id, spec, plan, seat, revival, answers: None, flow_copy: false, merge_ticket: Mutex::new(None) }
+                let owns_guard = match &plan {
+                    Ok(plan) if !(spec.isolated || plan.def.isolated) => {
+                        let node_owns = plan.flow.agent(&plan.node).map_or(&[][..], |n| n.owns.as_slice());
+                        let (primary, narrow) = combine_owns(node_owns, &spec.owns);
+                        if !primary.is_empty() || !narrow.is_empty() {
+                            self.registry.set_active_owns(&id, primary, narrow);
+                            Some(ActiveOwnsGuard { registry: self.registry.clone(), id: id.clone() })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                Job {
+                    id,
+                    spec,
+                    plan,
+                    seat,
+                    revival,
+                    answers: None,
+                    flow_copy: false,
+                    merge_ticket: Mutex::new(None),
+                    owns_guard: Mutex::new(owns_guard),
+                }
             })
             .collect()
     }
@@ -1173,6 +1270,7 @@ impl Spawner {
                     if let Some(ticket) = job.merge_ticket.lock().unwrap_or_else(PoisonError::into_inner).take() {
                         ticket.skip(job.id.to_string(), format!("refused: {why}"));
                     }
+                    drop(job.owns_guard.lock().unwrap_or_else(PoisonError::into_inner).take());
                     self.refused(job, plan, why, quiet)
                 }
             },
@@ -1289,10 +1387,11 @@ impl Spawner {
     /// copy's continuation (tests, retries, a sibling) runs before its
     /// parent reads the result.
     fn run_one(&self, job: &Job, context: &str, shared_tree: bool, abort: &AbortSignal, quiet: bool, seat_guard: SeatGuard) -> TaskResult {
-        let Job { id, spec, plan, seat, revival, answers, flow_copy, merge_ticket } = job;
-        // Take ownership of the lane merge ticket on the stack so any early
-        // return, abort, error, or panic drops it and unblocks later lanes.
+        let Job { id, spec, plan, seat, revival, answers, flow_copy, merge_ticket, owns_guard } = job;
+        // Take ownership of the lane merge ticket and active-owns guard on the
+        // stack so any early return, abort, error, or panic releases them.
         let mut merge_ticket = merge_ticket.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let owns_guard = owns_guard.lock().unwrap_or_else(PoisonError::into_inner).take();
         let flow_seat = seat_guard.flow_seat();
         let started = Instant::now();
         let agent_name = spec.agent.as_deref().unwrap_or(DEFAULT_AGENT).to_owned();
@@ -1536,6 +1635,7 @@ impl Spawner {
             None if def.mcp => McpAllow::All,
             None => McpAllow::None,
         };
+        let (owns, owns_narrow) = combine_owns(node.map_or(&[], |node| node.owns.as_slice()), &spec.owns);
         // The copy, from `history` (its own transcript when it goes on),
         // run with `prompt` to its end.
         let run_copy = |history: Vec<Entry>, prompt: String, below: Vec<SavedAgent>| {
@@ -1572,7 +1672,8 @@ impl Spawner {
                     budget_per_task: node.and_then(|node| node.budget_per_task),
                     leads: node.is_some_and(|node| node.leads),
                     static_block: self.static_block.clone(),
-                    owns: node.map(|node| node.owns.clone()).unwrap_or_default(),
+                    owns: owns.clone(),
+                    owns_narrow: owns_narrow.clone(),
                 },
             );
             self.registry.running.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), child.inbox());
@@ -1701,8 +1802,10 @@ impl Spawner {
             subagent.status = status;
             subagent.activity = None;
         });
-        // Release the flow/batch concurrency seat before blocking on any
-        // canonical ordered-merge barrier so earlier lanes can never starve.
+        // Release the flow/batch concurrency seat and active ownership entry
+        // before blocking on any canonical ordered-merge barrier so earlier
+        // lanes can never starve and completed workers stop triggering isolation.
+        drop(owns_guard);
         drop(seat_guard);
         // Its parent stopped it or the session ended ([`ChildSetup::parent_abort`]).
         let mut aborted = abort.is_aborted() || self.background_abort.is_aborted();
@@ -2111,6 +2214,31 @@ mod tests {
         let how = serde_json::to_string(&StartedAs::of(&spec, false, MergeMode::Patch)).unwrap();
         assert!(!restored(saved(Some(how))).isolated);
         assert!(!restored(saved(None)).isolated);
+    }
+
+    #[test]
+    fn combine_owns_intersects_node_and_spec_without_broadening_and_persists_on_resume() {
+        assert_eq!(combine_owns(&[], &[]), (Vec::new(), Vec::new()));
+        assert_eq!(combine_owns(&["src/auth/**".into()], &[]), (vec!["src/auth/**".into()], Vec::new()));
+        assert_eq!(combine_owns(&[], &["src/auth/".into()]), (vec!["src/auth/".into()], Vec::new()));
+        assert_eq!(combine_owns(&["src/auth/**".into()], &["src/auth/**".into()]), (vec!["src/auth/**".into()], Vec::new()));
+        assert_eq!(
+            combine_owns(&["src/auth/**".into()], &["src/auth/login.rs".into()]),
+            (vec!["src/auth/**".into()], vec!["src/auth/login.rs".into()])
+        );
+        assert_eq!(combine_owns(&["src/auth/**".into()], &["src/**".into()]), (vec!["src/auth/**".into()], vec!["src/**".into()]));
+
+        // `StartedAs` preserves `spec.owns` across revivals while staying backwards-compatible
+        // with legacy serialized rows that had no `owns` field.
+        let original = TaskSpec { task: "t".into(), owns: vec!["src/auth/".into()], ..TaskSpec::default() };
+        let saved_json = serde_json::to_string(&StartedAs::of(&original, false, MergeMode::Patch)).unwrap();
+        let restored_how: StartedAs = serde_json::from_str(&saved_json).unwrap();
+        let mut revived = TaskSpec { task: "follow-up".into(), ..TaskSpec::default() };
+        restored_how.fill(&mut revived);
+        assert_eq!(revived.owns, vec!["src/auth/"]);
+
+        let legacy: StartedAs = serde_json::from_str(r#"{"isolated":false}"#).unwrap();
+        assert!(legacy.owns.is_empty());
     }
 
     #[test]

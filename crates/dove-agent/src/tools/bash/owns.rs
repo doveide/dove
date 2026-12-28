@@ -21,7 +21,7 @@ use std::{
 use tree_sitter::{Node, Parser, Tree};
 
 use super::critical::{command_start, shell_script};
-use crate::tools::{ToolCx, expand_bash_braces, ownership_violation_message, util};
+use crate::tools::{ToolCx, expand_bash_braces, util};
 
 const MAX_DEPTH: usize = 4;
 
@@ -110,9 +110,9 @@ struct WrapperEnv {
 }
 
 /// Check that every path mutated by `command` (starting in `dir`) stays within
-/// `cx.owns`. Returns `Ok(())` immediately when `cx.owns` is empty.
+/// `cx.owns` / `cx.owns_narrow`. Returns `Ok(())` immediately when unrestricted.
 pub(super) fn check_command(command: &str, dir: &Path, cx: &ToolCx) -> Result<(), String> {
-    if cx.owns.is_empty() || command.trim().is_empty() {
+    if !cx.has_owns() || command.trim().is_empty() {
         return Ok(());
     }
     let mut scope = Scope::new(dir, cx);
@@ -124,10 +124,10 @@ fn scan(source: &str, depth: usize, scope: &mut Scope, cx: &ToolCx) -> Result<()
         return Ok(());
     }
     if depth > MAX_DEPTH {
-        return Err(ownership_violation_message("<nested shell depth exceeded>", cx.owns));
+        return Err(cx.ownership_violation("<nested shell depth exceeded>"));
     }
     let Some(tree) = parse(source) else {
-        return Err(ownership_violation_message("<unparseable shell command>", cx.owns));
+        return Err(cx.ownership_violation("<unparseable shell command>"));
     };
     walk(tree.root_node(), source, depth, scope, cx)
 }
@@ -165,10 +165,10 @@ fn is_scratch_path(abs: &Path, cx: &ToolCx) -> bool {
 
 fn check_target(dir: Option<&Path>, raw: &str, cx: &ToolCx) -> Result<(), String> {
     if raw.contains('$') || raw.contains('`') {
-        return Err(ownership_violation_message(raw, cx.owns));
+        return Err(cx.ownership_violation(raw));
     }
     let Some(dir) = dir else {
-        return Err(ownership_violation_message(raw, cx.owns));
+        return Err(cx.ownership_violation(raw));
     };
     if cx.scratch.is_some() {
         return cx.check_owns_bash_target(dir, raw);
@@ -178,7 +178,7 @@ fn check_target(dir: Option<&Path>, raw: &str, cx: &ToolCx) -> Result<(), String
     // via `..` or `{a,../escape}` brace expansion).
     if raw.contains(['{', '}']) {
         let Some(expanded) = expand_bash_braces(raw, 64) else {
-            return Err(ownership_violation_message(raw, cx.owns));
+            return Err(cx.ownership_violation(raw));
         };
         for candidate in expanded {
             check_target_no_scratch_single(dir, &candidate, cx)?;
@@ -1118,7 +1118,7 @@ fn redirect_operator_and_target<'a>(
     }
     if destinations.windows(2).any(|w| w[0].end_byte() != w[1].start_byte()) {
         let raw = &source[first_dest.start_byte()..destinations.last().unwrap().end_byte()];
-        return Err(ownership_violation_message(raw, cx.owns));
+        return Err(cx.ownership_violation(raw));
     }
     let mut target = String::new();
     for dest in &destinations {
@@ -1127,7 +1127,7 @@ fn redirect_operator_and_target<'a>(
     let target = guard_windows_backslash_traversal(target, scope.is_powershell);
     if target.trim().is_empty() {
         let raw = &source[first_dest.start_byte()..destinations.last().unwrap().end_byte()];
-        return Err(ownership_violation_message(raw, cx.owns));
+        return Err(cx.ownership_violation(raw));
     }
     Ok(Some((operator, target)))
 }
@@ -1494,7 +1494,7 @@ fn check_cmd_node(
                 }
                 scan(&script, depth + 1, scope, cx)?;
                 if script.contains('$') || script.contains('`') {
-                    return Err(ownership_violation_message(&script, cx.owns));
+                    return Err(cx.ownership_violation(&script));
                 }
             }
         }
@@ -1703,7 +1703,7 @@ fn effective_tmpdir(scope: &Scope, wrapper_env: &WrapperEnv, cx: &ToolCx) -> Str
 fn check_mktemp(args: &[&str], dir: Option<&Path>, scope: &Scope, wrapper_env: &WrapperEnv, cx: &ToolCx) -> Result<(), String> {
     let plan = parse_mktemp_args(args);
     if let Some(bad) = plan.invalid {
-        return Err(ownership_violation_message(&bad, cx.owns));
+        return Err(cx.ownership_violation(&bad));
     }
     if let Some(explicit) = plan.explicit_dir {
         let target = match plan.template {
@@ -1886,7 +1886,7 @@ fn check_ln(args: &[&str], dir: Option<&Path>, cx: &ToolCx) -> Result<(), String
         [] => Ok(()),
         [only] => {
             if only.contains('$') || only.contains('`') {
-                return Err(ownership_violation_message(only, cx.owns));
+                return Err(cx.ownership_violation(only));
             }
             if let Some(name) = Path::new(only).file_name().and_then(|n| n.to_str()) {
                 check_target(dir, name, cx)?;
@@ -1899,10 +1899,10 @@ fn check_ln(args: &[&str], dir: Option<&Path>, cx: &ToolCx) -> Result<(), String
 
 fn check_copy_or_move_dest(sources: &[&str], dest: &str, dir: Option<&Path>, cx: &ToolCx) -> Result<(), String> {
     if dest.contains('$') || dest.contains('`') {
-        return Err(ownership_violation_message(dest, cx.owns));
+        return Err(cx.ownership_violation(dest));
     }
     let Some(base) = dir else {
-        return Err(ownership_violation_message(dest, cx.owns));
+        return Err(cx.ownership_violation(dest));
     };
     let dest_abs = util::resolve_path_in(base, dest, cx.scratch.map(|s| &**s));
     let into_dir = dest.ends_with(['/', '\\']) || dest_abs.is_dir() || sources.len() > 1;
@@ -1918,7 +1918,7 @@ fn check_copy_or_move_dest(sources: &[&str], dest: &str, dir: Option<&Path>, cx:
 
 fn check_dest_in_dir(dest_dir: &str, src: &str, dir: Option<&Path>, cx: &ToolCx) -> Result<(), String> {
     if src.contains('$') || src.contains('`') {
-        return Err(ownership_violation_message(src, cx.owns));
+        return Err(cx.ownership_violation(src));
     }
     let base = Path::new(src).file_name().and_then(|n| n.to_str());
     match base {
