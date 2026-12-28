@@ -516,6 +516,11 @@ impl AgentsPanel {
         cx.notify();
     }
 
+    #[cfg(automation)]
+    pub(crate) fn automation_state(&self, cx: &App) -> Option<serde_json::Value> {
+        self.task.as_ref().map(|view| view.read(cx).automation_state())
+    }
+
     /// Fork `source` into a `/btw` side thread (off the UI thread)
     /// and switch the panel to it without touching the running main task.
     fn fork_btw(
