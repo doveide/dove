@@ -609,3 +609,203 @@ fn per_call_recheck_in_batch_preserves_sibling_active_intents() {
     assert!(team.active_intents().is_empty(), "all batch intents must be released after completion");
     registry().close(&h.cwd);
 }
+
+#[test]
+fn concurrent_root_tasks_broadcast_distinct_intent_agents_and_arbitrate_locally() {
+    use std::{
+        sync::Condvar,
+        time::{Duration, Instant},
+    };
+
+    struct CaptureLink(Arc<Mutex<Vec<TeamPayload>>>);
+
+    impl Link for CaptureLink {
+        fn send(&self, _to: Option<&str>, payload: TeamPayload) {
+            self.0.lock().unwrap().push(payload);
+        }
+    }
+
+    let base = numbered(20);
+    let edit_h1 = json!({ "kind": "replace", "path": "src/lib.rs", "edits": [{ "old": "l10\n", "new": "from_h1\n" }] });
+    let edit_h2_initial = json!({ "kind": "replace", "path": "src/lib.rs", "edits": [{ "old": "l10\n", "new": "from_h2\n" }] });
+    let edit_h2_retry = json!({ "kind": "replace", "path": "src/lib.rs", "edits": [{ "old": "from_h1\n", "new": "from_h2\n" }] });
+
+    let h1_holding = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_h1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let signal_release = {
+        let release_h1 = release_h1.clone();
+        move || {
+            let (lock, cv) = &*release_h1;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    };
+
+    let h1_step = Arc::new(AtomicUsize::new(0));
+    let h1_step_fn = h1_step.clone();
+    let e1_script = edit_h1.clone();
+    let mut setup1 = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        match h1_step_fn.fetch_add(1, Ordering::SeqCst) {
+            0 => reply(sink, vec![call("hook1", "sync_hook", json!({})), call("e1", "edit", e1_script.clone())], StopReason::ToolUse),
+            _ => reply(sink, vec![text("h1 done.")], StopReason::Stop),
+        }
+    });
+    let h1_holding_hook = h1_holding.clone();
+    let release_h1_hook = release_h1.clone();
+    setup1.tools = Some(Box::new(move || {
+        let holding = h1_holding_hook.clone();
+        let release = release_h1_hook.clone();
+        vec![
+            Arc::new(EditTool::default()) as Arc<dyn Tool>,
+            Arc::new(InjectConflictTool {
+                on_run: Arc::new(move || {
+                    {
+                        let (lock, cv) = &*holding;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (lock, cv) = &*release;
+                    let guard = lock.lock().unwrap();
+                    let _ = cv.wait_timeout_while(guard, Duration::from_secs(10), |released| !*released);
+                }),
+            }),
+        ]
+    }));
+
+    let mut h1 = Harness::start_with_files(setup1, &[("src/lib.rs", &base)]);
+    h1.until_status(Status::Idle);
+
+    let leads_after_h1 = crate::subagent::bus::Hub::global().local_agents(&h1.cwd);
+    assert_eq!(leads_after_h1.len(), 1, "{leads_after_h1:?}");
+    let name_1 = leads_after_h1[0].name.clone();
+
+    let team = registry().open(&h1.cwd);
+    let outbound = Arc::new(Mutex::new(Vec::new()));
+    team.set_link(Some(Arc::new(CaptureLink(outbound.clone()))));
+    team.set_me("peer-alice");
+    team.set_mine(work(Vec::new()));
+
+    let team_for_h2 = team.clone();
+    let cwd_for_h2 = h1.cwd.clone();
+    let name_1_for_h2 = name_1.clone();
+    let release_from_h2 = signal_release.clone();
+    let mut setup2 = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let ran: Vec<String> = results(ctx).into_iter().map(|(tool, _, _)| tool).collect();
+        let yielded = user_texts(ctx).iter().any(|text| text.contains("yielding pre-write edit"));
+        if ran.iter().any(|tool| tool == "edit") {
+            release_from_h2();
+            reply(sink, vec![text("h2 done.")], StopReason::Stop);
+        } else if yielded {
+            release_from_h2();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let h1_active = team_for_h2.active_intents().iter().any(|c| c.agent == name_1_for_h2);
+                let written = std::fs::read_to_string(cwd_for_h2.join("src/lib.rs")).unwrap_or_default().contains("from_h1\n");
+                if !h1_active && written {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            reply(sink, vec![call("e2_retry", "edit", edit_h2_retry.clone())], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![call("e2", "edit", edit_h2_initial.clone())], StopReason::ToolUse);
+        }
+    });
+    setup2.dir = Some(h1.dir.clone());
+    setup2.tools = Some(Box::new(|| vec![Arc::new(EditTool::default()) as Arc<dyn Tool>]));
+    let mut h2 = Harness::start_with_files(setup2, &[]);
+    h2.until_status(Status::Idle);
+
+    let leads_after_h2 = crate::subagent::bus::Hub::global().local_agents(&h1.cwd);
+    assert_eq!(leads_after_h2.len(), 2, "{leads_after_h2:?}");
+    let name_2 = leads_after_h2.iter().find(|a| a.name != name_1).expect("second root lead").name.clone();
+    assert!(name_1 != "Flock" || name_2 != "Flock", "two concurrent root leads must include a suffixed Flock bus name: {leads_after_h2:?}");
+
+    // Start h1 and wait until it holds its pre-write IntentClaim inside `sync_hook`.
+    h1.send(Command::Prompt { text: "h1 edits line 11".into(), attachments: Vec::new() });
+    {
+        let (lock, cv) = &*h1_holding;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cv.wait_timeout_while(guard, Duration::from_secs(10), |holding| !*holding).unwrap();
+        assert!(*guard, "timed out waiting for h1 to hold its IntentClaim");
+    }
+    let held_by_h1 = team.active_intents();
+    assert!(
+        held_by_h1.iter().any(|c| c.agent == name_1 && c.path == "src/lib.rs" && c.line_range == Some((10, 11))),
+        "h1 must hold IntentClaim under its bus name `{name_1}`: {held_by_h1:?}"
+    );
+
+    // While h1 holds its claim, h2 attempts an overlapping edit on line 11 and must yield to h1.
+    h2.send(Command::Prompt { text: "h2 edits line 11".into(), attachments: Vec::new() });
+    h2.until_status(Status::Done);
+    signal_release();
+    h1.until_status(Status::Done);
+    registry().close(&h1.cwd);
+
+    // Verify h2 rewound due to h1's active local claim (NOT bypassed as `same_claimant`).
+    let h2_requests = h2.requests();
+    assert_eq!(h2_requests.len(), 3, "h2 must rewind on local arbitration, retry after release, then finish");
+    let correction = user_texts(&h2_requests[1]).pop().unwrap();
+    assert!(correction.contains("yielding pre-write edit to src/lib.rs (line 11)"), "{correction}");
+    assert!(correction.contains(&format!("(agent {name_1})")), "yield must identify h1 `{name_1}`: {correction}");
+    assert_eq!(std::fs::read_to_string(h1.cwd.join("src/lib.rs")).unwrap(), base.replace("l10\n", "from_h2\n"));
+
+    // Verify outbound IntentClaims and IntentReleases carry each root task's real bus name.
+    let sent = outbound.lock().unwrap();
+    let h1_claim = sent
+        .iter()
+        .find_map(|p| match p {
+            TeamPayload::IntentClaim(c) if c.agent == name_1 && c.path == "src/lib.rs" => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing outbound IntentClaim for `{name_1}`: {sent:?}"));
+    let h2_claim = sent
+        .iter()
+        .find_map(|p| match p {
+            TeamPayload::IntentClaim(c) if c.agent == name_2 && c.path == "src/lib.rs" => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing outbound IntentClaim for `{name_2}` (must not be hardcoded to Flock): {sent:?}"));
+    assert_eq!(h1_claim.line_range, Some((10, 11)));
+    assert_eq!(h2_claim.line_range, Some((10, 11)));
+    assert!(sent.iter().any(|p| matches!(p, TeamPayload::IntentRelease(r) if r.agent == name_1 && r.path == "src/lib.rs")), "{sent:?}");
+    assert!(sent.iter().any(|p| matches!(p, TeamPayload::IntentRelease(r) if r.agent == name_2 && r.path == "src/lib.rs")), "{sent:?}");
+
+    // Verify a remote peer receiving the suffixed root task's broadcast claim yields
+    // to `@alice/<suffixed>`, not `@alice/Flock`.
+    let suffixed_claim = if h2_claim.agent != "Flock" { &h2_claim } else { &h1_claim };
+    assert_ne!(suffixed_claim.agent, "Flock");
+    let remote_root = std::env::temp_dir().join(format!("dove-remote-intent-check-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&remote_root).unwrap();
+    let remote_team = registry().open(&remote_root);
+    let alice = Person { id: "peer-alice".into(), name: "Alice".into(), handle: "alice".into() };
+    remote_team.upsert_person(alice.clone());
+    remote_team.record_remote_claim(suffixed_claim.clone());
+    let bob_claim = IntentClaim {
+        repo_fingerprint: suffixed_claim.repo_fingerprint.clone(),
+        path: "src/lib.rs".into(),
+        line_range: Some((10, 11)),
+        peer_id: "peer-bob".into(),
+        agent: "Flock".into(),
+        seq: remote_team.next_intent_seq(),
+        ttl_ms: 15_000,
+    };
+    match remote_team.acquire_local_intent(bob_claim) {
+        crate::team::state::IntentDecision::Yield { winner } => {
+            assert_eq!(winner.agent, suffixed_claim.agent);
+            let msg = crate::guards::team::intent_correction(&winner, Some(&alice));
+            assert!(msg.contains(&format!("@alice/{}", suffixed_claim.agent)), "{msg}");
+            assert!(!msg.contains("@alice/Flock,"), "{msg}");
+            assert!(!msg.contains("@alice/Flock "), "{msg}");
+        }
+        other => panic!("remote peer should yield to suffixed root task's claim: {other:?}"),
+    }
+    registry().close(&remote_root);
+    let _ = std::fs::remove_dir_all(&remote_root);
+}

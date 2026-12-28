@@ -1717,8 +1717,22 @@ impl Hub {
     /// teammates see them, by run and age. Releases the hub mutex before
     /// querying SQLite so `saved_agents` never stalls other threads.
     pub fn local_agents(&self, root: &Path) -> Vec<AgentInfo> {
+        struct SeatSnap {
+            name: Arc<str>,
+            role: Arc<str>,
+            lead: bool,
+            status: &'static str,
+            root_files: Vec<String>,
+        }
+        struct RunSnap {
+            store: Arc<Store>,
+            session: String,
+            work_ask: String,
+            work_now: String,
+            seats: Vec<SeatSnap>,
+        }
         let root = canonical_key(root);
-        let snapshots: Vec<(Arc<Store>, String, Vec<(Arc<str>, Arc<str>, bool, &'static str)>)> = {
+        let snapshots: Vec<RunSnap> = {
             let st = self.lock();
             let mut runs: Vec<(u64, &Run)> =
                 st.runs.iter().filter(|(_, run)| !run.team && run.matches_repo(&root)).map(|(key, run)| (*key, run)).collect();
@@ -1731,26 +1745,45 @@ impl Hub {
                         .filter(|member| st.live(*member))
                         .map(|member| {
                             let seat = &st.seats[&member];
-                            (seat.name.clone(), seat.role.clone(), seat.parent.is_none(), status_name(seat))
+                            let lead = seat.parent.is_none();
+                            let root_files = if lead { run.work.files_of_in(&seat.name, &root) } else { Vec::new() };
+                            SeatSnap { name: seat.name.clone(), role: seat.role.clone(), lead, status: status_name(seat), root_files }
                         })
                         .collect();
-                    (run.store.clone(), run.session.clone(), seats)
+                    RunSnap {
+                        store: run.store.clone(),
+                        session: run.session.clone(),
+                        work_ask: run.work.ask.clone(),
+                        work_now: run.work.now.clone(),
+                        seats,
+                    }
                 })
                 .collect()
         };
+        let clipped = |text: &str, max: usize| {
+            let text = clip(text, max);
+            (!text.is_empty()).then_some(text)
+        };
         let mut out = Vec::new();
-        for (store, session, seats) in snapshots {
-            let saved = store.saved_agents(&session).unwrap_or_default();
-            for (name, role, lead, status) in seats {
-                let saved = saved.iter().find(|agent| *agent.name == *name);
+        for run in snapshots {
+            let saved = run.store.saved_agents(&run.session).unwrap_or_default();
+            for seat in run.seats {
+                let saved = saved.iter().find(|agent| same_name(&agent.name, &seat.name));
+                let (task, activity, files) = match saved {
+                    Some(agent) => {
+                        (Some(agent.task.trim().to_owned()).filter(|task| !task.is_empty()), agent.activity.clone(), agent.files.clone())
+                    }
+                    None if seat.lead => (clipped(&run.work_ask, 160), clipped(&run.work_now, 80), seat.root_files),
+                    None => (None, None, Vec::new()),
+                };
                 out.push(AgentInfo {
-                    name: name.to_string(),
-                    role: role.to_string(),
-                    lead,
-                    status: status.to_owned(),
-                    task: saved.map(|agent| agent.task.trim().to_owned()).filter(|task| !task.is_empty()),
-                    activity: saved.and_then(|agent| agent.activity.clone()),
-                    files: saved.map(|agent| agent.files.clone()).unwrap_or_default(),
+                    name: seat.name.to_string(),
+                    role: seat.role.to_string(),
+                    lead: seat.lead,
+                    status: seat.status.to_owned(),
+                    task,
+                    activity,
+                    files,
                 });
             }
         }
@@ -3097,14 +3130,31 @@ impl Member {
 
     /// This root's latest tool call (a worker's is [`Self::record_activity`]).
     pub fn now(&self, activity: &str) {
-        self.with_work(|work| activity.clone_into(&mut work.now));
+        self.with_work(|work| {
+            if work.now == activity {
+                return false;
+            }
+            activity.clone_into(&mut work.now);
+            true
+        });
     }
 
-    fn with_work(&self, change: impl FnOnce(&mut Work)) {
-        let mut st = self.hub.lock();
-        let run = st.seats.get(&self.key).map(|seat| seat.run);
-        if let Some(run) = run.and_then(|run| st.runs.get_mut(&run)) {
-            change(&mut run.work);
+    fn with_work(&self, change: impl FnOnce(&mut Work) -> bool) {
+        let changed = {
+            let mut st = self.hub.lock();
+            let run = st.seats.get(&self.key).map(|seat| seat.run);
+            if let Some(run) = run.and_then(|run| st.runs.get_mut(&run)) {
+                let changed = change(&mut run.work);
+                if changed {
+                    st.roster += 1;
+                }
+                changed
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.hub.roster_changed.notify_all();
         }
     }
 
@@ -3118,9 +3168,13 @@ impl Member {
         files.sort_unstable();
         files.dedup();
         let mut st = self.hub.lock();
-        let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        let Some((run, is_root)) = st.seats.get(&self.key).map(|seat| (seat.run, seat.parent.is_none())) else { return };
         let Some(mine) = st.runs.get_mut(&run) else { return };
-        let before = mine.work.record(&self.name, &files);
+        let (before, modified) = mine.work.record(&self.name, &files);
+        let root_files_changed = (is_root && modified)
+            || before
+                .iter()
+                .any(|(_, prev)| st.members(run).into_iter().any(|key| st.seats[&key].parent.is_none() && st.seats[&key].name == *prev));
         for key in st.members(run) {
             // An agent that handed the work on expects the change.
             if !st.live(key) || st.descends_from(self.key, key) || !st.may_talk(key, self.key) {
@@ -3166,7 +3220,14 @@ impl Member {
                 ));
             }
         }
+        if root_files_changed {
+            st.roster += 1;
+        }
         st.publish(run);
+        drop(st);
+        if root_files_changed {
+            self.hub.roster_changed.notify_all();
+        }
     }
 
     /// Send what `review` (a result with `issues`, each with its `path`,
