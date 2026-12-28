@@ -43,7 +43,6 @@ use crate::{
     agent_loop::{Agent, ChildOutcome, ChildSetup, Emit, Inbox, auto_effort::AutoEffort, clamp_effort, effort_name, model_id, resuming},
     approval::ApprovalPolicy,
     flow::{Admission, Compiled, FlowRun, McpAllow, NodePath, SeatHandle, run::CopyRun},
-    roles::split_effort,
     runtime::Shared,
     session::Entry,
     tools::{
@@ -1438,19 +1437,25 @@ impl Spawner {
         let touched_record = touched_files.clone();
         let trace_node_str = plan.node.to_string();
         let trace_agent_str = id.to_string();
-        // A revived agent counts from nothing again: what it used before
-        // stays in its total.
-        let earlier = self.registry.usage_of(id);
+        // A revived or retried agent counts from nothing again: what it used
+        // in earlier runs stays in its total.
+        let earlier = Arc::new(Mutex::new(self.registry.usage_of(id)));
+        let earlier_emit = earlier.clone();
         let emit_paths = paths.clone();
         // Its own transcript, for watching it.
         let forward = self.registry.clone();
         let watch = Watch::start(id.clone(), Arc::new(move |event| forward.forward(event)));
         let watcher = watch.clone();
         let emit: Emit = Arc::new(move |event| {
-            // An isolated agent's paths, as the lead's tree has them.
+            // An isolated agent's paths, as the lead's tree has them, and
+            // cumulative usage across revivals and continuation retries.
             let event = match (&emit_paths, event) {
                 (Some(map), Event::ItemAdded(Item::Tool(call))) => Event::ItemAdded(Item::Tool(in_main_tree(map, call))),
                 (Some(map), Event::ItemUpdated(Item::Tool(call))) => Event::ItemUpdated(Item::Tool(in_main_tree(map, call))),
+                (_, Event::Usage(usage)) => {
+                    let base = earlier_emit.lock().unwrap_or_else(PoisonError::into_inner);
+                    Event::Usage(on_top_of(&base, usage))
+                }
                 (_, event) => event,
             };
             let watched = matches!(
@@ -1465,7 +1470,7 @@ impl Spawner {
             )
             .then(|| event.clone());
             match event {
-                Event::Usage(usage) => registry.update(&child_id, |subagent| subagent.usage = on_top_of(&earlier, usage)),
+                Event::Usage(usage) => registry.update(&child_id, |subagent| subagent.usage = usage),
                 Event::ItemAdded(Item::Tool(call)) | Event::ItemUpdated(Item::Tool(call)) => {
                     // What it is doing and what it changed, for a revival
                     // after a restart (which may cut a call off before it
@@ -1650,6 +1655,10 @@ impl Spawner {
             // retry, with the failing tests as the instruction).
             let rerun = |instruction: &str| {
                 let history = std::mem::take(&mut *transcript.lock().unwrap_or_else(PoisonError::into_inner));
+                // Carry forward cumulative usage from earlier attempts before
+                // the fresh child starts counting from zero again.
+                let used = self.registry.usage_of(id);
+                *earlier.lock().unwrap_or_else(PoisonError::into_inner) = used;
                 self.registry.update(id, |subagent| subagent.status = Status::Working);
                 let outcome = run_copy(history, revive_prompt(true, instruction, ""), Vec::new());
                 stopped_by_user.set(outcome.stopped_by_user);
@@ -1844,12 +1853,11 @@ impl Spawner {
     /// the definition's `model` list, the definition's `role`, else the
     /// parent's model; roles are anchored on the parent's model. The
     /// effort: the item's `effort`, else a selector suffix, else the
-    /// definition's `thinking`, else the parent's. Under Auto the parent
-    /// may ask (`effort`, a suffix on its own pick) for less than it thinks
-    /// with, never more; else what the user pinned (a configured role's
-    /// suffix, the definition's or flow node's `thinking`) holds, and
-    /// otherwise the child runs its own Auto from the parent's level. Also
-    /// returns the role that picked the model, if one did.
+    /// definition's `thinking`, else the parent's. Under Auto an explicit
+    /// effort (`effort`, a selector suffix, or the definition's/flow node's
+    /// `thinking`) holds; when none is specified, the child runs its own
+    /// Auto starting from the parent's level. Also returns the role that
+    /// picked the model, if one did.
     fn child_model(
         &self,
         spec: &TaskSpec,
@@ -1858,39 +1866,24 @@ impl Spawner {
     ) -> Option<(Model, Option<Effort>, Option<AutoEffort>, Option<String>)> {
         let as_role = |role: &String| format!("@{role}");
         let picked_by_parent = || spec.model.iter().cloned().chain(spec.role.iter().map(as_role));
-        let candidates = picks
-            .then(picked_by_parent)
-            .into_iter()
-            .flatten()
-            .map(|selector| (selector, true))
-            .chain(def.model.iter().cloned().map(|selector| (selector, false)))
-            .chain(def.role.iter().map(as_role).map(|selector| (selector, false)));
+        let candidates =
+            picks.then(picked_by_parent).into_iter().flatten().chain(def.model.iter().cloned()).chain(def.role.iter().map(as_role));
         let anchor = self.model.as_ref();
-        let picked = candidates.into_iter().find_map(|(selector, by_parent)| {
+        let picked = candidates.into_iter().find_map(|selector| {
             let (model, suffix) = self.shared.resolve_model_for(&selector, anchor)?;
             let role = selector.strip_prefix('@').map(|role| role.split(':').next().unwrap_or(role).to_owned());
-            // A suffix the parent wrote on its own pick is its choice.
-            let parents = by_parent && selector.split(',').any(|piece| split_effort(piece.trim()).1.is_some());
-            Some((model, suffix, role, parents))
+            Some((model, suffix, role))
         });
-        let (model, suffix, role, parents_suffix) = match picked {
+        let (model, suffix, role) = match picked {
             Some(found) => found,
-            None => (self.model.clone()?, None, None, false),
+            None => (self.model.clone()?, None, None),
         };
         // `Some(None)`: off.
-        let thinking = def.thinking.map(Some);
-        let (asked, pinned) = match parents_suffix {
-            true => (spec.effort.map(Some).or(suffix), thinking),
-            false => (spec.effort.map(Some), suffix.or(thinking)),
-        };
-        let Some(auto) = &self.auto else {
-            let effort = clamp_effort(&model, asked.or(pinned).unwrap_or(self.effort));
-            return Some((model, effort, None, role));
-        };
-        let (effort, auto) = match (asked, pinned) {
-            (Some(lower), _) if lower < self.effort => (clamp_effort(&model, lower), None),
-            (_, Some(pinned)) => (clamp_effort(&model, pinned), None),
-            _ => (auto.level(&model), Some(auto.clone())),
+        let explicit = spec.effort.map(Some).or(suffix).or_else(|| def.thinking.map(Some));
+        let (effort, auto) = match (&self.auto, explicit) {
+            (_, Some(explicit)) => (clamp_effort(&model, explicit), None),
+            (Some(auto), None) => (auto.level(&model), Some(auto.clone())),
+            (None, None) => (clamp_effort(&model, self.effort), None),
         };
         Some((model, effort, auto, role))
     }
