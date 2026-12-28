@@ -802,3 +802,29 @@ fn guest_reconnect_window_is_bounded_across_failed_attempts() {
     server_task.abort();
     net::RUNTIME.block_on(server.close());
 }
+
+#[test]
+fn end_and_wait_flushes_bye_immediately_for_guest_and_host() {
+    let host = host();
+    let ann = join(&host, "Ann", &[]);
+    let bo = join(&host, "Bo", &[&ann]);
+    let bo_id = bo.me().id.clone();
+
+    // Guest clean shutdown flushes Frame::Bye so host and sibling guest see PeerLeft immediately.
+    let started = Instant::now();
+    assert!(smol::block_on(bo.end_and_wait(Duration::from_secs(2))));
+    assert!(started.elapsed() < Duration::from_secs(2), "guest shutdown took too long: {:?}", started.elapsed());
+    assert!(matches!(next(&host), ShareEvent::PeerLeft { peer, .. } if peer == bo_id));
+    assert!(matches!(next(&ann), ShareEvent::PeerLeft { peer, .. } if peer == bo_id));
+    // Calling end_and_wait again on an already-ended session returns immediately.
+    assert!(smol::block_on(bo.end_and_wait(Duration::from_millis(50))));
+
+    // Host clean shutdown flushes Frame::Bye so remaining guest sees Ended immediately.
+    let started = Instant::now();
+    assert!(smol::block_on(host.end_and_wait(Duration::from_secs(2))));
+    assert!(started.elapsed() < Duration::from_secs(2), "host shutdown took too long: {:?}", started.elapsed());
+    match next(&ann) {
+        ShareEvent::Ended(reason) => assert!(reason.contains("Hana ended the session"), "{reason}"),
+        other => panic!("expected Ended after host clean shutdown, got {other:?}"),
+    }
+}

@@ -24,6 +24,7 @@ use std::path::Path;
 use std::str::FromStr as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use iroh::SecretKey;
@@ -227,6 +228,9 @@ struct Inner {
     link: Option<String>,
     api: mpsc::UnboundedSender<Api>,
     events: smol::channel::Receiver<ShareEvent>,
+    /// Closed once the session actor finishes sending `Frame::Bye` and closing
+    /// its endpoint.
+    ended: smol::channel::Receiver<()>,
     peers: Peers,
 }
 
@@ -273,10 +277,16 @@ impl Session {
         let ticket = runtime.block_on(net::ticket(&endpoint, network));
         let (api, api_rx) = mpsc::unbounded_channel();
         let (events_tx, events) = smol::channel::unbounded();
+        let (ended_tx, ended) = smol::channel::bounded(1);
         let peers = Peers::default();
         let host = host::Host::new(endpoint, me.clone(), events_tx, peers.clone());
-        runtime.spawn(host.run(api_rx));
-        Ok(Session { inner: Arc::new(Inner { role: Role::Host, me, link: Some(format!("{LINK_PREFIX}{ticket}")), api, events, peers }) })
+        runtime.spawn(async move {
+            let _ended = ended_tx;
+            host.run(api_rx).await;
+        });
+        Ok(Session {
+            inner: Arc::new(Inner { role: Role::Host, me, link: Some(format!("{LINK_PREFIX}{ticket}")), api, events, ended, peers }),
+        })
     }
 
     /// Joins the session behind `link` (anything [`parse_link`] accepts).
@@ -309,10 +319,14 @@ impl Session {
         let endpoint = runtime.block_on(net::bind(identity, network, false))?;
         let (api, api_rx) = mpsc::unbounded_channel();
         let (events_tx, events) = smol::channel::unbounded();
+        let (ended_tx, ended) = smol::channel::bounded(1);
         let peers = Peers::default();
         let guest = guest::Guest::new(endpoint, addr, me.clone(), events_tx, peers.clone(), timeouts);
-        runtime.spawn(guest.run(api_rx));
-        Ok(Session { inner: Arc::new(Inner { role: Role::Guest, me, link: None, api, events, peers }) })
+        runtime.spawn(async move {
+            let _ended = ended_tx;
+            guest.run(api_rx).await;
+        });
+        Ok(Session { inner: Arc::new(Inner { role: Role::Guest, me, link: None, api, events, ended, peers }) })
     }
 
     pub fn role(&self) -> Role {
@@ -372,6 +386,25 @@ impl Session {
     /// Host: ends the session for everyone. Guest: leaves it.
     pub fn end(&self) {
         self.api(Api::End);
+    }
+
+    /// Ends the session (`Frame::Bye` to every connected peer) and waits up to
+    /// `timeout` for goodbye frames to flush and the endpoint to close.
+    /// Returns `true` if shutdown finished before `timeout` elapsed.
+    pub async fn end_and_wait(&self, timeout: Duration) -> bool {
+        self.end();
+        let ended = self.inner.ended.clone();
+        smol::future::or(
+            async move {
+                let _ = ended.recv().await;
+                true
+            },
+            async move {
+                smol::Timer::after(timeout).await;
+                false
+            },
+        )
+        .await
     }
 
     #[cfg(test)]

@@ -39,13 +39,25 @@ pub(crate) struct LinkState {
     pub direct: bool,
 }
 
+/// How this dove reaches a teammate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerLink {
+    /// Waiting for the first ping to this peer.
+    Connecting,
+    /// Direct or relayed QUIC connection to this peer (host <-> guest).
+    Measured(LinkState),
+    /// Guest -> sibling guest: traffic routes through the host. Carries the
+    /// guest's link to the host once measured.
+    ViaHost(Option<LinkState>),
+}
+
 /// What this dove knows of a teammate.
 pub(crate) struct Facts<'a> {
     pub name: &'a str,
     pub handle: &'a str,
     pub version: &'a str,
     pub work: Option<&'a WorkState>,
-    pub link: Option<LinkState>,
+    pub link: PeerLink,
     /// Their live agents.
     pub agents: usize,
     /// The bridge's round trip to their agents: `None` before a check,
@@ -118,11 +130,14 @@ pub(crate) fn checks(my_version: &str, mine: Option<&WorkState>, facts: &Facts) 
         checks.push(Check::new(Mark::Ok, files));
     }
     checks.push(match facts.link {
-        None => Check::new(Mark::Waiting, "Measuring the connection…"),
-        Some(LinkState { rtt_ms, direct: true }) => Check::new(Mark::Ok, format!("Direct connection, {rtt_ms} ms")),
-        Some(LinkState { rtt_ms, direct: false }) => {
+        PeerLink::Connecting => Check::new(Mark::Waiting, "Measuring the connection…"),
+        PeerLink::Measured(LinkState { rtt_ms, direct: true }) => Check::new(Mark::Ok, format!("Direct connection, {rtt_ms} ms")),
+        PeerLink::Measured(LinkState { rtt_ms, direct: false }) => {
             Check::new(Mark::Warn, format!("Relayed connection, {rtt_ms} ms: no direct path between you"))
         }
+        PeerLink::ViaHost(None) => Check::new(Mark::Waiting, "Waiting for host connection…"),
+        PeerLink::ViaHost(Some(LinkState { direct: true, .. })) => Check::new(Mark::Ok, "Connected via host"),
+        PeerLink::ViaHost(Some(LinkState { direct: false, .. })) => Check::new(Mark::Warn, "Connected via host (relayed)"),
     });
     checks.push(match facts.reached {
         None => Check::new(Mark::Waiting, "Checking their agents…"),
@@ -255,7 +270,7 @@ mod tests {
             handle: "alice",
             version: "0.4.0 (abc)",
             work,
-            link: Some(LinkState { rtt_ms: 12, direct: true }),
+            link: PeerLink::Measured(LinkState { rtt_ms: 12, direct: true }),
             agents: 2,
             reached: Some(Some(Duration::from_millis(35))),
             conflicts: 0,
@@ -289,7 +304,7 @@ mod tests {
         let theirs = WorkState { branch: None, default_ref: None, truncated: true, ..work("github.com/other/repo", &["a"]) };
         let facts = Facts {
             version: "0.3.9 (def)",
-            link: Some(LinkState { rtt_ms: 80, direct: false }),
+            link: PeerLink::Measured(LinkState { rtt_ms: 80, direct: false }),
             reached: Some(None),
             conflicts: 2,
             ..facts(Some(&theirs))
@@ -312,10 +327,29 @@ mod tests {
 
     #[test]
     fn what_isnt_known_yet_waits() {
-        let facts = Facts { link: None, reached: None, ..facts(None) };
+        let facts = Facts { link: PeerLink::Connecting, reached: None, ..facts(None) };
         let checks = checks("0.4.0 (abc)", None, &facts);
         let waiting: Vec<&str> = checks.iter().filter(|check| check.mark == Mark::Waiting).map(|check| check.text.as_str()).collect();
         assert_eq!(waiting, ["Hasn't shared their work yet", "Measuring the connection…", "Checking their agents…"]);
+    }
+
+    #[test]
+    fn sibling_guest_reports_via_host_status() {
+        let mine = work("github.com/doveide/dove", &["src/api.rs"]);
+        let theirs = work("github.com/doveide/dove", &["src/csv.rs"]);
+
+        let direct_sibling = Facts { link: PeerLink::ViaHost(Some(LinkState { rtt_ms: 12, direct: true })), ..facts(Some(&theirs)) };
+        let direct_checks = checks("0.4.0 (abc)", Some(&mine), &direct_sibling);
+        assert!(direct_checks.contains(&Check::new(Mark::Ok, "Connected via host")));
+        assert!(direct_checks.iter().all(|check| check.mark == Mark::Ok));
+
+        let relayed_sibling = Facts { link: PeerLink::ViaHost(Some(LinkState { rtt_ms: 80, direct: false })), ..facts(Some(&theirs)) };
+        let relayed_checks = checks("0.4.0 (abc)", Some(&mine), &relayed_sibling);
+        assert!(relayed_checks.contains(&Check::new(Mark::Warn, "Connected via host (relayed)")));
+
+        let waiting_sibling = Facts { link: PeerLink::ViaHost(None), ..facts(Some(&theirs)) };
+        let waiting_checks = checks("0.4.0 (abc)", Some(&mine), &waiting_sibling);
+        assert!(waiting_checks.contains(&Check::new(Mark::Waiting, "Waiting for host connection…")));
     }
 
     #[test]
