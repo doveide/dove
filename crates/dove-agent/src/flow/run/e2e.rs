@@ -4676,3 +4676,604 @@ fn open_pull_request_empty_title_derives_unique_branch_without_dirtying_index() 
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn small_flow_with_swarms(name: &str, nodes: Json, wires: Json, swarms: Json) -> dove_flow::Flow {
+    let file = json!({
+        "format": "dove-flow",
+        "version": 1,
+        "id": format!("0193c2e4-0000-7000-8000-{:012}", name.len()),
+        "name": name,
+        "limits": { "budget": 5.0, "maxAgents": 8, "maxDepth": 3 },
+        "talk": "wired",
+        "graph": { "nodes": nodes, "wires": wires },
+        "swarms": swarms,
+    });
+    dove_flow::parse(&file.to_string()).unwrap()
+}
+
+/// Issue #930 (1): "Run again from a step" starting at an inner node of a
+/// `Swarm` must register the enclosing swarm as open so completing the inner
+/// step completes the swarm, runs downstream steps, and reaches `ReportToYou`.
+#[test]
+fn run_again_from_step_inside_swarm_completes_swarm_and_reports() {
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let b_calls = Arc::new(AtomicUsize::new(0));
+    let a_seen = a_calls.clone();
+    let b_seen = b_calls.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx);
+        if name.starts_with("Agenta") {
+            let n = a_seen.fetch_add(1, Ordering::SeqCst) + 1;
+            return tool("yield", json!({ "result": format!("FROM_A_{n}") }));
+        }
+        if name.starts_with("Agentb") {
+            let n = b_seen.fetch_add(1, Ordering::SeqCst) + 1;
+            let task = user_texts(ctx).first().cloned().unwrap_or_default();
+            assert!(task.contains("FROM_A_1"), "AgentB run {n} should receive AgentA's input:\n{task}");
+            return tool("yield", json!({ "result": format!("B_OUT_{n}") }));
+        }
+        panic!("unexpected agent: {name}\n{}", system(ctx));
+    };
+    let agent = |id: &str, role: &str| {
+        json!({
+            "id": id, "at": [0, 0], "kind": "agent", "role": role,
+            "model": "anthropic/claude-opus-5-5", "purpose": format!("{role} step.")
+        })
+    };
+    let flow = small_flow_with_swarms(
+        "Swarm rerun single",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "sw", "at": [0, 0], "kind": "swarm", "swarm": "team" },
+            { "id": "after", "at": [0, 0], "kind": "runCommand", "title": "After", "command": "record {input}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("sw", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("sw", "task")),
+            wire("w3", "results", ("sw", "out"), ("after", "input")),
+            wire("w4", "runsNext", ("sw", "then"), ("after", "run")),
+            wire("w5", "results", ("sw", "out"), ("r", "results")),
+            wire("w6", "runsNext", ("after", "then"), ("r", "report")),
+        ]),
+        json!({
+            "team": {
+                "name": "Team",
+                "graph": {
+                    "nodes": [
+                        { "id": "in", "at": [0, 0], "kind": "swarmInput" },
+                        agent("a", "AgentA"),
+                        agent("b", "AgentB"),
+                        { "id": "out", "at": [0, 0], "kind": "swarmOutput", "outputs": ["out"] },
+                    ],
+                    "wires": [
+                        wire("v1", "handsWorkTo", ("in", "task"), ("a", "task")),
+                        wire("v2", "runsNext", ("in", "then"), ("a", "start")),
+                        wire("v3", "runsNext", ("a", "then"), ("b", "start")),
+                        wire("v4", "results", ("a", "result"), ("b", "inputs")),
+                        wire("v5", "results", ("b", "result"), ("out", "out")),
+                    ]
+                }
+            }
+        }),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+
+    // Run #1: full swarm execution.
+    h.prompt("run swarm");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let run1_id = h
+        .flow()
+        .into_iter()
+        .find_map(|ev| match ev {
+            FlowEvent::RunStarted { run, .. } => Some(run.to_string()),
+            _ => None,
+        })
+        .expect("RunStarted for run 1");
+
+    // Run #2: "Run again from a step" starting inside `sw` at `sw/b`.
+    h.send(Command::Fire {
+        trigger: "p".into(),
+        payload: TriggerPayload {
+            text: "run swarm".into(),
+            files: Vec::new(),
+            data: Some(json!({ "againFrom": { "run": run1_id, "node": "sw/b", "model": null } })),
+        },
+    });
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+
+    assert_eq!(a_calls.load(Ordering::SeqCst), 1, "AgentA must be kept from run #1 and not run again");
+    assert_eq!(b_calls.load(Ordering::SeqCst), 2, "AgentB must run once per run");
+    let cmds: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(cmds.len(), 2, "downstream `after` must run in both runs: {cmds:?}");
+    assert!(cmds[0].contains("B_OUT_1") && !cmds[0].contains("B_OUT_2"), "{cmds:?}");
+    assert!(cmds[1].contains("B_OUT_2") && !cmds[1].contains("B_OUT_1"), "{cmds:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #930 (1, nested): "Run again from a step" inside a nested `Swarm`
+/// (`outer/inner/b`) must register every enclosing swarm (`outer`, `outer/inner`)
+/// and complete inner before outer (running `outer/after` before `outer` closes).
+#[test]
+fn run_again_from_step_inside_nested_swarm_completes_both_swarms_and_reports() {
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let b_calls = Arc::new(AtomicUsize::new(0));
+    let a_seen = a_calls.clone();
+    let b_seen = b_calls.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx);
+        if name.starts_with("Agenta") {
+            let n = a_seen.fetch_add(1, Ordering::SeqCst) + 1;
+            return tool("yield", json!({ "result": format!("NESTED_A_{n}") }));
+        }
+        if name.starts_with("Agentb") {
+            let n = b_seen.fetch_add(1, Ordering::SeqCst) + 1;
+            let task = user_texts(ctx).first().cloned().unwrap_or_default();
+            assert!(task.contains("NESTED_A_1"), "AgentB run {n} should receive AgentA's input:\n{task}");
+            return tool("yield", json!({ "result": format!("NESTED_B_{n}") }));
+        }
+        panic!("unexpected agent: {name}\n{}", system(ctx));
+    };
+    let agent = |id: &str, role: &str| {
+        json!({
+            "id": id, "at": [0, 0], "kind": "agent", "role": role,
+            "model": "anthropic/claude-opus-5-5", "purpose": format!("{role} step.")
+        })
+    };
+    let flow = small_flow_with_swarms(
+        "Nested swarm rerun",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "outer", "at": [0, 0], "kind": "swarm", "swarm": "outer_s" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("outer", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("outer", "task")),
+            wire("w3", "results", ("outer", "res"), ("r", "results")),
+            wire("w4", "runsNext", ("outer", "then"), ("r", "report")),
+        ]),
+        json!({
+            "outer_s": {
+                "name": "Outer",
+                "graph": {
+                    "nodes": [
+                        { "id": "oin", "at": [0, 0], "kind": "swarmInput" },
+                        { "id": "inner", "at": [0, 0], "kind": "swarm", "swarm": "inner_s" },
+                        { "id": "oafter", "at": [0, 0], "kind": "runCommand", "title": "OuterAfter", "command": "outer_after {input}" },
+                        { "id": "oout", "at": [0, 0], "kind": "swarmOutput", "outputs": ["res"] },
+                    ],
+                    "wires": [
+                        wire("ov1", "handsWorkTo", ("oin", "task"), ("inner", "task")),
+                        wire("ov2", "runsNext", ("oin", "then"), ("inner", "start")),
+                        wire("ov3", "results", ("inner", "sub"), ("oafter", "input")),
+                        wire("ov4", "runsNext", ("inner", "then"), ("oafter", "run")),
+                        wire("ov5", "results", ("oafter", "output"), ("oout", "res")),
+                    ]
+                }
+            },
+            "inner_s": {
+                "name": "Inner",
+                "graph": {
+                    "nodes": [
+                        { "id": "iin", "at": [0, 0], "kind": "swarmInput" },
+                        agent("a", "AgentA"),
+                        agent("b", "AgentB"),
+                        { "id": "iout", "at": [0, 0], "kind": "swarmOutput", "outputs": ["sub"] },
+                    ],
+                    "wires": [
+                        wire("iv1", "handsWorkTo", ("iin", "task"), ("a", "task")),
+                        wire("iv2", "runsNext", ("iin", "then"), ("a", "start")),
+                        wire("iv3", "runsNext", ("a", "then"), ("b", "start")),
+                        wire("iv4", "results", ("a", "result"), ("b", "inputs")),
+                        wire("iv5", "results", ("b", "result"), ("iout", "sub")),
+                    ]
+                }
+            }
+        }),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+
+    // Run #1: nested swarm executes inner -> outer/oafter -> ReportToYou.
+    h.prompt("run nested");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let run1_id = h
+        .flow()
+        .into_iter()
+        .find_map(|ev| match ev {
+            FlowEvent::RunStarted { run, .. } => Some(run.to_string()),
+            _ => None,
+        })
+        .expect("RunStarted for run 1");
+
+    // Run #2: rerun from innermost step `outer/inner/b`.
+    h.send(Command::Fire {
+        trigger: "p".into(),
+        payload: TriggerPayload {
+            text: "run nested".into(),
+            files: Vec::new(),
+            data: Some(json!({ "againFrom": { "run": run1_id, "node": "outer/inner/b", "model": null } })),
+        },
+    });
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+
+    assert_eq!(a_calls.load(Ordering::SeqCst), 1, "inner AgentA must be kept from run #1");
+    assert_eq!(b_calls.load(Ordering::SeqCst), 2, "inner AgentB must run once per run");
+    let cmds: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(cmds.len(), 2, "outer/oafter must run after inner completes in both runs: {cmds:?}");
+    assert!(cmds[0].contains("NESTED_B_1") && !cmds[0].contains("NESTED_B_2"), "{cmds:?}");
+    assert!(cmds[1].contains("NESTED_B_2") && !cmds[1].contains("NESTED_B_1"), "{cmds:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #930 (2): Re-entering a `Swarm` across `LoopUntil` rounds must emit
+/// ONLY the current round's outputs rather than concatenating prior rounds.
+#[test]
+fn reentered_swarm_in_loop_until_emits_only_current_round_output() {
+    let worker_round = Arc::new(AtomicUsize::new(0));
+    let worker_seen = worker_round.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let n = worker_seen.fetch_add(1, Ordering::SeqCst) + 1;
+        let out = if n == 1 { "ROUND_1_ONLY_MARKER" } else { "ROUND_2_PASS_MARKER" };
+        tool("yield", json!({ "result": out }))
+    };
+    let flow = small_flow_with_swarms(
+        "Looping swarm outputs",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lp", "at": [0, 0], "kind": "loopUntil", "condition": { "type": "contains", "text": "ROUND_2_PASS_MARKER" }, "maxRounds": 2 },
+            { "id": "sw", "at": [0, 0], "kind": "swarm", "swarm": "worker_swarm" },
+            { "id": "rec", "at": [0, 0], "kind": "runCommand", "title": "Record", "command": "record {input}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lp", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("sw", "task")),
+            wire("w3", "runsNext", ("lp", "body"), ("sw", "start")),
+            wire("w4", "results", ("sw", "out"), ("rec", "input")),
+            wire("w5", "runsNext", ("sw", "then"), ("rec", "run")),
+            wire("w6", "results", ("sw", "out"), ("lp", "value")),
+            wire("w7", "runsNext", ("rec", "then"), ("lp", "again")),
+            wire("w8", "runsNext", ("lp", "done"), ("r", "report")),
+            wire("w9", "runsNext", ("lp", "gaveUp"), ("r", "report")),
+        ]),
+        json!({
+            "worker_swarm": {
+                "name": "Worker swarm",
+                "graph": {
+                    "nodes": [
+                        { "id": "in", "at": [0, 0], "kind": "swarmInput" },
+                        { "id": "w", "at": [0, 0], "kind": "agent", "role": "Worker", "model": "anthropic/claude-opus-5-5", "purpose": "Runs one round." },
+                        { "id": "out", "at": [0, 0], "kind": "swarmOutput", "outputs": ["out"] },
+                    ],
+                    "wires": [
+                        wire("v1", "handsWorkTo", ("in", "task"), ("w", "task")),
+                        wire("v2", "runsNext", ("in", "then"), ("w", "start")),
+                        wire("v3", "results", ("w", "result"), ("out", "out")),
+                    ]
+                }
+            }
+        }),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("loop swarm");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    let cmds: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(cmds.len(), 2, "expected 2 rounds recorded: {cmds:?}");
+    assert!(cmds[0].contains("ROUND_1_ONLY_MARKER") && !cmds[0].contains("ROUND_2_PASS_MARKER"), "round 1: {cmds:?}");
+    assert!(
+        cmds[1].contains("ROUND_2_PASS_MARKER") && !cmds[1].contains("ROUND_1_ONLY_MARKER"),
+        "round 2 swarm output must not concatenate round 1 output: {cmds:?}"
+    );
+    let labels: Vec<String> = h
+        .flow()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            FlowEvent::Wire { wire, pulse: Pulse::Result, label, .. } if &*wire == "w4" => Some(label),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["out · 1 result", "out · 1 result"], "each round must emit 1 result, not accumulated results: {labels:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #930 (4a): `LoopUntil` must reset per-round retry counts for retry
+/// back-edges inside its loop body so consuming a retry in Round 1 does not
+/// exhaust the retry budget in Round 2.
+#[test]
+fn loop_until_resets_retries_across_rounds() {
+    let review_calls = Arc::new(AtomicUsize::new(0));
+    let review_seen = review_calls.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            return answer("Initial plan");
+        }
+        let name = me(ctx);
+        if name.starts_with("Draft") {
+            return tool("yield", json!({ "result": "draft work" }));
+        }
+        if name.starts_with("Review") {
+            let n = review_seen.fetch_add(1, Ordering::SeqCst) + 1;
+            // Calls 1 & 2 happen in Round 1 (attempt 1 + retry 1);
+            // Calls 3 & 4 happen in Round 2 (attempt 1 + retry 1).
+            let verdict = if n >= 4 { "DONE_ROUND_2" } else { "NEED_ANOTHER_ROUND" };
+            return tool("yield", json!({ "result": verdict }));
+        }
+        panic!("unexpected agent: {name}\n{}", system(ctx));
+    };
+    let agent = |id: &str, role: &str| {
+        json!({
+            "id": id, "at": [0, 0], "kind": "agent", "role": role,
+            "model": "anthropic/claude-opus-5-5", "purpose": format!("{role} step.")
+        })
+    };
+    let flow = small_flow(
+        "LoopUntil retry reset",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            agent("lead", "Planner"),
+            { "id": "lp", "at": [0, 0], "kind": "loopUntil", "condition": { "type": "contains", "text": "DONE_ROUND_2" }, "maxRounds": 2 },
+            agent("a", "Draft"),
+            agent("b", "Review"),
+            { "id": "chk", "at": [0, 0], "kind": "runTests", "title": "Checks" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w0", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w0t", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w1", "runsNext", ("lead", "then"), ("lp", "start")),
+            wire("w2", "results", ("lead", "result"), ("a", "inputs")),
+            wire("w3", "runsNext", ("lp", "body"), ("a", "start")),
+            wire("w4", "runsNext", ("a", "then"), ("b", "start")),
+            wire("w5", "results", ("a", "result"), ("b", "inputs")),
+            wire("w6", "runsNext", ("b", "then"), ("chk", "check")),
+            { "id": "w7", "kind": "runsNext", "from": { "node": "chk", "port": "no" }, "to": { "node": "a", "port": "start" }, "retry": 1 },
+            wire("w8", "runsNext", ("chk", "yes"), ("lp", "again")),
+            wire("w9", "results", ("b", "result"), ("lp", "value")),
+            wire("w10", "runsNext", ("lp", "done"), ("r", "report")),
+            wire("w11", "runsNext", ("lp", "gaveUp"), ("r", "report")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    // Fail on attempt 1 of Round 1 (call 1) and attempt 1 of Round 2 (call 3);
+    // succeed on retry 1 of each round (calls 2 and 4).
+    setup.build = Arc::new(|_, n| match n {
+        1 | 3 => (false, format!("failed attempt {n}")),
+        _ => (true, format!("passed attempt {n}")),
+    });
+    let mut h = Harness::start(setup);
+    h.prompt("run loop with retries");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    assert_eq!(h.build.lock().unwrap().len(), 4, "expected 2 test runs in round 1 and 2 in round 2");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 4);
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, detail: Some(d), .. } if &**node == "lp" && d == "done in round 2 of 2")),
+        "LoopUntil should finish in round 2 of 2: {:#?}",
+        h.flow()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #930 (4b): `LoopUntil` must clear `exec_join_blocked` for joins inside
+/// its loop body so an isolated merge conflict in Round 1 does not permanently
+/// block the parallel join in Round 2.
+#[test]
+fn loop_until_resets_exec_join_blocked_across_rounds() {
+    let round_a = Arc::new(AtomicUsize::new(0));
+    let round_b = Arc::new(AtomicUsize::new(0));
+    let ra = round_a.clone();
+    let rb = round_b.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx).to_ascii_lowercase();
+        if name.starts_with("workera") {
+            if results(ctx).is_empty() {
+                let r = ra.fetch_add(1, Ordering::SeqCst) + 1;
+                if r == 1 {
+                    return tool("write", json!({ "path": "README.md", "content": "CONFLICT_A\n", "overwrite": true }));
+                }
+                return tool("write", json!({ "path": "clean_a.txt", "content": "A_R2\n" }));
+            }
+            return tool("yield", json!({ "result": "A done" }));
+        }
+        if name.starts_with("workerb") {
+            if results(ctx).is_empty() {
+                let r = rb.fetch_add(1, Ordering::SeqCst) + 1;
+                if r == 1 {
+                    return tool("write", json!({ "path": "README.md", "content": "CONFLICT_B\n", "overwrite": true }));
+                }
+                return tool("write", json!({ "path": "clean_b.txt", "content": "B_R2\n" }));
+            }
+            return tool("yield", json!({ "result": "B done" }));
+        }
+        panic!("unexpected agent: {name}");
+    };
+    let flow = small_flow(
+        "LoopUntil exec_join_blocked reset",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "lp", "at": [0, 0], "kind": "loopUntil", "condition": { "type": "contains", "text": "JOIN_OK_R2" }, "maxRounds": 2 },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            {
+                "id": "wa", "at": [0, 0], "kind": "agent", "role": "WorkerA",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles"] },
+                "limits": { "ownWorktree": true, "merge": "patch" },
+                "purpose": "Lane A."
+            },
+            {
+                "id": "wb", "at": [0, 0], "kind": "agent", "role": "WorkerB",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles"] },
+                "limits": { "ownWorktree": true, "merge": "patch" },
+                "purpose": "Lane B."
+            },
+            { "id": "wfa", "at": [0, 0], "kind": "waitForAll", "inputs": 2 },
+            { "id": "recover", "at": [0, 0], "kind": "runCommand", "title": "Recover", "command": "git checkout -- README.md && echo RECOVERED" },
+            { "id": "after_join", "at": [0, 0], "kind": "runCommand", "title": "AfterJoin", "command": "echo JOIN_OK_R2" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lp", "start")),
+            wire("w2", "runsNext", ("lp", "body"), ("par", "start")),
+            wire("w3", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w4", "handsWorkTo", ("par", "a"), ("wa", "task")),
+            wire("w5", "handsWorkTo", ("par", "b"), ("wb", "task")),
+            wire("w6", "results", ("wa", "result"), ("wfa", "a")),
+            wire("w7", "results", ("wb", "result"), ("wfa", "b")),
+            wire("w8", "runsNext", ("wfa", "conflict"), ("recover", "run")),
+            wire("w9", "runsNext", ("recover", "then"), ("lp", "again")),
+            wire("w10", "runsNext", ("wa", "then"), ("after_join", "run")),
+            wire("w11", "runsNext", ("wb", "then"), ("after_join", "run")),
+            wire("w12", "runsNext", ("after_join", "then"), ("lp", "again")),
+            wire("w13", "results", ("after_join", "output"), ("lp", "value")),
+            wire("w14", "runsNext", ("lp", "done"), ("r", "report")),
+            wire("w15", "runsNext", ("lp", "gaveUp"), ("r", "report")),
+        ]),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("conflict round 1 then clean round 2");
+    let _ = h.until_finished(1);
+
+    // Round 1 halted `after_join` due to conflict, then Round 2 reset
+    // `exec_join_blocked` so `after_join` ran and completed the loop.
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Skipped, detail: Some(d), .. } if &**node == "after_join" && d.starts_with("Halted:"))),
+        "Round 1 should halt after_join via block_exec_join: {:#?}",
+        h.flow()
+    );
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "after_join")),
+        "Round 2 must unblock after_join and run it to Done: {:#?}",
+        h.flow()
+    );
+    assert!(
+        h.flow().iter().any(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, detail: Some(d), .. } if &**node == "lp" && d == "done in round 2 of 2")),
+        "LoopUntil should finish in round 2 of 2 after unblocked join: {:#?}",
+        h.flow()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #930 (3): Concurrent activations entering the same `Swarm` must not
+/// collapse in `open_swarms` or drop a completion token.
+#[test]
+fn concurrent_swarm_activations_do_not_drop_completion_tokens() {
+    let work_calls = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let work_seen = work_calls.clone();
+    let rec_seen = recorded.clone();
+    let flow = small_flow_with_swarms(
+        "Concurrent swarm activations",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 },
+            { "id": "sw", "at": [0, 0], "kind": "swarm", "swarm": "unit" },
+            { "id": "sink", "at": [0, 0], "kind": "runCommand", "title": "Sink", "command": "record {input}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+            wire("w3", "handsWorkTo", ("par", "a"), ("sw", "task")),
+            wire("w4", "handsWorkTo", ("par", "b"), ("sw", "task")),
+            wire("w5", "results", ("sw", "out"), ("sink", "input")),
+            wire("w6", "runsNext", ("sw", "then"), ("sink", "run")),
+            wire("w7", "results", ("sw", "out"), ("r", "results")),
+            wire("w8", "runsNext", ("sink", "then"), ("r", "report")),
+        ]),
+        json!({
+            "unit": {
+                "name": "Unit swarm",
+                "graph": {
+                    "nodes": [
+                        { "id": "in", "at": [0, 0], "kind": "swarmInput" },
+                        { "id": "w", "at": [0, 0], "kind": "runCommand", "title": "Work", "command": "work" },
+                        { "id": "out", "at": [0, 0], "kind": "swarmOutput", "outputs": ["out"] },
+                    ],
+                    "wires": [
+                        wire("v1", "runsNext", ("in", "then"), ("w", "run")),
+                        wire("v2", "results", ("w", "output"), ("out", "out")),
+                    ]
+                }
+            }
+        }),
+    );
+    let errs: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errs.is_empty(), "flow validation errors: {errs:#?}");
+
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model);
+    setup.mcp = false;
+    setup.bash = Arc::new(move |args, _| {
+        let cmd = args["command"].as_str().unwrap_or("");
+        if cmd == "work" {
+            // Hold the first activation open long enough that the second parallel
+            // activation reliably arrives while the swarm is already open.
+            std::thread::sleep(Duration::from_millis(60));
+            let n = work_seen.fetch_add(1, Ordering::SeqCst) + 1;
+            return (true, format!("SWARM_RUN_{n}"));
+        }
+        rec_seen.lock().unwrap().push(cmd.to_owned());
+        (true, "recorded".into())
+    });
+    let mut h = Harness::start(setup);
+    h.prompt("fan into same swarm");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    assert_eq!(work_calls.load(Ordering::SeqCst), 2, "swarm body must execute for both concurrent activations");
+    let recs = recorded.lock().unwrap().clone();
+    assert_eq!(recs.len(), 2, "downstream sink must receive both swarm completion tokens: {recs:?}");
+    assert!(recs[0].contains("SWARM_RUN_1") && !recs[0].contains("SWARM_RUN_2"), "{recs:?}");
+    assert!(recs[1].contains("SWARM_RUN_2") && !recs[1].contains("SWARM_RUN_1"), "{recs:?}");
+    let swarm_dones =
+        h.flow().iter().filter(|ev| matches!(ev, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "sw")).count();
+    assert_eq!(swarm_dones, 2, "swarm must complete once per activation: {:#?}", h.flow());
+    let _ = std::fs::remove_dir_all(dir);
+}
