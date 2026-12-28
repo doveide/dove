@@ -100,6 +100,10 @@ impl Tool for Refused {
         output.details.error_kind = Some("not_granted");
         output
     }
+
+    fn is_refused(&self) -> bool {
+        true
+    }
 }
 
 /// An agent's own tool under the list's schema (a helper's `task`, which
@@ -132,6 +136,10 @@ impl Tool for Presented {
 
     fn delegate(&self, args: &Json) -> Option<(String, Json)> {
         self.inner.delegate(args)
+    }
+
+    fn is_refused(&self) -> bool {
+        self.inner.is_refused()
     }
 }
 
@@ -653,5 +661,29 @@ mod tests {
         assert!(refused_gateway.is_error);
         assert_eq!(refused_gateway.details.error_kind, Some("not_granted"));
         assert_eq!(harness.text(&refused_gateway), "This agent has no workers to wait on.");
+    }
+
+    #[test]
+    fn refused_placeholder_reports_is_refused_and_presented_delegates() {
+        let (lead_direct, _) = lead();
+        let lead_task = lead_direct.iter().find(|tool| tool.spec().name == "task").unwrap();
+        assert!(!lead_task.is_refused(), "lead's granted task tool is not refused");
+
+        // A worker without `task` receives a `Refused` placeholder under the lead's schema.
+        let own: Vec<Arc<dyn Tool>> =
+            builtin_tools().into_iter().filter(|tool| ["read", "search", "files"].contains(&tool.spec().name.as_str())).collect();
+        let (worker_direct, _) = layout(&listed(), own, None);
+        let worker_task = worker_direct.iter().find(|tool| tool.spec().name == "task").unwrap();
+        let worker_read = worker_direct.iter().find(|tool| tool.spec().name == "read").unwrap();
+        assert!(worker_task.is_refused(), "ungranted listed task tool must report is_refused");
+        assert!(!worker_read.is_refused(), "granted read tool must not report is_refused");
+
+        // A granted tool shown under a different listed schema (`Presented`) delegates `is_refused`.
+        let mut alt_listed = listed();
+        let listed_task = alt_listed.iter_mut().find(|spec| spec.name == "task").unwrap();
+        listed_task.description.push_str(" (lead schema)");
+        let (presented_direct, _) = layout(&alt_listed, builtin_tools(), None);
+        let presented_task = presented_direct.iter().find(|tool| tool.spec().name == "task").unwrap();
+        assert!(!presented_task.is_refused(), "Presented wrapping a granted TaskTool must not report is_refused");
     }
 }

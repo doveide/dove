@@ -1416,3 +1416,75 @@ fn stats_record_auto_continues_separately_and_migrate_old_db() {
     assert_eq!(stats.len(), 1);
     assert_eq!((stats[0].fires, stats[0].pauses, stats[0].auto_continues), (2, 2, 1));
 }
+
+#[test]
+fn has_before_tool_guard_detects_active_task_and_blocking_stream_guards() {
+    // Built-in behaviour guards alone do not block `task` before execution.
+    let mut builtin = engine(super::packs::builtin_guards());
+    builtin.new_turn();
+    let _ = builtin.scan("fake/m1");
+    assert!(!builtin.has_before_tool_guard("task"));
+
+    // A pattern guard targeting `task` explicitly or via wildcard `tool` / default scope blocks early start.
+    for scope in ["scope: tool:task\n", "scope: tool\n", ""] {
+        let guard = parse_guard("task-pat", &format!("---\ncondition: secret\n{scope}---\nNo.\n"), source(GuardOrigin::Project)).unwrap();
+        let mut guards = engine(vec![guard]);
+        guards.new_turn();
+        let _ = guards.scan("fake/m1");
+        assert!(guards.has_before_tool_guard("task"), "expected guard with scope {scope:?} to block early task start");
+    }
+
+    // A pattern guard scoped only to another tool (`write`) does not block `task`,
+    // unless it already recorded a held hit earlier in this response.
+    let write_only = parse_guard(
+        "write-pause",
+        "---\ncondition: forbidden\nscope: tool:write\nladder: [pause]\n---\nNo.\n",
+        source(GuardOrigin::Project),
+    )
+    .unwrap();
+    let mut guards = engine(vec![write_only]);
+    guards.new_turn();
+    let mut scan = guards.scan("fake/m1").expect("scan active");
+    assert!(!guards.has_before_tool_guard("task"));
+    scan.tool_start(0, "write");
+    let hit = scan
+        .tool_delta(0, r#"{"path":"a.rs","content":"forbidden"}"#)
+        .or_else(|| scan.finish().into_iter().next())
+        .expect("pause hit on write");
+    assert!(!guards.on_hit(&scan, hit), "pause does not cut the stream immediately");
+    assert!(guards.has_before_tool_guard("task"), "held hit in the same response must prevent early task start");
+
+    // A judge guard scoped to `task` blocks early start; one scoped to `bash` does not.
+    let task_judge = parse_guard(
+        "task-judge",
+        "---\nscope: tool:task\njudge: Never spawn workers for trivial work.\n---\nDo it yourself.\n",
+        source(GuardOrigin::Project),
+    )
+    .unwrap();
+    let mut guards = engine(vec![task_judge]);
+    guards.new_turn();
+    let _ = guards.scan("fake/m1");
+    assert!(guards.has_before_tool_guard("task"));
+
+    let bash_judge =
+        parse_guard("bash-judge", "---\nscope: tool:bash\njudge: Never run rm.\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();
+    let mut guards = engine(vec![bash_judge]);
+    guards.new_turn();
+    let _ = guards.scan("fake/m1");
+    assert!(!guards.has_before_tool_guard("task"));
+
+    // A text-only pattern guard blocks early start only when its active rung can rewind or pause.
+    let text_rewind =
+        parse_guard("text-rewind", "---\ncondition: bad\nscope: text\nladder: [rewind]\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();
+    let mut guards = engine(vec![text_rewind]);
+    guards.new_turn();
+    let _ = guards.scan("fake/m1");
+    assert!(guards.has_before_tool_guard("task"));
+
+    let text_nudge =
+        parse_guard("text-nudge", "---\ncondition: bad\nscope: text\nladder: [nudge]\n---\nNote.\n", source(GuardOrigin::Project)).unwrap();
+    let mut guards = engine(vec![text_nudge]);
+    guards.new_turn();
+    let _ = guards.scan("fake/m1");
+    assert!(!guards.has_before_tool_guard("task"));
+}
