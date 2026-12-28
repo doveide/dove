@@ -1316,14 +1316,17 @@ impl Workspace {
     }
 
     /// Whether this workspace can be dehydrated safely while hidden in the
-    /// background: no unsaved editor buffers and no build running for its
-    /// project.
+    /// background: no unsaved editor buffers, no build running for its
+    /// project, and no Live Share session active for its repository.
     pub(crate) fn can_dehydrate(&self, cx: &App) -> bool {
         if self.blank || !self.unsaved_files(cx).is_empty() {
             return false;
         }
         let root = self.project.read(cx).root();
-        !build::run_status(cx).is_some_and(|run| same_path(&run.root, root))
+        if build::run_status(cx).is_some_and(|run| same_path(&run.root, root)) {
+            return false;
+        }
+        !crate::live_share::is_active_for(&self.project, cx)
     }
 
     // Blocks, chips and focus.

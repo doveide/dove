@@ -76,6 +76,8 @@ const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(160);
 /// What the host's teammate does with the link, and what happens then.
 const TEAMMATE_STEPS: &str = "Send the link to your teammate. They open their own clone of this repository in dove, run Join Live Share \
      and paste the link. Then you let them in.";
+/// Why Live Share stops when the watched workspace moves to another folder.
+pub(crate) const FOLDER_SWITCHED_REASON: &str = "The session ended because the folder switched.";
 
 /// The open join overlay, scoped to the window that opened it.
 struct OpenJoin {
@@ -103,6 +105,8 @@ pub(crate) enum State {
         root: PathBuf,
         workspace: WeakEntity<Workspace>,
         window: Option<AnyWindowHandle>,
+        project: Option<WeakEntity<Project>>,
+        _project: Option<Subscription>,
     },
     On(Box<Live>),
     /// The last session is over, and why.
@@ -166,6 +170,8 @@ pub(crate) struct Live {
     /// Who joined since the last check, for its toast.
     joined: Vec<String>,
     check_timer: Option<Task<()>>,
+    /// The `Project` whose file and git events drive [`Self::collect`].
+    project: Option<WeakEntity<Project>>,
     _project: Option<Subscription>,
 }
 
@@ -288,6 +294,41 @@ pub(crate) fn service(cx: &App) -> Option<Entity<LiveShare>> {
 /// Whether a session is on, or starting.
 pub(crate) fn is_on(cx: &App) -> bool {
     service(cx).is_some_and(|service| matches!(service.read(cx).state, State::Starting { .. } | State::On(_)))
+}
+
+/// Whether a session is active (or starting) for `project`.
+pub(crate) fn is_active_for(project: &Entity<Project>, cx: &App) -> bool {
+    service(cx).is_some_and(|service| service.read(cx).is_active_for(project, cx))
+}
+
+/// Re-attach an active (or starting) session's project watcher to `project`
+/// when it matches the shared repository and has no live matching subscription
+/// (for example after rehydration or reopening).
+pub(crate) fn attach_project(project: &Entity<Project>, cx: &mut App) {
+    let Some(service) = service(cx) else { return };
+    service.update(cx, |this, cx| this.attach_project(project, cx));
+}
+
+/// Whether `a` and `b` refer to the same folder, resolving symlinks and
+/// case-insensitive volumes when their spellings differ.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    dove_os::paths::same_path(a, b)
+        || dove_os::paths::same_path(&crate::workspace::dunce_canonical(a), &crate::workspace::dunce_canonical(b))
+}
+
+/// Whether `project` belongs to the local git repository rooted at `repo_root`.
+fn project_matches_repo(project: &Project, repo_root: &Path) -> bool {
+    if project.is_none() || crate::remote::is_remote(project.root()) {
+        return false;
+    }
+    match project.git_root() {
+        Some(git_root) => same_dir(git_root, repo_root),
+        None => same_dir(project.root(), repo_root),
+    }
+}
+
+fn subscribe_project(project: &Entity<Project>, cx: &mut Context<LiveShare>) -> Subscription {
+    cx.subscribe(project, |this: &mut LiveShare, project, event: &ProjectEvent, cx| this.project_event(&project, event, cx))
 }
 
 /// Where this dove's Live Share key is kept.
@@ -551,6 +592,52 @@ impl LiveShare {
         &self.state
     }
 
+    fn is_active_for(&self, project: &Entity<Project>, cx: &App) -> bool {
+        match &self.state {
+            State::Starting { root, project: watched, .. } => {
+                watched.as_ref().is_some_and(|watched| watched.entity_id() == project.entity_id())
+                    || project_matches_repo(project.read(cx), root)
+            }
+            State::On(live) => {
+                live.project.as_ref().is_some_and(|watched| watched.entity_id() == project.entity_id())
+                    || project_matches_repo(project.read(cx), &live.root)
+            }
+            State::Off | State::Ended(_) => false,
+        }
+    }
+
+    fn attach_project(&mut self, project: &Entity<Project>, cx: &mut Context<Self>) {
+        match &mut self.state {
+            State::Starting { root, project: watched, _project, .. } => {
+                if !project_matches_repo(project.read(cx), root) {
+                    return;
+                }
+                let alive = _project.is_some()
+                    && watched.as_ref().and_then(WeakEntity::upgrade).is_some_and(|current| project_matches_repo(current.read(cx), root));
+                if !alive {
+                    *watched = Some(project.downgrade());
+                    *_project = Some(subscribe_project(project, cx));
+                }
+            }
+            State::On(live) => {
+                if !project_matches_repo(project.read(cx), &live.root) {
+                    return;
+                }
+                let alive = live._project.is_some()
+                    && live
+                        .project
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                        .is_some_and(|current| project_matches_repo(current.read(cx), &live.root));
+                if !alive {
+                    live.watch_project(project, cx);
+                    live.collect(cx);
+                }
+            }
+            State::Off | State::Ended(_) => {}
+        }
+    }
+
     /// Bind as host, or (`link`) set out to join, on the background
     /// executor.
     fn begin(&mut self, target: ShareTarget, link: Option<String>, cx: &mut Context<Self>) {
@@ -559,7 +646,16 @@ impl LiveShare {
         let generation = self.generation;
         let role = if link.is_some() { Role::Guest } else { Role::Host };
         let root = target.root;
-        self.state = State::Starting { role, root: root.clone(), workspace: target.workspace, window: target.window };
+        let project = target.project;
+        let subscription = project.upgrade().map(|project| subscribe_project(&project, cx));
+        self.state = State::Starting {
+            role,
+            root: root.clone(),
+            workspace: target.workspace,
+            window: target.window,
+            project: Some(project),
+            _project: subscription,
+        };
         cx.notify();
         let identity = self.identity.clone();
         let settings = crate::pages::settings::general::live_share();
@@ -576,21 +672,14 @@ impl LiveShare {
             };
             anyhow::Ok((identity, session))
         });
-        let project = target.project;
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| this.began(generation, project, result, cx));
+            let _ = this.update(cx, |this, cx| this.began(generation, result, cx));
         })
         .detach();
     }
 
-    fn began(
-        &mut self,
-        generation: u64,
-        project: WeakEntity<Project>,
-        result: anyhow::Result<(Arc<Identity>, Session)>,
-        cx: &mut Context<Self>,
-    ) {
+    fn began(&mut self, generation: u64, result: anyhow::Result<(Arc<Identity>, Session)>, cx: &mut Context<Self>) {
         let current = generation == self.generation && matches!(self.state, State::Starting { .. });
         let (identity, session) = match result {
             Ok(started) => started,
@@ -615,9 +704,28 @@ impl LiveShare {
             session.end();
             return;
         }
+        let watched = {
+            let State::Starting { root, project, .. } = &self.state else { return };
+            match project.as_ref().and_then(WeakEntity::upgrade) {
+                Some(current) if project_matches_repo(current.read(cx), root) => Some(current),
+                Some(switched) => match crate::projects::find_hydrated_project(
+                    Some(switched.entity_id()),
+                    |candidate| project_matches_repo(candidate, root),
+                    cx,
+                ) {
+                    Some(other) => Some(other),
+                    None => {
+                        session.end();
+                        self.finish(FOLDER_SWITCHED_REASON, NoticeLevel::Info, cx);
+                        return;
+                    }
+                },
+                None => crate::projects::find_hydrated_project(None, |candidate| project_matches_repo(candidate, root), cx),
+            }
+        };
         let State::Starting { root, workspace, window, .. } = std::mem::replace(&mut self.state, State::Off) else { return };
         let host = session.role() == Role::Host;
-        let mut live = Live::new(session, generation, root, window, project, cx);
+        let mut live = Live::new(session, generation, root, window, watched, cx);
         listen(&live.session, generation, cx);
         if host {
             live.open_team();
@@ -738,12 +846,60 @@ impl LiveShare {
         true
     }
 
-    fn project_event(&mut self, event: &ProjectEvent, cx: &mut Context<Self>) {
+    fn project_event(&mut self, project: &Entity<Project>, event: &ProjectEvent, cx: &mut Context<Self>) {
+        if matches!(event, ProjectEvent::RootChanged) {
+            self.project_root_changed(project, cx);
+            return;
+        }
         let State::On(live) = &mut self.state else { return };
+        if !project_matches_repo(project.read(cx), &live.root) {
+            return;
+        }
         match event {
             ProjectEvent::GitChanged | ProjectEvent::FilesChanged => live.collect(cx),
             ProjectEvent::Tick if live.last_collected.is_none_or(|at| at.elapsed() >= WORK_FALLBACK_POLL) => live.collect(cx),
             _ => {}
+        }
+    }
+
+    fn project_root_changed(&mut self, project: &Entity<Project>, cx: &mut Context<Self>) {
+        let switched_id = project.entity_id();
+        match &mut self.state {
+            State::Starting { root, project: watched, _project, .. } => {
+                if watched.as_ref().is_some_and(|watched| watched.entity_id() != switched_id) {
+                    return;
+                }
+                if project_matches_repo(project.read(cx), root) {
+                    return;
+                }
+                if let Some(other) =
+                    crate::projects::find_hydrated_project(Some(switched_id), |candidate| project_matches_repo(candidate, root), cx)
+                {
+                    *watched = Some(other.downgrade());
+                    *_project = Some(subscribe_project(&other, cx));
+                    return;
+                }
+                self.finish(FOLDER_SWITCHED_REASON, NoticeLevel::Info, cx);
+            }
+            State::On(live) => {
+                if live.project.as_ref().is_some_and(|watched| watched.entity_id() != switched_id) {
+                    return;
+                }
+                if project_matches_repo(project.read(cx), &live.root) {
+                    return;
+                }
+                let root = live.root.clone();
+                if let Some(other) =
+                    crate::projects::find_hydrated_project(Some(switched_id), |candidate| project_matches_repo(candidate, &root), cx)
+                {
+                    live.watch_project(&other, cx);
+                    live.collect(cx);
+                    return;
+                }
+                live.session.end();
+                self.finish(FOLDER_SWITCHED_REASON, NoticeLevel::Info, cx);
+            }
+            State::Off | State::Ended(_) => {}
         }
     }
 
@@ -895,15 +1051,12 @@ impl Live {
         generation: u64,
         root: PathBuf,
         window: Option<AnyWindowHandle>,
-        project: WeakEntity<Project>,
+        project: Option<Entity<Project>>,
         cx: &mut Context<LiveShare>,
     ) -> Self {
-        let subscription = project
-            .upgrade()
-            .map(|project| cx.subscribe(&project, |this: &mut LiveShare, _, event: &ProjectEvent, cx| this.project_event(event, cx)));
         let admitted = session.role() == Role::Host;
         let my_handle = handles::assign(&[(session.me().id.as_str(), session.me().name.as_str())]).remove(0);
-        Live {
+        let mut live = Live {
             session,
             generation,
             root,
@@ -933,8 +1086,19 @@ impl Live {
             check_again: false,
             joined: Vec::new(),
             check_timer: None,
-            _project: subscription,
+            project: None,
+            _project: None,
+        };
+        if let Some(project) = project {
+            live.watch_project(&project, cx);
         }
+        live
+    }
+
+    /// Bind this session's local file and git watcher to `project`.
+    fn watch_project(&mut self, project: &Entity<Project>, cx: &mut Context<LiveShare>) {
+        self.project = Some(project.downgrade());
+        self._project = Some(subscribe_project(project, cx));
     }
 
     /// Share the repository: its team, and teammates' agents on the bus.
@@ -1395,9 +1559,54 @@ fn store_early_work(early: &mut HashMap<String, WorkState>, from: &str, work: Wo
 }
 
 #[cfg(test)]
+pub(crate) fn install_test_starting(root: PathBuf, project: &Entity<Project>, role: Role, cx: &mut App) {
+    let service = service(cx).expect("live_share::init must be called before install_test_starting");
+    service.update(cx, |this, cx| {
+        this.generation += 1;
+        this.state = State::Starting {
+            role,
+            root,
+            workspace: WeakEntity::new_invalid(),
+            window: None,
+            project: Some(project.downgrade()),
+            _project: Some(subscribe_project(project, cx)),
+        };
+        cx.notify();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_live(root: PathBuf, project: &Entity<Project>, cx: &mut App) -> Session {
+    let identity = Identity::generate();
+    let me = PeerInfo { id: identity.id(), name: "TestHost".into(), version: "test".into() };
+    let session = Session::host(&identity, me, dove_share::Network::Local).expect("start localhost Live Share host");
+    let service = service(cx).expect("live_share::init must be called before install_test_live");
+    service.update(cx, |this, cx| {
+        this.generation += 1;
+        let generation = this.generation;
+        let mut live = Live::new(session.clone(), generation, root, None, Some(project.clone()), cx);
+        live.open_team();
+        this.state = State::On(Box::new(live));
+        cx.notify();
+    });
+    session
+}
+
+#[cfg(test)]
+pub(crate) fn watched_project_id(cx: &App) -> Option<EntityId> {
+    let service = service(cx)?;
+    match &service.read(cx).state {
+        State::Starting { project, _project: Some(_), .. } => project.as_ref().map(|project| project.entity_id()),
+        State::On(live) if live._project.is_some() => live.project.as_ref().map(|project| project.entity_id()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use dove_agent::team::wire::RepoIdentity;
     use dove_share::Network;
+    use gpui_test::TestAppContext;
 
     use super::*;
     // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are plain tests.
@@ -1422,6 +1631,21 @@ mod tests {
 
     fn peer_info(name: &str) -> PeerInfo {
         PeerInfo { id: PeerId::from(""), name: name.into(), version: "0.4.0".into() }
+    }
+
+    fn init_git_repo(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Dove Test"]);
+        run(&["config", "user.email", "dove@example.com"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "initial"]);
     }
 
     fn next_non_link_event(session: &Session, timeout: Duration) -> ShareEvent {
@@ -1523,7 +1747,7 @@ mod tests {
             init(cx);
             let service = service(cx).expect("service");
             service.update(cx, |this, cx| {
-                let mut live = Live::new(guest1.clone(), 1, root.clone(), None, WeakEntity::new_invalid(), cx);
+                let mut live = Live::new(guest1.clone(), 1, root.clone(), None, None, cx);
                 live.on_event(ShareEvent::Admitted { host: host_info.clone(), peers: vec![sibling_info.clone()] }, cx);
                 assert_eq!(live.tone(), Tone::Waiting);
 
@@ -1709,7 +1933,7 @@ mod tests {
             init(cx);
             let service = service(cx).expect("service");
             service.update(cx, |this, cx| {
-                let live = Live::new(host.clone(), 1, root.clone(), None, WeakEntity::new_invalid(), cx);
+                let live = Live::new(host.clone(), 1, root.clone(), None, None, cx);
                 this.state = State::On(Box::new(live));
             });
         });
@@ -1734,7 +1958,7 @@ mod tests {
             init(cx);
             let service = service(cx).expect("service");
             service.update(cx, |this, cx| {
-                let live = Live::new(guest2.clone(), 1, root2.clone(), None, WeakEntity::new_invalid(), cx);
+                let live = Live::new(guest2.clone(), 1, root2.clone(), None, None, cx);
                 this.state = State::On(Box::new(live));
             });
         });
@@ -1745,5 +1969,199 @@ mod tests {
         }
         let _ = smol::block_on(host2.end_and_wait(Duration::from_secs(2)));
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn root_changed_to_different_folder_ends_live_share_and_notifies_peers() {
+        let base = std::env::temp_dir().join(format!("dove-ls-root-switch-{}", std::process::id()));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        init_git_repo(&repo_a);
+        init_git_repo(&repo_b);
+        let canonical_a = crate::workspace::dunce_canonical(&repo_a);
+        let canonical_b = crate::workspace::dunce_canonical(&repo_b);
+
+        let cx = TestAppContext::single();
+        let (project, host_session) = cx.update(|cx| {
+            init(cx);
+            let project = cx.new(|cx| Project::new(canonical_a.clone(), cx));
+            let session = install_test_live(canonical_a.clone(), &project, cx);
+            (project, session)
+        });
+        cx.run_until_parked();
+
+        // Connect a real localhost guest so we verify `session.end()` sends Bye cleanly.
+        let guest_id = Identity::generate();
+        let guest_me = PeerInfo { id: guest_id.id(), name: "Guest".into(), version: "test".into() };
+        let guest = Session::join(&guest_id, &host_session.link().expect("host link"), guest_me, dove_share::Network::Local)
+            .expect("join localhost Live Share");
+        match next_non_link_event(&host_session, Duration::from_secs(10)) {
+            ShareEvent::JoinRequest(who) => host_session.admit(&who.id, true),
+            other => panic!("expected JoinRequest, got {other:?}"),
+        }
+        assert!(matches!(next_non_link_event(&guest, Duration::from_secs(10)), ShareEvent::Admitted { .. }));
+        assert_eq!(cx.update(|cx| watched_project_id(cx)), Some(project.entity_id()));
+
+        // Switch project root from Repo A to Repo B: emits ProjectEvent::RootChanged.
+        cx.update(|cx| project.update(cx, |project, cx| project.set_root(canonical_b.clone(), cx)));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(!is_on(cx), "Live Share must stop when the watched folder switches away");
+            assert_eq!(watched_project_id(cx), None);
+            let service = service(cx).unwrap();
+            assert!(
+                matches!(service.read(cx).state(), State::Ended(reason) if reason.as_ref() == FOLDER_SWITCHED_REASON),
+                "ended state must explain the folder switch"
+            );
+        });
+
+        // The guest must receive `Ended` cleanly rather than hanging on a dead folder.
+        assert!(matches!(next_non_link_event(&guest, Duration::from_secs(10)), ShareEvent::Ended(_)));
+        guest.end();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_changed_to_same_canonical_root_keeps_live_share_running() {
+        let base = std::env::temp_dir().join(format!("dove-ls-root-same-{}", std::process::id()));
+        let repo_a = base.join("repo-a");
+        let link_a = base.join("repo-a-link");
+        init_git_repo(&repo_a);
+        std::os::unix::fs::symlink(&repo_a, &link_a).unwrap();
+        let canonical_a = crate::workspace::dunce_canonical(&repo_a);
+
+        let cx = TestAppContext::single();
+        let project = cx.update(|cx| {
+            init(cx);
+            let project = cx.new(|cx| Project::new(canonical_a.clone(), cx));
+            let _session = install_test_live(canonical_a.clone(), &project, cx);
+            project
+        });
+        cx.run_until_parked();
+
+        // Pointing at a symlink to the exact same canonical folder emits RootChanged
+        // because the spelling differs, yet Live Share must remain active untouched.
+        cx.update(|cx| project.update(cx, |project, cx| project.set_root(link_a.clone(), cx)));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(is_on(cx), "Live Share must stay active for an equivalent canonical root");
+            assert_eq!(watched_project_id(cx), Some(project.entity_id()));
+            stop(cx);
+        });
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn root_changed_while_starting_cancels_startup_cleanly() {
+        let base = std::env::temp_dir().join(format!("dove-ls-starting-switch-{}", std::process::id()));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        init_git_repo(&repo_a);
+        init_git_repo(&repo_b);
+        let canonical_a = crate::workspace::dunce_canonical(&repo_a);
+        let canonical_b = crate::workspace::dunce_canonical(&repo_b);
+
+        let cx = TestAppContext::single();
+        let (project, stale_generation) = cx.update(|cx| {
+            init(cx);
+            let project = cx.new(|cx| Project::new(canonical_a.clone(), cx));
+            install_test_starting(canonical_a.clone(), &project, Role::Host, cx);
+            let generation = service(cx).unwrap().read(cx).generation;
+            (project, generation)
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| project.update(cx, |project, cx| project.set_root(canonical_b.clone(), cx)));
+        cx.run_until_parked();
+
+        // Even if the in-flight background host/join task finishes late, `began`
+        // sees the bumped generation and ends the stale session cleanly.
+        let identity = Arc::new(Identity::generate());
+        let me = PeerInfo { id: identity.id(), name: "LateHost".into(), version: "test".into() };
+        let late_session = Session::host(&identity, me, dove_share::Network::Local).expect("late host");
+        cx.update(|cx| {
+            let service = service(cx).unwrap();
+            service.update(cx, |this, cx| this.began(stale_generation, Ok((identity, late_session.clone())), cx));
+            assert!(!is_on(cx));
+            assert!(matches!(service.read(cx).state(), State::Ended(reason) if reason.as_ref() == FOLDER_SWITCHED_REASON));
+        });
+        late_session.end();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn attach_project_rebinds_live_share_after_original_project_is_dropped() {
+        let base = std::env::temp_dir().join(format!("dove-ls-reattach-{}", std::process::id()));
+        let repo_a = base.join("repo-a");
+        init_git_repo(&repo_a);
+        let canonical_a = crate::workspace::dunce_canonical(&repo_a);
+
+        let cx = TestAppContext::single();
+        let project_1 = cx.update(|cx| {
+            init(cx);
+            let project = cx.new(|cx| Project::new(canonical_a.clone(), cx));
+            let _session = install_test_live(canonical_a.clone(), &project, cx);
+            project
+        });
+        cx.run_until_parked();
+        let id_1 = project_1.entity_id();
+        assert_eq!(cx.update(|cx| watched_project_id(cx)), Some(id_1));
+
+        // Drop the original `Project` entity so Live Share's weak reference expires.
+        drop(project_1);
+        cx.run_until_parked();
+
+        // Rehydrating a new `Project` for the same repo re-attaches Live Share's watcher.
+        let project_2 = cx.update(|cx| {
+            let project = cx.new(|cx| Project::new(canonical_a.clone(), cx));
+            attach_project(&project, cx);
+            project
+        });
+        cx.run_until_parked();
+        assert_ne!(project_2.entity_id(), id_1);
+        assert_eq!(cx.update(|cx| watched_project_id(cx)), Some(project_2.entity_id()));
+
+        cx.update(stop);
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_matches_repo_handles_subdirectories_nested_repos_and_plain_dirs() {
+        let base = std::env::temp_dir().join(format!("dove-ls-match-repo-{}", std::process::id()));
+        let repo_a = base.join("repo-a");
+        let sub_a = repo_a.join("crates").join("sub");
+        let nested_repo = repo_a.join("vendor").join("nested");
+        let repo_b = base.join("repo-b");
+        let plain_dir = base.join("plain");
+        init_git_repo(&repo_a);
+        std::fs::create_dir_all(&sub_a).unwrap();
+        init_git_repo(&nested_repo);
+        init_git_repo(&repo_b);
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let canonical_a = crate::workspace::dunce_canonical(&repo_a);
+
+        let cx = TestAppContext::single();
+        cx.update(|cx| {
+            let p_root = cx.new(|cx| Project::new(canonical_a.clone(), cx));
+            let p_sub = cx.new(|cx| Project::new(crate::workspace::dunce_canonical(&sub_a), cx));
+            let p_nested = cx.new(|cx| Project::new(crate::workspace::dunce_canonical(&nested_repo), cx));
+            let p_other = cx.new(|cx| Project::new(crate::workspace::dunce_canonical(&repo_b), cx));
+            let p_plain = cx.new(|cx| Project::new(crate::workspace::dunce_canonical(&plain_dir), cx));
+            let p_none = cx.new(Project::none);
+
+            assert!(project_matches_repo(p_root.read(cx), &canonical_a));
+            assert!(project_matches_repo(p_sub.read(cx), &canonical_a), "subdirectory of the shared git repo matches");
+            assert!(!project_matches_repo(p_nested.read(cx), &canonical_a), "nested separate git repo must not match");
+            assert!(!project_matches_repo(p_other.read(cx), &canonical_a));
+            assert!(!project_matches_repo(p_plain.read(cx), &canonical_a));
+            assert!(!project_matches_repo(p_none.read(cx), &canonical_a));
+        });
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
