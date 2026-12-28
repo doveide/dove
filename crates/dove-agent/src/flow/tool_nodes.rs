@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::Command as Process,
     sync::{Arc, Mutex, PoisonError},
@@ -55,6 +56,9 @@ pub(super) fn run(
         NodeKind::RunCommand { command, timeout_secs, .. } => {
             match report::render_command(command, &report::Vars::of_input(run, &input), crate::tools::bash::shell().kind) {
                 Ok(command) => {
+                    if run.is_in_main_repo(cwd) {
+                        run.mark_untracked_mutation();
+                    }
                     let mut args = json!({ "command": command });
                     if let Some(timeout) = timeout_secs {
                         args["timeout"] = json!(timeout);
@@ -78,7 +82,12 @@ pub(super) fn run(
             call(run, &title, "build", json!({ "op": if *check_only { "check" } else { "build" } }), cwd, abort)
         }
         NodeKind::Commit { message, push } => commit(run, &title, message, *push, &input, cwd, abort),
-        NodeKind::McpTool { server, tool, args, .. } => mcp(run, &title, server, tool, args, &input, cwd, abort),
+        NodeKind::McpTool { server, tool, args, .. } => {
+            if run.is_in_main_repo(cwd) {
+                run.mark_untracked_mutation();
+            }
+            mcp(run, &title, server, tool, args, &input, cwd, abort)
+        }
         NodeKind::OpenPullRequest { title: pr_title, draft } => {
             let changes = run.latest(path, "changes").unwrap_or_else(|| input.clone());
             open_pull_request(run, &title, pr_title, *draft, &changes, cwd, abort)
@@ -163,11 +172,35 @@ const PR_COMMAND: &str = "git add -- <files> && git switch -c <branch> && git co
 const GIT_PATH_CHUNK: usize = 200;
 
 fn run_process(program: &Path, cwd: &Path, args: &[&str]) -> Result<String, String> {
+    run_process_env(program, cwd, &[], args)
+}
+
+fn run_process_env(program: &Path, cwd: &Path, env: &[(&str, &OsStr)], args: &[&str]) -> Result<String, String> {
     let mut cmd = Process::new(program);
     dove_os::spawn::quiet(&mut cmd);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     let output = cmd.args(args).current_dir(cwd).output().map_err(|error| format!("can't run {}: {error}", program.display()))?;
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     if output.status.success() { Ok(text) } else { Err(text.trim().to_owned()) }
+}
+
+/// Filter `changed` paths down to those git can stage without failing on
+/// untracked paths that were deleted before staging.
+fn stageable_paths(git: &Path, top: &Path, base_ref: Option<&str>, changed: Vec<String>) -> Result<Vec<String>, String> {
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tracked_raw = match base_ref {
+        Some(rev) => run_process(git, top, &["ls-tree", "-r", "--name-only", "-z", rev]).unwrap_or_default(),
+        None => run_process(git, top, &["ls-files", "-z"])?,
+    };
+    let tracked: HashSet<&str> = tracked_raw.split('\0').filter(|p| !p.is_empty()).collect();
+    // Skip files that were untracked at baseline and deleted during the run:
+    // git doesn't track them and passing a non-existent untracked path to
+    // `git add` fails with `did not match any files`.
+    Ok(changed.into_iter().filter(|rel| top.join(rel).symlink_metadata().is_ok() || tracked.contains(rel.as_str())).collect())
 }
 
 /// Stage ONLY the paths created, modified, or deleted by `run` since its baseline
@@ -176,16 +209,7 @@ fn run_process(program: &Path, cwd: &Path, args: &[&str]) -> Result<String, Stri
 fn stage_flow_changes(run: &FlowRun, git: &Path, cwd: &Path) -> Result<(PathBuf, Vec<String>), String> {
     let top = PathBuf::from(run_process(git, cwd, &["rev-parse", "--show-toplevel"])?.trim());
     let changed = run.flow_changed_paths(&top)?;
-    if changed.is_empty() {
-        return Ok((top, Vec::new()));
-    }
-    let tracked_raw = run_process(git, &top, &["ls-files", "-z"])?;
-    let tracked: HashSet<&str> = tracked_raw.split('\0').filter(|p| !p.is_empty()).collect();
-    // Skip files that were untracked at baseline and deleted during the run:
-    // git doesn't track them and passing a non-existent untracked path to
-    // `git add` fails with `did not match any files`.
-    let stage_paths: Vec<String> =
-        changed.into_iter().filter(|rel| top.join(rel).symlink_metadata().is_ok() || tracked.contains(rel.as_str())).collect();
+    let stage_paths = stageable_paths(git, &top, None, changed)?;
     for chunk in stage_paths.chunks(GIT_PATH_CHUNK) {
         let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
         args.extend(["--literal-pathspecs", "add", "-A", "--"]);
@@ -193,6 +217,209 @@ fn stage_flow_changes(run: &FlowRun, git: &Path, cwd: &Path) -> Result<(PathBuf,
         run_process(git, &top, &args)?;
     }
     Ok((top, stage_paths))
+}
+
+/// Preview the staged diff stat for `stage_paths` against `base_ref` (or `HEAD`)
+/// using a scratch `GIT_INDEX_FILE` so `.git/index` stays untouched before
+/// `git switch -c`.
+fn preview_staged_stat(git: &Path, top: &Path, base_ref: Option<&str>, stage_paths: &[String]) -> Result<String, String> {
+    if stage_paths.is_empty() {
+        return Ok(String::new());
+    }
+    let scratch = std::env::temp_dir().join(format!("dove-pr-stat-{}.index", uuid::Uuid::now_v7()));
+    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
+    let run_in_scratch = |args: &[&str]| run_process_env(git, top, &env, args);
+    let result = (|| -> Result<String, String> {
+        let base_tree = match base_ref {
+            Some(rev) => Some(rev.to_owned()),
+            None => head_commit(git, top),
+        };
+        if let Some(ref tree) = base_tree {
+            run_in_scratch(&["read-tree", tree])?;
+        }
+        for chunk in stage_paths.chunks(GIT_PATH_CHUNK) {
+            let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+            args.extend(["--literal-pathspecs", "add", "-A", "--"]);
+            args.extend(chunk.iter().map(String::as_str));
+            run_in_scratch(&args)?;
+        }
+        if stage_paths.len() <= GIT_PATH_CHUNK {
+            let mut args: Vec<&str> = Vec::with_capacity(stage_paths.len() + 6);
+            args.extend(["--literal-pathspecs", "diff", "--staged", "--stat"]);
+            if let Some(ref tree) = base_tree {
+                args.push(tree.as_str());
+            }
+            args.push("--");
+            args.extend(stage_paths.iter().map(String::as_str));
+            run_in_scratch(&args)
+        } else if let Some(ref tree) = base_tree {
+            run_in_scratch(&["diff", "--staged", "--stat", tree.as_str()])
+        } else {
+            run_in_scratch(&["diff", "--staged", "--stat"])
+        }
+    })();
+    let _ = std::fs::remove_file(&scratch);
+    result
+}
+
+fn repo_git_lock_for(run: &FlowRun, git: &Path, top: &Path) -> Arc<Mutex<()>> {
+    if let Some(origin) = run.git_origin() {
+        return super::run::repo_git_lock(&origin.common_dir);
+    }
+    let common = run_process(git, top, &["rev-parse", "--git-common-dir"])
+        .ok()
+        .map(|raw| {
+            let p = Path::new(raw.trim());
+            if p.is_absolute() { p.to_path_buf() } else { top.join(p) }
+        })
+        .unwrap_or_else(|| top.to_path_buf());
+    super::run::repo_git_lock(&common)
+}
+
+fn current_branch(git: &Path, top: &Path) -> Result<String, String> {
+    if let Ok(branch) = run_process(git, top, &["symbolic-ref", "--short", "HEAD"]) {
+        let branch = branch.trim();
+        if !branch.is_empty() {
+            return Ok(branch.to_owned());
+        }
+    }
+    Ok(run_process(git, top, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned())
+}
+
+fn head_commit(git: &Path, top: &Path) -> Option<String> {
+    run_process(git, top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().map(|sha| sha.trim().to_owned()).filter(|sha| !sha.is_empty())
+}
+
+fn resolve_default_ref(git: &Path, top: &Path, default: &str) -> Option<String> {
+    let local = format!("refs/heads/{default}");
+    if run_process(git, top, &["show-ref", "--verify", "--quiet", &local]).is_ok() {
+        return Some(local);
+    }
+    let remote = format!("refs/remotes/origin/{default}");
+    if run_process(git, top, &["show-ref", "--verify", "--quiet", &remote]).is_ok() {
+        return Some(remote);
+    }
+    None
+}
+
+enum BranchBase {
+    /// Branch directly from current `HEAD`.
+    CurrentHead,
+    /// Must branch from this revision (e.g. `HEAD` moved onto another branch
+    /// while this run was executing); never silently stack onto that branch.
+    Required(String),
+    /// Prefer branching from this revision (e.g. default branch when starting on
+    /// an earlier `flow/*` branch), falling back to `HEAD` if local edits conflict.
+    Preferred(String),
+}
+
+impl BranchBase {
+    fn rev(&self) -> Option<&str> {
+        match self {
+            Self::CurrentHead => None,
+            Self::Required(rev) | Self::Preferred(rev) => Some(rev.as_str()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // combines current git state with FlowRun origin metadata to pick the branch start point
+fn resolve_branch_base(
+    git: &Path,
+    top: &Path,
+    common_dir: Option<&Path>,
+    current: &str,
+    current_head: Option<&str>,
+    default: Option<&str>,
+    start_branch: Option<&str>,
+    start_head: Option<&str>,
+) -> BranchBase {
+    let differs_from_head = |rev: &str| -> bool {
+        let Some(target_sha) = run_process(git, top, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+            .ok()
+            .map(|sha| sha.trim().to_owned())
+            .filter(|sha| !sha.is_empty())
+        else {
+            return false;
+        };
+        current_head.is_none_or(|head| head != target_sha)
+    };
+
+    if let Some(start) = start_branch
+        && start != current
+    {
+        if let Some(sha) = start_head
+            && differs_from_head(sha)
+        {
+            return BranchBase::Required(sha.to_owned());
+        }
+        if let Some(def_ref) = default.and_then(|def| resolve_default_ref(git, top, def))
+            && differs_from_head(&def_ref)
+        {
+            return BranchBase::Required(def_ref);
+        }
+    }
+
+    if current.starts_with("flow/") {
+        if let Some(def_ref) = default.and_then(|def| resolve_default_ref(git, top, def))
+            && differs_from_head(&def_ref)
+        {
+            return BranchBase::Preferred(def_ref);
+        }
+        if let Some(common) = common_dir
+            && let Some(base_sha) = super::run::flow_branch_base(common, current)
+            && differs_from_head(&base_sha)
+        {
+            return BranchBase::Preferred(base_sha);
+        }
+    }
+
+    BranchBase::CurrentHead
+}
+
+fn switch_to_new_branch(git: &Path, top: &Path, branch: &str, base: &BranchBase) -> Result<(), String> {
+    match base {
+        BranchBase::CurrentHead => {
+            run_process(git, top, &["switch", "-c", branch])?;
+            Ok(())
+        }
+        BranchBase::Required(rev) => {
+            run_process(git, top, &["switch", "--no-track", "-c", branch, rev])?;
+            Ok(())
+        }
+        BranchBase::Preferred(rev) => {
+            if run_process(git, top, &["switch", "--no-track", "-c", branch, rev]).is_ok() {
+                return Ok(());
+            }
+            run_process(git, top, &["switch", "-c", branch])?;
+            Ok(())
+        }
+    }
+}
+
+enum GhRunner {
+    Program(PathBuf),
+    #[cfg(test)]
+    Hook(crate::runtime::GhHook),
+}
+
+impl GhRunner {
+    fn resolve(run: &FlowRun) -> Option<Self> {
+        #[cfg(test)]
+        if let Some(hook) = run.cx.shared.hooks.gh.clone() {
+            return Some(Self::Hook(hook));
+        }
+        #[cfg(not(test))]
+        let _ = run;
+        dove_os::paths::find_program("gh").map(Self::Program)
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, String> {
+        match self {
+            Self::Program(program) => run_process(program, cwd, args),
+            #[cfg(test)]
+            Self::Hook(hook) => hook(cwd, args),
+        }
+    }
 }
 
 fn diff_staged_stat(git: &Path, top: &Path, stage_paths: &[String]) -> Result<String, String> {
@@ -220,10 +447,10 @@ fn commit_staged_paths(git: &Path, top: &Path, message: &str, stage_paths: &[Str
     }
 }
 
-/// Open a pull request for what the run changed: a new branch unless on
-/// one known not to be the default, a commit of the flow's changes (message
-/// written by the light model), push, then `gh pr create`. The PR's URL is
-/// the output.
+/// Open a pull request for what the run changed: a new unique branch unless on
+/// one known not to be the default or another flow's `flow/*` branch, a commit
+/// of the flow's changes (message written by the light model), push, then
+/// `gh pr create`. The PR's URL is the output.
 fn open_pull_request(
     run: &FlowRun,
     title: &str,
@@ -236,7 +463,7 @@ fn open_pull_request(
     let item = Item::new(run, title, ToolKind::Execute);
     // Both found before anything changes: a dove started from the Finder
     // or a desktop menu may not have them on its `PATH`.
-    let (Some(git), Some(gh)) = (dove_os::paths::find_program("git"), dove_os::paths::find_program("gh")) else {
+    let (Some(git), Some(gh)) = (dove_os::paths::find_program("git"), GhRunner::resolve(run)) else {
         let error = "Opening a pull request needs `git` and GitHub's `gh`; dove can't find them.".to_owned();
         item.finish(run, false, &error, None);
         return (false, error, None);
@@ -248,43 +475,94 @@ fn open_pull_request(
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
-    let exec = |program: &Path, args: &[&str]| run_process(program, cwd, args);
     let result = (|| -> Result<String, String> {
-        let (top, stage_paths) = stage_flow_changes(run, &git, cwd)?;
-        let staged = diff_staged_stat(&git, &top, &stage_paths)?;
-        let message = if staged.trim().is_empty() {
-            None
-        } else {
-            let written = written_message(run, &staged, changes, abort);
-            Some(if written.trim().is_empty() { format!("{}: changes", run.compiled.flow.name) } else { written })
+        let (top, branch, subject) = {
+            let top = PathBuf::from(run_process(&git, cwd, &["rev-parse", "--show-toplevel"])?.trim());
+            let repo_lock = repo_git_lock_for(run, &git, &top);
+            let _git_guard = repo_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+            let current = current_branch(&git, &top)?;
+            let current_head = head_commit(&git, &top);
+            let default = run_process(&git, &top, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+                .ok()
+                .map(|head| head.trim().trim_start_matches("origin/").to_owned());
+            let origin = run.git_origin().cloned();
+            let start_branch = origin.as_ref().and_then(|o| o.start_branch.as_deref());
+            let start_head = origin.as_ref().and_then(|o| o.start_head.as_deref());
+            let own_branch = run.pr_branch();
+            let make_branch = needs_own_branch(&current, default.as_deref(), start_branch, own_branch.as_deref());
+            let branch_base = if make_branch {
+                resolve_branch_base(
+                    &git,
+                    &top,
+                    origin.as_ref().map(|o| o.common_dir.as_path()),
+                    &current,
+                    current_head.as_deref(),
+                    default.as_deref(),
+                    start_branch,
+                    start_head,
+                )
+            } else {
+                BranchBase::CurrentHead
+            };
+
+            let mut precomputed_message: Option<Option<String>> = None;
+            let subject = if pr_title.trim().is_empty() {
+                let changed = run.flow_changed_paths(&top)?;
+                let preview_paths = stageable_paths(&git, &top, branch_base.rev(), changed)?;
+                let preview_stat = preview_staged_stat(&git, &top, branch_base.rev(), &preview_paths)?;
+                let msg = if preview_stat.trim().is_empty() {
+                    None
+                } else {
+                    let written = written_message(run, &preview_stat, changes, abort);
+                    Some(if written.trim().is_empty() { format!("{}: changes", run.compiled.flow.name) } else { written })
+                };
+                let subj = match &msg {
+                    Some(message) => first_line(message, "Changes"),
+                    None => run.compiled.flow.name.clone(),
+                };
+                precomputed_message = Some(msg);
+                subj
+            } else {
+                report::render(pr_title.trim(), &report::Vars::of_input(run, changes))
+            };
+
+            let branch = if make_branch {
+                let new = free_pr_branch(&git, &top, &subject, &run.id);
+                switch_to_new_branch(&git, &top, &new, &branch_base)?;
+                run.set_pr_branch(new.clone());
+                if let Some(base_sha) = head_commit(&git, &top) {
+                    let common = origin.as_ref().map(|o| o.common_dir.as_path()).unwrap_or(top.as_path());
+                    super::run::remember_flow_branch_base(common, &new, base_sha);
+                }
+                new
+            } else {
+                current
+            };
+
+            let (_, stage_paths) = stage_flow_changes(run, &git, &top)?;
+            let staged = diff_staged_stat(&git, &top, &stage_paths)?;
+            let message = if staged.trim().is_empty() {
+                None
+            } else if let Some(Some(msg)) = precomputed_message {
+                Some(msg)
+            } else {
+                let written = written_message(run, &staged, changes, abort);
+                Some(if written.trim().is_empty() { format!("{}: changes", run.compiled.flow.name) } else { written })
+            };
+            if let Some(message) = &message {
+                item.progress(run, &format!("{}\n", first_line(message, "")));
+                commit_staged_paths(&git, &top, message.trim(), &stage_paths)?;
+            }
+            item.progress(run, &run_process(&git, &top, &["push", "-u", "origin", &branch])?);
+            (top, branch, subject)
         };
-        let branch = exec(&git, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned();
-        let default = exec(&git, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-            .ok()
-            .map(|head| head.trim().trim_start_matches("origin/").to_owned());
-        let subject = match (pr_title.trim(), &message) {
-            ("", Some(message)) => first_line(message, "Changes"),
-            ("", None) => run.compiled.flow.name.clone(),
-            (title, _) => report::render(title, &report::Vars::of_input(run, changes)),
-        };
-        let branch = if needs_own_branch(&branch, default.as_deref()) {
-            let new = pr_branch(&subject);
-            exec(&git, &["switch", "-c", &new])?;
-            new
-        } else {
-            branch
-        };
-        if let Some(message) = &message {
-            item.progress(run, &format!("{}\n", first_line(message, "")));
-            commit_staged_paths(&git, &top, message.trim(), &stage_paths)?;
-        }
-        item.progress(run, &exec(&git, &["push", "-u", "origin", &branch])?);
         let body = tail(changes.text.trim(), 6000).to_owned();
         let mut args = vec!["pr", "create", "--title", subject.as_str(), "--body", body.as_str(), "--head", branch.as_str()];
         if draft {
             args.push("--draft");
         }
-        let created = exec(&gh, &args)?;
+        let created = gh.run(&top, &args)?;
         Ok(created.lines().rev().find(|line| line.trim().starts_with("http")).unwrap_or(created.trim()).trim().to_owned())
     })();
     match result {
@@ -299,11 +577,19 @@ fn open_pull_request(
     }
 }
 
-/// Whether the pull-request node makes its own branch: on the default
-/// branch, on none (a detached `HEAD`), or when the default isn't known
-/// (`origin/HEAD` unset), as `branch` may be it.
-fn needs_own_branch(branch: &str, default: Option<&str>) -> bool {
-    branch == "HEAD" || default.is_none_or(|default| default == branch)
+/// Whether the pull-request node makes its own branch: on the default branch,
+/// on none (a detached `HEAD`), when the default isn't known (`origin/HEAD`
+/// unset), on another flow's `flow/*` branch not created by this run, or when
+/// this run started on the default branch / detached `HEAD` and another flow
+/// moved `HEAD` underneath it.
+fn needs_own_branch(branch: &str, default: Option<&str>, start_branch: Option<&str>, own_branch: Option<&str>) -> bool {
+    if own_branch == Some(branch) {
+        return false;
+    }
+    branch == "HEAD"
+        || default.is_none_or(|default| default == branch)
+        || branch.starts_with("flow/")
+        || start_branch.is_some_and(|start| start == "HEAD" || default == Some(start))
 }
 
 /// A branch name from a PR's title: `flow/reverse-sub-140021a0`.
@@ -321,6 +607,34 @@ fn pr_branch(subject: &str) -> String {
     }
     let slug = slug.trim_end_matches('-');
     format!("flow/{}", if slug.is_empty() { "changes" } else { slug })
+}
+
+/// Whether `name` already exists as a local branch or `origin` remote-tracking ref.
+fn branch_taken(git: &Path, top: &Path, name: &str) -> bool {
+    let local = format!("refs/heads/{name}");
+    let remote = format!("refs/remotes/origin/{name}");
+    run_process(git, top, &["show-ref", "--verify", "--quiet", &local]).is_ok()
+        || run_process(git, top, &["show-ref", "--verify", "--quiet", &remote]).is_ok()
+}
+
+/// Allocate a free PR branch name for `subject`: `flow/<slug>`, then
+/// `flow/<slug>-2`, `flow/<slug>-3`, …, checking both local and `origin`
+/// tracking refs so repeated or concurrent runs never collide.
+fn free_pr_branch(git: &Path, top: &Path, subject: &str, fallback_suffix: &str) -> String {
+    let base = pr_branch(subject);
+    if !branch_taken(git, top, &base) {
+        return base;
+    }
+    for n in 2..=1000 {
+        let candidate = format!("{base}-{n}");
+        if !branch_taken(git, top, &candidate) {
+            return candidate;
+        }
+    }
+    let suffix: String = fallback_suffix.chars().filter(char::is_ascii_alphanumeric).collect();
+    let suffix = tail(&suffix, 8);
+    let suffix = if suffix.is_empty() { "new" } else { suffix };
+    format!("{base}-{suffix}")
 }
 
 /// Call the session's tool `name` with `args` as `title`: approved, shown,
@@ -400,7 +714,10 @@ fn commit(
     }
     let git_bin = dove_os::paths::find_program("git").unwrap_or_else(|| PathBuf::from("git"));
     let result = (|| -> Result<String, String> {
-        let (top, stage_paths) = stage_flow_changes(run, &git_bin, cwd)?;
+        let top = PathBuf::from(run_process(&git_bin, cwd, &["rev-parse", "--show-toplevel"])?.trim());
+        let repo_lock = repo_git_lock_for(run, &git_bin, &top);
+        let _git_guard = repo_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (top, stage_paths) = stage_flow_changes(run, &git_bin, &top)?;
         if stage_paths.is_empty() {
             return Err("Nothing to commit: the flow made no changes.".to_owned());
         }
@@ -610,7 +927,7 @@ impl Item {
 
 #[cfg(test)]
 mod tests {
-    use super::{PR_COMMAND, needs_own_branch, outcome_line};
+    use super::{PR_COMMAND, free_pr_branch, needs_own_branch, outcome_line, run_process};
     use crate::{
         ApprovalMode,
         approval::{ApprovalPolicy, Decision},
@@ -629,11 +946,57 @@ mod tests {
 
     #[test]
     fn a_pull_request_makes_its_own_branch_unless_on_a_known_other_one() {
-        assert!(needs_own_branch("main", Some("main")));
-        assert!(needs_own_branch("HEAD", Some("main")), "a detached HEAD");
-        assert!(needs_own_branch("master", None), "origin/HEAD unset: master may be the default");
-        assert!(needs_own_branch("feat/x", None));
-        assert!(!needs_own_branch("feat/x", Some("main")));
+        assert!(needs_own_branch("main", Some("main"), Some("main"), None));
+        assert!(needs_own_branch("HEAD", Some("main"), Some("HEAD"), None), "a detached HEAD");
+        assert!(needs_own_branch("master", None, Some("master"), None), "origin/HEAD unset: master may be the default");
+        assert!(needs_own_branch("feat/x", None, Some("feat/x"), None));
+        assert!(!needs_own_branch("feat/x", Some("main"), Some("feat/x"), None));
+        assert!(!needs_own_branch("feat/x", Some("main"), None, None));
+        assert!(needs_own_branch("flow/other-run", Some("main"), Some("main"), None), "must not hijack another flow's PR branch");
+        assert!(
+            needs_own_branch("flow/previous-run", Some("main"), Some("flow/previous-run"), None),
+            "foreign flow/* branch gets a new branch"
+        );
+        assert!(needs_own_branch("feat/switched", Some("main"), Some("main"), None), "run started on default before HEAD moved");
+        assert!(
+            !needs_own_branch("flow/my-run", Some("main"), Some("main"), Some("flow/my-run")),
+            "branch created by this run itself is reused"
+        );
+    }
+
+    #[test]
+    fn free_pr_branch_avoids_local_and_remote_collisions() {
+        let git = dove_os::paths::find_program("git").expect("git available");
+        let dir = std::env::temp_dir().join(format!("dove-free-pr-branch-{}", uuid::Uuid::now_v7()));
+        let remote = dir.join("origin.git");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run_process(&git, &remote, &["init", "--bare", "-q"]).unwrap();
+        run_process(&git, &work, &["init", "-q"]).unwrap();
+        run_process(&git, &work, &["config", "user.name", "Test"]).unwrap();
+        run_process(&git, &work, &["config", "user.email", "test@example.invalid"]).unwrap();
+        std::fs::write(work.join("README.md"), "hi\n").unwrap();
+        run_process(&git, &work, &["add", "README.md"]).unwrap();
+        run_process(&git, &work, &["commit", "-q", "-m", "init"]).unwrap();
+        run_process(&git, &work, &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
+
+        assert_eq!(free_pr_branch(&git, &work, "Update docs", "run-1"), "flow/update-docs");
+        run_process(&git, &work, &["branch", "flow/update-docs"]).unwrap();
+        assert_eq!(free_pr_branch(&git, &work, "Update docs", "run-2"), "flow/update-docs-2");
+
+        // Push flow/update-docs-2 to origin and delete it locally: remote-tracking ref still blocks reuse.
+        run_process(&git, &work, &["branch", "flow/update-docs-2"]).unwrap();
+        run_process(&git, &work, &["push", "-q", "-u", "origin", "flow/update-docs-2"]).unwrap();
+        run_process(&git, &work, &["branch", "-D", "flow/update-docs-2"]).unwrap();
+        assert_eq!(free_pr_branch(&git, &work, "Update docs", "run-3"), "flow/update-docs-3");
+
+        // Empty/punctuation titles fall back to flow/changes and still increment cleanly.
+        assert_eq!(free_pr_branch(&git, &work, "!!!", "run-4"), "flow/changes");
+        run_process(&git, &work, &["branch", "flow/changes"]).unwrap();
+        assert_eq!(free_pr_branch(&git, &work, "!!!", "run-5"), "flow/changes-2");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

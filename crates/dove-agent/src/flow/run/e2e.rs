@@ -177,6 +177,10 @@ struct Setup {
     real_tools: Option<crate::tools::waiting::Limits>,
     /// Bypass hard-blocking FlowIR static verification errors (`--allow-unsafe-flow`).
     allow_unsafe_flow: bool,
+    /// Reuse an existing project directory instead of initializing a fresh repo.
+    cwd: Option<PathBuf>,
+    /// Override for GitHub's `gh` CLI in `OpenPullRequest` tests.
+    gh: Option<crate::runtime::GhHook>,
 }
 
 impl Setup {
@@ -191,6 +195,8 @@ impl Setup {
             config: None,
             real_tools: None,
             allow_unsafe_flow: false,
+            cwd: None,
+            gh: None,
         }
     }
 }
@@ -223,13 +229,19 @@ impl Harness {
         let n = DIRS.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("dove-flow-e2e-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cwd = dir.join("project");
-        std::fs::create_dir_all(&cwd).unwrap();
-        // Agents with their own copy of the repo need a repository.
-        git(&cwd, &["init", "-q"]);
-        std::fs::write(cwd.join("README.md"), "test project\n").unwrap();
-        git(&cwd, &["add", "-A"]);
-        git(&cwd, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+        let cwd = match setup.cwd {
+            Some(existing) => existing,
+            None => {
+                let cwd = dir.join("project");
+                std::fs::create_dir_all(&cwd).unwrap();
+                // Agents with their own copy of the repo need a repository.
+                git(&cwd, &["init", "-q"]);
+                std::fs::write(cwd.join("README.md"), "test project\n").unwrap();
+                git(&cwd, &["add", "-A"]);
+                git(&cwd, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+                cwd
+            }
+        };
         let agent_dir = dir.join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
         if let Some(config) = &setup.config {
@@ -253,10 +265,11 @@ impl Harness {
             })),
             ..Hooks::default()
         };
-        let hooks = match setup.real_tools {
+        let mut hooks = match setup.real_tools {
             Some(wait_limits) => Hooks { wait_limits, ..Hooks::default() },
             None => fakes,
         };
+        hooks.gh = setup.gh;
         let server = setup.mcp.then(HttpServer::start);
         let mcp = server.as_ref().map(|server| {
             let configs = ["ida", "slack", "linear"].iter().map(|name| named_remote(name, &server.url)).collect();
@@ -4114,4 +4127,552 @@ fn parallel_task_wire_starts_isolated_agent_when_only_retry_wires_start() {
     assert_eq!(std::fs::read_to_string(h.dir.join("project/a.txt")).unwrap().replace("\r\n", "\n"), "A_FIXED\n");
     assert_eq!(std::fs::read_to_string(h.dir.join("project/b.txt")).unwrap().replace("\r\n", "\n"), "B_OK\n");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn init_repo_with_origin(name: &str) -> (PathBuf, PathBuf, PathBuf, String) {
+    let root = std::env::temp_dir().join(format!("dove-flow-pr-{name}-{}", uuid::Uuid::now_v7()));
+    let remote = root.join("origin.git");
+    let project = root.join("project");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    git(&remote, &["init", "--bare", "-q"]);
+    git(&project, &["init", "-q"]);
+    git(&project, &["checkout", "-q", "-b", "main"]);
+    configure_git_identity(&project);
+    std::fs::write(project.join("README.md"), "test project\n").unwrap();
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-q", "-m", "init"]);
+    git(&project, &["remote", "add", "origin", &remote.to_string_lossy()]);
+    git(&project, &["push", "-q", "-u", "origin", "main"]);
+    git(&project, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+    let base_sha = git_output(&project, &["rev-parse", "HEAD"]).trim().to_owned();
+    (root, remote, project, base_sha)
+}
+
+fn recording_gh(calls: Arc<Mutex<Vec<Vec<String>>>>) -> crate::runtime::GhHook {
+    Arc::new(move |_cwd: &Path, args: &[&str]| {
+        let recorded: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let n = {
+            let mut guard = calls.lock().unwrap();
+            guard.push(recorded);
+            guard.len()
+        };
+        Ok(format!("https://github.com/example/repo/pull/{n}\n"))
+    })
+}
+
+fn gh_arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2).find_map(|pair| (pair[0] == flag).then_some(pair[1].as_str()))
+}
+
+fn is_commit_message(ctx: &Context) -> bool {
+    system(ctx).starts_with("Write a git commit message")
+}
+
+/// Issue #924: Running `OpenPullRequest` repeatedly with the same PR title must
+/// allocate unique branch names (`flow/<slug>`, `flow/<slug>-2`, `flow/<slug>-3`)
+/// instead of colliding on `git switch -c`, while still reusing an explicit
+/// user feature branch (`feat/...`).
+#[test]
+fn open_pull_request_allocates_unique_branches_across_repeated_runs() {
+    let (root, remote, project, base_sha) = init_repo_with_origin("repeated");
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if is_commit_message(ctx) {
+            return answer("chore: update docs");
+        }
+        if !has_tool(ctx, "write") {
+            return answer("ok");
+        }
+        let writes = results(ctx).iter().filter(|(tool, _)| tool == "write").count();
+        let prompts = user_texts(ctx);
+        if writes < prompts.len() {
+            let last = prompts.last().map(String::as_str).unwrap_or("");
+            let file = if last.contains("First") {
+                "doc_1.txt"
+            } else if last.contains("Second") {
+                "doc_2.txt"
+            } else if last.contains("Third") {
+                "doc_3.txt"
+            } else {
+                "doc_4.txt"
+            };
+            return tool("write", json!({ "path": file, "content": format!("{file}\n") }));
+        }
+        if has_tool(ctx, "yield") { tool("yield", json!({ "result": "updated docs" })) } else { answer("Updated docs.") }
+    };
+    let flow = small_flow(
+        "Repeated PR",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            {
+                "id": "coder",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "Coder",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles"] },
+                "limits": { "ownWorktree": false },
+                "purpose": "Writes docs."
+            },
+            { "id": "pr", "at": [0, 0], "kind": "openPullRequest", "title": "Update docs", "draft": true },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("coder", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("coder", "task")),
+            wire("w3", "runsNext", ("coder", "then"), ("pr", "open")),
+            wire("w4", "results", ("coder", "result"), ("pr", "changes")),
+            wire("w5", "runsNext", ("pr", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let flow_path = write_flow(&dir, &flow);
+    let gh_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+
+    let mut setup = Setup::new(FlowChoice::File(flow_path), script);
+    setup.allow_unsafe_flow = true;
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    setup.cwd = Some(project.clone());
+    setup.gh = Some(recording_gh(gh_calls.clone()));
+    let mut h = Harness::start(setup);
+
+    // Run 1 on main -> allocates `flow/update-docs`.
+    h.prompt("First PR.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Run 2 after switching back to main -> allocates `flow/update-docs-2`.
+    git(&project, &["switch", "-q", "main"]);
+    h.prompt("Second PR.");
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Run 3 while still on `flow/update-docs-2` (foreign flow/* branch) -> allocates `flow/update-docs-3` off main.
+    h.prompt("Third PR.");
+    assert_eq!(h.until_finished(3), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Run 4 on an explicit user feature branch -> reuses `feat/user-owned` instead of forking `flow/*`.
+    git(&project, &["switch", "-q", "-c", "feat/user-owned", "main"]);
+    h.prompt("Feature branch PR.");
+    assert_eq!(h.until_finished(4), RunOutcome::Success, "{:#?}", h.flow());
+
+    let heads: Vec<String> =
+        gh_calls.lock().unwrap().iter().map(|args| gh_arg_value(args, "--head").expect("gh --head").to_owned()).collect();
+    assert_eq!(heads, vec!["flow/update-docs", "flow/update-docs-2", "flow/update-docs-3", "feat/user-owned"]);
+
+    assert_eq!(git_output(&project, &["rev-parse", "main"]).trim(), base_sha, "main must stay at initial commit");
+    for (branch, expected_file) in [
+        ("flow/update-docs", "doc_1.txt"),
+        ("flow/update-docs-2", "doc_2.txt"),
+        ("flow/update-docs-3", "doc_3.txt"),
+        ("feat/user-owned", "doc_4.txt"),
+    ] {
+        assert_eq!(
+            git_output(&remote, &["rev-parse", &format!("refs/heads/{branch}^")]).trim(),
+            base_sha,
+            "{branch} must branch cleanly off main"
+        );
+        let files = git_output(&remote, &["diff-tree", "--no-commit-id", "--name-only", "-r", &format!("refs/heads/{branch}")]);
+        assert_eq!(files.lines().collect::<Vec<_>>(), vec![expected_file], "{branch} files");
+    }
+
+    drop(h);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Issue #924: Two concurrent flows in the same repo reaching `OpenPullRequest`
+/// must NOT push Run 2 onto Run 1's `flow/<slug>` branch and must isolate each
+/// run's changed files to its own PR branch off the starting commit.
+#[test]
+fn concurrent_flows_open_pull_request_on_separate_unique_branches() {
+    let (root, remote, project, base_sha) = init_repo_with_origin("concurrent-pr");
+    let both_written = Arc::new(std::sync::Barrier::new(2));
+    let (tx_a_done, rx_a_done) = std::sync::mpsc::channel::<()>();
+    let rx_a_done = Arc::new(Mutex::new(rx_a_done));
+    let gh_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+
+    let make_flow = |name: &str| {
+        small_flow(
+            name,
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                {
+                    "id": "coder",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "Coder",
+                    "model": "anthropic/claude-opus-5-5",
+                    "tools": { "builtin": ["editFiles"] },
+                    "limits": { "ownWorktree": false },
+                    "purpose": "Edits a file."
+                },
+                { "id": "pr", "at": [0, 0], "kind": "openPullRequest", "title": "Concurrent fix", "draft": false },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("coder", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("coder", "task")),
+                wire("w3", "runsNext", ("coder", "then"), ("pr", "open")),
+                wire("w4", "results", ("coder", "result"), ("pr", "changes")),
+                wire("w5", "runsNext", ("pr", "then"), ("r", "report")),
+            ]),
+        )
+    };
+
+    let dir = flows_dir();
+    let flow_a_path = write_flow(&dir, &make_flow("Concurrent PR A"));
+    let flow_b_path = write_flow(&dir, &make_flow("Concurrent PR B"));
+
+    let b1 = both_written.clone();
+    let script_a = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary A.");
+        }
+        if is_commit_message(ctx) {
+            return answer("feat: flow A change");
+        }
+        if !has_tool(ctx, "write") {
+            return answer("ok");
+        }
+        if results(ctx).is_empty() {
+            return tool("write", json!({ "path": "alpha.txt", "content": "ALPHA\n" }));
+        }
+        b1.wait();
+        if has_tool(ctx, "yield") { tool("yield", json!({ "result": "wrote alpha.txt" })) } else { answer("Wrote alpha.txt.") }
+    };
+
+    let b2 = both_written.clone();
+    let rx_b = rx_a_done.clone();
+    let script_b = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary B.");
+        }
+        if is_commit_message(ctx) {
+            return answer("feat: flow B change");
+        }
+        if !has_tool(ctx, "write") {
+            return answer("ok");
+        }
+        if results(ctx).is_empty() {
+            return tool("write", json!({ "path": "beta.txt", "content": "BETA\n" }));
+        }
+        b2.wait();
+        // Wait until Flow A has switched HEAD to `flow/concurrent-fix` and pushed it.
+        rx_b.lock().unwrap().recv_timeout(Duration::from_secs(30)).expect("Flow A finished PR");
+        if has_tool(ctx, "yield") { tool("yield", json!({ "result": "wrote beta.txt" })) } else { answer("Wrote beta.txt.") }
+    };
+
+    let gh_a_calls = gh_calls.clone();
+    let tx_a = Mutex::new(Some(tx_a_done));
+    let gh_a: crate::runtime::GhHook = Arc::new(move |cwd, args| {
+        let out = recording_gh(gh_a_calls.clone())(cwd, args)?;
+        if let Some(tx) = tx_a.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        Ok(out)
+    });
+
+    let mut setup_a = Setup::new(FlowChoice::File(flow_a_path), script_a);
+    setup_a.allow_unsafe_flow = true;
+    setup_a.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup_a.mcp = false;
+    setup_a.cwd = Some(project.clone());
+    setup_a.gh = Some(gh_a);
+
+    let mut setup_b = Setup::new(FlowChoice::File(flow_b_path), script_b);
+    setup_b.allow_unsafe_flow = true;
+    setup_b.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup_b.mcp = false;
+    setup_b.cwd = Some(project.clone());
+    setup_b.gh = Some(recording_gh(gh_calls.clone()));
+
+    let mut h_a = Harness::start(setup_a);
+    let mut h_b = Harness::start(setup_b);
+
+    h_a.prompt("Write alpha.txt and open PR.");
+    h_b.prompt("Write beta.txt and open PR.");
+
+    assert_eq!(h_a.until_finished(1), RunOutcome::Success, "Flow A failed: {:#?}", h_a.flow());
+    assert_eq!(h_b.until_finished(1), RunOutcome::Success, "Flow B failed: {:#?}", h_b.flow());
+
+    let heads: Vec<String> =
+        gh_calls.lock().unwrap().iter().map(|args| gh_arg_value(args, "--head").expect("gh --head").to_owned()).collect();
+    assert_eq!(heads, vec!["flow/concurrent-fix", "flow/concurrent-fix-2"]);
+
+    // Verify both branches exist on origin, both root directly at `base_sha`, and neither includes the other's file.
+    assert_eq!(git_output(&remote, &["rev-parse", "refs/heads/flow/concurrent-fix^"]).trim(), base_sha);
+    assert_eq!(git_output(&remote, &["rev-parse", "refs/heads/flow/concurrent-fix-2^"]).trim(), base_sha);
+    let files_a: Vec<String> = git_output(&remote, &["diff-tree", "--no-commit-id", "--name-only", "-r", "refs/heads/flow/concurrent-fix"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let files_b: Vec<String> =
+        git_output(&remote, &["diff-tree", "--no-commit-id", "--name-only", "-r", "refs/heads/flow/concurrent-fix-2"])
+            .lines()
+            .map(str::to_owned)
+            .collect();
+    assert_eq!(files_a, vec!["alpha.txt"], "Flow A's PR branch must contain ONLY alpha.txt");
+    assert_eq!(files_b, vec!["beta.txt"], "Flow B's PR branch must contain ONLY beta.txt");
+    assert_eq!(git_output(&project, &["rev-parse", "main"]).trim(), base_sha, "main must remain untouched");
+
+    drop(h_a);
+    drop(h_b);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Issue #924: Two concurrent flows editing disjoint files in the same repo:
+/// Flow A's `Commit` must stage and commit ONLY `a.txt`, leaving Flow B's
+/// `b.txt` unstaged and untouched in the working tree.
+#[test]
+fn concurrent_flows_commit_stages_only_own_files_leaving_other_flow_untouched() {
+    let (root, _remote, project, _base_sha) = init_repo_with_origin("concurrent-commit");
+    let both_written = Arc::new(std::sync::Barrier::new(2));
+    let (tx_release_b, rx_release_b) = std::sync::mpsc::channel::<()>();
+    let rx_release_b = Arc::new(Mutex::new(rx_release_b));
+
+    let make_flow = |name: &str, msg: &str| {
+        small_flow(
+            name,
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                {
+                    "id": "coder",
+                    "at": [0, 0],
+                    "kind": "agent",
+                    "role": "Coder",
+                    "model": "anthropic/claude-opus-5-5",
+                    "tools": { "builtin": ["editFiles"] },
+                    "limits": { "ownWorktree": false },
+                    "purpose": "Edits a file."
+                },
+                { "id": "commit", "at": [0, 0], "kind": "commit", "message": { "type": "template", "text": msg }, "push": false },
+                report_node("r", "always", json!([])),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("coder", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("coder", "task")),
+                wire("w3", "runsNext", ("coder", "then"), ("commit", "run")),
+                wire("w4", "runsNext", ("commit", "then"), ("r", "report")),
+            ]),
+        )
+    };
+
+    let dir = flows_dir();
+    let flow_a_path = write_flow(&dir, &make_flow("Concurrent Commit A", "feat: flow A only"));
+    let flow_b_path = write_flow(&dir, &make_flow("Concurrent Commit B", "feat: flow B only"));
+
+    let b1 = both_written.clone();
+    let script_a = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary A.");
+        }
+        if !has_tool(ctx, "write") {
+            return answer("ok");
+        }
+        if results(ctx).is_empty() {
+            return tool("write", json!({ "path": "a.txt", "content": "FROM_A\n" }));
+        }
+        b1.wait();
+        if has_tool(ctx, "yield") { tool("yield", json!({ "result": "wrote a.txt" })) } else { answer("Wrote a.txt.") }
+    };
+
+    let b2 = both_written.clone();
+    let rx_b = rx_release_b.clone();
+    let script_b = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary B.");
+        }
+        if !has_tool(ctx, "write") {
+            return answer("ok");
+        }
+        if results(ctx).is_empty() {
+            return tool("write", json!({ "path": "b.txt", "content": "FROM_B\n" }));
+        }
+        b2.wait();
+        rx_b.lock().unwrap().recv_timeout(Duration::from_secs(30)).expect("released after Flow A assertions");
+        if has_tool(ctx, "yield") { tool("yield", json!({ "result": "wrote b.txt" })) } else { answer("Wrote b.txt.") }
+    };
+
+    let mut setup_a = Setup::new(FlowChoice::File(flow_a_path), script_a);
+    setup_a.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup_a.mcp = false;
+    setup_a.cwd = Some(project.clone());
+
+    let mut setup_b = Setup::new(FlowChoice::File(flow_b_path), script_b);
+    setup_b.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup_b.mcp = false;
+    setup_b.cwd = Some(project.clone());
+
+    let mut h_a = Harness::start(setup_a);
+    let mut h_b = Harness::start(setup_b);
+
+    h_a.prompt("Edit a.txt and commit.");
+    h_b.prompt("Edit b.txt and commit.");
+
+    assert_eq!(h_a.until_finished(1), RunOutcome::Success, "Flow A failed: {:#?}", h_a.flow());
+
+    // Right after Flow A finishes (while Flow B is still active):
+    let commit_a_files: Vec<String> =
+        git_output(&project, &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).lines().map(str::to_owned).collect();
+    assert_eq!(commit_a_files, vec!["a.txt"], "Flow A's commit must include ONLY a.txt");
+    let status_mid = git_output(&project, &["status", "--short"]);
+    assert!(status_mid.contains("?? b.txt"), "Flow B's b.txt must stay unstaged and untouched:\n{status_mid}");
+    assert_eq!(std::fs::read_to_string(project.join("b.txt")).unwrap().replace("\r\n", "\n"), "FROM_B\n");
+
+    // Now release Flow B so it finishes committing b.txt cleanly.
+    let _ = tx_release_b.send(());
+    assert_eq!(h_b.until_finished(1), RunOutcome::Success, "Flow B failed: {:#?}", h_b.flow());
+
+    let commit_b_files: Vec<String> =
+        git_output(&project, &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).lines().map(str::to_owned).collect();
+    assert_eq!(commit_b_files, vec!["b.txt"], "Flow B's commit must include ONLY b.txt");
+    assert_eq!(git_output(&project, &["status", "--short"]).trim(), "", "working tree should be clean after both commits");
+
+    drop(h_a);
+    drop(h_b);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Issue #924: A single flow whose changes come solely from a `RunCommand` shell
+/// step (creating `gen.txt`) must still stage and commit `gen.txt` cleanly while
+/// ignoring pre-existing untracked files.
+#[test]
+fn single_flow_run_command_edits_still_commit_cleanly() {
+    let gen_cmd = match crate::tools::bash::shell().kind {
+        crate::tools::bash::ShellKind::Bash => "printf 'generated\\n' > gen.txt",
+        crate::tools::bash::ShellKind::PowerShell => "[IO.File]::WriteAllText((Join-Path (Get-Location) 'gen.txt'), \"generated`n\")",
+    };
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        answer("Done.")
+    };
+    let flow = small_flow(
+        "RunCommand commit",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "gen", "at": [0, 0], "kind": "runCommand", "title": "Generate file", "command": gen_cmd },
+            { "id": "commit", "at": [0, 0], "kind": "commit", "message": { "type": "template", "text": "chore: add gen.txt" }, "push": false },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("gen", "run")),
+            wire("w2", "runsNext", ("gen", "then"), ("commit", "run")),
+            wire("w3", "runsNext", ("commit", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+    configure_git_identity(&project);
+    std::fs::write(project.join("preexisting_untracked.txt"), "leave me alone\n").unwrap();
+
+    h.prompt("Generate gen.txt and commit.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    let commit_files: Vec<String> =
+        git_output(&project, &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).lines().map(str::to_owned).collect();
+    assert_eq!(commit_files, vec!["gen.txt"], "Commit must include gen.txt and nothing else");
+    let status = git_output(&project, &["status", "--short"]);
+    assert!(status.contains("?? preexisting_untracked.txt"), "pre-existing untracked file must stay untracked:\n{status}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #924: `OpenPullRequest` with an empty PR title (`title: ""`) derives
+/// its branch slug from the generated commit message (via scratch-index preview
+/// before switching branches) and allocates `-2` on a repeated run with the same
+/// generated subject.
+#[test]
+fn open_pull_request_empty_title_derives_unique_branch_without_dirtying_index() {
+    let (root, remote, project, base_sha) = init_repo_with_origin("empty-title");
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if is_commit_message(ctx) {
+            return answer("Auto titled change");
+        }
+        if !has_tool(ctx, "write") {
+            return answer("ok");
+        }
+        let writes = results(ctx).iter().filter(|(tool, _)| tool == "write").count();
+        let prompts = user_texts(ctx);
+        if writes < prompts.len() {
+            let file = if prompts.last().is_some_and(|p| p.contains("First")) { "one.txt" } else { "two.txt" };
+            return tool("write", json!({ "path": file, "content": format!("{file}\n") }));
+        }
+        if has_tool(ctx, "yield") { tool("yield", json!({ "result": "done" })) } else { answer("Done.") }
+    };
+    let flow = small_flow(
+        "Empty title PR",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            {
+                "id": "coder",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "Coder",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles"] },
+                "limits": { "ownWorktree": false },
+                "purpose": "Edits files."
+            },
+            { "id": "pr", "at": [0, 0], "kind": "openPullRequest", "title": "", "draft": true },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("coder", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("coder", "task")),
+            wire("w3", "runsNext", ("coder", "then"), ("pr", "open")),
+            wire("w4", "results", ("coder", "result"), ("pr", "changes")),
+            wire("w5", "runsNext", ("pr", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let gh_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.allow_unsafe_flow = true;
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    setup.cwd = Some(project.clone());
+    setup.gh = Some(recording_gh(gh_calls.clone()));
+    let mut h = Harness::start(setup);
+
+    h.prompt("First run.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    // Stay on `flow/auto-titled-change` and run a second time with empty PR title.
+    h.prompt("Second run.");
+    assert_eq!(h.until_finished(2), RunOutcome::Success, "{:#?}", h.flow());
+
+    let heads: Vec<String> =
+        gh_calls.lock().unwrap().iter().map(|args| gh_arg_value(args, "--head").expect("gh --head").to_owned()).collect();
+    assert_eq!(heads, vec!["flow/auto-titled-change", "flow/auto-titled-change-2"]);
+    assert_eq!(git_output(&remote, &["rev-parse", "refs/heads/flow/auto-titled-change^"]).trim(), base_sha);
+    assert_eq!(git_output(&remote, &["rev-parse", "refs/heads/flow/auto-titled-change-2^"]).trim(), base_sha);
+    assert_eq!(
+        git_output(&remote, &["diff-tree", "--no-commit-id", "--name-only", "-r", "refs/heads/flow/auto-titled-change"])
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["one.txt"]
+    );
+    assert_eq!(
+        git_output(&remote, &["diff-tree", "--no-commit-id", "--name-only", "-r", "refs/heads/flow/auto-titled-change-2"])
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["two.txt"]
+    );
+
+    drop(h);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(root);
 }

@@ -1586,10 +1586,13 @@ impl Spawner {
                     }
                     _ => {}
                 }
-                if let Merged::Clean { root, files } | Merged::Conflict { root, files, markers: true, .. } = &merged
-                    && let Some(seat) = &seat
-                {
-                    seat.changed(&files.iter().map(|file| root.join(file)).collect::<Vec<_>>());
+                if let Merged::Clean { root, files } | Merged::Conflict { root, files, markers: true, .. } = &merged {
+                    if let Some(run) = &self.run {
+                        run.record_touched_rel_paths(root, files);
+                    }
+                    if let Some(seat) = &seat {
+                        seat.changed(&files.iter().map(|file| root.join(file)).collect::<Vec<_>>());
+                    }
                 }
                 let in_tree = matches!(merged, Merged::Nothing | Merged::Clean { .. } | Merged::Conflict { markers: true, .. });
                 if !in_tree {
