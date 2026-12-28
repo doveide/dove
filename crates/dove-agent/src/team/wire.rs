@@ -367,8 +367,9 @@ impl FileText {
 /// One of a dove's live agents, as its teammates see it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
-    /// Its name on its own dove's bus (`Flock`, `Worker1`); teammates
-    /// address it as `@<handle>/<name>`.
+    /// Its wire name on its own dove (`Flock`, `Worker1`, or `Flock-2/Worker1`
+    /// for a worker in a secondary local task); teammates address it as
+    /// `@<handle>/<name>`.
     pub name: String,
     pub role: String,
     /// A session's lead (a root of the bus), not a worker.
@@ -478,9 +479,10 @@ pub struct Mail {
     /// The message's id on the sending dove (a question is answered with
     /// `reply_to` set to it).
     pub id: i64,
-    /// The sending agent's name on its own dove.
+    /// The sending agent's wire name on its own dove (`Flock`, `Worker1`, or
+    /// `Flock-2/Worker1`).
     pub from: String,
-    /// The receiving agent's name on the receiving dove.
+    /// The receiving agent's wire name on the receiving dove.
     pub to: String,
     pub kind: MailKind,
     pub body: String,

@@ -1602,3 +1602,56 @@ fn root_leads_publish_task_activity_and_files_and_wake_roster_listeners() {
     drop(lead1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wire_names_qualify_secondary_runs_and_root_namespace_workers_without_collision() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-wire-names-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = Hub::new();
+
+    let lead1 = hub.join_root(None, None, Arc::new(|_| {}));
+    lead1.set_place(&dir);
+    lead1.set_presence(Presence::Working, None);
+    let w1_a = lead1.join_child("Worker1", "worker", "m", None);
+    w1_a.set_presence(Presence::Working, None);
+    // A worker in `Flock` whose local name collides with the root namespace (`Flock-2`)
+    // is qualified as `Flock/Flock-2` so it never collides with a second root `Flock-2`.
+    let colliding = lead1.join_child("Flock-2", "worker", "m", None);
+    colliding.set_presence(Presence::Working, None);
+
+    let lead2 = hub.join_root(None, None, Arc::new(|_| {}));
+    lead2.set_place(&dir);
+    lead2.set_presence(Presence::Working, None);
+    let w1_b = lead2.join_child("Worker1", "worker", "m", None);
+    w1_b.set_presence(Presence::Working, None);
+    let grandchild = w1_b.join_child("Helper1", "worker", "m", None);
+    grandchild.set_presence(Presence::Working, None);
+
+    assert_eq!(lead1.wire_name(), "Flock");
+    assert_eq!(w1_a.wire_name(), "Worker1");
+    assert_eq!(colliding.wire_name(), "Flock/Flock-2");
+    assert_eq!(lead2.wire_name(), "Flock-2");
+    assert_eq!(w1_b.wire_name(), "Flock-2/Worker1");
+    assert_eq!(grandchild.wire_name(), "Flock-2/Helper1");
+
+    let advertised: Vec<String> = hub.local_agents(&dir).into_iter().map(|agent| agent.name).collect();
+    assert_eq!(advertised, ["Flock", "Worker1", "Flock/Flock-2", "Flock-2", "Flock-2/Worker1", "Flock-2/Helper1"]);
+
+    // Verify local_target routes every wire name (plus explicit `Flock/Worker1`
+    // and finished qualified worker fallback to its owning lead) unambiguously.
+    let team_run = hub.open_team(&dir);
+    let st = hub.lock();
+    assert_eq!(st.local_target(team_run, "Flock").unwrap(), vec![lead1.key]);
+    assert_eq!(st.local_target(team_run, "Worker1").unwrap(), vec![w1_a.key]);
+    assert_eq!(st.local_target(team_run, "Flock/Worker1").unwrap(), vec![w1_a.key]);
+    assert_eq!(st.local_target(team_run, "Flock/Flock-2").unwrap(), vec![colliding.key]);
+    assert_eq!(st.local_target(team_run, "Flock-2").unwrap(), vec![lead2.key]);
+    assert_eq!(st.local_target(team_run, "Flock-2/Worker1").unwrap(), vec![w1_b.key]);
+    assert_eq!(st.local_target(team_run, "Flock-2/Helper1").unwrap(), vec![grandchild.key]);
+    // Missing worker under a live secondary root prefers that root's lead.
+    assert_eq!(st.local_target(team_run, "Flock-2/GoneWorker").unwrap(), vec![lead2.key]);
+    drop(st);
+
+    hub.close_team(team_run);
+    let _ = std::fs::remove_dir_all(&dir);
+}

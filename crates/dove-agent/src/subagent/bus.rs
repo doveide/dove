@@ -110,7 +110,7 @@ pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct Outgoing<'a> {
     /// Its id here.
     pub id: i64,
-    /// The sending agent's name here.
+    /// The sending agent's wire name here (`Flock`, `Worker1`, or `Flock-2/Worker1`).
     pub from: &'a str,
     pub kind: MessageKind,
     pub body: &'a str,
@@ -1719,6 +1719,7 @@ impl Hub {
     pub fn local_agents(&self, root: &Path) -> Vec<AgentInfo> {
         struct SeatSnap {
             name: Arc<str>,
+            wire_name: String,
             role: Arc<str>,
             lead: bool,
             status: &'static str,
@@ -1746,8 +1747,16 @@ impl Hub {
                         .map(|member| {
                             let seat = &st.seats[&member];
                             let lead = seat.parent.is_none();
+                            let wire_name = st.wire_name(member).unwrap_or_else(|| seat.name.to_string());
                             let root_files = if lead { run.work.files_of_in(&seat.name, &root) } else { Vec::new() };
-                            SeatSnap { name: seat.name.clone(), role: seat.role.clone(), lead, status: status_name(seat), root_files }
+                            SeatSnap {
+                                name: seat.name.clone(),
+                                wire_name,
+                                role: seat.role.clone(),
+                                lead,
+                                status: status_name(seat),
+                                root_files,
+                            }
                         })
                         .collect();
                     RunSnap {
@@ -1777,7 +1786,7 @@ impl Hub {
                     None => (None, None, Vec::new()),
                 };
                 out.push(AgentInfo {
-                    name: seat.name.to_string(),
+                    name: seat.wire_name,
                     role: seat.role.to_string(),
                     lead: seat.lead,
                     status: seat.status.to_owned(),
@@ -1793,6 +1802,12 @@ impl Hub {
     /// Bumped whenever a local agent joins, leaves or changes what it does.
     pub fn roster_version(&self) -> u64 {
         self.lock().roster
+    }
+
+    /// Current bus state version (for testing wait/wakeup idempotency).
+    #[cfg(test)]
+    pub(crate) fn state_version(&self) -> u64 {
+        self.lock().version
     }
 
     /// Block until the roster version isn't `seen` (the new one) or `stop`
@@ -2019,6 +2034,25 @@ fn same_name(name: &str, written: &str) -> bool {
     name.eq_ignore_ascii_case(written.trim().trim_start_matches('@'))
 }
 
+/// Whether `name` occupies the root-lead namespace (`Flock` or `Flock-<n>`).
+fn is_root_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case(ROOT_NAME) {
+        return true;
+    }
+    name.split_once('-').is_some_and(|(prefix, rest)| {
+        prefix.eq_ignore_ascii_case(ROOT_NAME) && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Live Share wire name for a worker `worker_name` inside the run led by `root_name`.
+fn qualify_worker_wire_name(root_name: &str, worker_name: &str) -> String {
+    if root_name.eq_ignore_ascii_case(ROOT_NAME) && !is_root_name(worker_name) {
+        worker_name.to_owned()
+    } else {
+        format!("{root_name}/{worker_name}")
+    }
+}
+
 /// `seat` answers to `written`: its name, or the entry agent's flow name.
 fn answers_to(seat: &Seat, written: &str) -> bool {
     same_name(&seat.name, written) || seat.alias.as_deref().is_some_and(|alias| same_name(alias, written))
@@ -2197,9 +2231,27 @@ impl State {
         })
     }
 
+    /// Unique, lifetime-stable wire name for a local seat on Live Share:
+    /// - root seats keep their bus name (`Flock`, `Flock-2`, …);
+    /// - workers of the primary `Flock` root keep their bus name (`Worker1`),
+    ///   unless the worker's name collides with the `Flock` / `Flock-<n>` root
+    ///   namespace (in which case it is qualified as `Flock/<name>`);
+    /// - workers of any secondary root (`Flock-2`, …) are qualified as
+    ///   `<root>/<name>` (e.g. `Flock-2/Worker1`).
+    fn wire_name(&self, key: u64) -> Option<String> {
+        let seat = self.seats.get(&key)?;
+        if seat.proxy.is_some() || seat.parent.is_none() {
+            return Some(seat.name.to_string());
+        }
+        let root_name = self.seats.get(&seat.run).map(|root| root.name.as_ref()).unwrap_or(ROOT_NAME);
+        Some(qualify_worker_wire_name(root_name, &seat.name))
+    }
+
     /// Where a teammate's mail for `name` goes within the repository of
-    /// `team_run`: the one live local agent so named, else the local leads of
-    /// that repository. Never reaches runs in other repositories.
+    /// `team_run`: the live local agent matching `name` by wire name (or
+    /// explicit `<root>/<worker>`), else its owning lead when `<root>` is live
+    /// in this repository, else the local leads of this repository. Never
+    /// reaches runs in other repositories.
     fn local_target(&self, team_run: u64, name: &str) -> Result<Vec<u64>, String> {
         let team_root =
             self.runs.get(&team_run).and_then(|run| run.team_root.as_deref()).ok_or("Live Share bridge has no repository root.")?;
@@ -2214,9 +2266,34 @@ impl State {
             .map(|(key, _)| *key)
             .collect();
         local.sort_unstable();
-        let named: Vec<u64> = local.iter().copied().filter(|key| same_name(&self.seats[key].name, name)).collect();
-        if let [key] = named[..] {
+        let bare = name.trim().trim_start_matches('@');
+        let by_wire: Vec<u64> =
+            local.iter().copied().filter(|&key| self.wire_name(key).is_some_and(|wire| same_name(&wire, bare))).collect();
+        if let [key] = by_wire[..] {
             return Ok(vec![key]);
+        }
+        if let Some((root_part, worker_part)) = bare.split_once('/') {
+            let qualified: Vec<u64> = local
+                .iter()
+                .copied()
+                .filter(|&key| {
+                    let seat = &self.seats[&key];
+                    seat.parent.is_some()
+                        && same_name(&seat.name, worker_part)
+                        && self.seats.get(&seat.run).is_some_and(|root| same_name(&root.name, root_part))
+                })
+                .collect();
+            if let [key] = qualified[..] {
+                return Ok(vec![key]);
+            }
+            let owner_lead: Vec<u64> = local
+                .iter()
+                .copied()
+                .filter(|&key| self.seats[&key].parent.is_none() && same_name(&self.seats[&key].name, root_part))
+                .collect();
+            if let [lead] = owner_lead[..] {
+                return Ok(vec![lead]);
+            }
         }
         let leads: Vec<u64> = local.into_iter().filter(|key| self.seats[key].parent.is_none()).collect();
         if leads.is_empty() {
@@ -2286,7 +2363,7 @@ impl State {
         if !self.waiting_on.contains_key(&target_node) {
             return None;
         }
-        let target_name = self.seats.get(&target).map(|seat| seat.name.clone())?;
+        let target_name = self.wire_name(target)?;
         if let Some(me) = my_peer_id {
             let self_id = canonical_agent_id(me, &target_name);
             if incoming_chain.iter().any(|entry| entry == &self_id) {
@@ -2303,7 +2380,7 @@ impl State {
                 continue;
             };
             for (_, next) in edges {
-                for seat in self.seats.values() {
+                for (&seat_key, seat) in &self.seats {
                     if seat.run == next.0 && seat.name.eq_ignore_ascii_case(&next.1) {
                         if let Some(proxy) = &seat.proxy {
                             let remote_id = canonical_agent_id(&proxy.remote.peer_id, &proxy.remote.agent);
@@ -2311,11 +2388,11 @@ impl State {
                                 return Some(format!("Ask cycle detected: @{target_name} is already waiting on @{}.", seat.name));
                             }
                         } else if let Some(me) = my_peer_id {
-                            let local_id = canonical_agent_id(me, &seat.name);
+                            let seat_wire = self.wire_name(seat_key).unwrap_or_else(|| seat.name.to_string());
+                            let local_id = canonical_agent_id(me, &seat_wire);
                             if incoming_chain.iter().any(|entry| entry == &local_id) {
                                 return Some(format!(
-                                    "Ask cycle detected: @{target_name} is waiting on @{}, which is already in this ask chain.",
-                                    seat.name
+                                    "Ask cycle detected: @{target_name} is waiting on @{seat_wire}, which is already in this ask chain."
                                 ));
                             }
                         }
@@ -2730,6 +2807,12 @@ impl Member {
     /// This member's bus name.
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// This member's unique, lifetime-stable wire name for Live Share
+    /// (`Flock`, `Flock-2`, `Worker1`, or `Flock-2/Worker1`).
+    pub(crate) fn wire_name(&self) -> String {
+        self.hub.lock().wire_name(self.key).unwrap_or_else(|| self.name.to_string())
     }
 
     /// A worker of this agent joins, before it starts: a copy of flow node
@@ -3841,6 +3924,7 @@ impl Member {
         // live seat name rather than `self.name`.
         let sender_name = me.name.clone();
         let me_run = me.run;
+        let sender_wire_name: Arc<str> = st.wire_name(self.key).map(Arc::from).unwrap_or_else(|| sender_name.clone());
         let recipients: Vec<(String, Arc<str>)> = keys
             .iter()
             .map(|key| {
@@ -3885,7 +3969,7 @@ impl Member {
                     relays.push(PendingRelay {
                         relay: proxy.relay.clone(),
                         id,
-                        from: sender_name.clone(),
+                        from: sender_wire_name.clone(),
                         kind,
                         body: body.to_owned(),
                         reply_to,
@@ -4227,18 +4311,15 @@ impl Member {
             return;
         };
         let old_name = st.seats[&self.key].name.clone();
-        let renamed = *old_name != *new_name;
+        let mut unique: Arc<str> = new_name.into();
+        let mut n = 2;
+        while st.seats.iter().any(|(other_key, seat)| *other_key != self.key && seat.run == run && seat.name.eq_ignore_ascii_case(&unique))
+        {
+            unique = format!("{new_name}-{n}").into();
+            n += 1;
+        }
+        let renamed = *old_name != *unique;
         if renamed {
-            let mut unique: Arc<str> = new_name.into();
-            let mut n = 2;
-            while st
-                .seats
-                .iter()
-                .any(|(other_key, seat)| *other_key != self.key && seat.run == run && seat.name.eq_ignore_ascii_case(&unique))
-            {
-                unique = format!("{new_name}-{n}").into();
-                n += 1;
-            }
             // Clear any stale prior name on sibling proxies if a handle was reused.
             for (other_key, seat) in st.seats.iter_mut() {
                 if *other_key != self.key && seat.run == run {
