@@ -16,7 +16,7 @@
 //! background agent stops when its parent cancels or ends.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -197,7 +197,7 @@ impl Registry {
         }
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         for agent in saved {
-            if list.iter().any(|known| *known.id == *agent.name) {
+            if list.iter().any(|known| known.id.eq_ignore_ascii_case(&agent.name)) {
                 continue;
             }
             let (usage, ran_ms) = spent(&agent.name);
@@ -221,8 +221,9 @@ impl Registry {
         }
     }
 
-    /// Register `name` (made unique), running definition `agent` (a copy of
-    /// flow node `node`), under `parent`, and publish.
+    /// Register `name` (made unique case-insensitively), running definition
+    /// `agent` (a copy of flow node `node`), under `parent`, and publish.
+    #[allow(clippy::too_many_arguments)] // Mirrors `Subagent` fields initialized on registration.
     fn add(
         &self,
         name: &str,
@@ -233,10 +234,28 @@ impl Registry {
         parent: Option<&Arc<str>>,
         node: Option<&NodePath>,
     ) -> Arc<str> {
+        self.add_avoiding(name, &HashSet::new(), agent, task, role, model, parent, node)
+    }
+
+    /// Register `name` (made unique case-insensitively against both listed
+    /// agents and lowercased `reserved` names), running definition `agent` (a
+    /// copy of flow node `node`), under `parent`, and publish.
+    #[allow(clippy::too_many_arguments)] // Mirrors `Subagent` fields initialized on registration.
+    fn add_avoiding(
+        &self,
+        name: &str,
+        reserved: &HashSet<String>,
+        agent: &str,
+        task: &str,
+        role: Option<&str>,
+        model: Option<&Model>,
+        parent: Option<&Arc<str>>,
+        node: Option<&NodePath>,
+    ) -> Arc<str> {
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         let mut id = name.to_owned();
         let mut n = 2;
-        while list.iter().any(|known| *known.id == *id) {
+        while list.iter().any(|known| known.id.eq_ignore_ascii_case(&id)) || reserved.contains(&id.to_ascii_lowercase()) {
             id = format!("{name}-{n}");
             n += 1;
         }
@@ -258,6 +277,19 @@ impl Registry {
         });
         (self.emit)(Event::Subagents(list.clone()));
         id
+    }
+
+    /// Reconcile a freshly registered entry's id with the bus's canonical seat
+    /// name if `join_child` had to deduplicate concurrently.
+    fn rename(&self, old_id: &str, new_name: &str) -> Arc<str> {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let new_id: Arc<str> = new_name.into();
+        if let Some(subagent) = list.iter_mut().find(|subagent| &*subagent.id == old_id) {
+            subagent.id = new_id.clone();
+            subagent.name = new_name.to_owned();
+            (self.emit)(Event::Subagents(list.clone()));
+        }
+        new_id
     }
 
     /// An earlier agent of the session (finished or stopped) comes back
@@ -832,9 +864,15 @@ impl Spawner {
     /// when `Command::Resume` brings it back ([`Revival::cut_off`]).
     fn prepare_items(&self, tasks: Vec<(TaskSpec, Option<Vec<SavedAgent>>)>, fixed: Option<&NodePath>) -> Vec<Job> {
         let flow = self.shared.flow();
-        // Names the session's earlier agents used stay theirs (any of them
-        // can be revived under its own).
-        let taken = self.flock.as_ref().map(|parent| parent.saved_names()).unwrap_or_default();
+        // Names the session's earlier or currently live agents use stay theirs
+        // (any finished one can be revived under its own; fresh names are
+        // deduplicated case-insensitively so Registry, Bus, SQLite, and
+        // APFS/NTFS worktrees never diverge or collide).
+        let mut taken: HashSet<String> = self
+            .flock
+            .as_ref()
+            .map(|parent| parent.saved_names().into_iter().chain(parent.live_names()).map(|name| name.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
         tasks
             .into_iter()
             .enumerate()
@@ -879,59 +917,90 @@ impl Spawner {
                     Err(_) => spec.agent.clone().unwrap_or_else(|| DEFAULT_AGENT.to_owned()),
                 };
                 spec.agent = Some(agent.clone());
-                let mut name = spec.name.clone().unwrap_or_else(|| default_name(&agent, index));
+                let name = spec
+                    .name
+                    .clone()
+                    .or_else(|| spec.resume.as_deref().map(|resume| resume.trim_start_matches('@').to_owned()))
+                    .unwrap_or_else(|| default_name(&agent, index));
                 if let Err(reason) = crate::tools::util::validate_agent_name(&name) {
                     failure = failure.or_else(|| Some(format!("Invalid agent name `{}`: {reason}", name.escape_debug())));
                 }
-                if spec.resume.is_none() {
-                    let base = name.clone();
-                    let mut n = 2;
-                    while taken.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
-                        name = format!("{base}-{n}");
-                        n += 1;
-                    }
-                }
-                let plan = match (failure, resolved) {
+                let mut plan = match (failure, resolved) {
                     (Some(error), _) | (None, Err(error)) => Err(error),
                     (None, Ok(agent)) => self.plan(&flow, fixed, &agent, &spec),
                 };
-                let (role, model, node) = match &plan {
-                    Ok(plan) => (plan.role.as_deref(), Some(&plan.model), Some(&plan.node)),
-                    Err(_) => (None, None, None),
-                };
-                let id = match spec.resume {
-                    Some(_) => self.registry.revive(&name, &agent, &spec.task, role, model, self.parent.as_ref(), node),
-                    None => self.registry.add(&name, &agent, &spec.task, role, model, self.parent.as_ref(), node),
-                };
-                if let Err(error) = &plan {
-                    self.registry.update(&id, |subagent| subagent.status = Status::Failed(error.as_str().into()));
-                }
-                if let (Some(run), Some(node)) = (&self.run, node) {
-                    run.copy_state(node, &id, NodeState::Queued);
-                }
-                let seat = match (&self.flock, &plan) {
-                    (Some(parent), Ok(plan)) => {
-                        let bus_role = plan.role.as_deref().or(plan.def.role.as_deref()).unwrap_or(&plan.def.name);
-                        let seat = parent.join_child(&id, bus_role, &model_id(&plan.model), Some(plan.node.clone()));
-                        if let Some(peers) = &peers {
-                            seat.revive_prompt_block(peers);
+                let (id, seat) = if spec.resume.is_some() {
+                    // Never mutate the Registry when a resume fails (live
+                    // workers would be clobbered, typos would add phantoms).
+                    match (&self.flock, &plan) {
+                        (Some(parent), Ok(planned)) => {
+                            let bus_role = planned.role.as_deref().or(planned.def.role.as_deref()).unwrap_or(&planned.def.name);
+                            match parent.try_join_revived(&name, bus_role, &model_id(&planned.model), Some(planned.node.clone())) {
+                                Ok(seat) => {
+                                    let id = self.registry.revive(
+                                        seat.name(),
+                                        &agent,
+                                        &spec.task,
+                                        planned.role.as_deref(),
+                                        Some(&planned.model),
+                                        self.parent.as_ref(),
+                                        Some(&planned.node),
+                                    );
+                                    (id, Some(seat))
+                                }
+                                Err(error) => {
+                                    plan = Err(error);
+                                    (Arc::from(name.as_str()), None)
+                                }
+                            }
                         }
-                        if revival.is_some() {
-                            seat.goes_on();
-                        }
-                        seat.record_start(&plan.def.name, plan.role.as_deref(), &spec.task);
-                        match serde_json::to_string(&StartedAs::of(&spec, plan.def.isolated, self.merge_mode(&spec, plan))) {
-                            Ok(how) => seat.record_spec(&how),
-                            Err(error) => log::warn!("flock: can't save how @{id} was started: {error}"),
-                        }
-                        // The tasks it held when dove closed are its own again.
-                        if revival.as_ref().is_some_and(|revival| revival.cut_off.is_some()) {
-                            seat.reclaim();
-                        }
-                        Some(seat)
+                        _ => (Arc::from(name.as_str()), None),
                     }
-                    _ => None,
+                } else {
+                    let (role, model, node) = match &plan {
+                        Ok(planned) => (planned.role.as_deref(), Some(&planned.model), Some(&planned.node)),
+                        Err(_) => (None, None, None),
+                    };
+                    let mut id = self.registry.add_avoiding(&name, &taken, &agent, &spec.task, role, model, self.parent.as_ref(), node);
+                    if let Err(error) = &plan {
+                        self.registry.update(&id, |subagent| subagent.status = Status::Failed(error.as_str().into()));
+                    }
+                    let seat = match (&self.flock, &plan) {
+                        (Some(parent), Ok(planned)) => {
+                            let bus_role = planned.role.as_deref().or(planned.def.role.as_deref()).unwrap_or(&planned.def.name);
+                            let seat = parent.join_child(&id, bus_role, &model_id(&planned.model), Some(planned.node.clone()));
+                            if seat.name() != &*id {
+                                id = self.registry.rename(&id, seat.name());
+                            }
+                            Some(seat)
+                        }
+                        _ => None,
+                    };
+                    (id, seat)
                 };
+                if plan.is_ok() || spec.resume.is_none() {
+                    taken.insert(id.to_ascii_lowercase());
+                }
+                if let (Some(run), Ok(planned)) = (&self.run, &plan) {
+                    run.copy_state(&planned.node, &id, NodeState::Queued);
+                }
+                if let (Some(seat), Ok(planned)) = (&seat, &plan) {
+                    if let Some(peers) = &peers {
+                        seat.revive_prompt_block(peers);
+                    }
+                    if revival.is_some() {
+                        seat.goes_on();
+                    }
+                    seat.record_start(&planned.def.name, planned.role.as_deref(), &spec.task);
+                    match serde_json::to_string(&StartedAs::of(&spec, planned.def.isolated, self.merge_mode(&spec, planned))) {
+                        Ok(how) => seat.record_spec(&how),
+                        Err(error) => log::warn!("flock: can't save how @{id} was started: {error}"),
+                    }
+                    // The tasks it held when dove closed are its own again.
+                    if revival.as_ref().is_some_and(|revival| revival.cut_off.is_some()) {
+                        seat.reclaim();
+                    }
+                }
                 Job { id, spec, plan, seat, revival, answers: None, flow_copy: false, merge_ticket: Mutex::new(None) }
             })
             .collect()
@@ -1005,6 +1074,9 @@ impl Spawner {
         let spec = TaskSpec { task: text, resume: Some(name.to_owned()), ..TaskSpec::default() };
         let mut jobs = spawner.prepare_items(vec![(spec, None)], node);
         for job in &mut jobs {
+            if job.plan.is_err() {
+                continue;
+            }
             if let Some(revival) = &mut job.revival {
                 revival.by_user = true;
             }
@@ -2302,5 +2374,41 @@ mod tests {
         assert!(lead.saved("SavedWorker").is_ok(), "saved history preserved on resume spawn failure");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_deduplicates_names_case_insensitively() {
+        let registry = Registry::new(Arc::new(|_| {}));
+        let first = registry.add("Fix", "worker", "a", None, None, None, None);
+        let second = registry.add("fix", "worker", "b", None, None, None, None);
+        let third = registry.add("FIX", "worker", "c", None, None, None, None);
+        assert_eq!((&*first, &*second, &*third), ("Fix", "fix-2", "FIX-3"));
+
+        // `add_avoiding` respects both listed entries and reserved names case-insensitively.
+        let reserved: HashSet<String> = ["alpha", "alpha-2"].into_iter().map(str::to_owned).collect();
+        let fourth = registry.add_avoiding("Alpha", &reserved, "worker", "d", None, None, None, None);
+        assert_eq!(&*fourth, "Alpha-3");
+
+        // `restore` skips agents whose name already exists under different casing.
+        registry.restore(
+            vec![SavedAgent {
+                name: "FIX".into(),
+                agent: "worker".into(),
+                role: None,
+                task: "restored".into(),
+                status: "done".into(),
+                activity: None,
+                files: Vec::new(),
+                preamble: None,
+                peers: None,
+                parent: None,
+                spec: None,
+                node: None,
+                updated_at: 0,
+            }],
+            |_| (UiUsage::default(), None),
+        );
+        let list = registry.list.lock().unwrap();
+        assert_eq!(list.len(), 4, "restore must not duplicate case-colliding agent: {list:?}");
     }
 }

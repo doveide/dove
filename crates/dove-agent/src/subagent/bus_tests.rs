@@ -1977,3 +1977,185 @@ fn custom_flow_after_restart_isolates_new_run_but_resume_preserves_cut_off_run()
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn concurrent_ask_agent_calls_to_finished_worker_revive_once_and_answer_both() {
+    let hub = Hub::new();
+    let lead = hub.join_root(None, None, Arc::new(|_| {}));
+    let target = lead.join_child("Worker1", "worker", "m", None);
+    target.record_start("worker", None, "build parser");
+    let asker_a = lead.join_child("AskerA", "worker", "m", None);
+    let asker_b = lead.join_child("AskerB", "worker", "m", None);
+    target.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+
+    let revive_count = Arc::new(AtomicUsize::new(0));
+    let count_clone = revive_count.clone();
+    let lead_for_reviver = lead.clone();
+    lead.set_reviver(Some(Arc::new(move |revive| {
+        count_clone.fetch_add(1, Ordering::SeqCst);
+        // Pause briefly before seating the revived peer so the concurrent caller
+        // reliably observes the in-flight `reviving` reservation.
+        thread::sleep(Duration::from_millis(50));
+        let revived = lead_for_reviver
+            .try_join_revived(&revive.name, "worker", "m", revive.node.clone())
+            .expect("concurrent askers must not spawn duplicate revivals");
+        revived.record_start("worker", None, "answer questions");
+        revived.answer(revive.question, &format!("reply to {}", revive.body)).unwrap();
+
+        // Wait for the second concurrent caller's question delivered to the newly-live seat.
+        let unread = revived.inbox(true, 10, Duration::from_secs(5), &AbortSignal::default()).unwrap();
+        let second = unread.iter().find(|msg| msg.kind == MessageKind::Question).expect("second question delivered to revived seat");
+        revived.answer(second.id, &format!("reply to {}", second.body)).unwrap();
+        revived.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\nanswered\n</output>\n</agent-report>", true, End::Done);
+    })));
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (a, b) = (asker_a.clone(), asker_b.clone());
+    let (b1, b2) = (barrier.clone(), barrier);
+    let h1 = thread::spawn(move || {
+        b1.wait();
+        a.ask("Worker1", "question-A", Duration::from_secs(10), &AbortSignal::default())
+    });
+    let h2 = thread::spawn(move || {
+        b2.wait();
+        b.ask("Worker1", "question-B", Duration::from_secs(10), &AbortSignal::default())
+    });
+
+    let r1 = h1.join().unwrap().expect("AskerA must be answered");
+    let r2 = h2.join().unwrap().expect("AskerB must be answered");
+    assert_eq!(revive_count.load(Ordering::SeqCst), 1, "finished worker must be revived exactly once");
+    assert!(matches!(r1, Asked::Answered { ref answer, .. } if answer.body == "reply to question-A"), "{r1:?}");
+    assert!(matches!(r2, Asked::Answered { ref answer, .. } if answer.body == "reply to question-B"), "{r2:?}");
+}
+
+#[test]
+fn concurrent_ask_agent_calls_serialize_when_revived_worker_answers_one_at_a_time() {
+    let hub = Hub::new();
+    let lead = hub.join_root(None, None, Arc::new(|_| {}));
+    let target = lead.join_child("Worker1", "worker", "m", None);
+    target.record_start("worker", None, "build parser");
+    let asker_a = lead.join_child("AskerA", "worker", "m", None);
+    let asker_b = lead.join_child("AskerB", "worker", "m", None);
+    target.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let (in_flight_c, max_c, lead_c) = (in_flight.clone(), max_in_flight.clone(), lead.clone());
+    lead.set_reviver(Some(Arc::new(move |revive| {
+        let now = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+        max_c.fetch_max(now, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(30));
+        let revived = lead_c.try_join_revived(&revive.name, "worker", "m", revive.node.clone()).expect("revivals must never overlap");
+        revived.record_start("worker", None, "answer one");
+        // Answer only the prompt question and exit immediately, leaving any
+        // second question to trigger a clean serialized follow-up revival.
+        revived.answer(revive.question, &format!("single-{}", revive.body)).unwrap();
+        revived.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+        in_flight_c.fetch_sub(1, Ordering::SeqCst);
+    })));
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (b1, b2) = (barrier.clone(), barrier);
+    let (a, b) = (asker_a.clone(), asker_b.clone());
+    let h1 = thread::spawn(move || {
+        b1.wait();
+        a.ask("Worker1", "Q1", Duration::from_secs(10), &AbortSignal::default())
+    });
+    let h2 = thread::spawn(move || {
+        b2.wait();
+        b.ask("Worker1", "Q2", Duration::from_secs(10), &AbortSignal::default())
+    });
+
+    let r1 = h1.join().unwrap().expect("AskerA answered");
+    let r2 = h2.join().unwrap().expect("AskerB answered");
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1, "at most one revival may run at once");
+    assert!(matches!(r1, Asked::Answered { ref answer, .. } if answer.body == "single-Q1"), "{r1:?}");
+    assert!(matches!(r2, Asked::Answered { ref answer, .. } if answer.body == "single-Q2"), "{r2:?}");
+}
+
+#[test]
+fn panicking_reviver_wakes_ask_agent_immediately() {
+    let hub = Hub::new();
+    let lead = hub.join_root(None, None, Arc::new(|_| {}));
+    let target = lead.join_child("Worker1", "worker", "m", None);
+    target.record_start("worker", None, "work");
+    let asker = lead.join_child("Asker", "worker", "m", None);
+    target.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+
+    lead.set_reviver(Some(Arc::new(|_revive| {
+        panic!("simulated reviver panic");
+    })));
+
+    let started = Instant::now();
+    let err = asker.ask("Worker1", "are you there?", Duration::from_secs(120), &AbortSignal::default()).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "ask_agent hung after reviver panic: {elapsed:?}");
+    assert!(err.contains("@Worker1 finished without answering"), "{err}");
+
+    // The RAII guard also cleared `reviving`, so a subsequent healthy revival succeeds.
+    let lead_for_reviver = lead.clone();
+    lead.set_reviver(Some(Arc::new(move |revive| {
+        let revived = lead_for_reviver.try_join_revived(&revive.name, "worker", "m", revive.node.clone()).unwrap();
+        revived.answer(revive.question, "recovered").unwrap();
+        revived.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+    })));
+    let ok = asker.ask("Worker1", "second try?", Duration::from_secs(5), &AbortSignal::default()).unwrap();
+    assert!(matches!(ok, Asked::Answered { ref answer, .. } if answer.body == "recovered"), "{ok:?}");
+}
+
+#[test]
+fn resolve_one_picks_newest_finished_seat_after_revival() {
+    // Part A: parent changed on revival (lead -> Helper). `resolve_one` must
+    // inspect the newest finished seat (Helper's), not the oldest (lead's).
+    let hub = Hub::new();
+    let lead = hub.join_root(None, None, Arc::new(|_| {}));
+    let helper = lead.join_child("Helper", "worker", "m", None);
+    let first = lead.join_child("Worker1", "worker", "m", None);
+    first.record_start("worker", None, "first run");
+    first.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\ndone\n</output>\n</agent-report>", true, End::Done);
+
+    let second = helper.join_child("Worker1", "worker", "m", None);
+    second.record_start("worker", None, "second run");
+    second.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\ndone\n</output>\n</agent-report>", true, End::Done);
+
+    let err = lead.send(Some("Worker1"), "ping", None, false, &[]).unwrap_err();
+    assert!(err.contains("@Helper can give it more work"), "expected newest finished seat's parent (@Helper), got: {err}");
+
+    // Part B: flow node permissions changed on revival (`a` unreachable from `p`,
+    // `b` reachable from `p`). `resolve_one` must agree with `finished_peer` on
+    // the newest finished seat (`b`) rather than refusing based on the stale seat (`a`).
+    let hub2 = Hub::new();
+    let lead2 = hub2.join_root(None, None, Arc::new(|_| {}));
+    let (a, b, p): (NodePath, NodePath, NodePath) = ("a".into(), "b".into(), "p".into());
+    let mut talk = TalkPolicy::default();
+    talk.pairs.insert((p.clone(), b.clone()));
+    lead2.set_flow(Some("lead".into()), None, Some(Arc::new(talk)), true);
+    lead2.set_reviver(Some(Arc::new(|_| {})));
+
+    let peer = lead2.join_child("Peer", "p", "m", Some(p));
+    let old_seat = lead2.join_child("Worker1", "a", "m", Some(a));
+    old_seat.record_start("a", None, "old");
+    old_seat.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\ndone\n</output>\n</agent-report>", true, End::Done);
+
+    let new_seat = lead2.join_child("Worker1", "b", "m", Some(b));
+    new_seat.record_start("b", None, "new");
+    new_seat.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\ndone\n</output>\n</agent-report>", true, End::Done);
+
+    let err2 = peer.send(Some("Worker1"), "ping", None, false, &[]).unwrap_err();
+    assert!(
+        err2.contains("@Worker1 has finished") && err2.contains("`ask_agent` brings it back"),
+        "resolve_one must pick the newest finished seat consistently with finished_peer, got: {err2}"
+    );
+}
+
+#[test]
+fn try_join_revived_rejects_already_live_seat() {
+    let hub = Hub::new();
+    let lead = hub.join_root(None, None, Arc::new(|_| {}));
+    let live = lead.join_child("Worker1", "worker", "m", None);
+    let err = lead.try_join_revived("worker1", "worker", "m", None).map(|_| ()).unwrap_err();
+    assert!(err.contains("@Worker1 is still running; message it instead."), "{err}");
+    live.finish("", true, End::Done);
+    let revived = lead.try_join_revived("Worker1", "worker", "m", None).expect("finished seat can rejoin");
+    assert_eq!(revived.name(), "Worker1");
+}
