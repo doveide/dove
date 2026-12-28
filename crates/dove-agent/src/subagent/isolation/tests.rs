@@ -969,3 +969,216 @@ fn create_refuses_to_overwrite_active_live_worktree_with_different_case() {
     assert!(matches!(live.finish(MergeMode::Patch, true), Merged::Clean { .. }));
     assert_eq!(s.read("fix_work.txt"), "live edits from Fix\n");
 }
+
+#[test]
+fn markers_conflict_writes_markers_and_leaves_no_held_or_saved_duplicate() {
+    let s = Scratch::repo();
+    let agent_dir = s.dir.join("agent");
+    let worktrees = agent_dir.join("worktrees").join("session-markers");
+    let worker = Isolation::create(&s.project(), &worktrees, "Worker1").unwrap();
+    edit(&worker, "a.txt", "one\nWORKER_LINE\nthree\nfour\nfive\nsix\nseven\n");
+    s.write("a.txt", "one\nLEAD_LINE\nthree\nfour\nfive\nsix\nseven\n");
+
+    let merged = worker.finish(MergeMode::Markers, true);
+    assert!(matches!(&merged, Merged::Conflict { files, markers: true, .. } if files == &["a.txt"]), "{merged:?}");
+    let text = s.read("a.txt");
+    assert!(text.contains("<<<<<<< lead\nLEAD_LINE\n") && text.contains("WORKER_LINE\n>>>>>>> Worker1"), "{text}");
+
+    // Conflict markers are already in the lead's tree: nothing must be held or saved
+    // for double-application, and no orphaned `.live` or dangling worktree may remain.
+    assert!(held_merges(&agent_dir, "session-markers").is_empty());
+    assert!(saved_changes(&agent_dir, "session-markers").is_empty());
+    assert!(!worktrees.join("Worker1").exists());
+    assert!(!worktrees.join("Worker1.json").exists());
+    assert!(!worktrees.join("Worker1.live").exists());
+    assert!(!worktrees.join("Worker1.patch").exists());
+    assert_eq!(run_git(&s.project(), &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+}
+
+#[test]
+fn failed_finish_never_leaves_orphaned_live_sidecar() {
+    // Case A: `merge()` fails (target file path is blocked by a directory in `root`).
+    // `.live` must be replaced with `.json` so `held_merges()` surfaces the change cleanly.
+    let s = Scratch::repo();
+    let agent_dir = s.dir.join("agent");
+    let worktrees = agent_dir.join("worktrees").join("session-fail-merge");
+    let worker = Isolation::create(&s.project(), &worktrees, "Worker1").unwrap();
+    edit(&worker, "blocked", "worker content\n");
+    // Force `git apply --check` to fail and enter the 3-way fallback `fs::write`
+    // where `root/blocked` is now a non-empty directory (cannot be replaced by a file).
+    s.write("blocked/keep.txt", "blocker\n");
+    let merged = worker.finish(MergeMode::Patch, true);
+    assert!(matches!(merged, Merged::Failed(_)), "expected Merged::Failed, got {merged:?}");
+    assert!(!worktrees.join("Worker1.live").exists(), ".live must never be orphaned on Merged::Failed");
+    let held = held_merges(&agent_dir, "session-fail-merge");
+    assert_eq!(held.len(), 1, "failed merge must be surfaced via held_merges: {held:?}");
+    assert_eq!(held[0].worker, "Worker1");
+    // Once the blocking directory is removed, the user can cleanly merge it.
+    fs::remove_dir_all(s.project().join("blocked")).unwrap();
+    assert_eq!(merge_held(&agent_dir, "session-fail-merge", "Worker1").unwrap(), ["blocked"]);
+    assert_eq!(s.read("blocked"), "worker content\n");
+
+    // Case B: `changes()` fails because the copy directory disappeared before `finish()`.
+    let s2 = Scratch::repo();
+    let agent_dir2 = s2.dir.join("agent");
+    let worktrees2 = agent_dir2.join("worktrees").join("session-fail-gone");
+    let worker2 = Isolation::create(&s2.project(), &worktrees2, "Worker2").unwrap();
+    worktree::remove(&s2.project(), &worker2.map.copy);
+    let _ = fs::remove_dir_all(&worker2.map.copy);
+    let merged2 = worker2.finish(MergeMode::Patch, true);
+    assert!(matches!(merged2, Merged::Failed(_)), "expected Merged::Failed, got {merged2:?}");
+    assert!(!worktrees2.join("Worker2.live").exists(), ".live must be cleaned when copy is gone");
+    assert!(!worktrees2.join("Worker2.json").exists(), "no stale .json for a missing copy");
+
+    // Case C: `changes()` fails while copy directory still exists (e.g. invalid base ref).
+    let s3 = Scratch::repo();
+    let agent_dir3 = s3.dir.join("agent");
+    let worktrees3 = agent_dir3.join("worktrees").join("session-fail-changes");
+    let mut worker3 = Isolation::create(&s3.project(), &worktrees3, "Worker3").unwrap();
+    edit(&worker3, "a.txt", "edited\n");
+    worker3.kind = Kind::Git { base: "0000000000000000000000000000000000000000".into() };
+    let merged3 = worker3.finish(MergeMode::Patch, true);
+    assert!(matches!(merged3, Merged::Failed(_)), "expected Merged::Failed, got {merged3:?}");
+    assert!(!worktrees3.join("Worker3.live").exists(), ".live must not remain orphaned when changes() fails");
+    assert!(worktrees3.join("Worker3.json").is_file(), ".json preserves the copy for user inspection/discard");
+    discard_held(&agent_dir3, "session-fail-changes", "Worker3").unwrap();
+    assert!(!worktrees3.join("Worker3").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn create_worktree_preserves_symlinks_and_handles_broken_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let s = Scratch::repo();
+    // Commit tracked symlinks so we also exercise retargeting and replacing them.
+    symlink("a.txt", s.project().join("tracked_link")).unwrap();
+    symlink("missing_v1.txt", s.project().join("tracked_broken")).unwrap();
+    symlink("a.txt", s.project().join("replaced_by_file")).unwrap();
+    run_git(&s.project(), &["add", "tracked_link", "tracked_broken", "replaced_by_file"]);
+    run_git(&s.project(), &["commit", "-q", "-m", "add symlinks"]);
+
+    // Modify tracked symlinks and add untracked valid + broken symlinks in `root`.
+    fs::remove_file(s.project().join("tracked_link")).unwrap();
+    symlink("b.txt", s.project().join("tracked_link")).unwrap();
+    fs::remove_file(s.project().join("tracked_broken")).unwrap();
+    symlink("missing_v2.txt", s.project().join("tracked_broken")).unwrap();
+    fs::remove_file(s.project().join("replaced_by_file")).unwrap();
+    s.write("replaced_by_file", "now a regular file\n");
+    symlink("a.txt", s.project().join("untracked_link")).unwrap();
+    symlink("does_not_exist.txt", s.project().join("untracked_broken")).unwrap();
+
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "SymWorker").unwrap();
+    let copy = worker.cwd().to_path_buf();
+
+    for (name, expected_target) in [
+        ("tracked_link", "b.txt"),
+        ("untracked_link", "a.txt"),
+        ("tracked_broken", "missing_v2.txt"),
+        ("untracked_broken", "does_not_exist.txt"),
+    ] {
+        let p = copy.join(name);
+        let meta = fs::symlink_metadata(&p).unwrap_or_else(|e| panic!("{name} missing in copy: {e}"));
+        assert!(meta.file_type().is_symlink(), "{name} must remain a symlink, not dereferenced");
+        assert_eq!(fs::read_link(&p).unwrap(), Path::new(expected_target), "{name} target mismatch");
+    }
+
+    let replaced_meta = fs::symlink_metadata(copy.join("replaced_by_file")).unwrap();
+    assert!(replaced_meta.file_type().is_file() && !replaced_meta.file_type().is_symlink());
+    assert_eq!(fs::read_to_string(copy.join("replaced_by_file")).unwrap(), "now a regular file\n");
+    assert_eq!(
+        fs::read_to_string(copy.join("a.txt")).unwrap(),
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+        "replacing symlink with file must not overwrite symlink target a.txt"
+    );
+
+    edit(&worker, "c.txt", "sea edited\n");
+    let merged = worker.finish(MergeMode::Patch, true);
+    assert_eq!(merged, Merged::Clean { root: s.project(), files: vec!["c.txt".into()] });
+    assert_eq!(s.read("c.txt"), "sea edited\n");
+    assert!(fs::symlink_metadata(s.project().join("untracked_broken")).unwrap().file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn three_way_fallback_preserves_executable_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let s = Scratch::repo();
+    s.write("run.sh", "#!/bin/sh\necho 1\necho 2\necho 3\necho 4\necho 5\necho 6\necho 7\n");
+    fs::set_permissions(s.project().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    s.write("helper.sh", "#!/bin/sh\necho helper\n");
+    fs::set_permissions(s.project().join("helper.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    run_git(&s.project(), &["add", "run.sh", "helper.sh"]);
+    run_git(&s.project(), &["commit", "-q", "-m", "add scripts"]);
+
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "ExecWorker").unwrap();
+    // Worker edits line 8 of executable `run.sh`, makes `helper.sh` executable,
+    // and creates a brand-new executable script `deploy.sh`.
+    edit(&worker, "run.sh", "#!/bin/sh\necho 1\necho 2\necho 3\necho 4\necho 5\necho 6\necho SEVEN\n");
+    fs::set_permissions(worker.cwd().join("helper.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    edit(&worker, "deploy.sh", "#!/bin/sh\necho deploy\n");
+    fs::set_permissions(worker.cwd().join("deploy.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Lead edits line 6 of `run.sh` (within patch context) so `git apply --check`
+    // fails and `merge()` takes the 3-way fallback `fs::write` path!
+    s.write("run.sh", "#!/bin/sh\necho 1\necho 2\necho 3\necho 4\necho FIVE\necho 6\necho 7\n");
+    fs::set_permissions(s.project().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let merged = worker.finish(MergeMode::Patch, true);
+    assert!(matches!(merged, Merged::Clean { .. }), "{merged:?}");
+    assert_eq!(s.read("run.sh"), "#!/bin/sh\necho 1\necho 2\necho 3\necho 4\necho FIVE\necho 6\necho SEVEN\n");
+    for script in ["run.sh", "helper.sh", "deploy.sh"] {
+        let mode = fs::metadata(s.project().join(script)).unwrap().permissions().mode();
+        assert!(mode & 0o111 != 0, "{script} lost executable permission bits (mode={mode:#o})");
+    }
+
+    // Markers conflict on an executable file also preserves `0o755`.
+    let worker2 = Isolation::create(&s.project(), &s.worktrees(), "ExecMarkers").unwrap();
+    edit(&worker2, "run.sh", "#!/bin/sh\necho WORKER\necho 2\necho 3\necho 4\necho FIVE\necho 6\necho SEVEN\n");
+    s.write("run.sh", "#!/bin/sh\necho LEAD\necho 2\necho 3\necho 4\necho FIVE\necho 6\necho SEVEN\n");
+    fs::set_permissions(s.project().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let merged2 = worker2.finish(MergeMode::Markers, true);
+    assert!(matches!(merged2, Merged::Conflict { markers: true, .. }), "{merged2:?}");
+    assert!(s.read("run.sh").contains("<<<<<<< lead"));
+    let mode = fs::metadata(s.project().join("run.sh")).unwrap().permissions().mode();
+    assert!(mode & 0o111 != 0, "run.sh lost executable bits after markers merge (mode={mode:#o})");
+}
+
+#[test]
+fn concurrent_create_worktree_and_finish_serialize_cleanly() {
+    let s = Scratch::repo();
+    let finishers: Vec<Isolation> = (0..4)
+        .map(|i| {
+            let w = Isolation::create(&s.project(), &s.worktrees(), &format!("Finisher{i}")).unwrap();
+            edit(&w, &format!("file_{i}.txt"), &format!("content {i}\n"));
+            w
+        })
+        .collect();
+
+    std::thread::scope(|scope| {
+        let mut finish_handles = Vec::new();
+        for w in finishers {
+            finish_handles.push(scope.spawn(move || w.finish(MergeMode::Patch, true)));
+        }
+        let mut create_handles = Vec::new();
+        for i in 0..4 {
+            let s = &s;
+            create_handles.push(scope.spawn(move || {
+                let w = Isolation::create(&s.project(), &s.worktrees(), &format!("Starter{i}")).unwrap();
+                w.finish(MergeMode::Patch, true)
+            }));
+        }
+        for h in finish_handles {
+            assert!(matches!(h.join().unwrap(), Merged::Clean { .. }));
+        }
+        for h in create_handles {
+            assert_eq!(h.join().unwrap(), Merged::Nothing);
+        }
+    });
+
+    for i in 0..4 {
+        assert_eq!(s.read(&format!("file_{i}.txt")), format!("content {i}\n"));
+    }
+}

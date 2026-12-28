@@ -400,6 +400,7 @@ impl Agent {
                 checks: &run_ctx.checks,
                 commit_check: None,
                 owns: &self.owns,
+                owns_narrow: &self.owns_narrow,
             };
             let previews = match name.as_str() {
                 write::NAME => write::preview(&args, &cx),

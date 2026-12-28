@@ -223,14 +223,28 @@ pub struct ToolCx<'a> {
     /// write mutates disk (used by Live Share to shrink the TOCTOU window).
     pub commit_check: Option<&'a (dyn Fn(&[edit::Preview]) -> Result<(), String> + Sync)>,
     /// Project-relative file ownership globs declared on this agent node
-    /// (`AgentLimits::owns`). Empty means unrestricted.
+    /// (`AgentLimits::owns`) or passed on `TaskSpec::owns`. Empty means unrestricted.
     pub owns: &'a [String],
+    /// Additional narrowing ownership globs (e.g. `TaskSpec::owns` when the
+    /// flow node also declares static `AgentLimits::owns`). When non-empty,
+    /// mutated paths must satisfy BOTH `owns` and `owns_narrow` so neither
+    /// layer can broaden the other.
+    pub owns_narrow: &'a [String],
 }
 
-pub(crate) fn ownership_violation_message(rel: &str, owns: &[String]) -> String {
-    let globs = owns.iter().map(|g| format!("\"{g}\"")).collect::<Vec<_>>().join(", ");
+fn format_glob_list(globs: &[String]) -> String {
+    globs.iter().map(|g| format!("\"{g}\"")).collect::<Vec<_>>().join(", ")
+}
+
+fn ownership_violation_message_scoped(rel: &str, owns: &[String], owns_narrow: &[String]) -> String {
+    let scope = match (owns.is_empty(), owns_narrow.is_empty()) {
+        (false, true) => format!("[{}]", format_glob_list(owns)),
+        (true, false) => format!("[{}]", format_glob_list(owns_narrow)),
+        (false, false) => format!("[{}] ∩ [{}]", format_glob_list(owns), format_glob_list(owns_narrow)),
+        (true, true) => "[]".to_owned(),
+    };
     format!(
-        "Ownership boundary violation: '{rel}' is outside this agent's declared owns globs ([{globs}]). Stay within your owned paths or coordinate via the lead."
+        "Ownership boundary violation: '{rel}' is outside this agent's declared owns globs ({scope}). Stay within your owned paths or coordinate via the lead."
     )
 }
 
@@ -241,10 +255,25 @@ impl ToolCx<'_> {
         util::resolve_path_in(self.cwd, raw, self.scratch.map(|scratch| &**scratch))
     }
 
+    /// Whether this call has any ownership boundary globs enforced.
+    pub fn has_owns(&self) -> bool {
+        !self.owns.is_empty() || !self.owns_narrow.is_empty()
+    }
+
+    pub(crate) fn ownership_violation(&self, rel: &str) -> String {
+        ownership_violation_message_scoped(rel, self.owns, self.owns_narrow)
+    }
+
+    fn owns_matches_path(&self, rel: &str) -> bool {
+        let primary_ok = self.owns.is_empty() || self.owns.iter().any(|glob| dove_flow::verify::glob_matches_path(glob, rel));
+        let narrow_ok = self.owns_narrow.is_empty() || self.owns_narrow.iter().any(|glob| dove_flow::verify::glob_matches_path(glob, rel));
+        primary_ok && narrow_ok
+    }
+
     /// Enforce declared `owns` globs before mutating `abs` on disk.
     /// Empty `owns` means unrestricted; session scratch paths (`$TMPDIR`) are allowed.
     pub fn check_owns(&self, abs: &Path) -> Result<(), String> {
-        if self.owns.is_empty() {
+        if !self.has_owns() {
             return Ok(());
         }
         let norm_cwd = util::canonical_key(self.cwd);
@@ -259,29 +288,25 @@ impl ToolCx<'_> {
             Ok(rest) => util::slash(rest),
             Err(_) => {
                 let shown = util::display_path(self.cwd, abs);
-                return Err(ownership_violation_message(&shown, self.owns));
+                return Err(self.ownership_violation(&shown));
             }
         };
         if rel.is_empty() || rel == "." {
-            return Err(ownership_violation_message(".", self.owns));
+            return Err(self.ownership_violation("."));
         }
-        if self.owns.iter().any(|glob| dove_flow::verify::glob_matches_path(glob, &rel)) {
-            Ok(())
-        } else {
-            Err(ownership_violation_message(&rel, self.owns))
-        }
+        if self.owns_matches_path(&rel) { Ok(()) } else { Err(self.ownership_violation(&rel)) }
     }
 
     /// Enforce declared `owns` globs on a bash path operand resolved against `dir`
     /// (expanding `{a,b}` brace groups and conservatively checking wildcard operands
     /// such as `src/billing/*.rs`).
     pub(crate) fn check_owns_bash_target(&self, dir: &Path, raw: &str) -> Result<(), String> {
-        if self.owns.is_empty() {
+        if !self.has_owns() {
             return Ok(());
         }
         if raw.contains(['{', '}']) {
             let Some(expanded) = expand_bash_braces(raw, 64) else {
-                return Err(ownership_violation_message(raw, self.owns));
+                return Err(self.ownership_violation(raw));
             };
             for candidate in expanded {
                 self.check_owns_bash_target_single(dir, &candidate)?;
@@ -309,24 +334,28 @@ impl ToolCx<'_> {
             Ok(rest) => util::slash(rest),
             Err(_) => {
                 let shown = util::display_path(self.cwd, &abs);
-                return Err(ownership_violation_message(&shown, self.owns));
+                return Err(self.ownership_violation(&shown));
             }
         };
         if rel.is_empty() || rel == "." {
-            return Err(ownership_violation_message(".", self.owns));
+            return Err(self.ownership_violation("."));
         }
         let deep = rel.replace("**", "__a/__b");
         let wide = rel.replace('*', "___multi___");
         let q_num = rel.replace('?', "0");
         let q_alpha = rel.replace('?', "a");
-        let allowed = self.owns.iter().any(|glob| {
-            dove_flow::verify::glob_matches_path(glob, &rel)
-                && (deep == rel || dove_flow::verify::glob_matches_path(glob, &deep))
-                && (wide == rel || dove_flow::verify::glob_matches_path(glob, &wide))
-                && (q_num == rel
-                    || (dove_flow::verify::glob_matches_path(glob, &q_num) && dove_flow::verify::glob_matches_path(glob, &q_alpha)))
-        });
-        if allowed { Ok(()) } else { Err(ownership_violation_message(&rel, self.owns)) }
+        let layer_allows = |layer: &[String]| {
+            layer.is_empty()
+                || layer.iter().any(|glob| {
+                    dove_flow::verify::glob_matches_path(glob, &rel)
+                        && (deep == rel || dove_flow::verify::glob_matches_path(glob, &deep))
+                        && (wide == rel || dove_flow::verify::glob_matches_path(glob, &wide))
+                        && (q_num == rel
+                            || (dove_flow::verify::glob_matches_path(glob, &q_num) && dove_flow::verify::glob_matches_path(glob, &q_alpha)))
+                })
+        };
+        let allowed = layer_allows(self.owns) && layer_allows(self.owns_narrow);
+        if allowed { Ok(()) } else { Err(self.ownership_violation(&rel)) }
     }
 }
 
@@ -653,5 +682,43 @@ mod tests {
         assert!(cx.check_owns_bash_target(&h.root, "src/auth/{a.rs,b.rs").is_err());
         assert!(cx.check_owns_bash_target(&h.root, "src/auth/a.rs}").is_err());
         assert!(cx.check_owns_bash_target(&h.root, "src/auth/{a..z}.rs").is_err());
+    }
+
+    #[test]
+    fn check_owns_conjunction_prevents_either_layer_from_broadening_the_other() {
+        let mut h = testing::Harness::new();
+        // Trailing-slash directory prefix allows files inside `src/auth/` only.
+        h.owns = vec!["src/auth/".into()];
+        let cx = h.cx();
+        assert!(cx.check_owns(&h.root.join("src/auth/login.rs")).is_ok());
+        assert!(cx.check_owns(&h.root.join("src/auth/sub/token.rs")).is_ok());
+        assert!(cx.check_owns(&h.root.join("src/billing.rs")).is_err());
+        assert!(cx.check_owns(&h.root.join("src/auth_extra/login.rs")).is_err());
+
+        // When node.owns (`owns`) is narrower than spec.owns (`owns_narrow`),
+        // spec.owns CANNOT broaden node.owns.
+        h.owns = vec!["src/auth/**".into()];
+        h.owns_narrow = vec!["src/**".into()];
+        let cx = h.cx();
+        assert!(cx.check_owns(&h.root.join("src/auth/login.rs")).is_ok());
+        let err = cx.check_owns(&h.root.join("src/billing.rs")).expect_err("spec.owns must not broaden node.owns");
+        assert!(err.contains("Ownership boundary violation:") && err.contains("src/billing.rs"), "{err}");
+        assert!(cx.check_owns_bash_target(&h.root, "src/*.rs").is_err());
+
+        // When spec.owns (`owns_narrow`) is narrower than node.owns (`owns`),
+        // node.owns CANNOT broaden spec.owns.
+        h.owns = vec!["src/**".into()];
+        h.owns_narrow = vec!["src/auth/login.rs".into()];
+        let cx = h.cx();
+        assert!(cx.check_owns(&h.root.join("src/auth/login.rs")).is_ok());
+        assert!(cx.check_owns(&h.root.join("src/auth/other.rs")).is_err());
+        assert!(cx.check_owns_bash_target(&h.root, "src/auth/*.rs").is_err());
+
+        // Disjoint node.owns and spec.owns allow nothing.
+        h.owns = vec!["src/auth/**".into()];
+        h.owns_narrow = vec!["src/billing/**".into()];
+        let cx = h.cx();
+        assert!(cx.check_owns(&h.root.join("src/auth/login.rs")).is_err());
+        assert!(cx.check_owns(&h.root.join("src/billing/charge.rs")).is_err());
     }
 }

@@ -6337,3 +6337,106 @@ fn continuation_retry_accumulates_subagent_usage_across_attempts() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn delegated_task_spec_owns_combines_with_node_owns_without_broadening_e2e() {
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let name = me(ctx);
+        let res = results(ctx);
+        match name.as_str() {
+            "Broader" => match res.len() {
+                // `spec.owns = ["src/**"]` must NOT broaden `node.owns = ["src/auth/**"]`!
+                0 => tool("write", json!({ "path": "src/billing.rs", "content": "forbidden\n" })),
+                1 => tool("write", json!({ "path": "src/auth/session.rs", "content": "pub fn session() {}\n" })),
+                _ => tool("yield", json!({ "result": "BROADER_DONE" })),
+            },
+            "Narrower" => match res.len() {
+                // `spec.owns = ["src/auth/login.rs"]` narrows `node.owns = ["src/auth/**"]`!
+                0 => tool("write", json!({ "path": "src/auth/other.rs", "content": "forbidden\n" })),
+                1 => tool("write", json!({ "path": "src/auth/login.rs", "content": "pub fn login() {}\n" })),
+                _ => tool("yield", json!({ "result": "NARROWER_DONE" })),
+            },
+            "Disjoint" => match res.len() {
+                // Disjoint `spec.owns = ["src/billing/**"]` vs `node.owns = ["src/auth/**"]`: both blocked!
+                0 => tool("write", json!({ "path": "src/auth/blocked.rs", "content": "forbidden\n" })),
+                1 => tool("write", json!({ "path": "src/billing/blocked.rs", "content": "forbidden\n" })),
+                _ => tool("yield", json!({ "result": "DISJOINT_DONE" })),
+            },
+            _ => match res.len() {
+                0 => tool(
+                    "task",
+                    json!({
+                        "context": "Delegate with varying owns scopes",
+                        "blocking": true,
+                        "tasks": [
+                            { "name": "Broader", "task": "broad attempt", "owns": ["src/**"] },
+                            { "name": "Narrower", "task": "narrow scope", "owns": ["src/auth/login.rs"] },
+                            { "name": "Disjoint", "task": "disjoint scope", "owns": ["src/billing/**"] }
+                        ]
+                    }),
+                ),
+                _ => {
+                    assert!(
+                        res[0].1.contains("BROADER_DONE") && res[0].1.contains("NARROWER_DONE") && res[0].1.contains("DISJOINT_DONE"),
+                        "expected all three delegated children to complete, got: {:?}",
+                        res[0]
+                    );
+                    answer("LEAD_DONE")
+                }
+            },
+        }
+    };
+    let flow = small_flow(
+        "Lead Delegating Narrowed Owns",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            {
+                "id": "lead",
+                "at": [0, 0],
+                "kind": "teamLead",
+                "role": "Lead",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": [] },
+                "purpose": "Delegates scoped work."
+            },
+            {
+                "id": "w",
+                "at": [0, 0],
+                "kind": "agent",
+                "role": "AuthWorker",
+                "model": "anthropic/claude-opus-5-5",
+                "tools": { "builtin": ["editFiles"] },
+                "limits": { "copies": 4, "ownWorktree": true, "owns": ["src/auth/**"] },
+                "purpose": "Edits auth subsystem."
+            },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+            wire("w3", "handsWorkTo", ("lead", "hands"), ("w", "task")),
+            wire("w4", "runsNext", ("lead", "then"), ("r", "report")),
+            wire("w5", "results", ("lead", "result"), ("r", "results")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+
+    h.prompt("Run scoped workers.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+
+    assert!(!project.join("src/billing.rs").exists(), "spec.owns must never broaden node.owns");
+    assert!(!project.join("src/auth/other.rs").exists(), "spec.owns must narrow node.owns");
+    assert!(!project.join("src/auth/blocked.rs").exists(), "disjoint spec.owns must block node.owns paths");
+    assert!(!project.join("src/billing/blocked.rs").exists(), "disjoint node.owns must block spec.owns paths");
+    assert_eq!(std::fs::read_to_string(project.join("src/auth/session.rs")).unwrap().replace("\r\n", "\n"), "pub fn session() {}\n");
+    assert_eq!(std::fs::read_to_string(project.join("src/auth/login.rs")).unwrap().replace("\r\n", "\n"), "pub fn login() {}\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

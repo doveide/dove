@@ -269,6 +269,8 @@ pub(crate) struct ChildSetup {
     pub static_block: Option<String>,
     /// Project-relative file ownership globs enforced on write/edit/bash.
     pub owns: Vec<String>,
+    /// Additional narrowing ownership globs (conjunction with `owns`).
+    pub owns_narrow: Vec<String>,
 }
 
 /// The transcript: the session store (main agent) or memory (subagents).
@@ -579,6 +581,8 @@ pub(crate) struct Agent {
     node: Option<NodePath>,
     /// Project-relative file ownership globs enforced on write/edit/bash.
     owns: Arc<[String]>,
+    /// Additional narrowing ownership globs enforced alongside `owns`.
+    owns_narrow: Arc<[String]>,
     /// Its budget per task (a copy of a node that has one), as the user
     /// last raised it.
     task_budget: Option<f64>,
@@ -855,6 +859,7 @@ impl Agent {
             mcp: McpAllow::All,
             node: None,
             owns: Arc::from([]),
+            owns_narrow: Arc::from([]),
             task_budget: None,
             leads: true,
             review_asked: false,
@@ -1067,6 +1072,7 @@ impl Agent {
         });
         self.node = node;
         self.owns = agent.map(|agent| Arc::from(agent.owns.clone().into_boxed_slice())).unwrap_or_else(|| Arc::from([]));
+        self.owns_narrow = Arc::from([]);
         self.tools_dirty = true;
         let problems = self.init_guards();
         self.guard_problems.extend(problems);
@@ -1135,6 +1141,7 @@ impl Agent {
             mcp: setup.mcp,
             node: setup.node,
             owns: Arc::from(setup.owns.into_boxed_slice()),
+            owns_narrow: Arc::from(setup.owns_narrow.into_boxed_slice()),
             task_budget: setup.budget_per_task,
             leads: setup.leads,
             review_asked: false,
@@ -5425,6 +5432,7 @@ impl Agent {
         let abort = self.shared.stops.start(self.agent_name.as_deref(), &call.item.id, &self.abort);
         let (tx, run_ctx, spawner) = (self.tx.clone(), self.run_ctx.clone(), batch.spawner.clone());
         let owns = self.owns.clone();
+        let owns_narrow = self.owns_narrow.clone();
         let (id, item_id, name, batch_id) = (call.id.clone(), call.item.id.clone(), call.name.clone(), batch.id);
         let commit_check = self.team_commit_checker(id.clone());
         let agent = self.agent_name.clone();
@@ -5463,6 +5471,7 @@ impl Agent {
                 checks: &run_ctx.checks,
                 commit_check: commit_check.as_deref().map(|check| check as &(dyn Fn(&[edit::Preview]) -> Result<(), String> + Sync)),
                 owns: &owns,
+                owns_narrow: &owns_narrow,
             };
             let output =
                 catch_unwind(AssertUnwindSafe(|| tool.run(args, &cx))).unwrap_or_else(|_| error_output(format!("Tool `{name}` crashed.")));

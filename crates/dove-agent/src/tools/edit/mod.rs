@@ -262,7 +262,7 @@ impl Tool for EditTool {
             Ok(entries) => entries,
             Err(failure) => return refused(failure),
         };
-        if !cx.owns.is_empty()
+        if cx.has_owns()
             && let Err(message) = check_entries_ownership(cx, &entries)
         {
             return refused(outcome::Failure::new(outcome::kind::OWNERSHIP, message));
@@ -286,7 +286,7 @@ impl Tool for EditTool {
             }
             Err(failure) => return refused(failure),
         };
-        if !cx.owns.is_empty() {
+        if cx.has_owns() {
             for file in &staged {
                 if let Err(message) = cx.check_owns(&file.abs) {
                     return refused(outcome::Failure::new(outcome::kind::OWNERSHIP, message));

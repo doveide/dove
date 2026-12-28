@@ -54,6 +54,13 @@ pub trait SubagentSpawner: Sync {
     fn declined(&self, _tasks: &[TaskSpec]) -> Option<String> {
         None
     }
+
+    /// Active ownership scopes (`(primary, narrow)`) of currently running
+    /// non-isolated workers (excluding unadopted early agents of `call`),
+    /// so `task` can auto-isolate new tasks whose `owns` overlap them.
+    fn active_owns(&self, _call: &str) -> Vec<(Vec<String>, Vec<String>)> {
+        Vec::new()
+    }
 }
 
 /// A background agent `spawn_batch` started (or couldn't).

@@ -76,7 +76,7 @@ impl Tool for WriteTool {
             return util::err("`files` is a list of files, each {\"path\": …, \"content\": …}.");
         }
         let entries = entries(&args);
-        if !cx.owns.is_empty() {
+        if cx.has_owns() {
             for entry in &entries {
                 if let Some(path) = util::str_arg(entry, "path").map(str::trim).filter(|p| !p.is_empty())
                     && let Err(message) = cx.check_owns(&cx.resolve(path))

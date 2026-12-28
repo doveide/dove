@@ -352,6 +352,7 @@ proptest! {
             checks: &checks,
             commit_check: None,
             owns: &[],
+            owns_narrow: &[],
         };
         let tool = EditTool::default();
         let out = tool.run(

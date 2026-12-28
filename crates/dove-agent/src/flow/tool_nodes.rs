@@ -678,6 +678,7 @@ fn run_tool(run: &FlowRun, tool: &dyn Tool, args: Json, title: &str, item: &Item
         checks: &checks,
         commit_check: None,
         owns: &[],
+        owns_narrow: &[],
     };
     tool.run(args, &cx)
 }
