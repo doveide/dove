@@ -278,6 +278,28 @@ pub fn open_roots(cx: &App) -> Vec<PathBuf> {
     roots
 }
 
+/// Another hydrated [`Project`] entity open in any project window that
+/// satisfies `matches` (excluding `except`, if given).
+pub(crate) fn find_hydrated_project(
+    except: Option<EntityId>,
+    mut matches: impl FnMut(&Project) -> bool,
+    cx: &App,
+) -> Option<Entity<Project>> {
+    let shells = cx.try_global::<Shells>()?;
+    for (_, shell) in &shells.0 {
+        let Some(shell) = shell.upgrade() else { continue };
+        for open in shell.read(cx).projects.iter().flatten() {
+            if except.is_some_and(|id| open.project.entity_id() == id) {
+                continue;
+            }
+            if matches(open.project.read(cx)) {
+                return Some(open.project.clone());
+            }
+        }
+    }
+    None
+}
+
 /// What the projects draw over the shown workspace: the toasts (nothing
 /// `under_bar`).
 pub fn overlays(under_bar: bool, window: &Window, cx: &App) -> Vec<AnyElement> {
@@ -786,6 +808,7 @@ impl ProjectShell {
             cx.set_global(front);
         }
         let project = workspace.read(cx).project().clone();
+        crate::live_share::attach_project(&project, cx);
         let subscriptions = vec![
             cx.observe(&project, |this, _, cx| this.schedule_refresh(cx)),
             cx.subscribe_in(&project, window, |this, project, event: &ProjectEvent, window, cx| {
@@ -2921,5 +2944,346 @@ mod root_tests {
         assert_eq!(project_root(&link), root, "the symlink is the folder it leads to");
         assert!(!root.is_symlink());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod live_share_tests {
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::{px, size};
+
+    fn init_git_repo(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Dove Test"]);
+        run(&["config", "user.email", "dove@example.com"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "initial"]);
+        crate::workspace::dunce_canonical(dir)
+    }
+
+    fn init_test_app(cx: &mut gpui_kit::App) {
+        crate::settings::state::update(|stored| stored.first_run_done = true);
+        gpui_kit::init(cx);
+        crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+        crate::chrome::confirm::init(cx);
+        crate::agents::AgentStore::init(cx);
+        crate::panes::register(cx);
+        crate::live_share::init(cx);
+    }
+
+    fn shell_for(handle: gpui_kit::AnyWindowHandle, cx: &gpui_test::TestAppContext) -> gpui_kit::Entity<super::ProjectShell> {
+        cx.update(|cx| cx.global::<super::Shells>().0.iter().find(|(known, _)| *known == handle).and_then(|(_, shell)| shell.upgrade()))
+            .expect("the window is a project window")
+    }
+
+    /// Issue #950: Live Share prevents dehydration of its shared project (both
+    /// while starting and while active), lets unrelated projects dehydrate
+    /// normally via LRU across 4 open projects, and re-allows dehydration once
+    /// Live Share ends.
+    #[test]
+    fn live_share_prevents_dehydration_while_unrelated_projects_dehydrate() {
+        const CHILD: &str = "DOVE_LIVE_SHARE_DEHYDRATE_TEST_CHILD";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-ls-dehydrate-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "projects::live_share_tests::live_share_prevents_dehydration_while_unrelated_projects_dehydrate",
+                    "--nocapture",
+                ])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+        let home = PathBuf::from(home);
+        let [repo_0, repo_1, repo_2, repo_3] = ["repo-0", "repo-1", "repo-2", "repo-3"].map(|name| init_git_repo(&home.join(name)));
+
+        let cx = gpui_test::TestAppContext::single();
+        let handle = cx.update(|cx| {
+            init_test_app(cx);
+            super::open_window(super::OpenSet::new(repo_0.clone()), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows")
+        });
+        cx.run_until_parked();
+        let shell = shell_for(handle, &cx);
+
+        // Open repo_1 so we can check shared vs unrelated projects side by side.
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| shell.update(cx, |this, cx| this.open(repo_1.clone(), window, cx))).unwrap();
+        });
+        cx.run_until_parked();
+
+        let (ws_0, proj_0, ws_1) = cx.update(|cx| {
+            let shell = shell.read(cx);
+            let p0 = shell.projects[0].as_ref().unwrap();
+            let p1 = shell.projects[1].as_ref().unwrap();
+            (p0.workspace.clone(), p0.project.clone(), p1.workspace.clone())
+        });
+        let orig_proj_0_id = proj_0.entity_id();
+
+        // With Live Share off, both clean workspaces can dehydrate.
+        cx.update(|cx| {
+            assert!(ws_0.read(cx).can_dehydrate(cx), "clean project can dehydrate when Live Share is off");
+            assert!(ws_1.read(cx).can_dehydrate(cx));
+        });
+
+        // While Live Share is starting on repo_0, repo_0 cannot dehydrate while repo_1 still can.
+        cx.update(|cx| {
+            crate::live_share::install_test_starting(repo_0.clone(), &proj_0, dove_share::Role::Guest, cx);
+            assert!(!ws_0.read(cx).can_dehydrate(cx), "project must not dehydrate while Live Share is starting");
+            assert!(ws_1.read(cx).can_dehydrate(cx), "unrelated project can still dehydrate while Live Share is starting");
+        });
+
+        // While Live Share is active on repo_0, repo_0 cannot dehydrate while repo_1 still can.
+        let _session = cx.update(|cx| {
+            let session = crate::live_share::install_test_live(repo_0.clone(), &proj_0, cx);
+            assert!(!ws_0.read(cx).can_dehydrate(cx), "project must not dehydrate while Live Share is active");
+            assert!(ws_1.read(cx).can_dehydrate(cx), "unrelated project can still dehydrate while Live Share is active");
+            session
+        });
+        cx.run_until_parked();
+
+        // Opening repo_2 and repo_3 reaches 4 projects (> MAX_HYDRATED_PROJECTS = 3):
+        // repo_0 (shared) MUST stay hydrated while repo_1 (oldest non-shared idle project) dehydrates.
+        for repo in [&repo_2, &repo_3] {
+            cx.update(|cx| {
+                handle.update(cx, |_, window, cx| shell.update(cx, |this, cx| this.open(repo.clone(), window, cx))).unwrap();
+            });
+            cx.run_until_parked();
+        }
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            assert_eq!(shell.projects.iter().filter(|slot| slot.is_some()).count(), super::MAX_HYDRATED_PROJECTS);
+            assert!(shell.projects[0].is_some(), "Live Share project must stay hydrated during LRU dehydration");
+            assert!(shell.projects[1].is_none(), "oldest non-shared idle project should dehydrate instead");
+            assert!(shell.projects[2].is_some());
+            assert!(shell.projects[3].is_some());
+            assert_eq!(
+                crate::live_share::watched_project_id(cx),
+                Some(orig_proj_0_id),
+                "Live Share must still watch Project 0's original entity"
+            );
+        });
+
+        // Once Live Share ends, repo_0 can dehydrate again when repo_1 rehydrates.
+        cx.update(|cx| {
+            crate::live_share::stop(cx);
+            assert!(ws_0.read(cx).can_dehydrate(cx), "project can dehydrate again once Live Share ends");
+        });
+        cx.run_until_parked();
+        drop(ws_0);
+        drop(proj_0);
+        drop(ws_1);
+
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| shell.update(cx, |this, cx| this.activate(1, window, cx))).unwrap();
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            assert!(shell.projects[0].is_none(), "Project 0 dehydrates via LRU once Live Share has ended");
+            assert!(shell.projects[1].is_some());
+        });
+    }
+
+    /// Issue #950: a workspace opened on a subdirectory of the shared git repo
+    /// is protected from dehydration, and rehydrating a project via
+    /// `ensure_hydrated` automatically re-attaches Live Share's watcher as
+    /// defense-in-depth.
+    #[test]
+    fn rehydration_reattaches_live_share_and_subdirectory_repo_is_protected() {
+        const CHILD: &str = "DOVE_LIVE_SHARE_REHYDRATE_TEST_CHILD";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-ls-rehydrate-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "projects::live_share_tests::rehydration_reattaches_live_share_and_subdirectory_repo_is_protected",
+                    "--nocapture",
+                ])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+        let home = PathBuf::from(home);
+        let repo_0 = init_git_repo(&home.join("repo-0"));
+        let sub_0 = repo_0.join("subdir");
+        std::fs::create_dir_all(&sub_0).unwrap();
+        let repo_1 = init_git_repo(&home.join("repo-1"));
+
+        let cx = gpui_test::TestAppContext::single();
+        let handle = cx.update(|cx| {
+            init_test_app(cx);
+            super::open_window(super::OpenSet::new(sub_0.clone()), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows")
+        });
+        cx.run_until_parked();
+        let shell = shell_for(handle, &cx);
+
+        let (orig_proj_id, _session) = cx.update(|cx| {
+            let (ws, proj) = {
+                let open = shell.read(cx).projects[0].as_ref().unwrap();
+                (open.workspace.clone(), open.project.clone())
+            };
+            let session = crate::live_share::install_test_live(repo_0.clone(), &proj, cx);
+            assert!(!ws.read(cx).can_dehydrate(cx), "subdirectory workspace of the shared repo must not dehydrate");
+            (proj.entity_id(), session)
+        });
+        cx.run_until_parked();
+
+        // Switch away to repo_1 so PaneDeps no longer holds slot 0's Project,
+        // force-drop slot 0, and rehydrate via `ensure_hydrated`.
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| shell.update(cx, |this, cx| this.open(repo_1.clone(), window, cx))).unwrap();
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            shell.update(cx, |this, _| {
+                this.projects[0] = None;
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| shell.update(cx, |this, cx| this.ensure_hydrated(0, window, cx))).unwrap();
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let hydrated_id = shell.read(cx).projects[0].as_ref().unwrap().project.entity_id();
+            assert_ne!(hydrated_id, orig_proj_id, "rehydration builds a new Project entity");
+            assert_eq!(
+                crate::live_share::watched_project_id(cx),
+                Some(hydrated_id),
+                "rehydration re-attaches Live Share's watcher to the new Project entity"
+            );
+            crate::live_share::stop(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Issue #950: `Workspace::switch_folder` cleanly stops Live Share with a
+    /// user notice when no other open project holds the shared repo, or rebinds
+    /// Live Share's watcher to another open hydrated project that still holds it.
+    #[test]
+    fn switch_folder_ends_live_share_with_notice_or_rebinds_to_another_open_project() {
+        const CHILD: &str = "DOVE_LIVE_SHARE_SWITCH_FOLDER_TEST_CHILD";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-ls-switch-folder-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "projects::live_share_tests::switch_folder_ends_live_share_with_notice_or_rebinds_to_another_open_project",
+                    "--nocapture",
+                ])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+        let home = PathBuf::from(home);
+        let repo_a = init_git_repo(&home.join("repo-a"));
+        let repo_b = init_git_repo(&home.join("repo-b"));
+        let sub_a = repo_a.join("sub");
+        std::fs::create_dir_all(&sub_a).unwrap();
+
+        let cx = gpui_test::TestAppContext::single();
+        let win_1 = cx.update(|cx| {
+            init_test_app(cx);
+            super::open_window(super::OpenSet::new(repo_a.clone()), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows")
+        });
+        cx.run_until_parked();
+        let shell_1 = shell_for(win_1, &cx);
+
+        // 1. Single window holding Repo A: switching folder to Repo B ends Live Share
+        //    and delivers a clear notice to the user.
+        let (ws_1, proj_1) = cx.update(|cx| {
+            let open = shell_1.read(cx).projects[0].as_ref().unwrap();
+            (open.workspace.clone(), open.project.clone())
+        });
+        let _session_1 = cx.update(|cx| crate::live_share::install_test_live(repo_a.clone(), &proj_1, cx));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            win_1.update(cx, |_, window, cx| ws_1.update(cx, |ws, cx| ws.switch_folder(repo_b.clone(), window, cx))).unwrap();
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(!crate::live_share::is_on(cx), "switch_folder must end Live Share when no other project holds the old repo");
+            assert_eq!(crate::live_share::watched_project_id(cx), None);
+            let service = crate::live_share::service(cx).unwrap();
+            assert!(matches!(
+                service.read(cx).state(),
+                crate::live_share::State::Ended(reason) if reason.as_ref() == crate::live_share::FOLDER_SWITCHED_REASON
+            ));
+            let expected_notice = format!("Live Share: {}", crate::live_share::FOLDER_SWITCHED_REASON);
+            assert!(
+                proj_1.read(cx).notices().iter().any(|notice| notice.text.as_ref() == expected_notice),
+                "expected user notice `{expected_notice}`, got {:?}",
+                proj_1.read(cx).notices()
+            );
+        });
+
+        // 2. Two windows holding Repo A (win_1 at repo_a, win_2 at repo_a/sub):
+        //    switching win_1 away to Repo B rebinds Live Share cleanly to win_2 instead
+        //    of watching Repo B or dropping the session.
+        cx.update(|cx| {
+            win_1.update(cx, |_, window, cx| ws_1.update(cx, |ws, cx| ws.switch_folder(repo_a.clone(), window, cx))).unwrap();
+        });
+        cx.run_until_parked();
+        let win_2 = cx.update(|cx| {
+            super::open_window(super::OpenSet::new(sub_a.clone()), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows")
+        });
+        cx.run_until_parked();
+        let shell_2 = shell_for(win_2, &cx);
+        let proj_2_id = cx.update(|cx| shell_2.read(cx).projects[0].as_ref().unwrap().project.entity_id());
+
+        let _session_2 = cx.update(|cx| crate::live_share::install_test_live(repo_a.clone(), &proj_1, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| crate::live_share::watched_project_id(cx)), Some(proj_1.entity_id()));
+
+        cx.update(|cx| {
+            win_1.update(cx, |_, window, cx| ws_1.update(cx, |ws, cx| ws.switch_folder(repo_b.clone(), window, cx))).unwrap();
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(crate::live_share::is_on(cx), "Live Share stays active when another hydrated project holds the repo");
+            assert_eq!(
+                crate::live_share::watched_project_id(cx),
+                Some(proj_2_id),
+                "Live Share must rebind its watcher to the other project still holding Repo A"
+            );
+            crate::live_share::stop(cx);
+        });
+        cx.run_until_parked();
     }
 }
