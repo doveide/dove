@@ -216,7 +216,14 @@ impl WorkPublisher {
     }
 
     pub(crate) fn mark_delta_capable(&mut self, id: &str) {
-        self.delta_peers.insert(id.to_owned());
+        if self.peers.contains(id) {
+            self.delta_peers.insert(id.to_owned());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_delta_peer(&self, id: &str) -> bool {
+        self.delta_peers.contains(id)
     }
 
     pub(crate) fn all_peers_support_delta(&self) -> bool {

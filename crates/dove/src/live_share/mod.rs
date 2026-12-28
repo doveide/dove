@@ -146,6 +146,11 @@ pub(crate) struct Live {
     asking: Option<Asking>,
     /// Work that came before its sender was announced.
     early_work: HashMap<String, WorkState>,
+    /// Per-peer departure epoch incremented whenever a peer leaves (or is
+    /// dropped on reconnect), so in-flight async `Work`/`WorkDelta`/
+    /// `WorkResync` payloads enqueued before `PeerLeft` are discarded on
+    /// arrival instead of leaking into `early_work` or `delta_peers`.
+    peer_epochs: HashMap<String, u64>,
     /// Tracks `work_seq`, cached snapshot JSON, and peer delta capabilities so
     /// local edits broadcast compact deltas when every peer supports them.
     work_publisher: Arc<Mutex<work::WorkPublisher>>,
@@ -160,6 +165,8 @@ pub(crate) struct Live {
     /// team's version `seen_version`.
     conflicts: Vec<Overlap>,
     refreshing: bool,
+    /// The team changed while a conflict refresh ran: refresh again when it finishes.
+    refresh_again: bool,
     seen_version: u64,
     /// The last check's round trip to each teammate's agents.
     reached: HashMap<String, Option<Duration>>,
@@ -213,6 +220,13 @@ impl Mate {
 enum Incoming {
     Event(ShareEvent),
     Payload(PeerId, TeamPayload),
+    /// A work-sync payload (`Work`, `WorkDelta`, `WorkResync`) tagged with the
+    /// sender's departure epoch when it was queued for background decode.
+    WorkPayload {
+        from: PeerId,
+        epoch: u64,
+        payload: TeamPayload,
+    },
     /// The events stopped without an `Ended`.
     Closed,
 }
@@ -811,6 +825,14 @@ impl LiveShare {
         cx.notify();
     }
 
+    fn peer_epoch(&self, generation: u64, peer: &str) -> Option<u64> {
+        if generation != self.generation {
+            return None;
+        }
+        let State::On(live) = &self.state else { return None };
+        Some(live.peer_epoch(peer))
+    }
+
     fn on_event(&mut self, generation: u64, incoming: Incoming, cx: &mut Context<Self>) {
         if generation != self.generation {
             return;
@@ -822,6 +844,12 @@ impl LiveShare {
             Incoming::Closed => self.finish("The session ended.", NoticeLevel::Info, cx),
             Incoming::Event(event) => live.on_event(event, cx),
             Incoming::Payload(from, payload) => live.on_payload(from.as_str(), payload, cx),
+            Incoming::WorkPayload { from, epoch, payload } => {
+                if epoch != live.peer_epoch(from.as_str()) {
+                    return;
+                }
+                live.on_payload(from.as_str(), payload, cx);
+            }
         }
         cx.notify();
     }
@@ -939,6 +967,9 @@ impl LiveShare {
         }
         live.refreshing = false;
         live.conflicts = conflicts;
+        if std::mem::take(&mut live.refresh_again) {
+            live.refresh_conflicts(cx);
+        }
         cx.notify();
     }
 
@@ -989,15 +1020,34 @@ impl LiveShare {
 /// independent ordered channel so small `mail`, `agents`, `intent_*`, and
 /// `ping`/`pong` messages never head-of-line block behind a multi-megabyte
 /// `WorkState` JSON parse, while `work_delta` can never overtake its base
-/// `work` snapshot.
+/// `work` snapshot. Each work-sync item is stamped with the sender's current
+/// departure epoch so `PeerLeft` cleanly invalidates any in-flight decode.
 fn listen(session: &Session, generation: u64, cx: &mut Context<LiveShare>) {
-    let events = session.events();
-    let (work_tx, work_rx) = smol::channel::unbounded::<(PeerId, serde_json::Value)>();
+    listen_events(session.events(), generation, cx);
     cx.spawn(async move |this, cx| {
-        while let Ok((from, payload)) = work_rx.recv().await {
+        loop {
+            cx.background_executor().timer(TICK).await;
+            if !this.update(cx, |this, cx| this.tick(generation, cx)).unwrap_or(false) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+fn listen_events(events: smol::channel::Receiver<ShareEvent>, generation: u64, cx: &mut Context<LiveShare>) {
+    let (work_tx, work_rx) = smol::channel::unbounded::<(PeerId, u64, serde_json::Value)>();
+    cx.spawn(async move |this, cx| {
+        while let Ok((from, epoch, payload)) = work_rx.recv().await {
+            let Ok(Some(current_epoch)) = this.read_with(cx, |this, _| this.peer_epoch(generation, from.as_str())) else {
+                return;
+            };
+            if current_epoch != epoch {
+                continue;
+            }
             match cx.background_spawn(async move { serde_json::from_value::<TeamPayload>(payload) }).await {
                 Ok(payload) => {
-                    if this.update(cx, |this, cx| this.on_event(generation, Incoming::Payload(from, payload), cx)).is_err() {
+                    if this.update(cx, |this, cx| this.on_event(generation, Incoming::WorkPayload { from, epoch, payload }, cx)).is_err() {
                         return;
                     }
                 }
@@ -1013,7 +1063,10 @@ fn listen(session: &Session, generation: u64, cx: &mut Context<LiveShare>) {
             let incoming = match event {
                 ShareEvent::Payload { from, payload } => {
                     if matches!(payload.get("t").and_then(serde_json::Value::as_str), Some("work" | "work_delta" | "work_resync")) {
-                        let _ = work_tx.try_send((from, payload));
+                        let Ok(Some(epoch)) = this.read_with(cx, |this, _| this.peer_epoch(generation, from.as_str())) else {
+                            return;
+                        };
+                        let _ = work_tx.try_send((from, epoch, payload));
                         continue;
                     }
                     match cx.background_spawn(async move { serde_json::from_value::<TeamPayload>(payload) }).await {
@@ -1032,15 +1085,6 @@ fn listen(session: &Session, generation: u64, cx: &mut Context<LiveShare>) {
         }
         drop(work_tx);
         let _ = this.update(cx, |this, cx| this.on_event(generation, Incoming::Closed, cx));
-    })
-    .detach();
-    cx.spawn(async move |this, cx| {
-        loop {
-            cx.background_executor().timer(TICK).await;
-            if !this.update(cx, |this, cx| this.tick(generation, cx)).unwrap_or(false) {
-                break;
-            }
-        }
     })
     .detach();
 }
@@ -1072,6 +1116,7 @@ impl Live {
             requests: VecDeque::new(),
             asking: None,
             early_work: HashMap::new(),
+            peer_epochs: HashMap::new(),
             work_publisher: Arc::new(Mutex::new(work::WorkPublisher::seeded())),
             collecting: false,
             collect_again: false,
@@ -1079,6 +1124,7 @@ impl Live {
             work_error: None,
             conflicts: Vec::new(),
             refreshing: false,
+            refresh_again: false,
             seen_version: 0,
             reached: HashMap::new(),
             checked_at: None,
@@ -1247,14 +1293,24 @@ impl Live {
         }
     }
 
+    fn peer_epoch(&self, id: &str) -> u64 {
+        self.peer_epochs.get(id).copied().unwrap_or(0)
+    }
+
+    fn bump_peer_epoch(&mut self, id: &str) {
+        let entry = self.peer_epochs.entry(id.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
     /// `id` is no longer in the session: off the team and the bus.
     fn forget(&mut self, id: &str) -> Option<PeerInfo> {
-        let info = self.people.remove(id)?;
+        self.bump_peer_epoch(id);
         self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).peer_left(id);
-        self.persons.remove(id);
+        self.early_work.remove(id);
         self.links.remove(id);
         self.reached.remove(id);
-        self.early_work.remove(id);
+        let info = self.people.remove(id)?;
+        self.persons.remove(id);
         match (&self.bridge, &self.team) {
             (Some(bridge), _) => bridge.person_left(id),
             (None, Some(team)) => team.remove_person(id),
@@ -1287,6 +1343,9 @@ impl Live {
                 (None, None) => {}
             }
             if let (Some(team), Some(work)) = (&self.team, self.early_work.remove(&person.id)) {
+                if work.supports_delta {
+                    self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(&person.id);
+                }
                 team.set_work(&person.id, work);
             }
             self.persons.insert(person.id.clone(), person);
@@ -1295,36 +1354,36 @@ impl Live {
 
     fn on_payload(&mut self, from: &str, payload: TeamPayload, cx: &mut Context<LiveShare>) {
         match payload {
-            TeamPayload::Work(work) => {
-                if work.supports_delta {
+            TeamPayload::Work(work) => match &self.team {
+                Some(team) if self.persons.contains_key(from) => {
+                    if work.supports_delta {
+                        self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
+                    }
+                    team.set_work(from, work);
+                }
+                // Work goes on a stream of its own and can overtake the
+                // news of who sent it.
+                _ => store_early_work(&mut self.early_work, from, work),
+            },
+            TeamPayload::WorkDelta(delta) => match &self.team {
+                Some(team) if self.persons.contains_key(from) => {
                     self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
-                }
-                match &self.team {
-                    Some(team) if self.persons.contains_key(from) => team.set_work(from, work),
-                    // Work goes on a stream of its own and can overtake the
-                    // news of who sent it.
-                    _ => store_early_work(&mut self.early_work, from, work),
-                }
-            }
-            TeamPayload::WorkDelta(delta) => {
-                self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
-                match &self.team {
-                    Some(team) if self.persons.contains_key(from) => {
-                        if let DeltaOutcome::Gap { expected_seq } = team.apply_work_delta(from, delta) {
-                            self.session.send(Some(&PeerId::from(from)), work::work_resync_value(&WorkResyncRequest { expected_seq }));
-                        }
-                    }
-                    _ => {
-                        self.session.send(Some(&PeerId::from(from)), work::work_resync_value(&WorkResyncRequest { expected_seq: 0 }));
+                    if let DeltaOutcome::Gap { expected_seq } = team.apply_work_delta(from, delta) {
+                        self.session.send(Some(&PeerId::from(from)), work::work_resync_value(&WorkResyncRequest { expected_seq }));
                     }
                 }
-            }
+                _ => {
+                    self.session.send(Some(&PeerId::from(from)), work::work_resync_value(&WorkResyncRequest { expected_seq: 0 }));
+                }
+            },
             TeamPayload::WorkResync(_) => {
-                self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
-                self.resend_work(Some(PeerId::from(from)), cx);
+                if self.persons.contains_key(from) {
+                    self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
+                    self.resend_work(Some(PeerId::from(from)), cx);
+                }
             }
             payload => {
-                if matches!(payload, TeamPayload::IntentClaim(_) | TeamPayload::IntentRelease(_)) {
+                if self.persons.contains_key(from) && matches!(payload, TeamPayload::IntentClaim(_) | TeamPayload::IntentRelease(_)) {
                     self.work_publisher.lock().unwrap_or_else(PoisonError::into_inner).mark_delta_capable(from);
                 }
                 if let Some(bridge) = &self.bridge {
@@ -1382,9 +1441,11 @@ impl Live {
     fn refresh_conflicts(&mut self, cx: &mut Context<LiveShare>) {
         let Some(team) = self.team.clone() else { return };
         if self.refreshing {
+            self.refresh_again = true;
             return;
         }
         self.refreshing = true;
+        self.refresh_again = false;
         let generation = self.generation;
         let task = cx.background_spawn(async move { team.conflicts() });
         cx.spawn(async move |this, cx| {
@@ -1604,7 +1665,9 @@ pub(crate) fn watched_project_id(cx: &App) -> Option<EntityId> {
 
 #[cfg(test)]
 mod tests {
-    use dove_agent::team::wire::RepoIdentity;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dove_agent::team::wire::{ChangeKind, FileChange, FileText, RepoIdentity, WorkDelta};
     use dove_share::Network;
     use gpui_test::TestAppContext;
 
@@ -1682,6 +1745,64 @@ mod tests {
             assert_eq!(next_non_link_event(peer, Duration::from_secs(10)), ShareEvent::PeerJoined(guest.me().clone()));
         }
         guest
+    }
+
+    fn work_with_file(remote: &str, path: &str, base: &str, current: &str, seq: u64) -> WorkState {
+        WorkState {
+            repo: RepoIdentity { remotes: vec![remote.into()], root: Some("r00t".into()) },
+            branch: Some("main".into()),
+            head: format!("head-{seq}"),
+            default_ref: None,
+            base: None,
+            ahead: 0,
+            behind: 0,
+            files: vec![FileChange {
+                path: path.into(),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                base: Some(FileText::new(base.as_bytes())),
+                current: Some(FileText::new(current.as_bytes())),
+            }],
+            truncated: false,
+            at_ms: seq * 1000,
+            seq,
+            supports_delta: true,
+        }
+    }
+
+    fn test_live_share(tag: &str, cx: &TestAppContext) -> (Entity<LiveShare>, Arc<Team>, PathBuf, Session) {
+        static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("dove-live-share-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp dir");
+
+        let host_info = PeerInfo { id: PeerId::from(""), name: "Host".into(), version: "test".into() };
+        let session = Session::host(&Identity::generate(), host_info, Network::Local).expect("localhost host session");
+        let team = registry().open(&root);
+        team.set_me(session.me().id.as_str());
+
+        let service = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut live = Live::new(session.clone(), 1, root.clone(), None, None, cx);
+                live.team = Some(team.clone());
+                LiveShare { identity: None, state: State::On(Box::new(live)), generation: 1, join: None }
+            })
+        });
+        (service, team, root, session)
+    }
+
+    fn cleanup_live_share(service: &Entity<LiveShare>, root: &Path, session: &Session, cx: &TestAppContext) {
+        cx.update(|cx| {
+            service.update(cx, |this, cx| {
+                if let State::On(mut live) = std::mem::replace(&mut this.state, State::Off) {
+                    live.close(cx);
+                }
+            });
+        });
+        session.end();
+        registry().close(root);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2163,5 +2284,246 @@ mod tests {
         });
         cx.run_until_parked();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refresh_conflicts_retriggers_when_team_changes_mid_refresh() {
+        let cx = gpui_test::TestAppContext::single();
+        let (service, team, root, session) = test_live_share("refresh-again", &cx);
+
+        // Initial team state has no conflicts.
+        let base = "line0\nline1\nline2\n";
+        team.set_mine(work_with_file("github.com/doveide/dove", "src/api.rs", base, "mine0\nline1\nline2\n", 1));
+        team.upsert_person(Person { id: "peer-alice".into(), name: "Alice".into(), handle: "alice".into() });
+        team.set_work("peer-alice", work_with_file("github.com/doveide/dove", "src/api.rs", base, "line0\nline1\nalice2\n", 1));
+        let v1 = team.version();
+
+        // Simulate an in-flight conflict refresh started at `v1`.
+        cx.update(|cx| {
+            service.update(cx, |this, _| {
+                let State::On(live) = &mut this.state else { panic!("expected On") };
+                live.seen_version = v1;
+                live.refreshing = true;
+            });
+        });
+
+        // While the first refresh is still running, Alice changes line 0, creating a conflict (`v2`).
+        team.set_work("peer-alice", work_with_file("github.com/doveide/dove", "src/api.rs", base, "alice0\nline1\nline2\n", 2));
+        let v2 = team.version();
+        assert_ne!(v1, v2);
+
+        // `tick()` advances `seen_version` and records `refresh_again` instead of dropping the update.
+        cx.update(|cx| {
+            service.update(cx, |this, cx| {
+                assert!(this.tick(1, cx));
+                let State::On(live) = &this.state else { panic!("expected On") };
+                assert_eq!(live.seen_version, v2);
+                assert!(live.refreshing);
+                assert!(live.refresh_again);
+            });
+        });
+
+        // The first (stale) refresh returns empty conflicts; `refreshed()` immediately schedules a second refresh.
+        cx.update(|cx| {
+            service.update(cx, |this, cx| {
+                this.refreshed(1, Vec::new(), cx);
+                let State::On(live) = &this.state else { panic!("expected On") };
+                assert!(live.refreshing, "follow-up refresh must start immediately");
+                assert!(!live.refresh_again, "refresh_again flag must be cleared when starting follow-up");
+            });
+        });
+
+        cx.run_until_parked();
+
+        // The follow-up refresh completed with the fresh conflict and left the service idle.
+        cx.update(|cx| {
+            let State::On(live) = &service.read(cx).state else { panic!("expected On") };
+            assert!(!live.refreshing);
+            assert!(!live.refresh_again);
+            assert_eq!(live.conflicts.len(), 1, "stale conflicts must be replaced by follow-up refresh");
+            assert_eq!(live.conflicts[0].path, "src/api.rs");
+            assert_eq!(live.conflicts[0].person.id, "peer-alice");
+        });
+
+        // A subsequent tick with no team changes does not spuriously refresh again.
+        cx.update(|cx| {
+            service.update(cx, |this, cx| {
+                assert!(this.tick(1, cx));
+                let State::On(live) = &this.state else { panic!("expected On") };
+                assert!(!live.refreshing);
+                assert!(!live.refresh_again);
+            });
+        });
+
+        cleanup_live_share(&service, &root, &session, &cx);
+    }
+
+    #[test]
+    fn peer_left_drops_in_flight_work_without_leaking_early_work_or_delta_peers() {
+        let cx = gpui_test::TestAppContext::single();
+        let (service, team, root, session) = test_live_share("peer-left-work", &cx);
+
+        let peer_a = PeerInfo { id: PeerId::from("peer-a"), name: "Alice".into(), version: "test".into() };
+        let peer_b = PeerInfo { id: PeerId::from("peer-b"), name: "Bob".into(), version: "test".into() };
+        let peer_c = PeerInfo { id: PeerId::from("peer-c"), name: "Carol".into(), version: "test".into() };
+
+        // 1. Genuine pre-`PeerJoined` early work for an active peer still works and propagates
+        //    delta capability only once the peer actually joins.
+        let mut work_a = snapshot(1, 1000, "alice-v1");
+        work_a.supports_delta = true;
+        cx.update(|cx| {
+            service.update(cx, |this, cx| {
+                let epoch = this.peer_epoch(1, "peer-a").unwrap();
+                assert_eq!(epoch, 0);
+                this.on_event(1, Incoming::WorkPayload { from: peer_a.id.clone(), epoch, payload: TeamPayload::Work(work_a.clone()) }, cx);
+                let State::On(live) = &this.state else { panic!("expected On") };
+                assert!(live.early_work.contains_key("peer-a"));
+                assert!(!live.work_publisher.lock().unwrap().has_delta_peer("peer-a"));
+
+                this.on_event(1, Incoming::Event(ShareEvent::PeerJoined(peer_a.clone())), cx);
+                let State::On(live) = &this.state else { panic!("expected On") };
+                assert!(!live.early_work.contains_key("peer-a"));
+                assert!(live.work_publisher.lock().unwrap().has_delta_peer("peer-a"));
+            });
+        });
+        assert_eq!(
+            team.teammates().into_iter().find(|t| t.person.id == "peer-a").and_then(|t| t.work).map(|w| w.head.clone()),
+            Some("alice-v1".to_owned())
+        );
+
+        // 2. Peer B joins, enqueues a Work payload at epoch 0, then leaves before async decode finishes.
+        let mut work_b_old = snapshot(10, 5000, "bob-pre-leave");
+        work_b_old.supports_delta = true;
+        let delta_b_old = WorkDelta {
+            seq: 11,
+            base_seq: 10,
+            at_ms: 5100,
+            repo: RepoIdentity::default(),
+            head: "bob-pre-leave".into(),
+            upserted: Vec::new(),
+            removed: Vec::new(),
+        };
+        cx.update(|cx| {
+            service.update(cx, |this, cx| {
+                this.on_event(1, Incoming::Event(ShareEvent::PeerJoined(peer_b.clone())), cx);
+                let epoch_before_leave = this.peer_epoch(1, "peer-b").unwrap();
+                assert_eq!(epoch_before_leave, 0);
+
+                // PeerLeft arrives while Bob's Work/WorkDelta/WorkResync are still decoding.
+                this.on_event(1, Incoming::Event(ShareEvent::PeerLeft { peer: peer_b.id.clone(), reason: "left".into() }), cx);
+                assert_eq!(this.peer_epoch(1, "peer-b"), Some(1));
+
+                for stale in [
+                    TeamPayload::Work(work_b_old.clone()),
+                    TeamPayload::WorkDelta(delta_b_old.clone()),
+                    TeamPayload::WorkResync(WorkResyncRequest { expected_seq: 10 }),
+                ] {
+                    this.on_event(1, Incoming::WorkPayload { from: peer_b.id.clone(), epoch: epoch_before_leave, payload: stale }, cx);
+                }
+                let State::On(live) = &this.state else { panic!("expected On") };
+                assert!(!live.early_work.contains_key("peer-b"), "departed peer must never leak into early_work");
+                assert!(!live.work_publisher.lock().unwrap().has_delta_peer("peer-b"), "departed peer must never leak into delta_peers");
+                assert!(!live.people.contains_key("peer-b"));
+            });
+        });
+        assert!(team.teammates().into_iter().all(|t| t.person.id != "peer-b"));
+
+        // 3. If Peer B rejoins later, fresh epoch-1 early work applies cleanly, while a still-stale
+        //    epoch-0 snapshot (even with a higher seq) is rejected and cannot overwrite it.
+        let mut work_b_new = snapshot(1, 6000, "bob-rejoined");
+        work_b_new.supports_delta = true;
+        let mut work_b_very_stale = snapshot(999, 999_000, "bob-stale-epoch-0");
+        work_b_very_stale.supports_delta = true;
+        cx.update(|cx| {
+            service.update(cx, |this, cx| {
+                let rejoin_epoch = this.peer_epoch(1, "peer-b").unwrap();
+                assert_eq!(rejoin_epoch, 1);
+                this.on_event(
+                    1,
+                    Incoming::WorkPayload { from: peer_b.id.clone(), epoch: rejoin_epoch, payload: TeamPayload::Work(work_b_new.clone()) },
+                    cx,
+                );
+                this.on_event(1, Incoming::Event(ShareEvent::PeerJoined(peer_b.clone())), cx);
+                this.on_event(
+                    1,
+                    Incoming::WorkPayload { from: peer_b.id.clone(), epoch: 0, payload: TeamPayload::Work(work_b_very_stale) },
+                    cx,
+                );
+            });
+        });
+        assert_eq!(
+            team.teammates().into_iter().find(|t| t.person.id == "peer-b").and_then(|t| t.work).map(|w| w.head.clone()),
+            Some("bob-rejoined".to_owned())
+        );
+
+        // 4. Pre-join early work followed by PeerLeft before PeerJoined is also cleaned up completely.
+        let mut work_c = snapshot(1, 2000, "carol-early");
+        work_c.supports_delta = true;
+        cx.update(|cx| {
+            service.update(cx, |this, cx| {
+                let epoch = this.peer_epoch(1, "peer-c").unwrap();
+                this.on_event(1, Incoming::WorkPayload { from: peer_c.id.clone(), epoch, payload: TeamPayload::Work(work_c) }, cx);
+                let State::On(live) = &this.state else { panic!("expected On") };
+                assert!(live.early_work.contains_key("peer-c"));
+
+                this.on_event(1, Incoming::Event(ShareEvent::PeerLeft { peer: peer_c.id.clone(), reason: "aborted".into() }), cx);
+                let State::On(live) = &this.state else { panic!("expected On") };
+                assert!(!live.early_work.contains_key("peer-c"));
+                assert!(!live.work_publisher.lock().unwrap().has_delta_peer("peer-c"));
+                assert_eq!(live.peer_epoch("peer-c"), 1);
+            });
+        });
+
+        cleanup_live_share(&service, &root, &session, &cx);
+    }
+
+    #[test]
+    fn listen_events_channel_drops_queued_work_after_peer_left_and_keeps_active_early_work() {
+        let cx = gpui_test::TestAppContext::single();
+        let (service, team, root, session) = test_live_share("listen-peer-left", &cx);
+
+        let (tx, rx) = smol::channel::unbounded::<ShareEvent>();
+        cx.update(|cx| {
+            service.update(cx, |_, cx| {
+                listen_events(rx, 1, cx);
+            });
+        });
+
+        let peer_a = PeerInfo { id: PeerId::from("peer-a"), name: "Alice".into(), version: "test".into() };
+        let peer_b = PeerInfo { id: PeerId::from("peer-b"), name: "Bob".into(), version: "test".into() };
+
+        // Peer B joins, sends a Work payload, and immediately leaves while Work is queued on `work_tx`.
+        let mut work_b = snapshot(1, 1000, "bob-work");
+        work_b.supports_delta = true;
+        tx.try_send(ShareEvent::PeerJoined(peer_b.clone())).unwrap();
+        tx.try_send(ShareEvent::Payload { from: peer_b.id.clone(), payload: work::work_value(&work_b) }).unwrap();
+        tx.try_send(ShareEvent::PeerLeft { peer: peer_b.id.clone(), reason: "left".into() }).unwrap();
+
+        // Peer A sends Work before PeerJoined (genuine early work for an active peer).
+        let mut work_a = snapshot(1, 2000, "alice-early-work");
+        work_a.supports_delta = true;
+        tx.try_send(ShareEvent::Payload { from: peer_a.id.clone(), payload: work::work_value(&work_a) }).unwrap();
+        tx.try_send(ShareEvent::PeerJoined(peer_a.clone())).unwrap();
+
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let State::On(live) = &service.read(cx).state else { panic!("expected On") };
+            assert!(!live.early_work.contains_key("peer-b"), "Bob's queued Work must not leak into early_work");
+            assert!(!live.work_publisher.lock().unwrap().has_delta_peer("peer-b"), "Bob must not leak into delta_peers");
+            assert!(!live.people.contains_key("peer-b"));
+
+            assert!(!live.early_work.contains_key("peer-a"), "Alice's early Work must be drained on PeerJoined");
+            assert!(live.work_publisher.lock().unwrap().has_delta_peer("peer-a"));
+            assert!(live.people.contains_key("peer-a"));
+        });
+        assert!(team.teammates().into_iter().all(|t| t.person.id != "peer-b"));
+        assert_eq!(
+            team.teammates().into_iter().find(|t| t.person.id == "peer-a").and_then(|t| t.work).map(|w| w.head.clone()),
+            Some("alice-early-work".to_owned())
+        );
+
+        drop(tx);
+        cleanup_live_share(&service, &root, &session, &cx);
     }
 }

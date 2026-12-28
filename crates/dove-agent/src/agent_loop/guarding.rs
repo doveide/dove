@@ -24,7 +24,7 @@ use crate::{
     session::{Entry, EntryBody},
     team::{
         state::{IntentDecision, Team},
-        wire::{DEFAULT_INTENT_TTL_MS, IntentClaim, normalize_intent_path},
+        wire::{DEFAULT_INTENT_TTL_MS, IntentClaim, RepoIdentity, normalize_intent_path},
     },
     tools::{ToolCx, bash, edit, write},
 };
@@ -424,8 +424,10 @@ impl Agent {
                     PreviewLines::WholeFile => None,
                     PreviewLines::Range(start, end) => Some((start, end)),
                 };
+                let repo = team.repo_identity();
                 let claim = IntentClaim {
-                    repo_fingerprint: team.repo_fingerprint(),
+                    repo_fingerprint: repo.as_ref().map(RepoIdentity::fingerprint).unwrap_or_default(),
+                    repo,
                     path: rel,
                     line_range,
                     peer_id: team.me().unwrap_or_else(|| "local".to_owned()),

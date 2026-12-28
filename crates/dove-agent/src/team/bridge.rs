@@ -1336,6 +1336,7 @@ mod tests {
         let p = connected("intents");
         let claim_a = IntentClaim {
             repo_fingerprint: "remote:github.com/a/b".into(),
+            repo: None,
             path: "src/api.rs".into(),
             line_range: Some((10, 20)),
             peer_id: "a".into(),

@@ -513,9 +513,12 @@ fn a_pre_write_intent_claim_causes_deterministic_yield_then_proceeds_on_release(
     team.set_mine(work(Vec::new()));
     team.upsert_person(Person { id: "peer-alice".into(), name: "Alice".into(), handle: "alice".into() });
 
-    // Alice hasn't written a WorkState change yet (pure TOCTOU window), only broadcast a pre-write IntentClaim.
+    // Alice hasn't written a WorkState change yet (pure TOCTOU window), only broadcast a pre-write
+    // IntentClaim from her fork (`origin = alice/app`, `upstream = team/app`).
+    let alice_repo = RepoIdentity { remotes: vec!["github.com/alice/app".into(), "github.com/team/app".into()], root: None };
     let alice_claim = IntentClaim {
-        repo_fingerprint: team.repo_fingerprint(),
+        repo_fingerprint: alice_repo.fingerprint(),
+        repo: Some(alice_repo),
         path: "src/lib.rs".into(),
         line_range: Some((8, 15)),
         peer_id: "peer-alice".into(),
@@ -539,10 +542,15 @@ fn a_pre_write_intent_claim_causes_deterministic_yield_then_proceeds_on_release(
     assert!(correction.contains("Alice (@alice/Worker1, peer peer-alice)"), "{correction}");
     assert_eq!(std::fs::read_to_string(h.cwd.join("src/lib.rs")).unwrap(), base.replace("l10\n", "mine\n"));
 
-    // Local agent broadcast its own IntentClaim before mutating and IntentRelease right after finishing.
+    // Local agent broadcast its own IntentClaim (including full RepoIdentity) before mutating
+    // and IntentRelease right after finishing.
     let sent = outbound.lock().unwrap();
     assert!(
-        sent.iter().any(|p| matches!(p, TeamPayload::IntentClaim(c) if c.path == "src/lib.rs" && c.line_range == Some((10, 11)))),
+        sent.iter().any(|p| matches!(
+            p,
+            TeamPayload::IntentClaim(c)
+                if c.path == "src/lib.rs" && c.line_range == Some((10, 11)) && c.repo == team.repo_identity()
+        )),
         "{sent:?}"
     );
     assert!(sent.iter().any(|p| matches!(p, TeamPayload::IntentRelease(r) if r.path == "src/lib.rs")), "{sent:?}");
@@ -789,6 +797,7 @@ fn concurrent_root_tasks_broadcast_distinct_intent_agents_and_arbitrate_locally(
     remote_team.record_remote_claim(suffixed_claim.clone());
     let bob_claim = IntentClaim {
         repo_fingerprint: suffixed_claim.repo_fingerprint.clone(),
+        repo: suffixed_claim.repo.clone(),
         path: "src/lib.rs".into(),
         line_range: Some((10, 11)),
         peer_id: "peer-bob".into(),

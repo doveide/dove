@@ -18,7 +18,8 @@ use super::{
     bridge::Link,
     predict::{ConflictSpan, Region, conflicts_detailed},
     wire::{
-        AgentInfo, ChangeKind, FileChange, FileText, IntentClaim, IntentRelease, TeamPayload, WorkDelta, WorkState, normalize_intent_path,
+        AgentInfo, ChangeKind, FileChange, FileText, IntentClaim, IntentRelease, RepoIdentity, TeamPayload, WorkDelta, WorkState,
+        normalize_intent_path,
     },
 };
 use crate::tools::util::canonical_key;
@@ -94,6 +95,37 @@ struct IntentLedger {
     local: Vec<StoredIntent>,
 }
 
+struct RepoLookup<'a> {
+    me: Option<&'a str>,
+    mine: Option<&'a WorkState>,
+    people: &'a BTreeMap<String, Teammate>,
+}
+
+impl<'a> RepoLookup<'a> {
+    fn resolve<'b>(&'a self, claim: &'b IntentClaim) -> Option<&'b RepoIdentity>
+    where
+        'a: 'b,
+    {
+        if let Some(repo) = claim.repo.as_ref() {
+            return Some(repo);
+        }
+        if claim.repo_fingerprint.is_empty() {
+            return None;
+        }
+        if self.me == Some(claim.peer_id.as_str())
+            && let Some(mine) = self.mine
+            && mine.repo.matches_fingerprint(&claim.repo_fingerprint)
+        {
+            return Some(&mine.repo);
+        }
+        self.people
+            .get(&claim.peer_id)
+            .and_then(|teammate| teammate.work.as_deref())
+            .map(|work| &work.repo)
+            .filter(|repo| repo.matches_fingerprint(&claim.repo_fingerprint))
+    }
+}
+
 impl IntentLedger {
     fn is_expired(entry: &StoredIntent, now: Instant) -> bool {
         now.saturating_duration_since(entry.recorded_at) >= Duration::from_millis(entry.claim.ttl_ms)
@@ -166,8 +198,9 @@ impl IntentLedger {
 
     /// Active overlapping claims from other agents/peers that strictly beat `claim`,
     /// sorted in canonical priority order `(seq, peer_id, agent)`.
-    fn conflicts_for(&mut self, claim: &IntentClaim, now: Instant) -> Vec<IntentClaim> {
+    fn conflicts_for(&mut self, claim: &IntentClaim, now: Instant, repos: &RepoLookup<'_>) -> Vec<IntentClaim> {
         self.prune(now);
+        let claim_repo = repos.resolve(claim);
         let mut conflicts: Vec<IntentClaim> = self
             .remote
             .iter()
@@ -175,7 +208,9 @@ impl IntentLedger {
             .filter(|entry| {
                 // Ignore the same claimant's own prior claim record.
                 let same_claimant = entry.claim.peer_id == claim.peer_id && entry.claim.agent == claim.agent;
-                !same_claimant && entry.claim.overlaps(claim) && entry.claim.beats(claim)
+                !same_claimant
+                    && entry.claim.overlaps_with_repos(repos.resolve(&entry.claim), claim, claim_repo)
+                    && entry.claim.beats(claim)
             })
             .map(|entry| entry.claim.clone())
             .collect();
@@ -183,8 +218,8 @@ impl IntentLedger {
         conflicts
     }
 
-    fn arbitrate(&mut self, claim: &IntentClaim, now: Instant) -> IntentDecision {
-        let mut conflicts = self.conflicts_for(claim, now);
+    fn arbitrate(&mut self, claim: &IntentClaim, now: Instant, repos: &RepoLookup<'_>) -> IntentDecision {
+        let mut conflicts = self.conflicts_for(claim, now, repos);
         if conflicts.is_empty() { IntentDecision::Proceed } else { IntentDecision::Yield { winner: conflicts.remove(0) } }
     }
 
@@ -284,6 +319,12 @@ impl Team {
     /// Stable repository fingerprint for [`IntentClaim`] matching.
     pub fn repo_fingerprint(&self) -> String {
         self.mine().map(|mine| mine.repo.fingerprint()).unwrap_or_default()
+    }
+
+    /// Full repository identity for [`IntentClaim`] matching, when local work
+    /// has been collected and identifies a repository.
+    pub fn repo_identity(&self) -> Option<RepoIdentity> {
+        self.mine().map(|mine| mine.repo.clone()).filter(|repo| !repo.is_empty())
     }
 
     /// This dove's own work, as last collected.
@@ -450,11 +491,13 @@ impl Team {
         let now = Instant::now();
         let (decision, inserted, link) = {
             let mut inner = self.lock();
-            match inner.intents.arbitrate(&claim, now) {
+            let Inner { me, mine, people, link, intents, .. } = &mut *inner;
+            let repos = RepoLookup { me: me.as_deref(), mine: mine.as_deref(), people };
+            match intents.arbitrate(&claim, now, &repos) {
                 IntentDecision::Yield { winner } => (IntentDecision::Yield { winner }, false, None),
                 IntentDecision::Proceed => {
-                    let inserted = inner.intents.record_local(claim.clone(), now);
-                    let link = inserted.then(|| inner.link.clone()).flatten();
+                    let inserted = intents.record_local(claim.clone(), now);
+                    let link = inserted.then(|| link.clone()).flatten();
                     (IntentDecision::Proceed, inserted, link)
                 }
             }
@@ -471,13 +514,19 @@ impl Team {
     /// Read-only deterministic arbitration of `claim` against all active
     /// overlapping intents (pruning expired claims first).
     pub fn arbitrate_intent(&self, claim: &IntentClaim) -> IntentDecision {
-        self.lock().intents.arbitrate(claim, Instant::now())
+        let mut inner = self.lock();
+        let Inner { me, mine, people, intents, .. } = &mut *inner;
+        let repos = RepoLookup { me: me.as_deref(), mine: mine.as_deref(), people };
+        intents.arbitrate(claim, Instant::now(), &repos)
     }
 
     /// All active overlapping intents that strictly beat `claim`, ordered by
     /// canonical winner priority `(seq, peer_id, agent)`.
     pub fn intent_conflicts(&self, claim: &IntentClaim) -> Vec<IntentClaim> {
-        self.lock().intents.conflicts_for(claim, Instant::now())
+        let mut inner = self.lock();
+        let Inner { me, mine, people, intents, .. } = &mut *inner;
+        let repos = RepoLookup { me: me.as_deref(), mine: mine.as_deref(), people };
+        intents.conflicts_for(claim, Instant::now(), &repos)
     }
 
     /// Release a local [`IntentClaim`] and broadcast [`TeamPayload::IntentRelease`]
@@ -1404,6 +1453,7 @@ mod tests {
     fn claim(peer: &str, agent: &str, seq: u64, range: Option<(usize, usize)>, ttl_ms: u64) -> IntentClaim {
         IntentClaim {
             repo_fingerprint: "remote:github.com/a/b".into(),
+            repo: None,
             path: "src/api.rs".into(),
             line_range: range,
             peer_id: peer.into(),
@@ -1490,5 +1540,89 @@ mod tests {
         team.release_local_intent(&flock.to_release());
         team.release_local_intent(&flock_next.to_release());
         assert_eq!(team.acquire_local_intent(flock_2), IntentDecision::Proceed);
+    }
+
+    #[test]
+    fn intent_ledger_matches_fork_upstream_local_only_and_legacy_peer_work_state() {
+        let team = Team::new(PathBuf::from("repo"));
+        team.set_me("peer-bob");
+        let bob_repo = RepoIdentity { remotes: vec!["github.com/doveide/dove".into()], root: Some("root-sha".into()) };
+        let mut bob_work = work("github.com/doveide/dove", Vec::new());
+        bob_work.repo = bob_repo.clone();
+        team.set_mine(bob_work);
+
+        // Alice is on a fork (`origin = alice/dove`, `upstream = doveide/dove`).
+        let alice_repo = RepoIdentity {
+            remotes: vec!["github.com/alice/dove".into(), "github.com/doveide/dove".into()],
+            root: Some("shallow-graft".into()),
+        };
+        let alice_claim = IntentClaim {
+            repo_fingerprint: alice_repo.fingerprint(),
+            repo: Some(alice_repo),
+            path: "src/api.rs".into(),
+            line_range: Some((10, 20)),
+            peer_id: "peer-alice".into(),
+            agent: "Worker1".into(),
+            seq: 1,
+            ttl_ms: 10_000,
+        };
+        team.record_remote_claim(alice_claim.clone());
+
+        let bob_claim = IntentClaim {
+            repo_fingerprint: team.repo_fingerprint(),
+            repo: team.repo_identity(),
+            path: "src/api.rs".into(),
+            line_range: Some((15, 25)),
+            peer_id: "peer-bob".into(),
+            agent: "Flock".into(),
+            seq: 5,
+            ttl_ms: 10_000,
+        };
+        assert_eq!(team.acquire_local_intent(bob_claim.clone()), IntentDecision::Yield { winner: alice_claim.clone() });
+        team.release_remote_claim(&alice_claim.to_release());
+
+        // Carol is a local-only clone (no remotes, matching root commit).
+        let carol_repo = RepoIdentity { remotes: Vec::new(), root: Some("root-sha".into()) };
+        let carol_claim = IntentClaim {
+            repo_fingerprint: carol_repo.fingerprint(),
+            repo: Some(carol_repo),
+            peer_id: "peer-carol".into(),
+            seq: 2,
+            ..alice_claim.clone()
+        };
+        team.record_remote_claim(carol_claim.clone());
+        assert_eq!(team.acquire_local_intent(bob_claim.clone()), IntentDecision::Yield { winner: carol_claim.clone() });
+        team.release_remote_claim(&carol_claim.to_release());
+
+        // Legacy Dave sends a `repo: None` claim with only his fork's `origin` fingerprint,
+        // while his `WorkState` carries both `origin` and `upstream` remotes.
+        team.upsert_person(Person { id: "peer-dave".into(), name: "Dave".into(), handle: "dave".into() });
+        let mut dave_work = work("github.com/dave/dove", Vec::new());
+        dave_work.repo =
+            RepoIdentity { remotes: vec!["github.com/dave/dove".into(), "github.com/doveide/dove".into()], root: Some("root-sha".into()) };
+        team.set_work("peer-dave", dave_work);
+        let legacy_dave_claim = IntentClaim {
+            repo_fingerprint: "remote:github.com/dave/dove".into(),
+            repo: None,
+            peer_id: "peer-dave".into(),
+            seq: 3,
+            ..alice_claim.clone()
+        };
+        team.record_remote_claim(legacy_dave_claim.clone());
+        assert_eq!(team.acquire_local_intent(bob_claim.clone()), IntentDecision::Yield { winner: legacy_dave_claim.clone() });
+        team.release_remote_claim(&legacy_dave_claim.to_release());
+
+        // Eve is in an unrelated repository: Bob must proceed without yielding.
+        let eve_repo = RepoIdentity { remotes: vec!["github.com/other/repo".into()], root: Some("other-root".into()) };
+        let eve_claim = IntentClaim {
+            repo_fingerprint: eve_repo.fingerprint(),
+            repo: Some(eve_repo),
+            peer_id: "peer-eve".into(),
+            seq: 1,
+            ..alice_claim
+        };
+        team.record_remote_claim(eve_claim);
+        assert_eq!(team.acquire_local_intent(bob_claim.clone()), IntentDecision::Proceed);
+        team.release_local_intent(&bob_claim.to_release());
     }
 }

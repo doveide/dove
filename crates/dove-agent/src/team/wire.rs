@@ -204,6 +204,11 @@ pub fn normalize_intent_path(path: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentClaim {
     pub repo_fingerprint: String,
+    /// Full repository identity for [`RepoIdentity::same_repo`] matching across
+    /// fork/upstream clones and remote-vs-local-only clones (`None` when
+    /// omitted by an older peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoIdentity>,
     pub path: String,
     #[serde(default)]
     pub line_range: Option<(usize, usize)>,
@@ -225,13 +230,26 @@ impl IntentClaim {
         self.priority_key() < other.priority_key()
     }
 
+    /// Whether `self` and `other` identify the same known repository, using
+    /// caller-resolved repository identities when available and falling back
+    /// to each claim's legacy `repo_fingerprint` when a peer omitted `repo`.
+    ///
+    /// Fails closed when either side has no known repository identity.
+    pub fn same_repo_with(&self, self_repo: Option<&RepoIdentity>, other: &IntentClaim, other_repo: Option<&RepoIdentity>) -> bool {
+        match (self_repo, other_repo) {
+            (Some(a), Some(b)) => a.same_repo(b),
+            (Some(repo), None) => repo.matches_fingerprint(&other.repo_fingerprint),
+            (None, Some(repo)) => repo.matches_fingerprint(&self.repo_fingerprint),
+            (None, None) => !self.repo_fingerprint.is_empty() && self.repo_fingerprint == other.repo_fingerprint,
+        }
+    }
+
     /// Whether `self` and `other` target the same known repository, normalized
     /// file path, and overlapping line range (`None` overlaps all lines;
-    /// `Some((a, b))` overlaps `Some((c, d))` iff `a < d && c < b`).
-    ///
-    /// Fails closed when either `repo_fingerprint` is empty.
-    pub fn overlaps(&self, other: &IntentClaim) -> bool {
-        if self.repo_fingerprint.is_empty() || self.repo_fingerprint != other.repo_fingerprint {
+    /// `Some((a, b))` overlaps `Some((c, d))` iff `a < d && c < b`), using
+    /// caller-resolved repository identities when available.
+    pub fn overlaps_with_repos(&self, self_repo: Option<&RepoIdentity>, other: &IntentClaim, other_repo: Option<&RepoIdentity>) -> bool {
+        if !self.same_repo_with(self_repo, other, other_repo) {
             return false;
         }
         if normalize_intent_path(&self.path) != normalize_intent_path(&other.path) {
@@ -241,6 +259,17 @@ impl IntentClaim {
             (None, _) | (_, None) => true,
             (Some((a, b)), Some((c, d))) => a < d && c < b,
         }
+    }
+
+    /// Whether `self` and `other` target the same known repository, normalized
+    /// file path, and overlapping line range (`None` overlaps all lines;
+    /// `Some((a, b))` overlaps `Some((c, d))` iff `a < d && c < b`).
+    ///
+    /// Uses [`RepoIdentity::same_repo`] when `repo` is present, remaining
+    /// wire-compatible with older peers that only send `repo_fingerprint`.
+    /// Fails closed when either side has no known repository identity.
+    pub fn overlaps(&self, other: &IntentClaim) -> bool {
+        self.overlaps_with_repos(self.repo.as_ref(), other, other.repo.as_ref())
     }
 
     /// Build the matching [`IntentRelease`] for this claim.
@@ -269,17 +298,34 @@ pub struct RepoIdentity {
 }
 
 impl RepoIdentity {
+    /// Whether neither a non-empty remote nor a non-empty root commit is known.
+    pub fn is_empty(&self) -> bool {
+        !self.remotes.iter().any(|remote| !remote.is_empty()) && !self.root.as_deref().is_some_and(|root| !root.is_empty())
+    }
+
     /// Whether two doves work in the same repository: a remote in common,
     /// else the same root commit.
     pub fn same_repo(&self, other: &RepoIdentity) -> bool {
-        if self.remotes.iter().any(|remote| other.remotes.contains(remote)) {
+        if self.remotes.iter().any(|remote| !remote.is_empty() && other.remotes.contains(remote)) {
             return true;
         }
-        self.root.is_some() && self.root == other.root
+        self.root.as_deref().is_some_and(|root| !root.is_empty()) && self.root == other.root
     }
 
-    /// Stable repository fingerprint comparable across clones for intent
-    /// matching. Aligns precedence with [`Self::same_repo`]: prefers the
+    /// Whether a legacy [`IntentClaim::repo_fingerprint`] (`remote:<url>` or
+    /// `root:<sha>`) identifies this same repository.
+    pub fn matches_fingerprint(&self, fingerprint: &str) -> bool {
+        if let Some(remote) = fingerprint.strip_prefix("remote:") {
+            return !remote.is_empty() && self.remotes.iter().any(|r| r == remote);
+        }
+        if let Some(root) = fingerprint.strip_prefix("root:") {
+            return !root.is_empty() && self.root.as_deref() == Some(root);
+        }
+        false
+    }
+
+    /// Primary repository fingerprint kept for wire compatibility with older
+    /// doves that only compare [`IntentClaim::repo_fingerprint`]. Prefers the
     /// primary normalized remote (`origin` / first non-empty remote) so
     /// shallow clones and full clones of the same remote match, falling back
     /// to the root commit only when no remote is configured.
@@ -713,6 +759,7 @@ mod tests {
     fn intent_claim_total_order_and_line_range_overlap() {
         let make = |seq, peer: &str, agent: &str, path: &str, range| IntentClaim {
             repo_fingerprint: "remote:github.com/doveide/dove".into(),
+            repo: None,
             path: path.into(),
             line_range: range,
             peer_id: peer.into(),
@@ -768,6 +815,7 @@ mod tests {
     fn intent_claim_empty_repo_fingerprint_fails_closed() {
         let empty_a = IntentClaim {
             repo_fingerprint: String::new(),
+            repo: None,
             path: "src/api.rs".into(),
             line_range: None,
             peer_id: "peer-a".into(),
@@ -780,6 +828,16 @@ mod tests {
         assert!(!empty_a.overlaps(&empty_b), "empty repo fingerprints must fail closed and never overlap");
         assert!(!empty_a.overlaps(&non_empty));
         assert!(!non_empty.overlaps(&empty_a));
+
+        // Empty `RepoIdentity` (including empty string entries) also fails closed.
+        let empty_repo_a = IntentClaim {
+            repo_fingerprint: "remote:github.com/a/b".into(),
+            repo: Some(RepoIdentity { remotes: vec![String::new()], root: Some(String::new()) }),
+            ..empty_a.clone()
+        };
+        let empty_repo_b = IntentClaim { peer_id: "peer-b".into(), ..empty_repo_a.clone() };
+        assert!(!empty_repo_a.overlaps(&empty_repo_b));
+        assert!(!empty_repo_a.overlaps(&non_empty));
     }
 
     #[test]
@@ -791,6 +849,7 @@ mod tests {
 
         let claim_full = IntentClaim {
             repo_fingerprint: full.fingerprint(),
+            repo: Some(full),
             path: "src/lib.rs".into(),
             line_range: Some((10, 20)),
             peer_id: "peer-a".into(),
@@ -798,12 +857,90 @@ mod tests {
             seq: 1,
             ttl_ms: DEFAULT_INTENT_TTL_MS,
         };
-        let claim_shallow = IntentClaim { repo_fingerprint: shallow.fingerprint(), peer_id: "peer-b".into(), ..claim_full.clone() };
+        let claim_shallow =
+            IntentClaim { repo_fingerprint: shallow.fingerprint(), repo: Some(shallow), peer_id: "peer-b".into(), ..claim_full.clone() };
         assert!(claim_full.overlaps(&claim_shallow));
 
         // Local-only repo with no remotes falls back to root commit; empty identity yields "".
         let local_only = RepoIdentity { remotes: Vec::new(), root: Some("local-root".into()) };
         assert_eq!(local_only.fingerprint(), "root:local-root");
         assert_eq!(RepoIdentity::default().fingerprint(), "");
+    }
+
+    #[test]
+    fn intent_claim_matches_fork_upstream_local_only_and_legacy_wire_format() {
+        let claim_for = |peer: &str, repo: RepoIdentity| IntentClaim {
+            repo_fingerprint: repo.fingerprint(),
+            repo: Some(repo),
+            path: "src/api.rs".into(),
+            line_range: Some((10, 20)),
+            peer_id: peer.into(),
+            agent: "Flock".into(),
+            seq: 1,
+            ttl_ms: DEFAULT_INTENT_TTL_MS,
+        };
+
+        // Fork (`origin = alice/dove`, `upstream = doveide/dove`) vs upstream (`origin = doveide/dove`),
+        // even with a different shallow root commit.
+        let fork =
+            RepoIdentity { remotes: vec!["github.com/alice/dove".into(), "github.com/doveide/dove".into()], root: Some("root-1".into()) };
+        let upstream_shallow = RepoIdentity { remotes: vec!["github.com/doveide/dove".into()], root: Some("shallow-graft".into()) };
+        let alice_fork = claim_for("peer-alice", fork.clone());
+        let bob_upstream = claim_for("peer-bob", upstream_shallow);
+        assert_ne!(alice_fork.repo_fingerprint, bob_upstream.repo_fingerprint);
+        assert!(alice_fork.overlaps(&bob_upstream));
+        assert!(bob_upstream.overlaps(&alice_fork));
+
+        // Remote clone vs local-only clone matching via `root`.
+        let local_only = RepoIdentity { remotes: Vec::new(), root: Some("root-1".into()) };
+        let carol_local = claim_for("peer-carol", local_only);
+        assert_ne!(alice_fork.repo_fingerprint, carol_local.repo_fingerprint);
+        assert!(alice_fork.overlaps(&carol_local));
+        assert!(carol_local.overlaps(&alice_fork));
+
+        // Two forks without a shared remote still match via `root`.
+        let other_fork = RepoIdentity { remotes: vec!["github.com/dave/dove".into()], root: Some("root-1".into()) };
+        let dave_fork = claim_for("peer-dave", other_fork);
+        assert!(alice_fork.overlaps(&dave_fork));
+
+        // Distinct unrelated repository does not overlap.
+        let unrelated = RepoIdentity { remotes: vec!["github.com/other/repo".into()], root: Some("root-other".into()) };
+        let eve_other = claim_for("peer-eve", unrelated);
+        assert!(!alice_fork.overlaps(&eve_other));
+        assert!(!eve_other.overlaps(&alice_fork));
+        assert!(!carol_local.overlaps(&eve_other));
+
+        // Legacy peer JSON omitting `repo` deserializes cleanly (`repo: None`) and stays interoperable.
+        let legacy_upstream_json = serde_json::json!({
+            "t": "intent_claim",
+            "repo_fingerprint": "remote:github.com/doveide/dove",
+            "path": "src/api.rs",
+            "line_range": [12, 18],
+            "peer_id": "peer-legacy",
+            "agent": "Worker1",
+            "seq": 1,
+            "ttl_ms": 15000
+        });
+        let TeamPayload::IntentClaim(legacy_upstream) = serde_json::from_value(legacy_upstream_json).unwrap() else {
+            panic!("expected IntentClaim");
+        };
+        assert_eq!(legacy_upstream.repo, None);
+        let reencoded = serde_json::to_string(&TeamPayload::IntentClaim(legacy_upstream.clone())).unwrap();
+        assert!(!reencoded.contains("\"repo\":"), "{reencoded}");
+        // Fork claim overlaps legacy upstream-only claim in both directions.
+        assert!(alice_fork.overlaps(&legacy_upstream));
+        assert!(legacy_upstream.overlaps(&alice_fork));
+        assert!(!eve_other.overlaps(&legacy_upstream));
+
+        // Legacy local-only (`root:root-1`) overlaps remote clone with matching root.
+        let legacy_local = IntentClaim { repo_fingerprint: "root:root-1".into(), ..legacy_upstream.clone() };
+        assert!(alice_fork.overlaps(&legacy_local));
+        assert!(legacy_local.overlaps(&alice_fork));
+        assert!(!eve_other.overlaps(&legacy_local));
+
+        // New claim round-trips cleanly with `repo` serialized alongside `repo_fingerprint`.
+        let encoded = serde_json::to_value(TeamPayload::IntentClaim(alice_fork.clone())).unwrap();
+        assert_eq!(encoded["repo_fingerprint"], "remote:github.com/alice/dove");
+        assert_eq!(serde_json::from_value::<TeamPayload>(encoded).unwrap(), TeamPayload::IntentClaim(alice_fork));
     }
 }
