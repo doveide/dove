@@ -1340,6 +1340,10 @@ struct Run {
     /// A team run whose store is a stand-in until the first local run's
     /// comes.
     adopt: bool,
+    /// Conductor-mode flow run: its root runs no entry model and drops
+    /// `Inbox::Flock`, so its root seat is hidden from Live Share and
+    /// cross-run lead resolution while its spawned workers stay visible.
+    conductor: bool,
     /// Monotone contract-superseding ledger for bounded A2A contract digests.
     contracts: super::mailbox_policy::ContractLedger,
     /// What it is working on, for the other tasks of its project.
@@ -1517,6 +1521,7 @@ impl Hub {
             team: false,
             team_root: None,
             adopt: false,
+            conductor: false,
             contracts,
             work: Work::default(),
             posts,
@@ -1806,6 +1811,7 @@ impl Hub {
             team: true,
             team_root: Some(root),
             adopt,
+            conductor: false,
             contracts: Default::default(),
             work: Work::default(),
             posts: false,
@@ -1865,14 +1871,14 @@ impl Hub {
         })
     }
 
-    /// A line for every local lead's next briefing in the repository at `root`.
-    /// It wakes nobody: an idle lead sees it with its next turn.
+    /// A line for every answerable local lead's next briefing in the repository
+    /// at `root`. It wakes nobody: an idle lead sees it with its next turn.
     pub fn notice(&self, root: &Path, text: &str) {
         let root = canonical_key(root);
         let safe = sanitize_notice_text(text);
         let block = format!("<flock-briefing>\nLive Share: {safe}\n</flock-briefing>");
         let mut st = self.lock();
-        for run in st.runs.values_mut().filter(|run| !run.team && !run.side_thread && run.matches_repo(&root)) {
+        for run in st.runs.values_mut().filter(|run| !run.team && !run.side_thread && !run.conductor && run.matches_repo(&root)) {
             run.notice = Some(match run.notice.take() {
                 Some(earlier) => format!("{earlier}\n{block}"),
                 None => block.clone(),
@@ -1880,9 +1886,10 @@ impl Hub {
         }
     }
 
-    /// Every live local agent (not teammates') in the repository at `root`, as
-    /// teammates see them, by run and age. Releases the hub mutex before
-    /// querying SQLite so `saved_agents` never stalls other threads.
+    /// Every live answerable local agent (not teammates', and not unanswerable
+    /// Conductor-mode root seats) in the repository at `root`, as teammates see
+    /// them, by run and age. Releases the hub mutex before querying SQLite so
+    /// `saved_agents` never stalls other threads.
     pub fn local_agents(&self, root: &Path) -> Vec<AgentInfo> {
         struct SeatSnap {
             name: Arc<str>,
@@ -1914,7 +1921,7 @@ impl Hub {
                     let seats = st
                         .members(key)
                         .into_iter()
-                        .filter(|member| st.live(*member))
+                        .filter(|member| st.live(*member) && !st.is_conductor_root(&st.seats[member]))
                         .map(|member| {
                             let seat = &st.seats[&member];
                             let lead = seat.parent.is_none();
@@ -1946,6 +1953,9 @@ impl Hub {
         };
         let mut out = Vec::new();
         for run in snapshots {
+            if run.seats.is_empty() {
+                continue;
+            }
             let saved = run.store.saved_agents(&run.session).unwrap_or_default();
             for seat in run.seats {
                 let saved = saved.iter().find(|agent| same_name(&agent.name, &seat.name));
@@ -1968,6 +1978,27 @@ impl Hub {
             }
         }
         out
+    }
+
+    /// Fail an active local `ask_agent` for `question` sent through `team_run`
+    /// immediately with `reason` (e.g. the remote peer detected an ask cycle
+    /// or has no answerable agent to receive it).
+    pub fn fail_remote_ask(&self, team_run: u64, question: i64, reason: &str) -> Result<(), String> {
+        let mut st = self.lock();
+        let run = st.runs.get(&team_run).filter(|run| run.team).ok_or("Live Share session has ended.")?;
+        if !run.store.has_recipient_in_session(&run.session, question).map_err(db_error)? {
+            return Err(format!("Question #{question} wasn't asked of this Live Share session."));
+        }
+        let slot = (store_key(run), question);
+        if let Some(outcome) = st.asks.get_mut(&slot) {
+            *outcome = AskOutcome::Failed(reason.to_owned());
+            st.clear_wait_edge(slot);
+            st.version += 1;
+            drop(st);
+            self.changed.notify_all();
+            return Ok(());
+        }
+        Err(format!("Question #{question} is no longer waiting."))
     }
 
     /// Bumped whenever a local agent joins, leaves or changes what it does.
@@ -2334,6 +2365,11 @@ impl State {
         self.seats.get(&key).is_some_and(|seat| seat.presence != Presence::Done)
     }
 
+    /// Whether `seat` is the unanswerable root of a Conductor-mode flow run.
+    fn is_conductor_root(&self, seat: &Seat) -> bool {
+        seat.parent.is_none() && self.runs.get(&seat.run).is_some_and(|run| run.conductor)
+    }
+
     /// An agent of `run` is at work.
     fn at_work(&self, run: u64) -> bool {
         self.seats.values().any(|seat| seat.run == run && matches!(seat.presence, Presence::Working | Presence::Approval))
@@ -2399,9 +2435,13 @@ impl State {
     /// Another task (a run, whose key is its lead's) as `run`'s agents read
     /// of it.
     fn neighbor_line(&self, run: u64, other: u64) -> Option<String> {
-        let (lead, work) = (self.seats.get(&other)?, &self.runs.get(&other)?.work);
-        let who = format!("@{}, {}", lead.name, status_name(lead));
-        Some(task_line(&who, self.running(other), work, &self.runs.get(&run)?.work))
+        let (lead, other_run) = (self.seats.get(&other)?, self.runs.get(&other)?);
+        let who = if other_run.conductor {
+            format!("a conductor flow, {}", status_name(lead))
+        } else {
+            format!("@{}, {}", lead.name, status_name(lead))
+        };
+        Some(task_line(&who, self.running(other), &other_run.work, &self.runs.get(&run)?.work))
     }
 
     /// Those of `distant`, as `run`'s agents read of them; empty for none.
@@ -2445,7 +2485,7 @@ impl State {
     /// `team_run`: the live local agent matching `name` by wire name (or
     /// explicit `<root>/<worker>`), else its owning lead when `<root>` is live
     /// in this repository, else the local leads of this repository. Never
-    /// reaches runs in other repositories.
+    /// reaches runs in other repositories or unanswerable Conductor-mode roots.
     fn local_target(&self, team_run: u64, name: &str) -> Result<Vec<u64>, String> {
         let team_root =
             self.runs.get(&team_run).and_then(|run| run.team_root.as_deref()).ok_or("Live Share bridge has no repository root.")?;
@@ -2455,6 +2495,7 @@ impl State {
             .filter(|(_, seat)| {
                 seat.presence != Presence::Done
                     && seat.proxy.is_none()
+                    && !self.is_conductor_root(seat)
                     && self.runs.get(&seat.run).is_some_and(|run| !run.team && !run.side_thread && run.matches_repo(team_root))
             })
             .map(|(key, _)| *key)
@@ -2489,9 +2530,13 @@ impl State {
                 return Ok(vec![lead]);
             }
         }
-        let leads: Vec<u64> = local.into_iter().filter(|key| self.seats[key].parent.is_none()).collect();
+        let leads: Vec<u64> = local.iter().copied().filter(|key| self.seats[key].parent.is_none()).collect();
         if leads.is_empty() {
-            return Err("No agent is running in this repository on this dove.".into());
+            if local.is_empty() {
+                return Err("No agent is running in this repository on this dove.".into());
+            }
+            let names: Vec<String> = local.iter().map(|key| format!("@{}", self.seats[key].name)).collect();
+            return Err(format!("No lead agent is running in this repository on this dove; active agents: {}.", names.join(", ")));
         }
         Ok(leads)
     }
@@ -2912,7 +2957,11 @@ impl State {
             .seats
             .iter()
             .filter(|(_, seat)| {
-                seat.parent.is_none() && seat.run != me.run && self.proxy_visible_to(me.run, seat) && same_name(&seat.name, bare)
+                seat.parent.is_none()
+                    && seat.run != me.run
+                    && !self.is_conductor_root(seat)
+                    && self.proxy_visible_to(me.run, seat)
+                    && same_name(&seat.name, bare)
             })
             .map(|(key, _)| *key)
             .collect();
@@ -3122,6 +3171,34 @@ impl Member {
             }
         };
         self.hub.try_join_revived(parent_key, name, role.trim().trim_start_matches('@'), model, node)
+    }
+
+    /// Whether this root's run is in Conductor mode (runs no entry model and
+    /// discards `Inbox::Flock`, so its root seat is not advertised as an
+    /// answerable lead over Live Share or cross-run messaging). Switching back
+    /// to `false` restores the root seat and wakes Live Share roster publishers.
+    pub fn set_conductor(&self, conductor: bool) {
+        let changed = {
+            let mut st = self.hub.lock();
+            let Some(run) = st.seats.get(&self.key).filter(|seat| seat.parent.is_none()).map(|seat| seat.run) else {
+                return;
+            };
+            let Some(run) = st.runs.get_mut(&run) else {
+                return;
+            };
+            if run.conductor == conductor {
+                false
+            } else {
+                run.conductor = conductor;
+                st.roster += 1;
+                st.version += 1;
+                true
+            }
+        };
+        if changed {
+            self.hub.changed.notify_all();
+            self.hub.roster_changed.notify_all();
+        }
     }
 
     /// This root's Flock flow: the node it is (the entry agent's; `None`:
@@ -3644,6 +3721,9 @@ impl Member {
                 continue;
             }
             for (told, reader, about) in [(run, self.key, other), (other, other, run)] {
+                if st.seats.get(&reader).is_some_and(|seat| st.is_conductor_root(seat)) {
+                    continue;
+                }
                 let note = overlap_note(&st, told, about, &shared);
                 if let Some(run) = st.runs.get_mut(&told) {
                     run.work.note(&shared, about);
@@ -3918,10 +3998,10 @@ impl Member {
     }
 
     /// The name of the lead whose chat is `session` (a side thread's main
-    /// task), while it is open here.
+    /// task), while it is open here and answerable.
     pub fn lead_of(&self, session: &str) -> Option<Arc<str>> {
         let st = self.hub.lock();
-        let (key, _) = st.runs.iter().find(|(_, run)| !run.team && run.session == session)?;
+        let (key, _) = st.runs.iter().find(|(_, run)| !run.team && !run.conductor && run.session == session)?;
         st.seat(*key).filter(|_| st.live(*key)).map(|seat| seat.name.clone())
     }
 
@@ -4639,6 +4719,9 @@ impl Member {
                     };
                     let asker_node = st.wait_node(self.key).ok_or("You have left the Flock.")?;
                     let target_seat = st.seat(key).ok_or("No such agent.")?;
+                    if st.is_conductor_root(target_seat) {
+                        return Err(format!("@{} is the flow conductor and does not answer questions.", target_seat.name));
+                    }
                     let target_run = target_seat.run;
                     let target_name = target_seat.name.clone();
                     let target_node = (target_run, target_name.to_ascii_lowercase());
@@ -5103,26 +5186,6 @@ impl Member {
         self.answer_as(question, text, false, posted)
     }
 
-    /// Fail an active local `ask_agent` for `question` immediately with
-    /// `reason` (e.g. a remote peer detected an ask cycle).
-    pub fn remote_fail_ask(&self, question: i64, reason: &str) -> Result<(), String> {
-        let mut st = self.hub.lock();
-        let (_, run) = st.run_of(self.key)?;
-        if !run.store.has_recipient_in_session(&run.session, question).map_err(db_error)? {
-            return Err(format!("Question #{question} wasn't asked of this Live Share session."));
-        }
-        let slot = (store_key(run), question);
-        if let Some(outcome) = st.asks.get_mut(&slot) {
-            *outcome = AskOutcome::Failed(reason.to_owned());
-            st.clear_wait_edge(slot);
-            st.version += 1;
-            drop(st);
-            self.hub.changed.notify_all();
-            return Ok(());
-        }
-        Err(format!("Question #{question} is no longer waiting."))
-    }
-
     /// Pass the claimed task (if any) and `summary` to `to`, moving the claim.
     pub fn handoff(&self, to: &str, summary: &str) -> Result<(Sent, Option<BoardTask>), String> {
         if summary.trim().is_empty() {
@@ -5433,7 +5496,13 @@ impl Member {
             let others: Vec<String> = st
                 .seats
                 .values()
-                .filter(|seat| seat.parent.is_none() && seat.run != me.run && seat.proxy.is_none() && !shown.contains(&seat.run))
+                .filter(|seat| {
+                    seat.parent.is_none()
+                        && seat.run != me.run
+                        && seat.proxy.is_none()
+                        && !st.is_conductor_root(seat)
+                        && !shown.contains(&seat.run)
+                })
                 .map(|seat| format!("@{}", seat.name))
                 .collect();
             let mut teammates: Vec<(Arc<str>, Arc<str>, Remote)> = st
@@ -5776,14 +5845,23 @@ fn few(files: &[String]) -> String {
 
 /// For run `told`: the task `about` changed `files`, which it changed too.
 fn overlap_note(st: &State, told: u64, about: u64, files: &[PathBuf]) -> Option<String> {
-    let (lead, ask) = (&st.seats.get(&about)?.name, &st.runs.get(&about)?.work.ask);
+    let (lead, about_run) = (st.seats.get(&about)?, st.runs.get(&about)?);
     let mine = &st.runs.get(&told)?.work;
     let files: Vec<String> = files.iter().map(|file| mine.shown(file)).collect();
-    let about = asked_of(ask);
+    let about_text = asked_of(&about_run.work.ask);
+    if about_run.conductor {
+        return Some(format!(
+            "Another task (a conductor flow){about_text} in this project and yours both changed {}. Read the current text before \
+             editing there again and keep what that task wrote; tell the user if the changes don't fit together.",
+            few(&files)
+        ));
+    }
     Some(format!(
-        "@{lead}, another task in this project{about}, and yours both changed {}. Read the current text before editing there \
-         again, keep what that task wrote, and `message` @{lead} if the changes don't fit together.",
-        few(&files)
+        "@{}, another task in this project{about_text}, and yours both changed {}. Read the current text before editing there \
+         again, keep what that task wrote, and `message` @{} if the changes don't fit together.",
+        lead.name,
+        few(&files),
+        lead.name
     ))
 }
 

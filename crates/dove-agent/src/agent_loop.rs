@@ -830,6 +830,7 @@ impl Agent {
             Some(id) if elsewhere => Hub::global().join_root_beside(Some(shared.sessions.clone()), id, emit.clone()),
             id => Hub::global().join_root(Some(shared.sessions.clone()), id, emit.clone()),
         };
+        flock.set_conductor(shared.flow().mode == RunMode::Conductor);
         flock.set_place(&options.cwd);
         let ping = tx.clone();
         flock.connect(Arc::new(move || {
@@ -967,6 +968,9 @@ impl Agent {
     /// Its next request rebuilds the prompt.
     pub(crate) fn apply_flow(&mut self) {
         let compiled = self.shared.flow();
+        if let Some(flock) = &self.flock {
+            flock.set_conductor(compiled.mode == RunMode::Conductor && !self.is_unpromoted_side_thread());
+        }
         if compiled.is_off() {
             let mut tools = self.shared.solo_tools();
             if self.shared.settings.read_only {

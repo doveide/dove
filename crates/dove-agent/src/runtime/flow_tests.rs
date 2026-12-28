@@ -4305,3 +4305,99 @@ fn a_message_to_an_ended_grandchild_starts_it_again_under_its_parent() {
         .any(|e| matches!(e, Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Warning, .. })));
     assert!(!warned, "{:#?}", &h.seen[before..]);
 }
+
+/// A Conductor-mode session hides its unanswerable root seat from
+/// `Hub::local_agents` while still advertising spawned flow workers; switching
+/// to an Entry/Default flow via `Command::SetFlow` restores the root seat and
+/// wakes `wait_roster` immediately.
+#[test]
+fn conductor_session_hides_lead_seat_over_live_share_until_switched_to_entry_flow() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = scratch();
+    let project_dir = dir.join("project");
+    let nodes = vec![
+        on_prompt(),
+        agent("a1", "agent", "Alpha", "Does part one.", &[], 1, None),
+        agent("a2", "agent", "Beta", "Does part two.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("a1", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("a1", "task")),
+        wire("w3", "runsNext", ("p", "then"), ("a2", "start")),
+        wire("w4", "handsWorkTo", ("p", "task"), ("a2", "task")),
+        wire("w5", "runsNext", ("a1", "then"), ("rep", "report")),
+        wire("w6", "runsNext", ("a2", "then"), ("rep", "report")),
+    ];
+    let conductor_path = whole_flow_file(&dir, "ParallelTeam", nodes, wires);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+    let mut h = Harness::start(dir, Some(FlowChoice::File(conductor_path.clone())), None, move |ctx| {
+        if me(ctx) == "Alpha1"
+            && let Some(tx) = entered.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        tool("yield", json!({ "result": "done" }))
+    });
+    h.until("conductor flow loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "ParallelTeam"));
+    h.until_idle();
+
+    let hub = crate::subagent::bus::Hub::global();
+    let initial = hub.local_agents(&project_dir);
+    assert!(initial.is_empty(), "idle conductor session must not advertise a lead seat: {initial:?}");
+
+    // During a conducted run, active flow workers appear in `local_agents` (lead: false),
+    // while the unanswerable conductor root remains hidden.
+    h.prompt("run both");
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("Alpha1 entered provider");
+    let active = hub.local_agents(&project_dir);
+    assert!(
+        active.iter().any(|agent| (agent.name == "Alpha1" || agent.name.ends_with("/Alpha1")) && !agent.lead),
+        "expected active Alpha1 worker: {active:?}"
+    );
+    assert!(!active.iter().any(|agent| agent.lead), "conductor root must not advertise as lead: {active:?}");
+
+    // Once the conducted run finishes, no dead lead seat lingers in `local_agents`.
+    release_tx.send(()).unwrap();
+    h.until("conductor run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !hub.local_agents(&project_dir).is_empty() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(
+        hub.local_agents(&project_dir).is_empty(),
+        "finished conductor run should leave no lead seat: {:?}",
+        hub.local_agents(&project_dir)
+    );
+
+    // Switching back to Default team restores the root seat (`lead: true`) and wakes `wait_roster`.
+    let seen = hub.roster_version();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (h2, s2) = (hub.clone(), stop.clone());
+    let waiter = std::thread::spawn(move || h2.wait_roster(seen, &s2));
+    h.send(Command::SetFlow { flow: FlowChoice::Builtin });
+    h.until(
+        "Default team loaded",
+        |event| matches!(event, Event::Flow(FlowEvent::Loaded { flow, .. }) if &**flow == dove_flow::BUILTIN_ID),
+    );
+    let next = waiter.join().unwrap();
+    assert!(next.is_some_and(|v| v > seen), "wait_roster must wake on SetFlow to Entry mode");
+    let restored = hub.local_agents(&project_dir);
+    assert!(restored.iter().any(|agent| agent.lead), "entry-mode root seat must be restored: {restored:?}");
+
+    // Switching back to Conductor mode hides the root seat again.
+    h.send(Command::SetFlow { flow: FlowChoice::File(conductor_path) });
+    h.until("conductor flow reloaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "ParallelTeam"));
+    assert!(
+        hub.local_agents(&project_dir).is_empty(),
+        "re-entering conductor mode must hide lead seat: {:?}",
+        hub.local_agents(&project_dir)
+    );
+}

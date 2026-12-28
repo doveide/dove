@@ -2159,3 +2159,69 @@ fn try_join_revived_rejects_already_live_seat() {
     let revived = lead.try_join_revived("Worker1", "worker", "m", None).expect("finished seat can rejoin");
     assert_eq!(revived.name(), "Worker1");
 }
+
+#[test]
+fn conductor_root_is_hidden_from_local_agents_cross_run_targets_and_ask() {
+    let dir = std::env::temp_dir().join(format!("dove-bus-conductor-{}", uuid::Uuid::now_v7()));
+    let other_dir = std::env::temp_dir().join(format!("dove-bus-conductor-other-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let hub = Hub::new();
+    let conductor = hub.join_root(None, Some("s-conductor"), Arc::new(|_| {}));
+    conductor.set_conductor(true);
+    conductor.set_place(&dir);
+    conductor.set_presence(Presence::Idle, None);
+
+    // No lead seat advertised when only a Conductor-mode root is present.
+    assert!(hub.local_agents(&dir).is_empty(), "conductor root must not advertise: {:?}", hub.local_agents(&dir));
+
+    // A spawned flow worker IS advertised (with lead: false), while the root stays hidden.
+    let worker = conductor.join_child("Coder1", "coder", "fake/m", None);
+    worker.record_start("coder", Some("coder"), "edit api");
+    worker.set_presence(Presence::Working, None);
+    let advertised = hub.local_agents(&dir);
+    assert_eq!(advertised.len(), 1, "{advertised:?}");
+    assert_eq!((advertised[0].name.as_str(), advertised[0].lead), ("Coder1", false));
+
+    // Intra-run worker asking the conductor root fails immediately instead of hanging.
+    let t0 = Instant::now();
+    let err = worker.ask("@parent", "Should I refactor?", Duration::from_secs(10), &AbortSignal::default()).unwrap_err();
+    assert!(t0.elapsed() < Duration::from_secs(1), "ask to conductor stalled: {:?}", t0.elapsed());
+    assert!(err.contains("conductor"), "{err}");
+
+    // Another local session cannot target or see the conductor root as an addressable lead.
+    let other = hub.join_root(None, Some("s-other"), Arc::new(|_| {}));
+    other.set_place(&other_dir);
+    other.set_presence(Presence::Working, None);
+    assert!(other.send(Some("@Flock"), "hi", None, false, &[]).is_err());
+    assert!(!other.roster().unwrap().contains("Other Flock sessions"), "{}", other.roster().unwrap());
+    assert_eq!(other.lead_of("s-conductor"), None);
+
+    // Live Share notices skip conductor runs instead of accumulating unread.
+    hub.notice(&dir, "Carol joined");
+    assert_eq!(conductor.briefing(), None);
+
+    // Switching back from Conductor mode restores the root seat and wakes `wait_roster` immediately.
+    let seen = hub.roster_version();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (h2, s2) = (hub.clone(), stop.clone());
+    let waiter = thread::spawn(move || h2.wait_roster(seen, &s2));
+    thread::sleep(Duration::from_millis(10));
+    let wake_at = Instant::now();
+    conductor.set_conductor(false);
+    let next = waiter.join().unwrap();
+    assert!(wake_at.elapsed() < Duration::from_millis(100), "wait_roster woke too slowly: {:?}", wake_at.elapsed());
+    assert!(next.is_some_and(|v| v > seen), "expected roster bump past {seen}, got {next:?}");
+
+    let restored = hub.local_agents(&dir);
+    assert!(restored.iter().any(|agent| agent.name == "Flock" && agent.lead), "{restored:?}");
+    assert!(restored.iter().any(|agent| agent.name == "Coder1" && !agent.lead), "{restored:?}");
+    assert_eq!(other.lead_of("s-conductor").as_deref(), Some("Flock"));
+
+    drop(worker);
+    drop(other);
+    drop(conductor);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
