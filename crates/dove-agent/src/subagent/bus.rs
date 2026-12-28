@@ -66,6 +66,28 @@ use crate::{
     tools::util::canonical_key,
 };
 
+/// Live status of a worker inside a parent run, used to keep a `/btw` side
+/// thread up to date with its main task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParentWorkerSnapshot {
+    pub name: Arc<str>,
+    pub role: Arc<str>,
+    pub status: &'static str,
+    pub live: bool,
+    pub files: Vec<String>,
+}
+
+/// Live snapshot of a `/btw` side thread's parent main task on the bus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParentLiveSnapshot {
+    pub lead_name: Arc<str>,
+    pub status: &'static str,
+    pub ask: String,
+    pub now: String,
+    pub files: Vec<String>,
+    pub workers: Vec<ParentWorkerSnapshot>,
+}
+
 /// Undelivered messages kept per agent; the oldest go first beyond it (they
 /// stay unread in the database, for `inbox`).
 pub(crate) const MAILBOX_CAP: usize = 100;
@@ -1254,6 +1276,10 @@ struct Run {
     posts: bool,
     /// What they read now.
     posted: Option<Posting>,
+    /// True while this run is an unpromoted `/btw` side thread: hidden from
+    /// Live Share teammate rosters/routing, neighbor briefings, and unsolicited
+    /// wakeups until promoted.
+    side_thread: bool,
 }
 
 /// Longest title of a loose end on the board, in characters; the item's
@@ -1413,6 +1439,7 @@ impl Hub {
             work: Work::default(),
             posts,
             posted: None,
+            side_thread: false,
         };
         // A team run waiting for a store takes this one: ids must be common.
         for team in st.runs.values_mut().filter(|run| run.adopt) {
@@ -1644,6 +1671,7 @@ impl Hub {
             work: Work::default(),
             posts: false,
             posted: None,
+            side_thread: false,
         };
         st.runs.insert(key, run);
         key
@@ -1705,7 +1733,7 @@ impl Hub {
         let safe = sanitize_notice_text(text);
         let block = format!("<flock-briefing>\nLive Share: {safe}\n</flock-briefing>");
         let mut st = self.lock();
-        for run in st.runs.values_mut().filter(|run| !run.team && run.matches_repo(&root)) {
+        for run in st.runs.values_mut().filter(|run| !run.team && !run.side_thread && run.matches_repo(&root)) {
             run.notice = Some(match run.notice.take() {
                 Some(earlier) => format!("{earlier}\n{block}"),
                 None => block.clone(),
@@ -1720,8 +1748,12 @@ impl Hub {
         let root = canonical_key(root);
         let snapshots: Vec<(Arc<Store>, String, Vec<(Arc<str>, Arc<str>, bool, &'static str)>)> = {
             let st = self.lock();
-            let mut runs: Vec<(u64, &Run)> =
-                st.runs.iter().filter(|(_, run)| !run.team && run.matches_repo(&root)).map(|(key, run)| (*key, run)).collect();
+            let mut runs: Vec<(u64, &Run)> = st
+                .runs
+                .iter()
+                .filter(|(_, run)| !run.team && !run.side_thread && run.matches_repo(&root))
+                .map(|(key, run)| (*key, run))
+                .collect();
             runs.sort_unstable_by_key(|(key, _)| *key);
             runs.into_iter()
                 .map(|(key, run)| {
@@ -2096,7 +2128,7 @@ impl State {
     /// The other local tasks in the project of `run`, those at work first.
     fn neighbors(&self, run: u64) -> Vec<u64> {
         let Some(mine) = self.runs.get(&run) else { return Vec::new() };
-        let theirs = |(key, other): &(&u64, &Run)| **key != run && !other.team && other.work.same_project(&mine.work);
+        let theirs = |(key, other): &(&u64, &Run)| **key != run && !other.team && !other.side_thread && other.work.same_project(&mine.work);
         let mut keys: Vec<u64> = self.runs.iter().filter(theirs).map(|(key, _)| *key).collect();
         keys.sort_unstable_by_key(|key| (!self.at_work(*key), *key));
         keys
@@ -2106,7 +2138,7 @@ impl State {
     /// changed.
     fn publish(&mut self, run: u64) {
         let (at_work, agents) = (self.at_work(run), self.running(run));
-        let Some(run) = self.runs.get_mut(&run).filter(|run| run.posts) else { return };
+        let Some(run) = self.runs.get_mut(&run).filter(|run| run.posts && !run.side_thread) else { return };
         let posting = if at_work { run.work.posting(agents) } else { None };
         if posting == run.posted {
             return;
@@ -2176,7 +2208,7 @@ impl State {
             .filter(|(_, seat)| {
                 seat.presence != Presence::Done
                     && seat.proxy.is_none()
-                    && self.runs.get(&seat.run).is_some_and(|run| !run.team && run.matches_repo(team_root))
+                    && self.runs.get(&seat.run).is_some_and(|run| !run.team && !run.side_thread && run.matches_repo(team_root))
             })
             .map(|(key, _)| *key)
             .collect();
@@ -3370,11 +3402,27 @@ impl Member {
 
     /// For a root at the start of its turn: the other tasks at work in its
     /// project. `None` when it was told of the same ones before.
+    #[cfg(test)]
     pub fn meet_neighbors(&self) -> Option<String> {
+        self.meet_neighbors_except(None)
+    }
+
+    /// Like [`Self::meet_neighbors`], skipping `skip_session` (a side thread's
+    /// own root main task, which it tracks directly via its live sync).
+    pub fn meet_neighbors_except(&self, skip_session: Option<&str>) -> Option<String> {
         let mut st = self.hub.lock();
         let run = st.seats.get(&self.key).filter(|seat| seat.parent.is_none())?.run;
-        let others: Vec<u64> = st.neighbors(run).into_iter().filter(|other| st.at_work(*other)).collect();
-        let distant = st.distant(run);
+        let others: Vec<u64> = st
+            .neighbors(run)
+            .into_iter()
+            .filter(|other| {
+                st.at_work(*other) && skip_session.is_none_or(|skip| st.runs.get(other).is_none_or(|other_run| other_run.session != skip))
+            })
+            .collect();
+        let mut distant = st.distant(run);
+        if let Some(skip) = skip_session {
+            distant.retain(|task| task.session != skip);
+        }
         let mut met: Vec<(Arc<str>, String)> =
             others.iter().filter_map(|other| Some((st.seats.get(other)?.name.clone(), st.runs.get(other)?.work.ask.clone()))).collect();
         met.extend(distant.iter().map(|task| (task.session.as_str().into(), task.work.ask.clone())));
@@ -3400,6 +3448,65 @@ impl Member {
         let st = self.hub.lock();
         let (key, _) = st.runs.iter().find(|(_, run)| !run.team && run.session == session)?;
         st.seat(*key).filter(|_| st.live(*key)).map(|seat| seat.name.clone())
+    }
+
+    /// Mark whether this root run is an unpromoted `/btw` side thread.
+    /// While true, it is excluded from Live Share teammate rosters, incoming
+    /// Live Share fallback routing, Live Share notices, neighbor briefings,
+    /// and cross-process postings until promoted.
+    pub fn set_side_thread(&self, side: bool) {
+        let mut st = self.hub.lock();
+        let Some(run_key) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        if let Some(seat) = st.seats.get_mut(&self.key) {
+            seat.wake = !side;
+        }
+        let changed = st.runs.get_mut(&run_key).is_some_and(|run| {
+            let changed = run.side_thread != side;
+            run.side_thread = side;
+            if side {
+                run.notice = None;
+            }
+            changed
+        });
+        if changed {
+            st.roster += 1;
+            drop(st);
+            self.hub.roster_changed.notify_all();
+        }
+    }
+
+    /// Snapshot of a live run's current status, activity, changed files, and
+    /// subagents for `session` (used to keep a `/btw` side thread synced with
+    /// its parent main task).
+    pub fn live_summary_of(&self, session: &str) -> Option<ParentLiveSnapshot> {
+        let st = self.hub.lock();
+        let (&key, run) = st.runs.iter().find(|(_, run)| !run.team && run.session == session)?;
+        let lead = st.seat(key).filter(|_| st.live(key))?;
+        let mut workers = Vec::new();
+        for member_key in st.members(key) {
+            if member_key == key {
+                continue;
+            }
+            let Some(seat) = st.seat(member_key) else { continue };
+            if seat.earlier || seat.proxy.is_some() {
+                continue;
+            }
+            workers.push(ParentWorkerSnapshot {
+                name: seat.name.clone(),
+                role: seat.role.clone(),
+                status: status_name(seat),
+                live: seat.presence != Presence::Done,
+                files: run.work.files_of(&seat.name),
+            });
+        }
+        Some(ParentLiveSnapshot {
+            lead_name: lead.name.clone(),
+            status: status_name(lead),
+            ask: run.work.ask.clone(),
+            now: run.work.now.clone(),
+            files: run.work.files(),
+            workers,
+        })
     }
 
     /// One entry of its transcript, kept so it can be revived.

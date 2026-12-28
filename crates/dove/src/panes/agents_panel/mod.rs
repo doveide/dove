@@ -563,9 +563,6 @@ impl AgentsPanel {
                         };
                         let session = AgentStore::global(cx)
                             .update(cx, |store, cx| store.start_side_thread(&info, cwd, forked_info.id, initial_side, initial_prompt, cx));
-                        if let Some(other) = tasks::other_at_work_in(&session, cx) {
-                            notify(window, cx, NoticeLevel::Info, tasks::shared_folder_note(&other));
-                        }
                         tasks::seed_permission(&session, source_permission, cx);
                         let _ = this.update(cx, |panel, cx| {
                             panel.open(session, window, cx);

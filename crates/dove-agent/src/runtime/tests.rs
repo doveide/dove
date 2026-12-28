@@ -207,6 +207,8 @@ struct Setup {
     retry_delay: Option<Arc<dyn Fn(u32) -> Duration + Send + Sync>>,
     keep_warm_after: Option<Duration>,
     resume: bool,
+    /// Specific session id to resume (wins over `resume: true`'s latest-recent lookup).
+    resume_id: Option<Arc<str>>,
     /// An earlier harness's folder to open again, instead of a new one.
     dir: Option<PathBuf>,
     models: Vec<Model>,
@@ -234,6 +236,7 @@ impl Setup {
             retry_delay: None,
             keep_warm_after: None,
             resume: false,
+            resume_id: None,
             dir: None,
             models: vec![model()],
             overrides: Overrides::default(),
@@ -304,7 +307,7 @@ impl Harness {
         let refreshes = Arc::new(Mutex::new(Vec::new()));
         let sent = refreshes.clone();
         hooks.refreshing = Arc::new(move |ctx: &Context, idle| sent.lock().unwrap().push((ctx.clone(), idle)));
-        let resume = setup.resume.then(|| store.list_recent(&cwd, 1).unwrap()[0].id.clone());
+        let resume = setup.resume_id.or_else(|| setup.resume.then(|| store.list_recent(&cwd, 1).unwrap()[0].id.clone()));
         let deps = RuntimeDeps {
             providers: Arc::new(providers),
             catalog: Arc::new(Catalog::from_models(setup.models)),
@@ -7336,9 +7339,10 @@ fn reopening_mid_turn_btw_fork_before_its_first_turn_stays_idle() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A side thread starts from the main task's whole chat, so it is told what
-/// it is: once, again after its chat was condensed, and otherwise once it is
-/// a task of its own.
+/// A side thread starts from the main task's whole chat, so it receives an
+/// explicit Codex-style side-conversation boundary strictly *before* its first
+/// question (inside that user turn, hidden from visible chat bubbles), again
+/// after compaction, and a promotion update once it becomes a task of its own.
 #[test]
 fn a_side_thread_is_told_the_earlier_work_is_the_main_tasks() {
     fn respond(ctx: &Context, _opts: &StreamOptions, sink: Sink) {
@@ -7353,13 +7357,46 @@ fn a_side_thread_is_told_the_earlier_work_is_the_main_tasks() {
         h.until_status(Status::Done);
         h.requests().into_iter().rfind(|ctx| !is_title(ctx) && !asked_for_notes(ctx)).unwrap()
     }
-    fn notes(ctx: &Context) -> Vec<String> {
-        user_texts(ctx).into_iter().filter(|text| text.starts_with("<flock-briefing>\nSide thread: ")).collect()
+    fn side_blocks(ctx: &Context) -> Vec<String> {
+        ctx.messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(user) => Some(&user.content),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|block| match block {
+                Content::Text { text, .. }
+                    if text.starts_with(crate::agent_loop::aside::BOUNDARY_OPEN) || text == crate::agent_loop::aside::PROMOTED =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    fn last_user_blocks(ctx: &Context) -> Vec<String> {
+        ctx.messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::User(user) => Some(
+                    user.content
+                        .iter()
+                        .filter_map(|block| match block {
+                            Content::Text { text, .. } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap()
     }
 
     let mut main = Harness::start(Setup::new(respond));
     main.until_status(Status::Idle);
-    assert!(notes(&ask(&mut main, "build the parser")).is_empty(), "the main task is no side thread");
+    assert!(side_blocks(&ask(&mut main, "build the parser")).is_empty(), "the main task is no side thread");
     // It has a plan, and a call of its is running as the user types `/btw`.
     let root = main.store.list_recent(&main.cwd, 1).unwrap()[0].id.clone();
     let assistant = |content| Message::Assistant(message(content, StopReason::ToolUse, None));
@@ -7390,26 +7427,488 @@ fn a_side_thread_is_told_the_earlier_work_is_the_main_tasks() {
     side.until_status(Status::Idle);
 
     let first = ask(&mut side, "where are you?");
-    let users = user_texts(&first);
-    let [.., question, note] = users.as_slice() else { panic!("{users:#?}") };
-    assert_eq!(question, "where are you?");
-    assert!(note.starts_with("<flock-briefing>\nSide thread: ") && note.contains("belongs to the main task, @Flock"), "{note}");
+    let blocks = last_user_blocks(&first);
+    let boundary = blocks.first().expect("boundary block precedes user question");
+    let question = blocks.last().expect("user question ends the turn");
+    assert!(
+        boundary.starts_with(crate::agent_loop::aside::BOUNDARY_OPEN)
+            && boundary.contains("(@Flock")
+            && boundary.contains("reference context only"),
+        "{boundary}"
+    );
+    assert_eq!(question, "where are you?", "user question must follow the boundary inside the same turn");
+    assert!(
+        side.seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::User { text, .. }) if text == "where are you?")),
+        "visible chat item shows only the user's question"
+    );
+    assert!(
+        !side.seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::User { text, .. }) if text.contains("Side conversation boundary"))),
+        "boundary block must not leak into visible chat bubbles"
+    );
     let (_, cut, _) = results(&first).pop().unwrap();
     assert!(cut.contains("the main task was running this call") && !cut.contains("dove closed"), "{cut}");
-    assert_eq!(notes(&ask(&mut side, "and the tests?")).len(), 1, "said once");
+    assert_eq!(side_blocks(&ask(&mut side, "and the tests?")).len(), 1, "said once");
 
     side.send(Command::Compact);
     let done = side.until("compacted", |e| matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. })));
     let Event::Compaction(CompactionEvent::Done { summary, .. }) = done else { panic!("{done:?}") };
     assert!(summary.contains("NOTES") && !summary.contains("Write the lexer"), "the plan is the main task's: {summary}");
     side.until_status(Status::Done);
-    assert_eq!(notes(&ask(&mut side, "what is left?")).len(), 1, "said again once condensed");
+    assert_eq!(side_blocks(&ask(&mut side, "what is left?")).len(), 1, "said again once condensed");
 
     side.send(Command::PromoteSideThread);
     ask(&mut side, "then do it");
-    let told = notes(&ask(&mut side, "and the rest"));
+    let told = side_blocks(&ask(&mut side, "and the rest"));
     assert_eq!(told.len(), 2, "{told:#?}");
-    assert!(told[1].contains("a task of its own"), "{told:#?}");
+    assert!(told[1].contains("standalone task of its own"), "{told:#?}");
+}
+
+/// An unpromoted `/btw` side thread off a custom entry-mode flow bypasses the
+/// flow (no flow run, no downstream nodes, no entry-node orchestration role or
+/// tool restrictions, no subagent tools) while keeping the chat's initialized
+/// model; promoting restores the flow in place.
+#[test]
+fn side_thread_off_custom_entry_flow_runs_solo_and_restores_flow_on_promote() {
+    let dir = std::env::temp_dir().join(format!("dove-btw-entry-flow-{}-{}", std::process::id(), DIRS.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agent_dir = dir.join("agent");
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Custom entry-mode flow: OnPrompt -> Lead (pinned to fake/m2, read-only
+    // grants, custom orchestrator prompt) -> RunCommand downstream step.
+    let mut flow = dove_flow::Flow {
+        id: dove_flow::FlowId::new("custom-entry"),
+        name: "CustomEntryFlow".into(),
+        summary: String::new(),
+        rev: 1,
+        limits: Default::default(),
+        talk: Default::default(),
+        graph: Default::default(),
+        swarms: Default::default(),
+        template: None,
+        guards: Vec::new(),
+        origin: None,
+    };
+    let wire = |id: &str, kind: dove_flow::WireKind, from: (&str, &str), to: (&str, &str)| dove_flow::Wire {
+        id: dove_flow::WireId::new(id),
+        kind,
+        from: dove_flow::PortRef { node: dove_flow::NodeId::new(from.0), port: dove_flow::PortId::new(from.1) },
+        to: dove_flow::PortRef { node: dove_flow::NodeId::new(to.0), port: dove_flow::PortId::new(to.1) },
+        retry: None,
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
+    };
+    flow.graph.nodes = vec![
+        dove_flow::Node::new(dove_flow::NodeId::new("start"), [0.0, 0.0], dove_flow::NodeKind::OnPrompt),
+        dove_flow::Node::new(
+            dove_flow::NodeId::new("lead"),
+            [240.0, 0.0],
+            dove_flow::NodeKind::TeamLead(dove_flow::AgentNode {
+                role: "Orchestrator".into(),
+                model: "fake/m2".into(),
+                instructions: "CUSTOM_FLOW_ORCHESTRATOR_ONLY".into(),
+                ..dove_flow::AgentNode::default()
+            }),
+        ),
+        dove_flow::Node::new(
+            dove_flow::NodeId::new("worker"),
+            [520.0, 0.0],
+            dove_flow::NodeKind::Agent(dove_flow::AgentNode {
+                role: "Helper".into(),
+                model: "fake/m1".into(),
+                purpose: "Helps the orchestrator".into(),
+                ..dove_flow::AgentNode::default()
+            }),
+        ),
+        dove_flow::Node::new(
+            dove_flow::NodeId::new("post"),
+            [520.0, 160.0],
+            dove_flow::NodeKind::RunCommand { title: "Post check".into(), command: "echo FLOW_POST_RAN".into(), timeout_secs: Some(10) },
+        ),
+        dove_flow::Node::new(
+            dove_flow::NodeId::new("report"),
+            [780.0, 0.0],
+            dove_flow::NodeKind::ReportToYou(dove_flow::ReportNode {
+                chat: true,
+                destinations: Vec::new(),
+                when: dove_flow::ReportWhen::Always,
+            }),
+        ),
+    ];
+    flow.graph.wires = vec![
+        wire("w1", dove_flow::WireKind::RunsNext, ("start", "then"), ("lead", "start")),
+        wire("w2", dove_flow::WireKind::HandsWorkTo, ("start", "task"), ("lead", "task")),
+        wire("w3", dove_flow::WireKind::HandsWorkTo, ("lead", "hands"), ("worker", "task")),
+        wire("w4", dove_flow::WireKind::RunsNext, ("lead", "then"), ("post", "run")),
+        wire("w5", dove_flow::WireKind::RunsNext, ("post", "then"), ("report", "report")),
+    ];
+    let flow_path = dir.join("custom-entry.dove-flow");
+    std::fs::write(&flow_path, dove_flow::to_json(&flow)).unwrap();
+
+    let mut m2 = model();
+    m2.id = "m2".into();
+    m2.name = "Fake Two".into();
+
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let seen_requests: Arc<Mutex<Vec<Context>>> = Arc::new(Mutex::new(Vec::new()));
+    let make_deps = |seen: Arc<Mutex<Vec<Context>>>| {
+        let mut providers = Providers::default();
+        providers.register(Arc::new(FakeProvider::new(Box::new(move |ctx, _opts, sink| {
+            if title_reply(ctx, sink) {
+                return;
+            }
+            seen.lock().unwrap().push(ctx.clone());
+            reply(sink, vec![text("solo answer")], StopReason::Stop);
+        }))));
+        RuntimeDeps {
+            providers: Arc::new(providers),
+            catalog: Arc::new(Catalog::from_models(vec![model(), m2.clone()])),
+            creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+            sessions: store.clone(),
+            mcp: None,
+            agent_dir: agent_dir.clone(),
+            overrides: Overrides::default(),
+        }
+    };
+
+    // Start main chat on the custom flow and run one turn so it persists session + flow + model.
+    let main = start_with(
+        make_deps(seen_requests.clone()),
+        StartOptions { cwd: cwd.clone(), model: None, resume: None, flow: Some(dove_agent_model::FlowChoice::File(flow_path.clone())) },
+        Hooks::default(),
+    )
+    .unwrap();
+    let main_events = main.events();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if matches!(main_events.recv_blocking(), Ok(Event::Status(Status::Idle))) {
+            break;
+        }
+    }
+    main.send(Command::Prompt { text: "main task".into(), attachments: Vec::new() }).unwrap();
+    let mut main_ran_flow = false;
+    while Instant::now() < deadline {
+        match main_events.recv_blocking() {
+            Ok(Event::Flow(FlowEvent::RunStarted { .. })) => main_ran_flow = true,
+            Ok(Event::Status(Status::Done)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(main_ran_flow, "main chat must run its custom flow");
+
+    // Fork a `/btw` side thread off that main chat.
+    let root = store.list_recent(&cwd, 1).unwrap()[0].id.clone();
+    let (fork, _) = store.fork_side_thread(&root).unwrap();
+    seen_requests.lock().unwrap().clear();
+
+    let side = start_with(
+        make_deps(seen_requests.clone()),
+        StartOptions { cwd: cwd.clone(), model: None, resume: Some(fork.id.clone()), flow: None },
+        Hooks::default(),
+    )
+    .unwrap();
+    let side_events = side.events();
+    let mut side_model = None;
+    while Instant::now() < deadline {
+        match side_events.recv_blocking() {
+            Ok(Event::Models { current, .. }) => side_model = current,
+            Ok(Event::Status(Status::Idle)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert_eq!(side_model.as_deref(), Some("fake/m2"), "side thread must keep the chat's initialized model");
+
+    side.send(Command::Prompt { text: "explain architecture".into(), attachments: Vec::new() }).unwrap();
+    let mut side_ran_flow = false;
+    while Instant::now() < deadline {
+        match side_events.recv_blocking() {
+            Ok(Event::Flow(FlowEvent::RunStarted { .. })) => side_ran_flow = true,
+            Ok(Event::Status(Status::Done)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(!side_ran_flow, "unpromoted /btw side thread must NOT execute the main thread's flow");
+    let req = seen_requests.lock().unwrap().pop().expect("side thread made one request");
+    let sys_all = req.system.join("\n");
+    assert!(!sys_all.contains("CUSTOM_FLOW_ORCHESTRATOR_ONLY"), "flow entry role must not leak into /btw: {sys_all}");
+    let tool_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(!tool_names.contains(&"task"), "custom-flow /btw must not list `task`: {tool_names:?}");
+    assert!(!tool_names.contains(&"wait_agents"), "custom-flow /btw must not list `wait_agents`: {tool_names:?}");
+    assert!(tool_names.contains(&"bash") && tool_names.contains(&"read"), "solo /btw keeps full solo tools: {tool_names:?}");
+
+    // Promoting graduates the side thread into a standalone task and restores the flow.
+    side.send(Command::PromoteSideThread).unwrap();
+    side.send(Command::Prompt { text: "now run the flow".into(), attachments: Vec::new() }).unwrap();
+    let mut promoted_ran_flow = false;
+    while Instant::now() < deadline {
+        match side_events.recv_blocking() {
+            Ok(Event::Flow(FlowEvent::RunStarted { .. })) => promoted_ran_flow = true,
+            Ok(Event::Status(Status::Done)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(promoted_ran_flow, "promoted side thread must restore and execute its flow");
+
+    let _ = side.send(Command::Close);
+    let _ = main.send(Command::Close);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An unpromoted `/btw` side thread off a conductor-mode flow (no entry agent)
+/// answers directly as a single solo agent instead of launching the conductor
+/// flow, and receives live flow-run status from the parent task.
+#[test]
+fn side_thread_off_conductor_flow_answers_as_single_agent() {
+    let dir = std::env::temp_dir().join(format!("dove-btw-conductor-{}-{}", std::process::id(), DIRS.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agent_dir = dir.join("agent");
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Conductor-mode flow: OnPrompt -> RunCommand -> Builder -> ReportToYou.
+    let mut flow = dove_flow::Flow {
+        id: dove_flow::FlowId::new("conductor-flow"),
+        name: "ConductorFlow".into(),
+        summary: String::new(),
+        rev: 1,
+        limits: Default::default(),
+        talk: Default::default(),
+        graph: Default::default(),
+        swarms: Default::default(),
+        template: None,
+        guards: Vec::new(),
+        origin: None,
+    };
+    let wire = |id: &str, kind: dove_flow::WireKind, from: (&str, &str), to: (&str, &str)| dove_flow::Wire {
+        id: dove_flow::WireId::new(id),
+        kind,
+        from: dove_flow::PortRef { node: dove_flow::NodeId::new(from.0), port: dove_flow::PortId::new(from.1) },
+        to: dove_flow::PortRef { node: dove_flow::NodeId::new(to.0), port: dove_flow::PortId::new(to.1) },
+        retry: None,
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
+    };
+    flow.graph.nodes = vec![
+        dove_flow::Node::new(dove_flow::NodeId::new("start"), [0.0, 0.0], dove_flow::NodeKind::OnPrompt),
+        dove_flow::Node::new(
+            dove_flow::NodeId::new("prep"),
+            [240.0, 0.0],
+            dove_flow::NodeKind::RunCommand { title: "Prep".into(), command: "echo prep".into(), timeout_secs: Some(10) },
+        ),
+        dove_flow::Node::new(
+            dove_flow::NodeId::new("builder"),
+            [520.0, 0.0],
+            dove_flow::NodeKind::Agent(dove_flow::AgentNode {
+                role: "Builder".into(),
+                model: "fake/m1".into(),
+                ..dove_flow::AgentNode::default()
+            }),
+        ),
+        dove_flow::Node::new(
+            dove_flow::NodeId::new("report"),
+            [780.0, 0.0],
+            dove_flow::NodeKind::ReportToYou(dove_flow::ReportNode {
+                chat: true,
+                destinations: Vec::new(),
+                when: dove_flow::ReportWhen::Always,
+            }),
+        ),
+    ];
+    flow.graph.wires = vec![
+        wire("w1", dove_flow::WireKind::RunsNext, ("start", "then"), ("prep", "run")),
+        wire("w2", dove_flow::WireKind::RunsNext, ("prep", "then"), ("builder", "start")),
+        wire("w3", dove_flow::WireKind::HandsWorkTo, ("start", "task"), ("builder", "task")),
+        wire("w4", dove_flow::WireKind::RunsNext, ("builder", "then"), ("report", "report")),
+    ];
+    let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
+    let root = store.create(&cwd).unwrap().id;
+    store.append(&root, EntryBody::ModelChange { model: "fake/m1".into() }).unwrap();
+    store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::User(dove_llm::UserMessage { content: vec![text("build the compiler")], timestamp: 1 }),
+            },
+        )
+        .unwrap();
+    store.set_session_flow(&root, &flow, dove_agent_model::ChosenBy::Chat).unwrap();
+    store.flow_run_started(&root, "run-1", "start", 10).unwrap();
+    store.flow_run_nodes("run-1", r#"{"prep":"Done","builder":"Running"}"#).unwrap();
+
+    let (fork, _) = store.fork_side_thread(&root).unwrap();
+    let seen: Arc<Mutex<Vec<Context>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = seen.clone();
+    let mut providers = Providers::default();
+    providers.register(Arc::new(FakeProvider::new(Box::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        seen_cb.lock().unwrap().push(ctx.clone());
+        reply(sink, vec![text("builder is currently running")], StopReason::Stop);
+    }))));
+    let deps = RuntimeDeps {
+        providers: Arc::new(providers),
+        catalog: Arc::new(Catalog::from_models(vec![model()])),
+        creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+        sessions: store.clone(),
+        mcp: None,
+        agent_dir: agent_dir.clone(),
+        overrides: Overrides::default(),
+    };
+
+    let side = start_with(deps, StartOptions { cwd, model: None, resume: Some(fork.id), flow: None }, Hooks::default()).unwrap();
+    let events = side.events();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if matches!(events.recv_blocking(), Ok(Event::Status(Status::Idle))) {
+            break;
+        }
+    }
+    side.send(Command::Prompt { text: "which stage is running?".into(), attachments: Vec::new() }).unwrap();
+    let mut ran_flow = false;
+    while Instant::now() < deadline {
+        match events.recv_blocking() {
+            Ok(Event::Flow(FlowEvent::RunStarted { .. })) => ran_flow = true,
+            Ok(Event::Status(Status::Done)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(!ran_flow, "conductor-flow /btw must answer directly as one agent without starting a flow run");
+    let req = seen.lock().unwrap().pop().expect("side thread called model directly");
+    let combined: String = req
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User(u) => Some(crate::agent_loop::text_of(&u.content)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(combined.contains("Side conversation boundary."), "missing side boundary: {combined}");
+    assert!(combined.contains("Main task live update"), "missing live update for conductor flow: {combined}");
+    assert!(combined.contains("builder=running"), "live update must include conductor flow node states: {combined}");
+
+    let _ = side.send(Command::Close);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// On Default team, an unpromoted `/btw` side thread preserves the parent's
+/// cache prefix, keeps full reasoning effort (no `first_look` downgrade to
+/// `flockThinking`), structurally refuses `task` / `wait_agents`, and syncs
+/// live parent progress without repeating unchanged updates.
+#[test]
+fn side_thread_on_default_team_keeps_full_effort_refuses_subagents_and_syncs_parent() {
+    use dove_llm::Effort;
+    let efforts: Arc<Mutex<Vec<Option<Effort>>>> = Arc::new(Mutex::new(Vec::new()));
+    let efforts_cb = efforts.clone();
+    let turn = Arc::new(AtomicUsize::new(0));
+    let turn_cb = turn.clone();
+
+    let mut main_setup = with_flock_thinking(Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        reply(sink, vec![text("main done")], StopReason::Stop);
+    }));
+    main_setup.dove_tools = true;
+    let mut main = Harness::start(main_setup);
+    main.until_status(Status::Idle);
+    main.send(Command::Prompt { text: "start main task".into(), attachments: Vec::new() });
+    main.until_status(Status::Done);
+    let main_req = main.requests().into_iter().rfind(|c| !is_title(c)).unwrap();
+    let main_tool_names: Vec<String> = main_req.tools.iter().map(|t| t.name.clone()).collect();
+
+    let root = main.store.list_recent(&main.cwd, 1).unwrap()[0].id.clone();
+    let (fork, _) = main.store.fork_side_thread(&root).unwrap();
+
+    // Parent adds a new turn *after* the fork; `/btw` should sync it cleanly.
+    main.store
+        .append(
+            &root,
+            EntryBody::Message {
+                message: Message::Assistant(message(vec![text("finished fixing parser edge case")], StopReason::Stop, None)),
+            },
+        )
+        .unwrap();
+
+    let mut side_setup = with_flock_thinking(Setup::new(move |ctx, opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        efforts_cb.lock().unwrap().push(opts.effort);
+        let n = turn_cb.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Attempt to spawn a subagent — must be structurally refused.
+            reply(sink, vec![call("t1", "task", json!({ "agent": "worker", "task": "do it" }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("answered directly")], StopReason::Stop);
+        }
+    }));
+    side_setup.dove_tools = true;
+    side_setup.dir = Some(main.dir.clone());
+    side_setup.resume_id = Some(fork.id);
+    let mut side = Harness::start(side_setup);
+    side.until_status(Status::Idle);
+
+    side.send(Command::Prompt { text: "what just happened?".into(), attachments: Vec::new() });
+    side.until_status(Status::Done);
+
+    // 1. Full effort kept on step 1 (no `first_look` downgrade to Medium).
+    let seen_efforts = efforts.lock().unwrap().clone();
+    assert!(!seen_efforts.is_empty());
+    assert!(
+        seen_efforts.iter().all(|e| *e == Some(Effort::Max)),
+        "side thread must keep Max effort without first_look downgrade: {seen_efforts:?}"
+    );
+
+    // 2. Prompt-cache compatibility: listed tool specs match parent Default team,
+    //    and `task` call is structurally refused with side-thread explanation.
+    let reqs = side.requests();
+    let first_req = reqs.first().unwrap();
+    let side_tool_names: Vec<String> = first_req.tools.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(side_tool_names, main_tool_names, "Default team /btw preserves listed tool specs for prompt cache");
+    assert_eq!(first_req.system[..3], main_req.system[..3], "Default team /btw preserves static/lead/project system prefix");
+
+    let second_req = reqs.get(1).expect("follow-up step after tool refusal");
+    let (_, tool_out, is_err) = results(second_req).pop().expect("refused task result");
+    assert!(is_err && tool_out.contains("off-limits in a `/btw` side thread"), "unexpected task result: {tool_out}");
+
+    // 3. Live parent progress synced on turn 1, and deduplicated on turn 2 when unchanged.
+    let updates_in = |ctx: &Context| -> usize {
+        ctx.messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(&u.content),
+                _ => None,
+            })
+            .flatten()
+            .filter(|b| matches!(b, Content::Text { text, .. } if text.starts_with(crate::agent_loop::aside::UPDATE_OPEN)))
+            .count()
+    };
+    let turn1_text = first_req
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User(u) => Some(crate::agent_loop::text_of(&u.content)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(turn1_text.contains("finished fixing parser edge case"), "live sync missed new parent entry: {turn1_text}");
+    assert_eq!(updates_in(first_req), 1);
+
+    side.send(Command::Prompt { text: "anything else?".into(), attachments: Vec::new() });
+    side.until_status(Status::Done);
+    let turn2_req = side.requests().into_iter().last().unwrap();
+    assert_eq!(updates_in(&turn2_req), 1, "unchanged parent status must not inject duplicate updates");
 }
 
 /// When an in-provider retry discards an earlier thinking block and emits a

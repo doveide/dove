@@ -41,6 +41,25 @@ pub const CORE: [&str; 11] = ["read", "write", "edit", "bash", "search", "files"
 /// list's schema, or refused when it has none; then `tools` and `tool`
 /// over the rest of `own`; then `tail` (a subagent's `yield`).
 pub(crate) fn layout(listed: &[ToolSpec], own: Vec<Arc<dyn Tool>>, tail: Option<Arc<dyn Tool>>) -> (Vec<Arc<dyn Tool>>, Arc<Gateway>) {
+    layout_inner(listed, own, tail, false)
+}
+
+/// [`layout`] for an unpromoted `/btw` side thread: keeps `listed` intact for
+/// prompt-cache compatibility while explaining why subagent tools are off-limits.
+pub(crate) fn layout_side_thread(
+    listed: &[ToolSpec],
+    own: Vec<Arc<dyn Tool>>,
+    tail: Option<Arc<dyn Tool>>,
+) -> (Vec<Arc<dyn Tool>>, Arc<Gateway>) {
+    layout_inner(listed, own, tail, true)
+}
+
+fn layout_inner(
+    listed: &[ToolSpec],
+    own: Vec<Arc<dyn Tool>>,
+    tail: Option<Arc<dyn Tool>>,
+    side_thread: bool,
+) -> (Vec<Arc<dyn Tool>>, Arc<Gateway>) {
     let mut on_demand = own;
     let mut direct: Vec<Arc<dyn Tool>> = Vec::with_capacity(listed.len() + 3);
     let mut refused = Vec::new();
@@ -52,7 +71,7 @@ pub(crate) fn layout(listed: &[ToolSpec], own: Vec<Arc<dyn Tool>>, tail: Option<
             }
             None => {
                 refused.push(spec.name.clone());
-                Arc::new(Refused { spec: spec.clone(), note: refusal(&spec.name) })
+                Arc::new(Refused { spec: spec.clone(), note: refusal(&spec.name, side_thread) })
             }
         };
         direct.push(tool);
@@ -65,7 +84,21 @@ pub(crate) fn layout(listed: &[ToolSpec], own: Vec<Arc<dyn Tool>>, tail: Option<
 }
 
 /// Why an agent can't use a listed tool, and what to do instead.
-fn refusal(name: &str) -> String {
+fn refusal(name: &str, side_thread: bool) -> String {
+    if side_thread {
+        match name {
+            "task" => {
+                return "Subagents are off-limits in a `/btw` side thread: this chat runs as a single agent. \
+                        Answer directly using your own tools, or let the user know they can Promote this side \
+                        thread into a standalone task if they want a team."
+                    .into();
+            }
+            "wait_agents" => {
+                return "Subagents are off-limits in a `/btw` side thread: there are no subagents to wait on here.".into();
+            }
+            _ => {}
+        }
+    }
     match name {
         "write" | "edit" => "This agent can't change files (its role reads only). Say in your result what should \
                              change and where."
