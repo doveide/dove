@@ -1310,6 +1310,54 @@ fn a_message_to_a_finished_worker_starts_it_again_with_the_message() {
     assert!(!warned, "{:#?}", h.seen);
 }
 
+/// Sending `StopWorker` immediately followed by `Message` (what "Restart this
+/// step" does on an active worker) cuts off the in-flight turn and revives the
+/// worker with the restart instruction instead of dropping the message.
+#[test]
+fn stop_worker_followed_by_message_restarts_running_worker() {
+    let mut h = Harness::start(
+        scratch(),
+        None,
+        |ctx| match me(ctx).as_str() {
+            "Driver" if user_texts(ctx).iter().any(|u| u.contains("Start this step over")) => {
+                tool("yield", json!({ "result": "restarted cleanly" }))
+            }
+            "Driver" => tool("inbox", json!({ "wait_seconds": 60 })),
+            _ if !ran(ctx, "task") => tool("task", json!({ "context": "", "tasks": [{ "name": "Driver", "task": "drive" }] })),
+            _ => say("noted"),
+        },
+        lead_tools,
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until(
+        "Driver waiting in inbox",
+        |e| matches!(e, Event::Subagents(list) if list.iter().any(|s| s.name == "Driver" && s.activity.as_deref().is_some_and(|a| a.starts_with("inbox")))),
+    );
+
+    let started = Instant::now();
+    h.send(Command::StopWorker { name: "Driver".into(), reason: "The user restarted this step.".into() });
+    h.send(Command::Message {
+        to: "Driver".into(),
+        text: "Start this step over from the beginning: drive.".into(),
+        attachments: Vec::new(),
+    });
+    h.until("restarted result", |e| {
+        matches!(e, Event::AgentMessage { kind: MessageKind::Result, from, body, .. }
+            if &**from == "Driver" && body.contains("restarted cleanly"))
+    });
+    assert!(started.elapsed() < Duration::from_secs(10), "the 60s wait was cut short");
+    h.until_status(Status::Done);
+
+    let driver = h.requests_of("Driver");
+    assert_eq!(driver.len(), 2, "the stopped turn plus the restarted run");
+    assert!(user_texts(&driver[1]).last().is_some_and(|u| u.contains("Start this step over")));
+    let last = subagent_lists(&h).pop().unwrap();
+    assert!(last.iter().any(|s| s.name == "Driver" && s.status == Status::Done), "{last:#?}");
+    let warned = h.seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::Notice { level: dove_agent_model::NoticeLevel::Warning, .. })));
+    assert!(!warned, "{:#?}", h.seen);
+}
+
 /// A lead that wants a reviewer on its small change, then finishes.
 fn wants_a_review(ctx: &Context) -> (Vec<Content>, StopReason) {
     match me(ctx).as_str() {

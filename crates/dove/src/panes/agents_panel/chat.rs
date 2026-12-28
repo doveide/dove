@@ -189,6 +189,15 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     // reminder), as a rewind counts them.
     let (mut user, mut counted) = (0, 0);
     let mut plan_shown = false;
+    let has_plan_entries = items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            Item::Plan { entries, .. } => Some(!entries.is_empty()),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let has_plan_content = has_plan_entries || !inputs.agents.is_empty();
     let mut last_time: Option<SystemTime> = None;
     let turn_count = parts.len();
     // Whether the end of the chat already shows the lead at work: its
@@ -228,8 +237,14 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                             _ => None,
                         })
                         .collect();
-                    // Handing work out is the plan card's.
-                    if calls.iter().any(|call| call.kind == ToolKind::Task) && inputs.task && !plan_shown {
+                    // Handing work out is the plan card's, once there is a plan
+                    // or started agent to show (a failed or still-empty task
+                    // call never emits an empty "0 of 0 done" Plan card).
+                    if calls.iter().any(|call| call.kind == ToolKind::Task && call.status != ToolStatus::Failed)
+                        && inputs.task
+                        && has_plan_content
+                        && !plan_shown
+                    {
                         plan_shown = true;
                         rows.push((time(range.start), Row::Plan));
                     }
@@ -238,6 +253,7 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                     // Waiting on the agents it started: the plan shows
                     // them at it, not a log at work.
                     let waits_on_agents = inputs.task
+                        && has_plan_content
                         && calls.iter().any(|call| hands_out(call) && matches!(call.status, ToolStatus::Running | ToolStatus::Pending));
                     let steps = range.clone().any(|ix| match &items[ix] {
                         Item::Thinking { text, .. } => !text.trim().is_empty(),
@@ -287,7 +303,7 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                 }
                 Part::Image(ix) => rows.push((time(*ix), Row::Image(*ix))),
                 Part::Plan(ix) => {
-                    if inputs.task && !plan_shown {
+                    if inputs.task && has_plan_content && !plan_shown {
                         plan_shown = true;
                         rows.push((time(*ix), Row::Plan));
                     }
@@ -3953,9 +3969,84 @@ mod tests {
         // An edit it finished, thinking what's next: still at work.
         let edited = Item::Tool(call(ToolKind::Edit, "edit: a.rs", Some("a.rs"), ToolStatus::Done));
         assert_eq!(rows(&[user.clone(), edited]), [you, Row::Log { from: From::Shown, range: 1..2, live: true }]);
-        // Waiting on the agents it started: the plan shows them at work.
+        // Waiting on the agents it started: the plan shows them at work once an agent exists.
         let task = Item::Tool(call(ToolKind::Task, "task", None, ToolStatus::Running));
-        assert_eq!(rows(&[user.clone(), say("Split it"), task]), [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Plan]);
+        let with_agent = build(&Inputs {
+            items: &[user.clone(), say("Split it"), task.clone()],
+            times: &times[..3],
+            working: true,
+            task: true,
+            agents: vec![(&[], &[], true)],
+            context: 0.1,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        });
+        assert_eq!(with_agent, [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Plan]);
+        // Before any agent has registered (or with an empty plan), no empty "0 of 0 done" Plan card appears.
+        assert_eq!(
+            rows(&[user.clone(), say("Split it"), task]),
+            [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Log { from: From::Shown, range: 2..3, live: true }]
+        );
+        // A failed task call stays visible in the work log and never emits an empty Plan card.
+        let mut failed_task = call(ToolKind::Task, "task", None, ToolStatus::Failed);
+        failed_task.output = "Nothing started: declined by policy.".into();
+        let failed = build(&Inputs {
+            items: &[user.clone(), say("Split it"), Item::Tool(failed_task.clone())],
+            times: &times[..3],
+            working: false,
+            task: true,
+            agents: Vec::new(),
+            context: 0.1,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        });
+        assert_eq!(
+            failed,
+            [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Log { from: From::Shown, range: 2..3, live: false }]
+        );
+        // A failed task call followed by a later successful task places Row::Plan at the successful turn.
+        let ok_task = call(ToolKind::Task, "task", None, ToolStatus::Done);
+        let two_turns_times = [at(0), at(1), at(2), at(3), at(4)];
+        let two_turns = build(&Inputs {
+            items: &[user.clone(), Item::Tool(failed_task), say("Retrying"), user.clone(), Item::Tool(ok_task)],
+            times: &two_turns_times,
+            working: false,
+            task: true,
+            agents: vec![(&[], &[], false)],
+            context: 0.1,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        });
+        assert_eq!(
+            two_turns,
+            [
+                Row::User { item: 0, user: 0 },
+                Row::Log { from: From::Shown, range: 1..2, live: false },
+                Row::Reply { item: 2 },
+                Row::User { item: 3, user: 1 },
+                Row::Plan,
+            ]
+        );
+        // An empty Plan item with zero subagents does not emit an empty Plan card either.
+        let empty_plan = build(&Inputs {
+            items: &[user.clone(), Item::Plan { id: "p".into(), entries: Vec::new() }],
+            times: &times[..2],
+            working: false,
+            task: true,
+            agents: Vec::new(),
+            context: 0.1,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        });
+        assert_eq!(empty_plan, [Row::User { item: 0, user: 0 }]);
     }
 
     #[test]

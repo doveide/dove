@@ -4203,3 +4203,105 @@ fn restored_conductor_session_revives_ended_worker_with_persisted_node() {
     assert!(second.requests_of("Flock").is_empty(), "conductor runs no model of its own");
     assert!(warnings(&second).is_empty(), "no warnings (e.g. 'you hand work to nobody') expected: {:?}", warnings(&second));
 }
+
+/// The user writes to a finished grandchild (spawned by a depth-1 worker):
+/// `Command::Message` revives it from its own transcript while preserving its
+/// original parent on the registry and bus, and its new result reaches the lead.
+#[test]
+fn a_message_to_an_ended_grandchild_starts_it_again_under_its_parent() {
+    let dir = scratch();
+    let path = team_flow(&dir, 2);
+    let script = |ctx: &Context| {
+        let done = results(ctx);
+        match me(ctx).as_str() {
+            "Flock" if done.is_empty() => tool(
+                "task",
+                json!({
+                    "context": "",
+                    "blocking": true,
+                    "tasks": [{ "agent": "researcher", "task": "delegate", "name": "Researcher1" }]
+                }),
+            ),
+            "Flock" => say("noted"),
+            "Researcher1" if done.is_empty() => tool(
+                "task",
+                json!({
+                    "context": "",
+                    "blocking": true,
+                    "tasks": [{ "agent": "helper", "task": "subtask", "name": "Helper1" }]
+                }),
+            ),
+            "Researcher1" => tool("yield", json!({ "result": "researcher done" })),
+            "Helper1" => {
+                let last_user = ctx
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|msg| match msg {
+                        Message::User(user) => user.content.iter().find_map(|c| match c {
+                            Content::Text { text, .. } => Some(text.lines().last().unwrap_or_default().to_owned()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                tool("yield", json!({ "result": format!("helper: {last_user}") }))
+            }
+            other => panic!("unexpected agent: {other}"),
+        }
+    };
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, script);
+    h.until_idle();
+    h.prompt("go");
+    h.until_idle();
+
+    let latest_subagents = |h: &Harness| {
+        h.seen
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Subagents(list) => Some(list.clone()),
+                _ => None,
+            })
+            .expect("subagents event")
+    };
+    let initial = latest_subagents(&h);
+    let helper = initial.iter().find(|s| s.name == "Helper1").expect("Helper1 listed");
+    assert_eq!(helper.parent.as_deref(), Some("Researcher1"));
+    assert_eq!(helper.status, Status::Done);
+
+    let before = h.seen.len();
+    h.session.send(Command::Message { to: "Helper1".into(), text: "cover empty input too".into(), attachments: Vec::new() }).unwrap();
+    h.until("grandchild's revived result", |e| {
+        matches!(
+            e,
+            Event::AgentMessage { kind: dove_agent_model::MessageKind::Result, from, body, .. }
+                if &**from == "Helper1" && body.contains("helper: cover empty input too")
+        )
+    });
+    h.until_idle();
+
+    let woke_under_parent = h.seen[before..].iter().any(|e| {
+        matches!(
+            e,
+            Event::Subagents(list)
+                if list.iter().any(|s| s.name == "Helper1"
+                    && s.parent.as_deref() == Some("Researcher1")
+                    && matches!(s.status, Status::Starting | Status::Working))
+        )
+    });
+    assert!(woke_under_parent, "reviving a grandchild must keep its original parent while running");
+    let after = latest_subagents(&h);
+    let helper_after = after.iter().find(|s| s.name == "Helper1").expect("Helper1 still listed");
+    assert_eq!(helper_after.parent.as_deref(), Some("Researcher1"), "revived grandchild keeps its parent after finishing");
+    assert_eq!(helper_after.status, Status::Done);
+
+    let helper_reqs = h.requests_of("Helper1");
+    assert_eq!(helper_reqs.len(), 2, "first run plus revived run");
+    assert_eq!(helper_after.node.as_deref(), Some("hlp"), "revived grandchild keeps its flow node");
+    assert_eq!(helper_reqs[1].tools, helper_reqs[0].tools, "revived grandchild keeps its toolset");
+    let warned = h.seen[before..]
+        .iter()
+        .any(|e| matches!(e, Event::ItemAdded(dove_agent_model::Item::Notice { level: dove_agent_model::NoticeLevel::Warning, .. })));
+    assert!(!warned, "{:#?}", &h.seen[before..]);
+}

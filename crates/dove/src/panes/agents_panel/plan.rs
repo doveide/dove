@@ -46,6 +46,8 @@ pub(super) enum Standing {
     After(Role),
     Failed,
     Paused,
+    /// Stopped by the user (`StopWorker` or task cancel).
+    Stopped,
     /// Cut off when dove closed, waiting for Resume.
     Interrupted,
     /// Isolated worker change kept for review (`clean: true`) or merge
@@ -68,6 +70,7 @@ impl Standing {
             Standing::After(role) => format!("after {}", role.label()),
             Standing::Failed => "failed".into(),
             Standing::Paused => "paused".into(),
+            Standing::Stopped => "stopped".into(),
             Standing::Interrupted => "interrupted".into(),
             Standing::Held { clean: true } => "held for review".into(),
             Standing::Held { clean: false } => "merge conflict".into(),
@@ -124,9 +127,11 @@ pub(super) fn standing(
         Status::Working | Status::NeedsYou => Standing::Working(verb(tasks::agent_role(agent))),
         Status::Done | Status::Exited if changed != (0, 0) => Standing::DoneChanged(changed.0, changed.1),
         Status::Done | Status::Exited => Standing::Done,
+        Status::Idle => Standing::Stopped,
+        Status::Failed(_) if tasks::aborted(&agent.status) => Standing::Stopped,
         Status::Failed(_) => Standing::Failed,
         Status::Interrupted => Standing::Interrupted,
-        Status::Idle | Status::Starting => match waits_on {
+        Status::Starting => match waits_on {
             Some(role) => Standing::After(role),
             None if agents.iter().any(|other| other.id != agent.id && matches!(other.status, Status::Working | Status::NeedsYou)) => {
                 Standing::After(
@@ -255,7 +260,7 @@ impl TaskView {
     /// ([`team`]).
     pub(super) fn render_plan(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let steps = self.plan_steps(cx);
-        if self.session.read(cx).subagents().iter().any(|agent| agent.parent.is_none()) {
+        if !self.session.read(cx).subagents().is_empty() {
             return self.render_team(steps, t, window, cx);
         }
         let session = self.session.read(cx);
@@ -942,14 +947,10 @@ impl TaskView {
             items.push(MenuItem::new("Restart this step").icon(IconName::RotateCcw).on_select(move |_, cx| {
                 let (session, agent, text) = restart.clone();
                 session.update(cx, |session, cx| {
-                    session.command(
-                        dove_agents::Command::Message {
-                            to: agent,
-                            text: format!("Start this step over from the beginning: {text}. Undo nothing yourself; the user keeps or undoes your changes."),
-                            attachments: Vec::new(),
-                        },
-                        cx,
-                    );
+                    let status = tasks::find_agent(session.subagents(), &agent).map(|found| found.status.clone());
+                    for command in restart_step_commands(agent, status.as_ref(), &text) {
+                        session.command(command, cx);
+                    }
                 });
             }));
             let model = tasks::find_agent(session.read(cx).subagents(), &agent).and_then(|agent| agent.model.clone());
@@ -1018,6 +1019,21 @@ impl TaskView {
         self.step_menu = Some(ix);
         cx.notify();
     }
+}
+
+/// Commands for "Restart this step": stop an active worker first so it does
+/// not keep running its old turn/tool call, then send the restart instruction.
+fn restart_step_commands(agent: Arc<str>, status: Option<&Status>, text: &str) -> Vec<dove_agents::Command> {
+    let mut commands = Vec::new();
+    if status.is_some_and(|status| matches!(status, Status::Working | Status::NeedsYou | Status::Starting)) {
+        commands.push(dove_agents::Command::StopWorker { name: agent.clone(), reason: "The user restarted this step.".into() });
+    }
+    commands.push(dove_agents::Command::Message {
+        to: agent,
+        text: format!("Start this step over from the beginning: {text}. Undo nothing yourself; the user keeps or undoes your changes."),
+        attachments: Vec::new(),
+    });
+    commands
 }
 
 /// A plan's progress: a 2px track with the share done in green.
@@ -1100,7 +1116,7 @@ fn guard_pause_corner(agent: Option<&str>, countdown: Option<&str>) -> String {
 mod tests {
     use dove_agents::{Status, ToolStatus};
 
-    use super::{Standing, run_outcome, standing, step_name};
+    use super::{Standing, restart_step_commands, run_outcome, standing, step_name};
     use crate::kit::Role;
 
     fn agent(id: &str, kind: &str, status: Status) -> dove_agents::Subagent {
@@ -1124,9 +1140,11 @@ mod tests {
     #[test]
     fn a_step_says_how_it_stands() {
         let worker = agent("Worker1", "worker", Status::Working);
-        let tester = agent("Tester1", "runner", Status::Idle);
+        let tester = agent("Tester1", "runner", Status::Starting);
         let reviewer = agent("Reviewer1", "reviewer", Status::Working);
-        let all = [worker.clone(), tester.clone(), reviewer.clone()];
+        let stopped = agent("Helper1", "worker", Status::Idle);
+        let aborted = agent("Helper2", "worker", Status::Failed("Aborted.".into()));
+        let all = [worker.clone(), tester.clone(), reviewer.clone(), stopped.clone(), aborted.clone()];
         assert_eq!(standing(&reviewer, &all, true, false, None, 0, (0, 0), None), Standing::NeedsYou);
         assert_eq!(standing(&worker, &all, false, false, None, 4, (4, 0), None).label(), "4 lines to keep");
         assert_eq!(standing(&reviewer, &all, false, false, None, 0, (0, 0), None).label(), "reviewing");
@@ -1137,6 +1155,13 @@ mod tests {
             "a paused agent's request still needs you"
         );
         assert_eq!(standing(&tester, &all, false, false, None, 0, (0, 0), Some(Role::Worker)).label(), "after Worker");
+        assert_eq!(
+            standing(&stopped, &all, false, false, None, 0, (0, 0), Some(Role::Worker)),
+            Standing::Stopped,
+            "user-stopped worker must show stopped, never waiting"
+        );
+        assert_eq!(standing(&stopped, &all, false, false, None, 0, (0, 0), None).label(), "stopped");
+        assert_eq!(standing(&aborted, &all, false, false, None, 0, (0, 0), None), Standing::Stopped);
         let cut = agent("Reviewer1", "reviewer", Status::Interrupted);
         assert_eq!(
             standing(&cut, &all, false, false, None, 0, (0, 0), None).label(),
@@ -1154,6 +1179,22 @@ mod tests {
             "working",
             "a running worker shows working even before a stale held snapshot refreshes"
         );
+    }
+
+    #[test]
+    fn restarting_an_active_step_stops_its_worker_before_messaging() {
+        for active in [Status::Working, Status::NeedsYou, Status::Starting] {
+            let cmds = restart_step_commands("Worker1".into(), Some(&active), "parse config");
+            assert_eq!(cmds.len(), 2, "expected StopWorker + Message for {active:?}");
+            assert!(matches!(&cmds[0], dove_agents::Command::StopWorker { name, .. } if &**name == "Worker1"));
+            assert!(matches!(&cmds[1], dove_agents::Command::Message { to, text, .. }
+                if &**to == "Worker1" && text.contains("Start this step over")));
+        }
+        for ended in [Status::Done, Status::Idle, Status::Exited, Status::Failed("boom".into())] {
+            let cmds = restart_step_commands("Worker1".into(), Some(&ended), "parse config");
+            assert_eq!(cmds.len(), 1, "already-ended {ended:?} worker needs only Message");
+            assert!(matches!(&cmds[0], dove_agents::Command::Message { to, .. } if &**to == "Worker1"));
+        }
     }
 
     #[test]

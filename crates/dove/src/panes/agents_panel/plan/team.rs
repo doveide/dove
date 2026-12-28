@@ -11,7 +11,7 @@
 
 use std::{collections::HashSet, time::SystemTime};
 
-use dove_agents::{Item, Status};
+use dove_agents::{Item, Status, Subagent};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -38,25 +38,48 @@ impl Global for Opened {}
 /// The team card's hover group: its ⋯ shows while the card is hovered.
 const TEAM_CARD: &str = "team-card";
 
-/// A row's pill: its words and hue. An agent at work that `waits` (for
-/// messages, an answer, its own agents) reads "waiting".
-fn pill(standing: &Standing, role: Option<Role>, waits: bool, t: &Tokens) -> (&'static str, Hsla) {
+/// A row's pill label: an agent at work that `waits` (for messages, an
+/// answer, its own agents) reads "waiting"; a user-stopped worker reads
+/// "stopped".
+fn pill_label(standing: &Standing, role: Option<Role>, waits: bool) -> &'static str {
     match standing {
-        Standing::NeedsYou => ("needs you", t.yellow),
-        Standing::Held { clean: true } => ("review", t.yellow),
-        Standing::Held { clean: false } => ("conflict", t.red),
-        Standing::Working(_) if waits => ("waiting", t.text_muted),
+        Standing::NeedsYou => "needs you",
+        Standing::Held { clean: true } => "review",
+        Standing::Held { clean: false } => "conflict",
+        Standing::Working(_) if waits => "waiting",
         Standing::Working(_) => match role {
-            Some(Role::Tester) => ("tests", t.indigo),
-            Some(Role::Reviewer) => ("reviewing", t.teal),
-            _ => ("working", t.blue),
+            Some(Role::Tester) => "tests",
+            Some(Role::Reviewer) => "reviewing",
+            _ => "working",
         },
-        Standing::Done | Standing::DoneChanged(..) | Standing::ToKeep(_) => ("done", t.green),
-        Standing::Failed => ("failed", t.red),
-        Standing::Paused => ("paused", t.text_muted),
-        Standing::Interrupted => ("interrupted", t.warning),
-        Standing::After(_) | Standing::Quiet => ("waiting", t.text_muted),
+        Standing::Done | Standing::DoneChanged(..) | Standing::ToKeep(_) => "done",
+        Standing::Failed => "failed",
+        Standing::Paused => "paused",
+        Standing::Stopped => "stopped",
+        Standing::Interrupted => "interrupted",
+        Standing::After(_) | Standing::Quiet => "waiting",
     }
+}
+
+/// A row's pill: its words and hue.
+fn pill(standing: &Standing, role: Option<Role>, waits: bool, t: &Tokens) -> (&'static str, Hsla) {
+    let hue = match standing {
+        Standing::NeedsYou => t.yellow,
+        Standing::Held { clean: true } => t.yellow,
+        Standing::Held { clean: false } => t.red,
+        Standing::Working(_) if waits => t.text_muted,
+        Standing::Working(_) => match role {
+            Some(Role::Tester) => t.indigo,
+            Some(Role::Reviewer) => t.teal,
+            _ => t.blue,
+        },
+        Standing::Done | Standing::DoneChanged(..) | Standing::ToKeep(_) => t.green,
+        Standing::Failed => t.red,
+        Standing::Paused | Standing::Stopped => t.text_muted,
+        Standing::Interrupted => t.warning,
+        Standing::After(_) | Standing::Quiet => t.text_muted,
+    };
+    (pill_label(standing, role, waits), hue)
 }
 
 /// "2 working · 1 waiting": the rows by how they stand, and whether each
@@ -73,6 +96,7 @@ fn tally<'a>(rows: impl IntoIterator<Item = (&'a Standing, bool)>) -> String {
             Standing::Done | Standing::DoneChanged(..) | Standing::ToKeep(_) => "done",
             Standing::Failed => "failed",
             Standing::Paused => "paused",
+            Standing::Stopped => "stopped",
             Standing::Interrupted => "interrupted",
             Standing::After(_) | Standing::Quiet => "waiting",
         };
@@ -81,7 +105,7 @@ fn tally<'a>(rows: impl IntoIterator<Item = (&'a Standing, bool)>) -> String {
             None => counts.push((word, 1)),
         }
     }
-    let order = ["need you", "conflict", "to review", "working", "waiting", "paused", "failed", "done"];
+    let order = ["need you", "conflict", "to review", "working", "waiting", "paused", "interrupted", "failed", "stopped", "done"];
     counts.sort_by_key(|(word, _)| order.iter().position(|known| known == word));
     counts
         .into_iter()
@@ -137,7 +161,7 @@ fn what(row: &StepView, worker: Option<&AgentSession>) -> (String, bool) {
         Standing::After(role) => format!("waiting for {}", role.label()),
         Standing::ToKeep(lines) => Standing::ToKeep(*lines).label(),
         Standing::DoneChanged(added, removed) => format!("+{added} −{removed}"),
-        Standing::Failed | Standing::Paused | Standing::Interrupted | Standing::Done | Standing::Quiet => String::new(),
+        Standing::Failed | Standing::Paused | Standing::Stopped | Standing::Interrupted | Standing::Done | Standing::Quiet => String::new(),
     };
     (line, false)
 }
@@ -162,28 +186,43 @@ fn messages(transcripts: &[&[Item]]) -> usize {
         .count()
 }
 
+/// Whether an agent's run is over (finished, exited, user-stopped, or failed)
+/// so the team card may fold once every agent in the tree reaches one.
+fn is_finished(status: &Status) -> bool {
+    matches!(status, Status::Done | Status::Exited | Status::Idle | Status::Failed(_))
+}
+
+/// Whether the team card may fold: every planned row has its agent, no agent
+/// has an open approval request, and every subagent (including grandchildren)
+/// has finished or been stopped.
+fn team_finished(rows: &[(usize, StepView)], agents: &[Subagent]) -> bool {
+    !rows.is_empty()
+        && !agents.is_empty()
+        && rows.iter().all(|(_, row)| row.agent.is_some() && row.request.is_none())
+        && agents.iter().all(|agent| is_finished(&agent.status))
+}
+
+/// How many subagents (including grandchildren) were stopped by the user or
+/// cut off by the task's stop.
+fn stopped_count(agents: &[Subagent]) -> usize {
+    agents.iter().filter(|agent| tasks::aborted(&agent.status)).count()
+}
+
 impl TaskView {
     /// The plan card as the team it started: see the module's docs.
     pub(super) fn render_team(&mut self, steps: Vec<StepView>, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let started = session.subagents().iter().filter(|agent| agent.parent.is_none()).count();
+        let started = session.subagents().len();
         let done = steps.iter().filter(|step| step.finished).count();
         let total = steps.len();
         let rows: Vec<(usize, StepView)> =
             steps.into_iter().enumerate().filter(|(_, step)| step.agent.is_some() || step.role.is_some()).collect();
         let has_held = rows.iter().any(|(_, row)| matches!(row.standing, Standing::Held { .. })) || !session.held_merges().is_empty();
-        let finished = !rows.is_empty()
-            && !has_held
-            && rows.iter().all(|(_, row)| row.agent.is_some() && row.request.is_none())
-            && session
-                .subagents()
-                .iter()
-                .filter(|agent| agent.parent.is_none())
-                .all(|agent| matches!(agent.status, Status::Done | Status::Exited | Status::Failed(_)));
+        let finished = !has_held && team_finished(&rows, session.subagents());
         let key = self.session.entity_id();
         let opened = cx.try_global::<Opened>().is_some_and(|opened| opened.0.contains(&key));
         if finished && !opened {
-            let stopped = session.subagents().iter().filter(|agent| agent.parent.is_none() && tasks::aborted(&agent.status)).count();
+            let stopped = stopped_count(session.subagents());
             return self.render_team_folded(started, stopped, t, cx);
         }
         let workers: Vec<Option<Entity<AgentSession>>> = rows
@@ -340,6 +379,10 @@ impl TaskView {
         });
         let request = row.request.clone().map(|approval| self.render_request(&approval, false, keyboard, t, cx));
         let agent = row.agent.clone();
+        let depth = row.row.depth;
+        let nested_pad = if depth > 0 { 6. + (depth.saturating_sub(1).min(3) as f32) * 14. } else { 0. };
+        let request_pad = if depth > 0 { nested_pad + 39. } else { 20. };
+        let branch = (depth > 0).then(|| Icon::new(IconName::CornerDownRight).size(px(12.)).text_color(t.text_muted));
         let row_hover = t.surface_subtle;
         v_flex()
             .id(("plan-step", ix))
@@ -358,14 +401,16 @@ impl TaskView {
                 h_flex()
                     .w_full()
                     .h(px(24.))
+                    .when(depth > 0, |this| this.pl(px(nested_pad)))
                     .gap(px(7.))
+                    .children(branch)
                     .children(icon)
                     .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(who))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(line)))
                     .child(colored_pill(label, hue))
                     .children(more),
             )
-            .children(request.map(|request| div().w_full().pl(px(20.)).pb(px(4.)).child(request)))
+            .children(request.map(|request| div().w_full().pl(px(request_pad)).pb(px(4.)).child(request)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 let now = if *hovered {
                     Some(ix)
@@ -495,7 +540,7 @@ mod tests {
 
     fn row(standing: Standing, role: Option<Role>) -> StepView {
         StepView {
-            row: tasks::PlanRow { text: "x".into(), status: PlanStatus::InProgress, agent: Some(0), role },
+            row: tasks::PlanRow { text: "x".into(), status: PlanStatus::InProgress, agent: Some(0), role, depth: 0 },
             role,
             agent: Some("a".into()),
             standing,
@@ -504,6 +549,24 @@ mod tests {
             added: 0,
             removed: 0,
             finished: false,
+        }
+    }
+
+    fn subagent(name: &str, status: Status, parent: Option<&str>) -> Subagent {
+        Subagent {
+            id: name.into(),
+            name: name.to_string(),
+            task: "work".into(),
+            status,
+            usage: Default::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: parent.map(Into::into),
+            agent: Some("worker".into()),
+            node: None,
+            isolated: false,
+            ran_ms: None,
         }
     }
 
@@ -524,6 +587,11 @@ mod tests {
             row(Standing::Done, Some(Role::Tester)),
         ];
         assert_eq!(stand(&rows, &[false; 3]), "1 needs you · 2 done");
+        let with_stopped = vec![row(Standing::Working("working"), Some(Role::Worker)), row(Standing::Stopped, Some(Role::Worker))];
+        assert_eq!(stand(&with_stopped, &[false, false]), "1 working · 1 stopped");
+        assert_eq!(pill_label(&Standing::Stopped, Some(Role::Worker), false), "stopped");
+        assert_eq!(pill_label(&Standing::After(Role::Worker), Some(Role::Tester), false), "waiting");
+        assert_eq!(what(&row(Standing::Stopped, Some(Role::Worker)), None), (String::new(), false));
         assert_eq!(what(&row(Standing::After(Role::Worker), Some(Role::Reviewer)), None), ("waiting for Worker".into(), false));
         assert_eq!(what(&row(Standing::DoneChanged(18, 2), Some(Role::Worker)), None), ("+18 −2".into(), false));
 
@@ -542,6 +610,51 @@ mod tests {
         review_row.removed = 3;
         assert_eq!(what(&review_row, None), ("ready for review · +12 −3".into(), false));
         assert_eq!(what(&row(Standing::Held { clean: false }, Some(Role::Worker)), None), ("merge conflict".into(), false));
+    }
+
+    #[test]
+    fn stopped_workers_allow_folding_and_running_grandchildren_block_folding() {
+        // User-stopped Worker1 (Status::Idle) + finished Worker2 folds cleanly as "2 agents · 1 stopped".
+        let agents = [subagent("Worker1", Status::Idle, None), subagent("Worker2", Status::Done, None)];
+        let rows = vec![(0, row(Standing::Stopped, Some(Role::Worker))), (1, row(Standing::Done, Some(Role::Worker)))];
+        assert!(team_finished(&rows, &agents));
+        assert_eq!(stopped_count(&agents), 1);
+        assert_eq!(folded_title(agents.len(), stopped_count(&agents)), "2 agents · 1 stopped");
+
+        // All user-stopped workers fold as "2 agents stopped".
+        let all_stopped = [subagent("Worker1", Status::Idle, None), subagent("Worker2", Status::Idle, None)];
+        assert!(team_finished(&rows, &all_stopped));
+        assert_eq!(folded_title(all_stopped.len(), stopped_count(&all_stopped)), "2 agents stopped");
+
+        // A running grandchild keeps the Team card unfolded even when its parent is Done.
+        let with_running_grandchild = [subagent("Worker1", Status::Done, None), subagent("Sub1", Status::Working, Some("Worker1"))];
+        let nested_rows = vec![
+            (0, row(Standing::Done, Some(Role::Worker))),
+            (
+                1,
+                StepView {
+                    row: tasks::PlanRow { depth: 1, ..row(Standing::Working("working"), Some(Role::Worker)).row },
+                    ..row(Standing::Working("working"), Some(Role::Worker))
+                },
+            ),
+        ];
+        assert!(!team_finished(&nested_rows, &with_running_grandchild));
+
+        // Once the grandchild finishes (or is stopped), the Team card folds and counts it.
+        let with_stopped_grandchild = [subagent("Worker1", Status::Done, None), subagent("Sub1", Status::Idle, Some("Worker1"))];
+        let settled_nested_rows = vec![
+            (0, row(Standing::Done, Some(Role::Worker))),
+            (
+                1,
+                StepView {
+                    row: tasks::PlanRow { depth: 1, ..row(Standing::Stopped, Some(Role::Worker)).row },
+                    ..row(Standing::Stopped, Some(Role::Worker))
+                },
+            ),
+        ];
+        assert!(team_finished(&settled_nested_rows, &with_stopped_grandchild));
+        assert_eq!(stopped_count(&with_stopped_grandchild), 1);
+        assert_eq!(folded_title(with_stopped_grandchild.len(), stopped_count(&with_stopped_grandchild)), "2 agents · 1 stopped");
     }
 
     #[test]
