@@ -626,14 +626,23 @@ impl Store {
     }
 
     /// `agent`'s messages, oldest first: the newest `limit` (unread only, or all).
+    #[cfg(test)]
     pub fn inbox(&self, session: &str, agent: &str, unread_only: bool, limit: usize) -> anyhow::Result<Vec<Stored>> {
+        self.inbox_after(session, agent, unread_only, 0, limit)
+    }
+
+    /// `agent`'s messages, oldest first: the newest `limit` (unread only, or
+    /// all), hiding intra-session messages with `id <= after_id` while keeping
+    /// cross-session messages (from other runs or Live Share).
+    fn inbox_after(&self, session: &str, agent: &str, unread_only: bool, after_id: i64, limit: usize) -> anyhow::Result<Vec<Stored>> {
         let query = format!(
             "SELECT {COLUMNS}, {RECIPIENT_COLUMNS} FROM messages m JOIN message_recipients r ON r.message_id = m.id \
-             WHERE r.session_id = ?1 AND r.agent = ?2 AND (?3 = 0 OR r.read_at IS NULL) ORDER BY m.id DESC LIMIT ?4"
+             WHERE r.session_id = ?1 AND r.agent = ?2 AND (?3 = 0 OR r.read_at IS NULL) \
+             AND (m.session_id != ?1 OR m.id > ?4) ORDER BY m.id DESC LIMIT ?5"
         );
         let db = self.db();
         let mut statement = db.prepare_cached(&query)?;
-        let rows = statement.query_map(params![session, agent, unread_only, limit as i64], stored_row)?;
+        let rows = statement.query_map(params![session, agent, unread_only, after_id, limit as i64], stored_row)?;
         let mut out = rows.collect::<Result<Vec<_>, _>>()?;
         out.reverse();
         Ok(out)
@@ -641,18 +650,42 @@ impl Store {
 
     /// Messages whose text, sender or recipients contain `query`, newest
     /// first; within `session` when given.
+    #[cfg(test)]
     pub fn search(&self, session: Option<&str>, query: &str, limit: usize) -> anyhow::Result<Vec<Stored>> {
+        self.search_after(session, query, 0, limit)
+    }
+
+    /// Like [`Self::search`], excluding messages with `id <= after_id`.
+    fn search_after(&self, session: Option<&str>, query: &str, after_id: i64, limit: usize) -> anyhow::Result<Vec<Stored>> {
         let escaped = query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
         let pattern = format!("%{escaped}%");
         let sql = format!(
-            "SELECT {COLUMNS}, NULL, NULL, NULL FROM messages m WHERE (?1 IS NULL OR m.session_id = ?1) AND \
+            "SELECT {COLUMNS}, NULL, NULL, NULL FROM messages m WHERE (?1 IS NULL OR m.session_id = ?1) AND m.id > ?4 AND \
              (m.body LIKE ?2 ESCAPE '\\' OR m.from_agent LIKE ?2 ESCAPE '\\' OR m.to_agent LIKE ?2 ESCAPE '\\') \
              ORDER BY m.id DESC LIMIT ?3"
         );
         let db = self.db();
         let mut statement = db.prepare_cached(&sql)?;
-        let rows = statement.query_map(params![session, pattern, limit as i64], stored_row)?;
+        let rows = statement.query_map(params![session, pattern, limit as i64, after_id], stored_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Highest message id sent within `session` (0 when none).
+    fn max_message_id(&self, session: &str) -> anyhow::Result<i64> {
+        Ok(self.db().query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1", [session], |row| row.get(0))?)
+    }
+
+    /// Whether message `id` was sent inside `session` at or before `floor`.
+    fn is_session_message_at_or_before(&self, session: &str, id: i64, floor: i64) -> bool {
+        if id > floor {
+            return false;
+        }
+        self.db()
+            .query_row("SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2", params![id, session], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     /// What was recorded in the brief of `session`'s team, oldest first.
@@ -906,12 +939,22 @@ impl Store {
     }
 
     pub fn tasks(&self, session: &str) -> anyhow::Result<Vec<BoardTask>> {
+        self.tasks_after(session, 0)
+    }
+
+    fn tasks_after(&self, session: &str, after_number: i64) -> anyhow::Result<Vec<BoardTask>> {
         let db = self.db();
         let mut statement = db.prepare_cached(
-            "SELECT number, title, detail, status, claimed_by, note FROM flock_tasks WHERE session_id = ?1 ORDER BY number",
+            "SELECT number, title, detail, status, claimed_by, note FROM flock_tasks \
+             WHERE session_id = ?1 AND number > ?2 ORDER BY number",
         )?;
-        let rows = statement.query_map([session], task_row)?;
+        let rows = statement.query_map(params![session, after_number], task_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Highest board task number in `session` (0 when none).
+    fn max_task_number(&self, session: &str) -> anyhow::Result<i64> {
+        Ok(self.db().query_row("SELECT COALESCE(MAX(number), 0) FROM flock_tasks WHERE session_id = ?1", [session], |row| row.get(0))?)
     }
 
     /// What `session` says of itself to other dove processes; `None`: it
@@ -962,25 +1005,25 @@ impl Store {
         Ok(distant)
     }
 
-    /// All tasks in `session` with who created each.
-    fn tasks_with_creator(&self, session: &str) -> anyhow::Result<Vec<(BoardTask, String)>> {
+    /// All tasks in `session` after `after_number` with who created each.
+    fn tasks_with_creator_after(&self, session: &str, after_number: i64) -> anyhow::Result<Vec<(BoardTask, String)>> {
         let db = self.db();
         let mut statement = db.prepare_cached(
             "SELECT number, title, detail, status, claimed_by, note, created_by FROM flock_tasks \
-             WHERE session_id = ?1 ORDER BY number",
+             WHERE session_id = ?1 AND number > ?2 ORDER BY number",
         )?;
-        let rows = statement.query_map([session], |row| Ok((task_row(row)?, row.get(6)?)))?;
+        let rows = statement.query_map(params![session, after_number], |row| Ok((task_row(row)?, row.get(6)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// The open ones, and who put each on the board.
-    fn open_tasks(&self, session: &str) -> anyhow::Result<Vec<(BoardTask, String)>> {
+    /// The open ones after `after_number`, and who put each on the board.
+    fn open_tasks_after(&self, session: &str, after_number: i64) -> anyhow::Result<Vec<(BoardTask, String)>> {
         let db = self.db();
         let mut statement = db.prepare_cached(
             "SELECT number, title, detail, status, claimed_by, note, created_by FROM flock_tasks \
-             WHERE session_id = ?1 AND status = 'open' ORDER BY number",
+             WHERE session_id = ?1 AND status = 'open' AND number > ?2 ORDER BY number",
         )?;
-        let rows = statement.query_map([session], |row| Ok((task_row(row)?, row.get(6)?)))?;
+        let rows = statement.query_map(params![session, after_number], |row| Ok((task_row(row)?, row.get(6)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -1009,12 +1052,17 @@ impl Store {
 
     /// The task `agent` holds.
     fn claimed_by(&self, session: &str, agent: &str) -> anyhow::Result<Option<BoardTask>> {
+        self.claimed_by_after(session, agent, 0)
+    }
+
+    /// The task `agent` holds with `number > after_number`.
+    fn claimed_by_after(&self, session: &str, agent: &str, after_number: i64) -> anyhow::Result<Option<BoardTask>> {
         Ok(self
             .db()
             .query_row(
                 "SELECT number, title, detail, status, claimed_by, note FROM flock_tasks \
-                 WHERE session_id = ?1 AND claimed_by = ?2 AND status = 'claimed' ORDER BY number LIMIT 1",
-                params![session, agent],
+                 WHERE session_id = ?1 AND claimed_by = ?2 AND status = 'claimed' AND number > ?3 ORDER BY number LIMIT 1",
+                params![session, agent, after_number],
                 task_row,
             )
             .optional()?)
@@ -1248,6 +1296,22 @@ struct Run {
     /// The flow run its agents work in now, for the live view's message
     /// pulses.
     flow_run: Option<RunId>,
+    /// Whether this run opened an existing session id (resume: initial
+    /// `set_flow` keeps saved brief, board tasks, and prior finished seats).
+    resumed: bool,
+    /// Whether [`Member::set_flow`] has already installed a flow on this run;
+    /// subsequent calls switch flows and isolate prior-flow state.
+    flow_installed: bool,
+    /// Whether each new flow run isolates bus state from previous runs
+    /// (`true` for custom flows, `false` for the built-in Default team).
+    isolate_runs: bool,
+    /// Highest `flock_tasks.number` from isolated prior runs/flows; only tasks
+    /// with `number > task_floor` are visible in the current run.
+    task_floor: i64,
+    /// Highest intra-session `messages.id` from isolated prior runs/flows;
+    /// intra-session messages with `id <= message_floor` are hidden in the
+    /// current run while cross-session messages remain visible.
+    message_floor: i64,
     /// Brings a finished agent back to answer a question asked of it (in a
     /// user's flow, over a can-talk wire); `None`: a finished agent can't be
     /// asked.
@@ -1429,6 +1493,11 @@ impl Hub {
             notice: None,
             talk: None,
             flow_run: None,
+            resumed,
+            flow_installed: false,
+            isolate_runs: false,
+            task_floor: 0,
+            message_floor: 0,
             reviver: None,
             left_open: BTreeSet::new(),
             asked: HashMap::new(),
@@ -1661,6 +1730,11 @@ impl Hub {
             notice: None,
             talk: None,
             flow_run: None,
+            resumed: false,
+            flow_installed: false,
+            isolate_runs: false,
+            task_floor: 0,
+            message_floor: 0,
             reviver: None,
             left_open: BTreeSet::new(),
             asked: HashMap::new(),
@@ -2055,7 +2129,7 @@ fn item(task: &BoardTask) -> String {
 }
 
 fn emit_board(run: &Run) {
-    match run.store.tasks(&run.session) {
+    match run.store.tasks_after(&run.session, run.task_floor) {
         Ok(tasks) => (run.emit)(Event::TaskBoard { tasks }),
         Err(error) => log::warn!("flock: can't read the board: {error:#}"),
     }
@@ -2530,13 +2604,14 @@ fn norm_name(name: &str) -> String {
     name.trim().trim_start_matches('@').to_ascii_lowercase()
 }
 
-/// The board tasks visible under `hearable` (all of them when `None`, else
-/// only those created and, when claimed, held by speakers in `hearable`).
-fn visible_tasks_from(store: &Store, session: &str, hearable: Option<&HashSet<String>>) -> anyhow::Result<Vec<BoardTask>> {
+/// The board tasks visible under `hearable` after `task_floor` (all of them
+/// when `None`, else only those created and, when claimed, held by speakers in
+/// `hearable`).
+fn visible_tasks_from(store: &Store, session: &str, task_floor: i64, hearable: Option<&HashSet<String>>) -> anyhow::Result<Vec<BoardTask>> {
     let Some(hearable) = hearable else {
-        return store.tasks(session);
+        return store.tasks_after(session, task_floor);
     };
-    let rows = store.tasks_with_creator(session)?;
+    let rows = store.tasks_with_creator_after(session, task_floor)?;
     Ok(rows
         .into_iter()
         .filter(|(task, created_by)| {
@@ -2548,6 +2623,71 @@ fn visible_tasks_from(store: &Store, session: &str, hearable: Option<&HashSet<St
 }
 
 impl State {
+    /// Isolate `run_key` for a new flow run or a flow switch:
+    /// - Clears `#brief` / contract ledger (keeping `next_seq` monotonic so
+    ///   retained seats like the session root never miss newer entries).
+    /// - Advances board task and intra-session message watermarks so prior-run
+    ///   tasks and messages are hidden while SQLite history stays intact.
+    /// - Removes prior-run non-root `Done` seats (and their stale flow `node`
+    ///   IDs) that have no live descendants, preventing roster accumulation,
+    ///   cross-run `ask_agent` revivals, and `TalkPolicy` node-ID collisions.
+    /// - Clears per-run channels, ask counters, `left_open`, `recovered`,
+    ///   root intra-session pending mail/overlaps, and per-run `work` state.
+    fn isolate_run(&mut self, run_key: u64) {
+        let (store, session, message_floor, board_changed, latest_contract_seq) = {
+            let Some(run) = self.runs.get_mut(&run_key) else { return };
+            let next_task_floor = run.store.max_task_number(&run.session).unwrap_or(run.task_floor).max(run.task_floor);
+            let next_message_floor = run.store.max_message_id(&run.session).unwrap_or(run.message_floor).max(run.message_floor);
+            let board_changed = next_task_floor != run.task_floor;
+            run.task_floor = next_task_floor;
+            run.message_floor = next_message_floor;
+            run.contracts.clear();
+            run.asked.clear();
+            run.channels.clear();
+            run.left_open.clear();
+            run.recovered = None;
+            run.work.clear_run();
+            (run.store.clone(), run.session.clone(), next_message_floor, board_changed, run.contracts.latest_seq())
+        };
+        let live_keys: Vec<u64> =
+            self.seats.iter().filter(|(_, seat)| seat.run == run_key && seat.presence != Presence::Done).map(|(key, _)| *key).collect();
+        let removed: HashSet<u64> = self
+            .seats
+            .iter()
+            .filter(|(key, seat)| {
+                seat.run == run_key
+                    && seat.parent.is_some()
+                    && seat.presence == Presence::Done
+                    && !live_keys.iter().any(|live| self.descends_from(*live, **key))
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in &removed {
+            self.seats.remove(key);
+            self.incoming_ask_chains.remove(key);
+        }
+        if !removed.is_empty() {
+            for chains in self.incoming_ask_chains.values_mut() {
+                chains.retain(|ask| !removed.contains(&ask.from_seat));
+            }
+        }
+        for seat in self.seats.values_mut().filter(|seat| seat.run == run_key) {
+            seat.last_contract_seq = latest_contract_seq;
+            if seat.parent.is_none() {
+                seat.briefed = false;
+                seat.overlaps.clear();
+                if message_floor > 0 && !seat.pending.is_empty() {
+                    seat.pending.retain(|id| !store.is_session_message_at_or_before(&session, *id, message_floor));
+                }
+            }
+        }
+        if board_changed && let Some(run) = self.runs.get(&run_key) {
+            emit_board(run);
+        }
+        self.publish(run_key);
+        self.version += 1;
+    }
+
     /// `written`, one name, is an agent of `from`'s run that finished its
     /// work (not one that was stopped, failed or declined) and that `from`
     /// may ask (in a user's flow, over a can-talk wire), with no live agent
@@ -2855,27 +2995,66 @@ impl Member {
 
     /// This root's Flock flow: the node it is (the entry agent's; `None`:
     /// the conductor), the name its node's copies would have (`Analyst1`:
-    /// a user's flow's entry agent answers to it as well as to its own) and
-    /// who may talk to whom in its run (`None`: anyone).
-    pub fn set_flow(&self, node: Option<NodePath>, alias: Option<String>, talk: Option<Arc<TalkPolicy>>) {
+    /// a user's flow's entry agent answers to it as well as to its own),
+    /// who may talk to whom in its run (`None`: anyone), and whether each
+    /// flow run isolates bus state from previous runs (`true` for custom
+    /// flows, `false` for the built-in Default team).
+    ///
+    /// Switching flows isolates prior-flow `#brief`, board tasks, messages,
+    /// channels, and finished seats so nothing from the old flow leaks into
+    /// the new one.
+    pub fn set_flow(&self, node: Option<NodePath>, alias: Option<String>, talk: Option<Arc<TalkPolicy>>, isolate_runs: bool) {
         let mut st = self.hub.lock();
         let Some(seat) = st.seats.get_mut(&self.key) else { return };
         seat.node = node;
         seat.alias = alias.map(Arc::from);
-        let run = seat.run;
-        if let Some(run) = st.runs.get_mut(&run) {
+        let run_key = seat.run;
+        let should_isolate = if let Some(run) = st.runs.get_mut(&run_key) {
+            let isolate = run.flow_installed || !run.resumed;
+            run.flow_installed = true;
+            run.isolate_runs = isolate_runs || talk.is_some();
             run.talk = talk;
+            isolate
+        } else {
+            false
+        };
+        if should_isolate {
+            st.isolate_run(run_key);
         }
+        drop(st);
+        self.hub.changed.notify_all();
     }
 
     /// The flow run this root's agents work in now (messages between agents
     /// joined by a can-talk wire pulse it in the live view); each run counts
-    /// its questions afresh.
+    /// its questions afresh, and custom-flow runs isolate bus state from
+    /// previous runs.
     pub fn set_flow_run(&self, flow_run: Option<RunId>) {
         let mut st = self.hub.lock();
-        let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
-        if let Some(run) = st.runs.get_mut(&run) {
-            run.flow_run = flow_run;
+        let Some(run_key) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        let should_isolate = if let Some(run) = st.runs.get_mut(&run_key) {
+            let changed = run.flow_run != flow_run;
+            run.flow_run = flow_run.clone();
+            run.asked.clear();
+            changed && flow_run.is_some() && run.isolate_runs
+        } else {
+            false
+        };
+        if should_isolate {
+            st.isolate_run(run_key);
+        }
+        drop(st);
+        self.hub.changed.notify_all();
+    }
+
+    /// Continue a cut-off flow run after `Command::Resume`: binds the new
+    /// `FlowRun` id and resets per-run ask counters without isolating the
+    /// cut-off run's `#brief`, board tasks, or prior seats.
+    pub fn resume_flow_run(&self, flow_run: RunId) {
+        let mut st = self.hub.lock();
+        let Some(run_key) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        if let Some(run) = st.runs.get_mut(&run_key) {
+            run.flow_run = Some(flow_run);
             run.asked.clear();
         }
     }
@@ -2979,7 +3158,7 @@ impl Member {
             if names.is_empty() {
                 targets = children.into_iter().filter(|key| st.live(*key)).collect();
             }
-            let unread = run.store.inbox(&run.session, &self.name, true, 100).map_err(db_error)?;
+            let unread = run.store.inbox_after(&run.session, &self.name, true, run.message_floor, 100).map_err(db_error)?;
             // How much longer mail that waits already holds the wait: the
             // rest of its moment, or none of it for an urgent one.
             let now = now_ms();
@@ -3020,7 +3199,7 @@ impl Member {
         }
         let mut st = self.hub.lock();
         let (_, run) = st.run_of(self.key)?;
-        let rows = run.store.inbox(&run.session, &self.name, true, 100).map_err(db_error)?;
+        let rows = run.store.inbox_after(&run.session, &self.name, true, run.message_floor, 100).map_err(db_error)?;
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         run.store.mark(&run.session, &self.name, &ids, Mark::Read, now_ms()).map_err(db_error)?;
         let running = targets.iter().filter(|key| st.live(**key)).map(|key| st.seats[key].name.clone()).collect();
@@ -3164,6 +3343,7 @@ impl Member {
     /// This agent goes on after dove's closing cut it off: the tasks it
     /// held then (open again since) are its own again.
     pub fn reclaim(&self) {
+        let task_floor = self.hub.lock().run_of(self.key).map_or(0, |(_, run)| run.task_floor);
         let reclaimed = self.with_run(|store, session, emit| {
             let cut = store.tasks_cut_from(session, &self.name)?;
             for number in &cut {
@@ -3171,7 +3351,7 @@ impl Member {
                 store.set_task(session, *number, TaskState::Claimed, Some(&self.name), Some(&note), now_ms())?;
             }
             if !cut.is_empty() {
-                match store.tasks(session) {
+                match store.tasks_after(session, task_floor) {
                     Ok(tasks) => (emit)(Event::TaskBoard { tasks }),
                     Err(error) => log::warn!("flock: can't read the board: {error:#}"),
                 }
@@ -3478,7 +3658,7 @@ impl Member {
             text.push_str(&facts);
         }
         if starts && seat.parent.is_some() {
-            let board = run.store.open_tasks(&run.session).unwrap_or_default();
+            let board = run.store.open_tasks_after(&run.session, run.task_floor).unwrap_or_default();
             let open: Vec<String> =
                 board.iter().filter(|(task, by)| st.task_visible(self.key, task, by)).map(|(task, _)| item(task)).collect();
             if !open.is_empty() {
@@ -3783,16 +3963,16 @@ impl Member {
         if query.trim().len() < 2 {
             return Err("Search for at least two characters.".into());
         }
-        let (store, session, hearable) = {
+        let (store, session, message_floor, hearable) = {
             let st = self.hub.lock();
             let (_, run) = st.run_of(self.key)?;
             let hearable = st.hearable_names(self.key)?;
-            (run.store.clone(), run.session.clone(), hearable)
+            (run.store.clone(), run.session.clone(), run.message_floor, hearable)
         };
         let Some(hearable) = hearable else {
-            return store.search(Some(&session), query.trim(), limit).map_err(db_error);
+            return store.search_after(Some(&session), query.trim(), message_floor, limit).map_err(db_error);
         };
-        let rows = store.search(Some(&session), query.trim(), i32::MAX as usize).map_err(db_error)?;
+        let rows = store.search_after(Some(&session), query.trim(), message_floor, i32::MAX as usize).map_err(db_error)?;
         let mut visible = Vec::new();
         for row in rows {
             let allowed = same_name(&self.name, &row.from)
@@ -3953,7 +4133,9 @@ impl Member {
             };
             if let Some(parent) = reply_to {
                 let (_, run) = st.run_of(self.key)?;
-                if run.store.message(parent).map_err(db_error)?.is_none() {
+                let found =
+                    run.store.message(parent).map_err(db_error)?.filter(|msg| msg.session != run.session || msg.id > run.message_floor);
+                if found.is_none() {
                     return Err(format!("There is no message #{parent} to reply to."));
                 }
             }
@@ -3983,7 +4165,12 @@ impl Member {
     /// direct conversation.
     fn thread_target(&self, st: &mut State, parent: i64, filtered: bool) -> Result<Target, String> {
         let (_, run) = st.run_of(self.key)?;
-        let original = run.store.message(parent).map_err(db_error)?.ok_or(format!("There is no message #{parent}."))?;
+        let original = run
+            .store
+            .message(parent)
+            .map_err(db_error)?
+            .filter(|msg| msg.session != run.session || msg.id > run.message_floor)
+            .ok_or(format!("There is no message #{parent}."))?;
         if original.is_channel() {
             return st.resolve(self.key, &original.conversation, &[], filtered);
         }
@@ -4169,7 +4356,7 @@ impl Member {
                     return Some(Vec::new());
                 }
             };
-            match run.store.inbox(&run.session, &name, true, limit) {
+            match run.store.inbox_after(&run.session, &name, true, run.message_floor, limit) {
                 Ok(unread) if !unread.is_empty() => Some(unread),
                 Ok(_) => None,
                 Err(error) => {
@@ -4186,7 +4373,7 @@ impl Member {
         }
         let mut st = self.hub.lock();
         let (_, run) = st.run_of(key)?;
-        let mut rows = run.store.inbox(&run.session, &name, unread_only, limit).map_err(db_error)?;
+        let mut rows = run.store.inbox_after(&run.session, &name, unread_only, run.message_floor, limit).map_err(db_error)?;
         let unread: Vec<i64> = rows.iter().filter(|row| row.read_at.is_none()).map(|row| row.id).collect();
         let at = now_ms();
         run.store.mark(&run.session, &name, &unread, Mark::Read, at).map_err(db_error)?;
@@ -4204,11 +4391,17 @@ impl Member {
     pub fn ack(&self, id: i64) -> Result<Stored, String> {
         let st = self.hub.lock();
         let (_, run) = st.run_of(self.key)?;
+        let msg = run
+            .store
+            .message(id)
+            .map_err(db_error)?
+            .filter(|msg| msg.session != run.session || msg.id > run.message_floor)
+            .ok_or(format!("Message #{id} wasn't sent to you."))?;
         if !run.store.is_recipient(&run.session, &self.name, id).map_err(db_error)? {
             return Err(format!("Message #{id} wasn't sent to you."));
         }
         run.store.mark(&run.session, &self.name, &[id], Mark::Acked, now_ms()).map_err(db_error)?;
-        run.store.message(id).map_err(db_error)?.ok_or(format!("There is no message #{id}."))
+        Ok(msg)
     }
 
     /// Ask one agent `question` and block until it answers, `timeout`
@@ -4356,6 +4549,9 @@ impl Member {
             let sender_name = me.name.clone();
             let team_root = run.team_root.clone();
             let asked = run.store.message(question).map_err(db_error)?.ok_or(format!("There is no question #{question}."))?;
+            if own && asked.session == run.session && asked.id <= run.message_floor {
+                return Err(format!("There is no question #{question}."));
+            }
             if asked.kind != MessageKind::Question {
                 return Err(format!("#{question} isn't a question; reply with `message` and `reply_to` instead."));
             }
@@ -4598,10 +4794,10 @@ impl Member {
                 return Err("Hand off within your run.".into());
             }
             let target_name = st.seats[&target].name.clone();
-            let task = run.store.claimed_by(&run.session, &self.name).map_err(db_error)?;
+            let task = run.store.claimed_by_after(&run.session, &self.name, run.task_floor).map_err(db_error)?;
             let mut body = String::new();
             if let Some(task) = &task {
-                if let Some(held) = run.store.claimed_by(&run.session, &target_name).map_err(db_error)? {
+                if let Some(held) = run.store.claimed_by_after(&run.session, &target_name, run.task_floor).map_err(db_error)? {
                     return Err(format!(
                         "@{target_name} already holds {} \"{}\"; it must finish or release it first.",
                         held.id, held.title
@@ -4634,13 +4830,13 @@ impl Member {
     // ----- the board -----
 
     pub fn tasks(&self) -> Result<Vec<BoardTask>, String> {
-        let (store, session, hearable) = {
+        let (store, session, task_floor, hearable) = {
             let st = self.hub.lock();
             let (_, run) = st.run_of(self.key)?;
             let hearable = st.hearable_names(self.key)?;
-            (run.store.clone(), run.session.clone(), hearable)
+            (run.store.clone(), run.session.clone(), run.task_floor, hearable)
         };
-        visible_tasks_from(&store, &session, hearable.as_ref()).map_err(db_error)
+        visible_tasks_from(&store, &session, task_floor, hearable.as_ref()).map_err(db_error)
     }
 
     pub fn task_add(&self, items: &[(String, Option<String>)]) -> Result<Vec<BoardTask>, String> {
@@ -4668,7 +4864,7 @@ impl Member {
         let mut st = self.hub.lock();
         let run = st.seats.get(&self.key)?.run;
         let run = st.runs.get_mut(&run)?;
-        let mut open: Vec<BoardTask> = run.store.tasks(&run.session).unwrap_or_default();
+        let mut open: Vec<BoardTask> = run.store.tasks_after(&run.session, run.task_floor).unwrap_or_default();
         open.retain(|task| task.status == TaskState::Open);
         let mut listed = Vec::new();
         for end in ends {
@@ -4713,7 +4909,7 @@ impl Member {
             return None;
         }
         let names = |id: &str| reply.split(|c: char| !c.is_alphanumeric() && c != '-').any(|word| word.eq_ignore_ascii_case(id));
-        let board = run.store.tasks(&run.session).unwrap_or_default();
+        let board = run.store.tasks_after(&run.session, run.task_floor).unwrap_or_default();
         let unsaid: Vec<String> = board
             .iter()
             .filter(|task| task.status == TaskState::Open && parse_task_ref(&task.id).is_some_and(|number| left.contains(&number)))
@@ -4734,13 +4930,16 @@ impl Member {
         let number = parse_task_ref(id).ok_or(format!("`{id}` isn't a task id (T-3)."))?;
         let st = self.hub.lock();
         let (_, run) = st.run_of(self.key)?;
+        if number <= run.task_floor {
+            return Err(format!("There is no {} on the board (`tasks` lists it).", task_ref(number)));
+        }
         if run.talk.is_some()
             && let Some((task, created_by)) = run.store.task_with_creator(&run.session, number).map_err(db_error)?
             && !st.task_visible(self.key, &task, &created_by)
         {
             return Err(format!("There is no {} on the board (`tasks` lists it).", task_ref(number)));
         }
-        if let Some(held) = run.store.claimed_by(&run.session, &self.name).map_err(db_error)?
+        if let Some(held) = run.store.claimed_by_after(&run.session, &self.name, run.task_floor).map_err(db_error)?
             && parse_task_ref(&held.id) != Some(number)
         {
             return Err(format!(
@@ -4771,6 +4970,9 @@ impl Member {
         let number = parse_task_ref(id).ok_or(format!("`{id}` isn't a task id (T-3)."))?;
         let st = self.hub.lock();
         let (me, run) = st.run_of(self.key)?;
+        if number <= run.task_floor {
+            return Err(format!("There is no {}.", task_ref(number)));
+        }
         let (task, created_by) =
             run.store.task_with_creator(&run.session, number).map_err(db_error)?.ok_or(format!("There is no {}.", task_ref(number)))?;
         let orchestrator = me.parent.is_none();
@@ -4813,7 +5015,22 @@ impl Member {
             is_root: bool,
             root_files: Vec<String>,
         }
-        let (store, session, work_ask, work_now, place, wired, hearable, members, earlier, channels, neighbor_lines, others, teammates) = {
+        let (
+            store,
+            session,
+            task_floor,
+            work_ask,
+            work_now,
+            place,
+            wired,
+            hearable,
+            members,
+            earlier,
+            channels,
+            neighbor_lines,
+            others,
+            teammates,
+        ) = {
             let st = self.hub.lock();
             let (me, run) = st.run_of(self.key)?;
             let hearable = st.hearable_names(self.key)?;
@@ -4884,6 +5101,7 @@ impl Member {
             (
                 run.store.clone(),
                 run.session.clone(),
+                run.task_floor,
                 run.work.ask.clone(),
                 run.work.now.clone(),
                 run.work.place.clone(),
@@ -4900,7 +5118,7 @@ impl Member {
 
         // Run SQLite lookups outside the hub mutex.
         let saved = store.saved_agents(&session).unwrap_or_default();
-        let tasks = visible_tasks_from(&store, &session, hearable.as_ref()).unwrap_or_default();
+        let tasks = visible_tasks_from(&store, &session, task_floor, hearable.as_ref()).unwrap_or_default();
         let distant = match &place {
             Some(place) => {
                 let mut rows = store.distant(&place.project).unwrap_or_else(|error| {

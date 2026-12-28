@@ -972,7 +972,7 @@ fn a_flow_lets_agents_reach_only_kin_and_wired_peers_and_the_user_anyone() {
     talk.pairs.insert((a.clone(), b.clone()));
     talk.wires.insert((a.clone(), b.clone()), "w7".into());
     talk.wires.insert((b.clone(), a.clone()), "w7".into());
-    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)));
+    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)), true);
     lead.set_flow_run(Some("run-1".into()));
     let alice = lead.join_child("Alice", "a", "m", Some(a));
     let _bob = lead.join_child("Bob", "b", "m", Some(b));
@@ -1023,7 +1023,7 @@ fn a_wired_flows_brief_and_open_items_come_from_those_who_may_message_the_reader
     let (a, b, c): (NodePath, NodePath, NodePath) = ("a".into(), "b".into(), "c".into());
     let mut talk = TalkPolicy::default();
     talk.pairs.insert((a.clone(), b.clone()));
-    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)));
+    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)), true);
     lead.working_on("Add a dark theme to the settings page");
     let author = lead.join_child("Author", "a", "m", Some(a));
     assert!(author.prompt_block().contains("What the agents you can message must know goes in the team's brief"));
@@ -1053,7 +1053,7 @@ fn wired_firewall_isolates_mail_briefing_tasks_and_search() {
     let (a, b, c): (NodePath, NodePath, NodePath) = ("tainted".into(), "wired".into(), "isolated".into());
     let mut talk = TalkPolicy::default();
     talk.pairs.insert((a.clone(), b.clone()));
-    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)));
+    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)), true);
 
     let tainted = lead.join_child("TaintedA", "tainted", "m", Some(a));
     let wired = lead.join_child("WiredPeer", "wired", "m", Some(b));
@@ -1677,4 +1677,285 @@ fn wire_names_qualify_secondary_runs_and_root_namespace_workers_without_collisio
 
     hub.close_team(team_run);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Repeated runs of a custom flow in one reused session (e.g. repeated trigger
+/// firings or prompts) isolate `#brief`, board tasks, messages, channels,
+/// roster visibility, and `ask_agent` revivals across runs (for both wired and
+/// open custom flows), while preserving same-run collaboration and cross-session
+/// mail to the root.
+#[test]
+fn repeated_custom_flow_runs_isolate_brief_board_roster_and_revival() {
+    for wired in [true, false] {
+        let hub = Hub::new();
+        let ui = Ui::default();
+        let lead = hub.join_root(None, None, ui.emit());
+        let neighbor = hub.join_root(None, None, Arc::new(|_| {}));
+        lead.set_presence(Presence::Working, None);
+
+        let (n2, n3): (NodePath, NodePath) = ("n2".into(), "n3".into());
+        let talk = wired.then(|| {
+            let mut policy = TalkPolicy::default();
+            policy.pairs.insert((n3.clone(), n2.clone()));
+            Arc::new(policy)
+        });
+        lead.set_flow(Some("lead".into()), None, talk, true);
+
+        let revived: Arc<Mutex<Vec<String>>> = Arc::default();
+        let revived_log = revived.clone();
+        let lead_for_reviver = lead.clone();
+        let reviver_hub = hub.clone();
+        lead.set_reviver(Some(Arc::new(move |revive| {
+            revived_log.lock().unwrap().push(revive.name.to_string());
+            let back = lead_for_reviver.join_child(&revive.name, "analyst", "m", revive.node.clone());
+            back.answer(revive.question, &format!("answer from {}", revive.name)).unwrap();
+            back.finish("", true, End::Done);
+            let _ = &reviver_hub;
+        })));
+
+        // ----- Run 1 -----
+        lead.set_flow_run(Some("run-1".into()));
+        lead.working_on("Run 1 prompt text");
+        lead.send(Some("#brief"), "lead_rule: RUN1_LEAD_SECRET", None, false, &[]).unwrap();
+        let analyst1 = lead.join_child("Analyst1", "analyst", "m", Some(n2.clone()));
+        analyst1.set_presence(Presence::Working, None);
+        analyst1.record_start("analyst", Some("analyst"), "analyze run 1");
+        analyst1.send(Some("#brief"), "api: RUN1_ANALYST_SECRET", None, false, &[]).unwrap();
+        analyst1.send(Some("@parent"), "[BLOCKER:r1] RUN1_BLOCKER_SECRET", None, false, &[]).unwrap();
+        let run1_tasks = analyst1.task_add(&[("run1 open task".into(), Some("secret detail".into()))]).unwrap();
+        assert_eq!(run1_tasks[0].id.as_ref(), "T-1");
+        lead.send(Some("#run1-chan"), "channel msg", None, false, &["Analyst1".into()]).unwrap();
+        analyst1.finish("", true, End::Done);
+
+        // Within Run 1, a downstream peer receives Run 1's #brief & board tasks,
+        // sees @Analyst1 in roster(), and can revive @Analyst1 via ask_agent.
+        let rev1 = lead.join_child("Reverser1", "reverser", "m", Some(n3.clone()));
+        rev1.set_presence(Presence::Working, None);
+        let rev1_brief = rev1.take_brief().expect("same-run brief and board tasks");
+        assert!(rev1_brief.contains("RUN1_ANALYST_SECRET"), "{rev1_brief}");
+        assert!(rev1_brief.contains("RUN1_LEAD_SECRET"), "{rev1_brief}");
+        assert!(rev1_brief.contains("T-1 \"run1 open task\""), "{rev1_brief}");
+        let rev1_roster = rev1.roster().unwrap();
+        assert!(rev1_roster.contains("@Analyst1"), "{rev1_roster}");
+        let asked1 = rev1.ask("Analyst1", "clarify run 1?", Duration::from_secs(5), &AbortSignal::default()).unwrap();
+        assert!(
+            matches!(asked1, Asked::Answered { ref answer, .. } if answer.body == "answer from Analyst1"),
+            "same-run revival must work (wired={wired}): {asked1:?}"
+        );
+        rev1.finish("", true, End::Done);
+        assert_eq!(*revived.lock().unwrap(), ["Analyst1"]);
+
+        // Cross-session mail sent to lead before Run 2 must survive run isolation.
+        neighbor.send(Some(lead.name()), "cross-session ping from neighbor", None, false, &[]).unwrap();
+
+        // ----- Run 2 -----
+        lead.set_flow_run(Some("run-2".into()));
+
+        // Lead inbox hides Run 1's intra-session messages while preserving neighbor mail.
+        let lead_inbox = lead.inbox(false, 20, Duration::ZERO, &AbortSignal::default()).unwrap();
+        assert!(
+            lead_inbox.iter().all(|row| !row.body.contains("RUN1_BLOCKER_SECRET")),
+            "Run 1 intra-session mail leaked into Run 2 inbox: {lead_inbox:?}"
+        );
+        assert!(
+            lead_inbox.iter().any(|row| row.body == "cross-session ping from neighbor"),
+            "cross-session mail should survive Run 2 isolation: {lead_inbox:?}"
+        );
+
+        let analyst2 = lead.join_child("Analyst1-2", "analyst", "m", Some(n2.clone()));
+        let rev2 = lead.join_child("Reverser1-2", "reverser", "m", Some(n3.clone()));
+        analyst2.set_presence(Presence::Working, None);
+        rev2.set_presence(Presence::Working, None);
+
+        // Fresh Run 2 workers must NOT receive Run 1's #brief, open tasks, or prompt text.
+        assert_eq!(analyst2.take_brief(), None, "Run 1 brief/tasks/work leaked into Run 2 (wired={wired})");
+
+        // mail_briefing() (DM before take_brief) must not leak Run 1's #brief or [BLOCKER].
+        lead.send(Some("Reverser1-2"), "run 2 ping", None, false, &[]).unwrap();
+        let rev2_mail = rev2.briefing().unwrap();
+        assert!(rev2_mail.contains("run 2 ping"), "{rev2_mail}");
+        assert!(
+            !rev2_mail.contains("RUN1_ANALYST_SECRET")
+                && !rev2_mail.contains("RUN1_LEAD_SECRET")
+                && !rev2_mail.contains("RUN1_BLOCKER_SECRET"),
+            "Run 1 contract/blocker leaked via mail_briefing (wired={wired}): {rev2_mail}"
+        );
+        assert_eq!(rev2.take_brief(), None, "Run 1 brief/tasks leaked into Reverser1-2 (wired={wired})");
+
+        // Board & search isolation.
+        assert!(rev2.tasks().unwrap().is_empty(), "Run 1 board tasks leaked into Run 2 (wired={wired})");
+        assert!(rev2.task_claim("T-1").unwrap_err().contains("There is no T-1"));
+        assert!(rev2.task_done("T-1", None).unwrap_err().contains("There is no T-1"));
+        assert!(rev2.search("RUN1_ANALYST_SECRET", 10).unwrap().is_empty());
+        assert!(rev2.search("RUN1_LEAD_SECRET", 10).unwrap().is_empty());
+
+        // Roster & ask_agent revival isolation.
+        let rev2_roster = rev2.roster().unwrap();
+        assert!(
+            !rev2_roster.contains("@Analyst1 ")
+                && !rev2_roster.contains("@Analyst1\n")
+                && !rev2_roster.contains("@Reverser1 ")
+                && !rev2_roster.contains("#run1-chan")
+                && !rev2_roster.contains("before dove restarted"),
+            "Run 1 seats/channels leaked into Run 2 roster (wired={wired}): {rev2_roster}"
+        );
+        assert!(rev2_roster.contains("@Analyst1-2"), "{rev2_roster}");
+        let stale_ask = rev2.ask("Analyst1", "revive run 1?", Duration::from_secs(5), &AbortSignal::default()).unwrap_err();
+        assert!(stale_ask.contains("No agent `Analyst1`"), "unexpected error (wired={wired}): {stale_ask}");
+        assert_eq!(*revived.lock().unwrap(), ["Analyst1"], "Run 1 worker must NOT be revived in Run 2");
+
+        // Within Run 2, #brief, board tasks, and same-run revival all work cleanly.
+        analyst2.record_start("analyst", Some("analyst"), "analyze run 2");
+        analyst2.send(Some("#brief"), "api: RUN2_FRESH_FACT", None, false, &[]).unwrap();
+        let run2_tasks = analyst2.task_add(&[("run2 open task".into(), None)]).unwrap();
+        assert_eq!(run2_tasks[0].id.as_ref(), "T-2");
+        analyst2.finish("", true, End::Done);
+
+        assert!(lead.take_brief().unwrap().contains("RUN2_FRESH_FACT"), "root must see Run 2 #brief after monotonic clear");
+        assert!(rev2.take_brief().unwrap().contains("RUN2_FRESH_FACT"));
+        assert_eq!(rev2.tasks().unwrap().iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["run2 open task"]);
+        let asked2 = rev2.ask("Analyst1-2", "clarify run 2?", Duration::from_secs(5), &AbortSignal::default()).unwrap();
+        assert!(
+            matches!(asked2, Asked::Answered { ref answer, .. } if answer.body == "answer from Analyst1-2"),
+            "same-run revival in Run 2 must succeed (wired={wired}): {asked2:?}"
+        );
+        assert_eq!(*revived.lock().unwrap(), ["Analyst1", "Analyst1-2"]);
+    }
+}
+
+/// Switching flows (`SetFlow`) isolates Flow A's finished seats (even when Flow
+/// B reuses the exact same sequential node IDs `n2`, `n3`), `#brief`, and board
+/// tasks, while switching to Default team restores multi-turn continuity for
+/// subsequent Default team turns without leaking Flow A.
+#[test]
+fn switching_flows_isolates_same_node_ids_brief_board_and_revival() {
+    let hub = Hub::new();
+    let lead = hub.join_root(None, None, Arc::new(|_| {}));
+    lead.set_presence(Presence::Working, None);
+
+    let (n2, n3): (NodePath, NodePath) = ("n2".into(), "n3".into());
+    let mut talk_a = TalkPolicy::default();
+    talk_a.pairs.insert((n3.clone(), n2.clone()));
+    lead.set_flow(Some("n1".into()), Some("LeadA1".into()), Some(Arc::new(talk_a)), true);
+    lead.set_flow_run(Some("flow-a-run-1".into()));
+
+    let revived: Arc<Mutex<Vec<String>>> = Arc::default();
+    let revived_log = revived.clone();
+    let lead_rev = lead.clone();
+    lead.set_reviver(Some(Arc::new(move |revive| {
+        revived_log.lock().unwrap().push(revive.name.to_string());
+        let back = lead_rev.join_child(&revive.name, "worker", "m", revive.node.clone());
+        back.answer(revive.question, &format!("from {}", revive.name)).unwrap();
+        back.finish("", true, End::Done);
+    })));
+
+    // Flow A runs on sequential node IDs n2 / n3.
+    let analyst_a = lead.join_child("Analyst1", "analyst", "m", Some(n2.clone()));
+    analyst_a.record_start("analyst", Some("analyst"), "flow A work");
+    analyst_a.send(Some("#brief"), "flow_a: FLOW_A_SECRET", None, false, &[]).unwrap();
+    analyst_a.task_add(&[("flow A task".into(), None)]).unwrap();
+    analyst_a.finish("", true, End::Done);
+
+    // Switch to Flow B, which ALSO uses sequential node IDs n2 / n3 with CanTalk(n3, n2).
+    let mut talk_b = TalkPolicy::default();
+    talk_b.pairs.insert((n3.clone(), n2.clone()));
+    lead.set_flow_run(None);
+    lead.set_flow(Some("n1".into()), Some("LeadB1".into()), Some(Arc::new(talk_b)), true);
+
+    let builder_b = lead.join_child("Builder1", "builder", "m", Some(n2.clone()));
+    let tester_b = lead.join_child("Tester1", "tester", "m", Some(n3.clone()));
+    builder_b.set_presence(Presence::Working, None);
+    tester_b.set_presence(Presence::Working, None);
+
+    assert_eq!(builder_b.take_brief(), None, "Flow A brief/board leaked into Flow B");
+    assert_eq!(tester_b.take_brief(), None, "Flow A brief/board leaked into Flow B n3 via matching n2");
+    assert!(tester_b.tasks().unwrap().is_empty(), "Flow A tasks leaked into Flow B");
+    assert!(tester_b.task_claim("T-1").unwrap_err().contains("There is no T-1"));
+    assert!(tester_b.search("FLOW_A_SECRET", 10).unwrap().is_empty());
+    let roster_b = tester_b.roster().unwrap();
+    assert!(roster_b.contains("@Builder1") && !roster_b.contains("@Analyst1"), "{roster_b}");
+    assert!(tester_b.ask("Analyst1", "from Flow A?", Duration::from_secs(5), &AbortSignal::default()).is_err());
+    assert!(revived.lock().unwrap().is_empty(), "Flow A worker must not be revived in Flow B");
+    // Old entry alias LeadA1 must no longer resolve to lead.
+    assert!(tester_b.send(Some("LeadA1"), "hi", None, false, &[]).is_err());
+
+    builder_b.record_start("builder", Some("builder"), "flow B work");
+    builder_b.send(Some("#brief"), "flow_b: FLOW_B_SECRET", None, false, &[]).unwrap();
+    builder_b.task_add(&[("flow B task".into(), None)]).unwrap();
+    builder_b.finish("", true, End::Done);
+    tester_b.finish("", true, End::Done);
+
+    // Switch from Flow B to Default team (builtin): isolates Flow B, then keeps
+    // Default team multi-turn continuity across turns!
+    lead.set_flow_run(None);
+    lead.set_flow(Some("lead".into()), None, None, false);
+    lead.set_flow_run(Some("default-turn-1".into()));
+
+    let w1 = lead.join_child("Worker1", "worker", "m", None);
+    assert_eq!(w1.take_brief(), None, "Flow B brief/tasks must not leak into Default team");
+    assert!(w1.tasks().unwrap().is_empty());
+    assert!(lead.ask("Builder1", "from Flow B?", Duration::from_secs(5), &AbortSignal::default()).is_err());
+
+    w1.record_start("worker", Some("worker"), "turn 1 work");
+    lead.send(Some("#brief"), "style: keep default team brief", None, false, &[]).unwrap();
+    lead.task_add(&[("default team task".into(), None)]).unwrap();
+    w1.finish("", true, End::Done);
+
+    // Turn 2 on Default team preserves Turn 1's #brief, board tasks, and revival.
+    lead.set_flow_run(Some("default-turn-2".into()));
+    let w2 = lead.join_child("Worker2", "worker", "m", None);
+    let brief2 = w2.take_brief().expect("Default team keeps #brief and open tasks across turns");
+    assert!(brief2.contains("keep default team brief") && brief2.contains("default team task"), "{brief2}");
+    let asked = lead.ask("Worker1", "turn 2 follow-up?", Duration::from_secs(5), &AbortSignal::default()).unwrap();
+    assert!(matches!(asked, Asked::Answered { ref answer, .. } if answer.body == "from Worker1"), "{asked:?}");
+}
+
+/// Reopening a custom-flow session keeps saved `#brief` and board tasks for
+/// `Command::Resume` (`resume_flow_run`), while starting a fresh flow run
+/// (`set_flow_run`) isolates it from the prior run saved before restart.
+#[test]
+fn custom_flow_after_restart_isolates_new_run_but_resume_preserves_cut_off_run() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-custom-restart-{}", uuid::Uuid::now_v7()));
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    let (n2, n3): (NodePath, NodePath) = ("n2".into(), "n3".into());
+    let policy = || {
+        let mut p = TalkPolicy::default();
+        p.pairs.insert((n3.clone(), n2.clone()));
+        Arc::new(p)
+    };
+
+    {
+        let lead = Hub::new().join_root(Some(sessions.clone()), Some("s1"), Arc::new(|_| {}));
+        lead.set_flow(Some("lead".into()), None, Some(policy()), true);
+        lead.set_flow_run(Some("run-before-restart".into()));
+        lead.send(Some("#brief"), "rule: SAVED_BEFORE_RESTART", None, false, &[]).unwrap();
+        lead.task_add(&[("saved task".into(), None)]).unwrap();
+        let w = lead.join_child("Analyst1", "analyst", "m", Some(n2.clone()));
+        w.record_start("analyst", Some("analyst"), "before restart");
+        w.finish("", true, End::Done);
+    }
+
+    // Reopen and continue the cut-off run via resume_flow_run: saved brief & board stay available.
+    {
+        let lead = Hub::new().join_root(Some(sessions.clone()), Some("s1"), Arc::new(|_| {}));
+        lead.set_flow(Some("lead".into()), None, Some(policy()), true);
+        lead.resume_flow_run("resumed-run".into());
+        let w = lead.join_child("WorkerResumed", "worker", "m", Some(n3.clone()));
+        let brief = w.take_brief().expect("resumed run should see cut-off run's brief & open tasks");
+        assert!(brief.contains("SAVED_BEFORE_RESTART") && brief.contains("saved task"), "{brief}");
+        assert_eq!(w.tasks().unwrap().len(), 1);
+    }
+
+    // Reopen and start a fresh run via set_flow_run: pre-restart brief, tasks, and seats are isolated.
+    {
+        let lead = Hub::new().join_root(Some(sessions), Some("s1"), Arc::new(|_| {}));
+        lead.set_flow(Some("lead".into()), None, Some(policy()), true);
+        lead.set_flow_run(Some("fresh-run-after-restart".into()));
+        let w = lead.join_child("WorkerFresh", "worker", "m", Some(n3));
+        assert_eq!(w.take_brief(), None, "fresh custom flow run after restart must not inherit pre-restart brief/tasks");
+        assert!(w.tasks().unwrap().is_empty());
+        assert!(!w.roster().unwrap().contains("@Analyst1"));
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
 }

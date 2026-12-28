@@ -166,6 +166,16 @@ impl Work {
         false
     }
 
+    /// Reset per-run state while keeping the session's working folder/project
+    /// and neighbor introductions.
+    pub fn clear_run(&mut self) {
+        self.ask.clear();
+        self.now.clear();
+        self.changed.clear();
+        self.noted.clear();
+        self.noted_distant.clear();
+    }
+
     /// `by` changed `files` (canonical paths): those another of its agents
     /// changed last, and whether `self.changed` was modified (a new file was
     /// added or an existing file's last author changed).

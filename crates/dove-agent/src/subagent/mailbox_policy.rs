@@ -242,6 +242,14 @@ impl ContractLedger {
         self.next_seq
     }
 
+    /// Clear active contracts and events while keeping `next_seq` monotonic so
+    /// seats kept across runs (such as the session root) never miss entries
+    /// posted after the reset.
+    pub fn clear(&mut self) {
+        self.contracts.clear();
+        self.events.clear();
+    }
+
     /// The team's brief for `reader`: the contracts after `since_seq` that
     /// others wrote (those it `hears`), a line each (`<= MAX_DIGEST_CHARS`
     /// in all), and the `seq` it has read to with them. What didn't fit
@@ -496,5 +504,24 @@ mod tests {
                 ledger.contracts.len()
             );
         }
+    }
+
+    #[test]
+    fn clear_drops_prior_entries_while_keeping_sequence_monotonic() {
+        let mut ledger = ContractLedger::default();
+        let s1 = ledger.post("Analyst1", MailIntent::Contract, "api", "api: run1").unwrap();
+        let s2 = ledger.post("Analyst1", MailIntent::Blocker, "ci", "BLOCKER: run1").unwrap();
+        assert_eq!((s1, s2), (1, 2));
+
+        ledger.clear();
+        assert_eq!(ledger.latest_seq(), 2, "sequence must stay monotonic across clear");
+        assert_eq!(ledger.brief_since(0, "Worker", |_| true), (String::new(), 0));
+        assert_eq!(ledger.render_digest_for(0, "Worker", |_| true).0.lines().count(), 1);
+
+        let s3 = ledger.post("Analyst2", MailIntent::Contract, "api", "api: run2").unwrap();
+        assert_eq!(s3, 3);
+        let (brief_for_old_cursor, seq) = ledger.brief_since(s2, "Lead", |_| true);
+        assert_eq!(seq, 3);
+        assert!(brief_for_old_cursor.contains("api: run2") && !brief_for_old_cursor.contains("run1"), "{brief_for_old_cursor}");
     }
 }

@@ -979,7 +979,7 @@ impl Agent {
             }
             let side = self.is_unpromoted_side_thread();
             if let Some(flock) = &self.flock {
-                flock.set_flow(None, None, None);
+                flock.set_flow(None, None, None, false);
                 flock.set_side_thread(side);
             }
             tools.extend(self.shared.host_tools.iter().map(|tool| Arc::new(Hosted(tool.clone())) as Arc<dyn Tool>));
@@ -1014,7 +1014,7 @@ impl Agent {
             let mut tools = self.shared.solo_tools();
             if let Some(flock) = &self.flock {
                 tools.extend(flock_tools(flock, self.seat.clone()).into_iter().filter(|tool| tool.spec().name != "wait_agents"));
-                flock.set_flow(None, None, None);
+                flock.set_flow(None, None, None, false);
                 flock.set_side_thread(true);
             }
             tools.extend(self.shared.host_tools.iter().map(|tool| Arc::new(Hosted(tool.clone())) as Arc<dyn Tool>));
@@ -1043,7 +1043,7 @@ impl Agent {
             tools.extend(flock_tools(flock, self.seat.clone()).into_iter().filter(|tool| can_spawn || tool.spec().name != "wait_agents"));
             // A user's flow names its entry agent as its node's copies would be.
             let alias = agent.filter(|_| compiled.is_custom()).map(|agent| default_name(&agent.def.name, 0));
-            flock.set_flow(node.clone(), alias, compiled.talk.clone());
+            flock.set_flow(node.clone(), alias, compiled.talk.clone(), compiled.is_custom());
             flock.set_side_thread(false);
         }
         // The app's tools are the lead's; `debug` only where the flow grants it.
@@ -2020,7 +2020,11 @@ impl Agent {
         run.measure_from(cut.as_ref().and_then(|cut| cut.base.clone()));
         self.flow_run = Some(run.clone());
         if let Some(flock) = &self.flock {
-            flock.set_flow_run(Some(run.id.clone()));
+            if resumed.is_some() {
+                flock.resume_flow_run(run.id.clone());
+            } else {
+                flock.set_flow_run(Some(run.id.clone()));
+            }
         }
         self.bind_run_session(&run);
         let spawner = self.spawner().map(|spawner| Spawner::clone(&spawner));
