@@ -370,8 +370,8 @@ struct State {
     active: usize,
     /// Activations running inside each swarm scope (`n3/`).
     scopes: HashMap<String, usize>,
-    /// Swarms started and not yet done.
-    open_swarms: HashSet<NodePath>,
+    /// Lifecycle and pending activations per swarm node path.
+    swarms: HashMap<NodePath, SwarmState>,
     /// The entry agent's token arrived and its turn hasn't ended.
     entry_busy: bool,
     entry: Option<Payload>,
@@ -450,6 +450,26 @@ struct State {
     untracked_mutation: bool,
     /// `flow/*` PR branch created by this run's `OpenPullRequest` node, if any.
     pr_branch: Option<String>,
+}
+
+/// Lifecycle phase of one swarm node path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SwarmPhase {
+    #[default]
+    Idle,
+    /// A queued activation was popped and its worker thread is starting.
+    Launching,
+    /// An activation is currently running inside the swarm scope.
+    Open,
+    /// `complete_swarm` is firing outputs and `then` for the finished activation.
+    Completing,
+}
+
+/// Per-swarm runtime lifecycle and serialized queue for concurrent entries.
+#[derive(Default)]
+struct SwarmState {
+    phase: SwarmPhase,
+    queued: VecDeque<Payload>,
 }
 
 /// One round of arrivals on a `WaitForAll` node, keyed by canonical lane index
@@ -637,6 +657,65 @@ fn graph_at<'a>(flow: &'a dove_flow::Flow, prefix: &str) -> Option<&'a Graph> {
     Some(graph)
 }
 
+/// Nodes (in `loop_path`'s graph), nested swarm prefixes, and retry wires
+/// reachable from `loop_path`'s `body` output without crossing back through
+/// `loop_path` (into `done` / `gaveUp`) or `ReportToYou`.
+fn loop_body_scope(flow: &dove_flow::Flow, loop_path: &str) -> (HashSet<NodePath>, Vec<String>, HashSet<Arc<str>>) {
+    let (prefix, loop_id) = split(loop_path);
+    let Some(graph) = graph_at(flow, prefix) else {
+        return (HashSet::new(), Vec::new(), HashSet::new());
+    };
+    let mut local_nodes: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    for wire in &graph.wires {
+        if wire.from.node.as_str() == loop_id
+            && wire.from.port.as_str() == "body"
+            && wire.to.node.as_str() != loop_id
+            && !graph.node(&wire.to.node).is_some_and(|node| matches!(node.kind, NodeKind::ReportToYou(_)))
+            && local_nodes.insert(wire.to.node.as_str())
+        {
+            queue.push_back(wire.to.node.as_str());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        for wire in &graph.wires {
+            if wire.from.node.as_str() != cur || wire.to.node.as_str() == loop_id {
+                continue;
+            }
+            let to_node = graph.node(&wire.to.node);
+            if to_node.is_some_and(|node| matches!(node.kind, NodeKind::ReportToYou(_))) {
+                continue;
+            }
+            let follows = match wire.kind {
+                WireKind::RunsNext | WireKind::HandsWorkTo => true,
+                WireKind::Results => to_node.is_some_and(|node| matches!(node.kind, NodeKind::WaitForAll { .. })),
+                WireKind::CanTalk => false,
+            };
+            if follows && local_nodes.insert(wire.to.node.as_str()) {
+                queue.push_back(wire.to.node.as_str());
+            }
+        }
+    }
+    let mut node_paths: HashSet<NodePath> = HashSet::with_capacity(local_nodes.len());
+    let mut swarm_prefixes: Vec<String> = Vec::new();
+    for id in &local_nodes {
+        let full: NodePath = format!("{prefix}{id}").into();
+        if graph.node(&dove_flow::NodeId::new(*id)).is_some_and(|node| matches!(node.kind, NodeKind::Swarm { .. })) {
+            swarm_prefixes.push(format!("{full}/"));
+        }
+        node_paths.insert(full);
+    }
+    let retry_wires: HashSet<Arc<str>> = graph
+        .wires
+        .iter()
+        .filter(|wire| {
+            wire.retry.is_some() && (local_nodes.contains(wire.from.node.as_str()) || local_nodes.contains(wire.to.node.as_str()))
+        })
+        .map(|wire| format!("{prefix}{}", wire.id).into())
+        .collect();
+    (node_paths, swarm_prefixes, retry_wires)
+}
+
 /// The last `max` characters of `text`, on a character boundary.
 pub(super) fn tail(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -751,21 +830,57 @@ impl FlowRun {
             return false;
         };
         let Some(record) = dove_flow::runs::RunStore::open(&self.cx.shared.agent_dir).find(run) else { return false };
-        let Some(start) = record.steps().into_iter().find(|step| step.node == node).map(|step| step.from) else { return false };
+        if !record.steps().iter().any(|step| step.node == node) {
+            return false;
+        }
+        let Some(start_idx) = record
+            .events
+            .iter()
+            .position(|stamped| {
+                matches!(
+                    &stamped.ev,
+                    dove_flow::runs::Ev::Node { node: at, mark, .. }
+                        if at == node
+                            && !matches!(
+                                mark,
+                                dove_flow::runs::Mark::Queued | dove_flow::runs::Mark::Skipped | dove_flow::runs::Mark::Waiting
+                            )
+                )
+            })
+            .or_else(|| {
+                record.events.iter().position(|stamped| {
+                    matches!(
+                        &stamped.ev,
+                        dove_flow::runs::Ev::Node { node: at, mark, .. }
+                            if at == node && !matches!(mark, dove_flow::runs::Mark::Queued | dove_flow::runs::Mark::Skipped)
+                    )
+                })
+            })
+        else {
+            return false;
+        };
         if self.node(node).is_none() {
             return false;
         }
         if let Some(model) = again.get("model").and_then(Json::as_str).filter(|model| !model.is_empty()) {
             let _ = self.overrides.set(HashMap::from([(NodePath::from(node), model.to_owned())]));
         }
+        let enclosing_swarms: Vec<NodePath> = scopes_of(node)
+            .into_iter()
+            .map(|scope| NodePath::from(scope.trim_end_matches('/')))
+            .filter(|swarm| self.is_swarm(swarm))
+            .collect();
         let kept = format!("kept from #{}", record.head.number);
         for step in dove_flow::runs::kept_before(&record, node) {
             let path = NodePath::from(step.node.as_str());
+            if enclosing_swarms.contains(&path) {
+                continue;
+            }
             self.lock().reached.insert(path.clone());
             self.set_node(&path, NodeState::Done, Some(kept.clone()));
         }
         let flow = &self.compiled.flow;
-        for stamped in record.events.iter().take_while(|stamped| stamped.t < start) {
+        for stamped in &record.events[..start_idx] {
             if let dove_flow::runs::Ev::Wire { wire, text, files, .. } = &stamped.ev
                 && !text.is_empty()
                 && let (Some(to), Some(port)) = (dove_flow::runs::wire_to(flow, wire), dove_flow::runs::wire_port(flow, wire))
@@ -774,6 +889,15 @@ impl FlowRun {
                 let payload = Payload { from, text: text.clone(), data: None, files: files.clone(), ok: Some(true), ..Payload::default() };
                 self.lock().data.entry((NodePath::from(to), port)).or_default().push(payload);
             }
+        }
+        for swarm in &enclosing_swarms {
+            {
+                let mut state = self.lock();
+                state.swarms.entry(swarm.clone()).or_default().phase = SwarmPhase::Open;
+                state.reached.insert(swarm.clone());
+                state.work.entry(swarm.clone()).or_insert_with(|| self.payload.clone());
+            }
+            self.set_node(swarm, NodeState::Running, None);
         }
         self.activate(NodePath::from(node), "start".to_owned(), self.payload.clone());
         true
@@ -1714,13 +1838,24 @@ impl FlowRun {
             .insert(worker_id.to_owned(), crate::tools::graph::patch::Patch { id: worker_id.to_owned(), deps: Default::default(), files });
     }
 
-    /// Clear accumulated worker patches and base snapshots at the start of each
-    /// `LoopUntil` round so stale patches from prior rounds do not bleed into
-    /// later rounds' `p-ddmin` localization.
-    pub(super) fn reset_worker_patches(&self) {
+    /// Reset per-round state before starting a new `LoopUntil` round: clears
+    /// worker patches for `p-ddmin` localization plus any retry counts,
+    /// parallel join blocks/progress, and partial `WaitForAll` rounds belonging
+    /// to nodes inside `loop_path`'s body (without touching sibling branches
+    /// outside the loop or the loop's own `rounds` / `loop_totals` counters).
+    pub(super) fn reset_loop_round(&self, loop_path: &NodePath) {
+        let (body_nodes, swarm_prefixes, retry_wires) = loop_body_scope(&self.compiled.flow, loop_path);
+        let in_body = |path: &NodePath| body_nodes.contains(path) || swarm_prefixes.iter().any(|prefix| path.starts_with(prefix.as_str()));
         let mut state = self.lock();
         state.patch_base.clear();
         state.worker_patches.clear();
+        state
+            .retries
+            .retain(|wire, _| !retry_wires.contains(wire) && !swarm_prefixes.iter().any(|prefix| wire.starts_with(prefix.as_str())));
+        state.exec_join_blocked.retain(|(node, _), _| !in_body(node));
+        state.exec_joins.retain(|(node, _), _| !in_body(node));
+        state.exec_join_merges.retain(|(node, _), _| !in_body(node));
+        state.joins.retain(|node, _| !in_body(node));
     }
 
     /// Run zero-token `p-ddmin` localization over merged parallel worker patches when
@@ -2116,6 +2251,7 @@ impl FlowRun {
     fn spawn_entered_with_ticket(&self, node: NodePath, port: String, payload: Payload, ticket: Option<LaneMergeTicket>) {
         let run = self.arc();
         let at = node.clone();
+        let is_queued_swarm = port == "queued";
         let spawned = thread::Builder::new().name("dove-flow-node".into()).spawn(move || {
             let cwd = run.cx.cwd.clone();
             let ran = catch_unwind(AssertUnwindSafe(|| {
@@ -2130,6 +2266,14 @@ impl FlowRun {
             run.leave(&node);
         });
         if let Err(error) = spawned {
+            if is_queued_swarm {
+                let mut state = self.lock();
+                if let Some(sw) = state.swarms.get_mut(&at)
+                    && sw.phase == SwarmPhase::Launching
+                {
+                    sw.phase = SwarmPhase::Idle;
+                }
+            }
             self.fail(format!("can't run {}: {error}", self.title(&at)));
             self.leave(&at);
         }
@@ -2175,7 +2319,7 @@ impl FlowRun {
                 Vec::new()
             }
             NodeKind::Swarm { .. } => {
-                self.start_swarm(path, payload);
+                self.start_swarm(path, port, payload);
                 Vec::new()
             }
             NodeKind::SwarmOutput { .. } => {
@@ -2319,12 +2463,50 @@ impl FlowRun {
 
     // ===== swarms =====
 
+    /// Clear per-activation state for nodes and wires inside a swarm scope
+    /// (`prefix` ends with `/`) right before a new activation begins on an idle
+    /// swarm, without touching cumulative run counters (`copies`, `spend`,
+    /// `tokens`, `asked`, `loop_totals`, `reached`).
+    fn reset_swarm_scope_locked(state: &mut State, prefix: &str) {
+        state.data.retain(|(node, _), _| !node.starts_with(prefix));
+        state.work.retain(|node, _| !node.starts_with(prefix));
+        state.joins.retain(|node, _| !node.starts_with(prefix));
+        state.rounds.retain(|node, _| !node.starts_with(prefix));
+        state.retries.retain(|wire, _| !wire.starts_with(prefix));
+        state.sent_back.retain(|node| !node.starts_with(prefix));
+        state.exec_joins.retain(|(node, _), _| !node.starts_with(prefix));
+        state.exec_join_blocked.retain(|(node, _), _| !node.starts_with(prefix));
+        state.exec_join_merges.retain(|(node, _), _| !node.starts_with(prefix));
+    }
+
     /// A swarm starts: its Swarm input hands the work on inside its scope.
-    fn start_swarm(&self, path: &NodePath, payload: &Payload) {
-        let work = self.lock().work.get(path).cloned().unwrap_or_else(|| payload.clone());
-        self.lock().open_swarms.insert(path.clone());
-        self.set_node(path, NodeState::Running, None);
+    /// Concurrent activations targeting the same swarm are serialized in FIFO
+    /// order so inner scope state and completion tokens never collide or drop.
+    fn start_swarm(&self, path: &NodePath, port: &str, payload: &Payload) {
         let prefix = format!("{path}/");
+        let work = {
+            let mut state = self.lock();
+            let work = match port {
+                "task" | "queued" => payload.clone(),
+                _ => state.work.get(path).cloned().unwrap_or_else(|| payload.clone()),
+            };
+            let scope_active = state.scopes.get(&prefix).copied().unwrap_or(0) > 0;
+            let phase = state.swarms.get(path).map_or(SwarmPhase::Idle, |sw| sw.phase);
+            if port == "queued" {
+                if phase != SwarmPhase::Launching || scope_active {
+                    state.swarms.entry(path.clone()).or_default().queued.push_front(work);
+                    return;
+                }
+            } else if phase != SwarmPhase::Idle || scope_active {
+                state.swarms.entry(path.clone()).or_default().queued.push_back(work);
+                return;
+            }
+            state.swarms.entry(path.clone()).or_default().phase = SwarmPhase::Open;
+            state.work.insert(path.clone(), work.clone());
+            Self::reset_swarm_scope_locked(&mut state, &prefix);
+            work
+        };
+        self.set_node(path, NodeState::Running, None);
         let input = graph_at(&self.compiled.flow, &prefix)
             .and_then(|graph| graph.nodes.iter().find(|node| matches!(node.kind, NodeKind::SwarmInput)))
             .map(|node| NodePath::from(format!("{prefix}{}", node.id)));
@@ -2342,14 +2524,40 @@ impl FlowRun {
         self.leave(&input);
     }
 
-    /// The swarm is done (its Swarm output's `done`, or its scope ran dry):
-    /// its outputs go out, then its `then`.
-    fn complete_swarm(&self, path: &NodePath) {
-        if !self.lock().open_swarms.remove(path) {
-            return;
+    /// Start the next queued activation for `path` once its scope is idle.
+    fn maybe_start_queued_swarm(&self, path: &NodePath) {
+        let next = {
+            let prefix = format!("{path}/");
+            let mut state = self.lock();
+            if self.abort.is_aborted() || self.budget.stopped() {
+                if let Some(sw) = state.swarms.get_mut(path) {
+                    sw.queued.clear();
+                }
+                return;
+            }
+            let scope_idle = state.scopes.get(&prefix).copied().unwrap_or(0) == 0;
+            let Some(sw) = state.swarms.get_mut(path) else { return };
+            if scope_idle && sw.phase == SwarmPhase::Idle {
+                let work = sw.queued.pop_front();
+                if work.is_some() {
+                    sw.phase = SwarmPhase::Launching;
+                }
+                work
+            } else {
+                None
+            }
+        };
+        if let Some(work) = next {
+            self.activate(path.clone(), "queued".to_owned(), work);
         }
+    }
+
+    /// The swarm is done (its Swarm output's `done`, or its scope ran dry):
+    /// its outputs are consumed and sent out, then its `then`, then any queued
+    /// concurrent activation starts once the scope is idle.
+    fn complete_swarm(&self, path: &NodePath) {
         let prefix = format!("{path}/");
-        let outputs: Vec<(NodePath, Vec<String>)> = graph_at(&self.compiled.flow, &prefix)
+        let output_specs: Vec<(NodePath, Vec<String>)> = graph_at(&self.compiled.flow, &prefix)
             .map(|graph| {
                 graph
                     .nodes
@@ -2361,13 +2569,52 @@ impl FlowRun {
                     .collect()
             })
             .unwrap_or_default();
-        let detail = self.swarm_detail(path);
+        let (detail, taken_outputs) = {
+            let mut state = self.lock();
+            let Some(sw) = state.swarms.get_mut(path) else { return };
+            if sw.phase != SwarmPhase::Open {
+                return;
+            }
+            sw.phase = SwarmPhase::Completing;
+            let detail = Self::swarm_detail_locked(&state, &prefix);
+            let mut taken = Vec::with_capacity(output_specs.len());
+            for (output, names) in output_specs {
+                let mut ports = Vec::with_capacity(names.len());
+                for name in names {
+                    let mut arrived = state.data.remove(&(output.clone(), name.clone())).unwrap_or_default();
+                    arrived.sort_by_key(|payload| self.result_wire_order(&output, &name, payload.from.as_ref()));
+                    ports.push((name, arrived));
+                }
+                taken.push((output, ports));
+            }
+            (detail, taken)
+        };
+        struct FinishSwarm<'a> {
+            run: &'a FlowRun,
+            path: &'a NodePath,
+        }
+        impl Drop for FinishSwarm<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut state = self.run.lock();
+                    if let Some(sw) = state.swarms.get_mut(self.path)
+                        && sw.phase == SwarmPhase::Completing
+                    {
+                        sw.phase = SwarmPhase::Idle;
+                    }
+                }
+                if !std::thread::panicking() {
+                    self.run.maybe_start_queued_swarm(self.path);
+                }
+            }
+        }
+        let _finish = FinishSwarm { run: self, path };
+
         self.set_node(path, NodeState::Done, detail);
         let mut last = Payload { from: Some(path.clone()), ok: Some(true), ..Payload::default() };
-        for (output, names) in outputs {
+        for (output, ports) in taken_outputs {
             self.set_node(&output, NodeState::Done, None);
-            for name in names {
-                let arrived = self.arrived(&output, &name);
+            for (name, arrived) in ports {
                 let mut joined = self.joined(path, &arrived);
                 joined.from = Some(path.clone());
                 self.fire(path, &name, &joined);
@@ -2378,16 +2625,14 @@ impl FlowRun {
     }
 
     /// "9 of 12 done · $0.31" for a swarm.
-    fn swarm_detail(&self, path: &NodePath) -> Option<String> {
-        let prefix = format!("{path}/");
-        let state = self.lock();
+    fn swarm_detail_locked(state: &State, prefix: &str) -> Option<String> {
         let (done, total) = state
             .copies
             .iter()
-            .filter(|(node, _)| node.starts_with(&prefix))
+            .filter(|(node, _)| node.starts_with(prefix))
             .fold((0, 0), |(done, total), (_, copies)| (done + copies.done + copies.failed, total + copies.started));
         let spent: f64 =
-            state.spend.iter().filter(|(node, _)| node.as_ref().is_some_and(|node| node.starts_with(&prefix))).map(|(_, usd)| usd).sum();
+            state.spend.iter().filter(|(node, _)| node.as_ref().is_some_and(|node| node.starts_with(prefix))).map(|(_, usd)| usd).sum();
         (total > 0).then(|| format!("{done} of {total} done · {}", super::budget::usd(spent)))
     }
 
@@ -2402,23 +2647,22 @@ impl FlowRun {
         }
     }
 
-    /// It ended: a swarm whose scope ran dry is done, and the run settles
-    /// once nothing runs.
+    /// It ended: release enclosing swarm scopes innermost-first so completing
+    /// an inner swarm can spawn work in its parent swarm before the parent
+    /// scope's refcount is released; then settle once nothing runs.
     fn leave(&self, path: &str) {
-        let drained: Vec<NodePath> = {
-            let mut state = self.lock();
-            let mut drained = Vec::new();
-            for scope in scopes_of(path).into_iter().rev() {
+        for scope in scopes_of(path).into_iter().rev() {
+            let drained = {
+                let mut state = self.lock();
                 let count = state.scopes.entry(scope.clone()).or_default();
                 *count = count.saturating_sub(1);
-                if *count == 0 {
-                    drained.push(NodePath::from(scope.trim_end_matches('/')));
-                }
+                *count == 0
+            };
+            if drained {
+                let swarm = NodePath::from(scope.trim_end_matches('/'));
+                self.complete_swarm(&swarm);
+                self.maybe_start_queued_swarm(&swarm);
             }
-            drained
-        };
-        for swarm in drained {
-            self.complete_swarm(&swarm);
         }
         {
             let mut state = self.lock();
@@ -2450,7 +2694,11 @@ impl FlowRun {
             let state = self.lock();
             let mut scopes = vec![String::new()];
             scopes.extend(
-                state.reached.iter().filter(|path| state.open_swarms.contains(*path) || self.is_swarm(path)).map(|path| format!("{path}/")),
+                state
+                    .reached
+                    .iter()
+                    .filter(|path| state.swarms.get(*path).is_some_and(|sw| sw.phase == SwarmPhase::Open) || self.is_swarm(path))
+                    .map(|path| format!("{path}/")),
             );
             scopes
                 .iter()
