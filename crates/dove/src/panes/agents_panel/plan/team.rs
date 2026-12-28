@@ -43,6 +43,8 @@ const TEAM_CARD: &str = "team-card";
 fn pill(standing: &Standing, role: Option<Role>, waits: bool, t: &Tokens) -> (&'static str, Hsla) {
     match standing {
         Standing::NeedsYou => ("needs you", t.yellow),
+        Standing::Held { clean: true } => ("review", t.yellow),
+        Standing::Held { clean: false } => ("conflict", t.red),
         Standing::Working(_) if waits => ("waiting", t.text_muted),
         Standing::Working(_) => match role {
             Some(Role::Tester) => ("tests", t.indigo),
@@ -64,6 +66,8 @@ fn tally<'a>(rows: impl IntoIterator<Item = (&'a Standing, bool)>) -> String {
     for (standing, waits) in rows {
         let word = match standing {
             Standing::NeedsYou => "need you",
+            Standing::Held { clean: false } => "conflict",
+            Standing::Held { clean: true } => "to review",
             Standing::Working(_) if waits => "waiting",
             Standing::Working(_) => "working",
             Standing::Done | Standing::DoneChanged(..) | Standing::ToKeep(_) => "done",
@@ -77,11 +81,15 @@ fn tally<'a>(rows: impl IntoIterator<Item = (&'a Standing, bool)>) -> String {
             None => counts.push((word, 1)),
         }
     }
-    let order = ["need you", "working", "waiting", "paused", "failed", "done"];
+    let order = ["need you", "conflict", "to review", "working", "waiting", "paused", "failed", "done"];
     counts.sort_by_key(|(word, _)| order.iter().position(|known| known == word));
     counts
         .into_iter()
-        .map(|(word, count)| if word == "need you" && count == 1 { "1 needs you".to_string() } else { format!("{count} {word}") })
+        .map(|(word, count)| match (word, count) {
+            ("need you", 1) => "1 needs you".to_string(),
+            ("conflict", n) if n != 1 => format!("{n} conflicts"),
+            _ => format!("{count} {word}"),
+        })
         .collect::<Vec<_>>()
         .join(" · ")
 }
@@ -123,6 +131,9 @@ fn what(row: &StepView, worker: Option<&AgentSession>) -> (String, bool) {
     let line = match &row.standing {
         Standing::Working(_) => return worker.and_then(doing).unwrap_or_default(),
         Standing::NeedsYou => "waiting for your answer".into(),
+        Standing::Held { clean: true } if row.added + row.removed > 0 => format!("ready for review · +{} −{}", row.added, row.removed),
+        Standing::Held { clean: true } => "ready for review".into(),
+        Standing::Held { clean: false } => "merge conflict".into(),
         Standing::After(role) => format!("waiting for {}", role.label()),
         Standing::ToKeep(lines) => Standing::ToKeep(*lines).label(),
         Standing::DoneChanged(added, removed) => format!("+{added} −{removed}"),
@@ -160,7 +171,9 @@ impl TaskView {
         let total = steps.len();
         let rows: Vec<(usize, StepView)> =
             steps.into_iter().enumerate().filter(|(_, step)| step.agent.is_some() || step.role.is_some()).collect();
+        let has_held = rows.iter().any(|(_, row)| matches!(row.standing, Standing::Held { .. })) || !session.held_merges().is_empty();
         let finished = !rows.is_empty()
+            && !has_held
             && rows.iter().all(|(_, row)| row.agent.is_some() && row.request.is_none())
             && session
                 .subagents()
@@ -513,6 +526,22 @@ mod tests {
         assert_eq!(stand(&rows, &[false; 3]), "1 needs you · 2 done");
         assert_eq!(what(&row(Standing::After(Role::Worker), Some(Role::Reviewer)), None), ("waiting for Worker".into(), false));
         assert_eq!(what(&row(Standing::DoneChanged(18, 2), Some(Role::Worker)), None), ("+18 −2".into(), false));
+
+        // Held merges surface explicit review and conflict pills and tallies.
+        let t = crate::theme::Tokens::dark();
+        assert_eq!(pill(&Standing::Held { clean: true }, Some(Role::Worker), false, &t).0, "review");
+        assert_eq!(pill(&Standing::Held { clean: false }, Some(Role::Worker), false, &t).0, "conflict");
+        let held_rows = vec![
+            row(Standing::Held { clean: true }, Some(Role::Worker)),
+            row(Standing::Held { clean: false }, Some(Role::Worker)),
+            row(Standing::Held { clean: false }, Some(Role::Tester)),
+        ];
+        assert_eq!(stand(&held_rows, &[false; 3]), "2 conflicts · 1 to review");
+        let mut review_row = row(Standing::Held { clean: true }, Some(Role::Worker));
+        review_row.added = 12;
+        review_row.removed = 3;
+        assert_eq!(what(&review_row, None), ("ready for review · +12 −3".into(), false));
+        assert_eq!(what(&row(Standing::Held { clean: false }, Some(Role::Worker)), None), ("merge conflict".into(), false));
     }
 
     #[test]

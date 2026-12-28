@@ -741,7 +741,7 @@ mod tests {
     }
 
     fn worker(agent: &str, call: dove_agents::ToolCall, after_item: usize) -> WorkerEdit {
-        WorkerEdit { agent: agent.into(), call, after_item, held: false }
+        WorkerEdit { agent: agent.into(), call, after_item, held: false, generation: 0 }
     }
 
     fn delete(id: &str, path: &str, old: Option<&str>) -> dove_agents::ToolCall {

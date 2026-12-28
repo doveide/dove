@@ -59,6 +59,14 @@ impl ChangesPage {
             let agents_offset = SECTION_HEADER + mine.len() as f32 * FILE_ROW_STRIDE;
             list = list.child(self.render_agents(&waiting, scrolled - agents_offset, viewport_h, &t, cx));
         }
+        let held = self.held_merges(cx);
+        if !held.is_empty() {
+            let any_conflict = held.iter().any(|(_, item)| !item.clean);
+            let tone = if any_conflict { t.red } else { t.yellow };
+            list = list
+                .child(section(section_label("Held worker changes", tone), None))
+                .children(held.into_iter().map(|(session, item)| self.render_held_merge(&session, &item, &t, cx)));
+        }
         if !ready.is_empty() {
             list = list
                 .child(section(section_label("Ready to review", t.green), None))
@@ -629,6 +637,129 @@ impl ChangesPage {
         window.defer(cx, move |window, cx| {
             let _ = workspace.update(cx, |workspace, cx| workspace.open_session(session, window, cx));
         });
+    }
+
+    /// A held isolated worker change in the Changes sidebar: shows status
+    /// (`review` vs `conflict`), file count, and direct Review / Merge / Discard actions.
+    fn render_held_merge(
+        &self,
+        session: &Entity<crate::agents::AgentSession>,
+        held: &dove_agent::isolation::HeldMerge,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let summary = crate::panes::agents_panel::held::summarize(held);
+        let hue = if held.clean { t.yellow } else { t.red };
+        let action = session.read(cx).held_merge_action(&held.worker);
+        let busy = action.is_some();
+        let merge_label = if action == Some(crate::agents::HeldMergeAction::Merging) { "Merging…" } else { "Merge" };
+        let discard_label = if action == Some(crate::agents::HeldMergeAction::Discarding) { "Discarding…" } else { "Discard" };
+        let session_id = session.entity_id();
+        let review_session = session.clone();
+        let review_held = held.clone();
+        let merge_session = session.clone();
+        let merge_worker = held.worker.clone();
+        let discard_session = session.clone();
+        let discard_worker = held.worker.clone();
+        div()
+            .id(SharedString::from(format!("changes-held-{session_id}-{}", held.worker)))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .mx(px(10.))
+            .mb(px(6.))
+            .py(px(6.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(with_alpha(hue, 0x10))
+            .border_1()
+            .border_color(with_alpha(hue, 0x40))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Icon::new(if held.clean { IconName::GitMerge } else { IconName::TriangleAlert })
+                            .flex_none()
+                            .size(px(12.))
+                            .text_color(hue),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(SharedString::from(held.worker.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(7.))
+                            .bg(with_alpha(hue, 0x29))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hue)
+                            .child(summary.status_badge),
+                    ),
+            )
+            .child(div().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!(
+                "{} · +{} −{}",
+                model::files(summary.files),
+                summary.added,
+                summary.removed
+            ))))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .pt(px(2.))
+                    .child(link(
+                        SharedString::from(format!("changes-held-review-{session_id}-{}", held.worker)),
+                        "Review",
+                        t.blue,
+                        t,
+                        move |_, window, cx| crate::panes::agents_panel::held::open_held_review(&review_session, &review_held, window, cx),
+                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("changes-held-merge-{session_id}-{}", held.worker)))
+                            .control(accesskit::Role::Button, merge_label, t)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if held.clean { t.green } else { t.text_secondary })
+                            .when(busy, |this| this.opacity(0.5))
+                            .when(!busy, |this| {
+                                this.cursor_pointer().hover(|this| this.underline()).on_click(move |_, window, cx| {
+                                    merge_session.update(cx, |session, cx| session.settle_held_merge(&merge_worker, true, window, cx));
+                                })
+                            })
+                            .child(merge_label),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("changes-held-discard-{session_id}-{}", held.worker)))
+                            .control(accesskit::Role::Button, discard_label, t)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.red)
+                            .when(busy, |this| this.opacity(0.5))
+                            .when(!busy, |this| {
+                                this.cursor_pointer().hover(|this| this.underline()).on_click(move |_, window, cx| {
+                                    discard_session.update(cx, |session, cx| session.settle_held_merge(&discard_worker, false, window, cx));
+                                })
+                            })
+                            .child(discard_label),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// A task ready to review: its mark, title, files and Review.

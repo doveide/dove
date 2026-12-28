@@ -520,6 +520,8 @@ impl TaskView {
         let draft = cx.default_global::<Drafts>().0.remove(&session.entity_id()).unwrap_or_default();
         self.composer.update(cx, |composer, cx| composer.set_draft(draft, window, cx));
         self.sync_composer(cx);
+        // Refresh held isolated worker changes off the UI thread on session attach.
+        session.update(cx, |session, cx| session.refresh_held_merges(cx));
         // The workspace may be opening this chat right now (New agent) and
         // can't be read until it is done: look at its editor after that.
         let this = cx.entity().downgrade();
@@ -2837,6 +2839,7 @@ impl Render for TaskView {
             None => self.render_loose_requests(keyboard, &t, cx),
             Some(agent) => self.render_agent_requests(&agent, keyboard, &t, cx),
         };
+        let held_merges = super::held::render_held_merges(&self.session, self.agent.as_deref(), &t, cx);
         self.latest_button_bounds.set(None);
         // Not while a rewind waits on you: its card is what to look at.
         let latest = (scrolled_up && self.rewind.is_none()).then(|| {
@@ -3027,6 +3030,7 @@ impl Render for TaskView {
             )
             .children(held_follow_up.map(|held| super::column().flex_none().child(held)))
             .children(loose.into_iter().map(|request| super::column().flex_none().child(request)))
+            .children(held_merges.map(|banner| super::column().flex_none().child(banner)))
             .children(interrupted.map(|line| super::column().flex_none().child(line)))
             .children(
                 self.agent
@@ -4295,5 +4299,147 @@ mod tests {
             let card = view.update(cx, |v, cx| v.stopped_card(LogFrom::Shown, range.clone(), run_stopped, &t, cx));
             assert!(card.is_none(), "Stopped by you card must not render while the turn is running");
         });
+    }
+
+    #[test]
+    fn task_view_surfaces_held_merges_banner_and_clears_after_settle() {
+        const CHILD: &str = "DOVE_TASK_VIEW_HELD_MERGES_TEST_CHILD";
+        let Some(_home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-task-view-held-merges-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "panes::agents_panel::task_view::tests::task_view_surfaces_held_merges_banner_and_clears_after_settle",
+                    "--nocapture",
+                ])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(ScrollMotion { smooth: false });
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            crate::agents::tests::install_store(cx);
+        });
+
+        let session = cx.update(|cx| cx.new(|_| crate::agents::tests::session()));
+        let subagent = |name: &str| dove_agents::Subagent {
+            id: name.into(),
+            name: name.into(),
+            task: format!("Work on {name}"),
+            status: dove_agents::Status::Done,
+            usage: Default::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: Some("worker".into()),
+            node: None,
+            isolated: true,
+            ran_ms: None,
+        };
+        cx.update(|cx| {
+            crate::agents::tests::feed(
+                &session,
+                vec![
+                    dove_agents::Event::ItemAdded(Item::User {
+                        id: "u1".into(),
+                        text: "Run isolated workers".into(),
+                        attachments: Vec::new(),
+                    }),
+                    dove_agents::Event::Subagents(vec![subagent("WorkerReview"), subagent("WorkerConflict")]),
+                ],
+                cx,
+            );
+        });
+
+        let bounds = Bounds { origin: Point::default(), size: size(px(520.), px(640.)) };
+        let (handle, view) = cx.update(|cx| {
+            let mut task_view = None;
+            let handle = cx
+                .open_window(
+                    WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..WindowOptions::default() },
+                    |window, cx| {
+                        let view = cx.new(|cx| super::TaskView::new(session.clone(), super::Host::CodePanel, window, cx));
+                        task_view = Some(view.clone());
+                        cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+                    },
+                )
+                .expect("the test platform opens windows");
+            (handle, task_view.expect("TaskView built"))
+        });
+
+        let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+        let draw = |vcx: &mut gpui_test::VisualTestContext| {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+
+        // No held merges yet: banner is completely absent.
+        assert!(vcx.debug_bounds("held-merge-review-WorkerReview").is_none());
+
+        // Populate one clean review held merge and one merge conflict.
+        let held = |worker: &str, clean: bool, file: &str| dove_agent::isolation::HeldMerge {
+            worker: worker.into(),
+            root: std::path::PathBuf::from("repo"),
+            patch: std::path::PathBuf::from(format!("worktrees/s/{worker}.patch")),
+            copy: std::path::PathBuf::from(format!("worktrees/s/{worker}")),
+            files: vec![file.into()],
+            added: 5,
+            removed: 1,
+            clean,
+        };
+        vcx.update(|_, cx| {
+            session.update(cx, |s, cx| {
+                s.set_held_merges_for_test(vec![held("WorkerReview", true, "a.rs"), held("WorkerConflict", false, "b.rs")], cx);
+            });
+        });
+        draw(&mut vcx);
+
+        // All Review / Merge / Discard buttons render inside TaskView.
+        for selector in [
+            "held-merge-review-WorkerReview",
+            "held-merge-apply-WorkerReview",
+            "held-merge-discard-WorkerReview",
+            "held-merge-review-WorkerConflict",
+            "held-merge-apply-WorkerConflict",
+            "held-merge-discard-WorkerConflict",
+        ] {
+            let btn = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} must render in TaskView"));
+            assert!(btn.right() <= bounds.size.width, "{selector} overflows TaskView: {btn:?}");
+        }
+
+        // Inspecting WorkerReview's own chat shows only WorkerReview's held merge controls.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_agent(Some("WorkerReview".into()), window, cx));
+        });
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("held-merge-apply-WorkerReview").is_some());
+        assert!(vcx.debug_bounds("held-merge-apply-WorkerConflict").is_none());
+
+        // Back to main task chat: settling both held merges removes the banner completely.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_agent(None, window, cx));
+            session.update(cx, |s, cx| {
+                s.worker_merged("WorkerReview", cx);
+                s.worker_discarded("WorkerConflict", cx);
+            });
+        });
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("held-merge-review-WorkerReview").is_none());
+        assert!(vcx.debug_bounds("held-merge-review-WorkerConflict").is_none());
     }
 }

@@ -471,11 +471,11 @@ pub(crate) mod tests {
             Item::Tool(edit("e3", "new.rs", None, "x\n")),
         ];
         let workers = vec![
-            WorkerEdit { agent: "Worker".into(), call: edit("w1", "b.rs", Some("b\n"), "B\n"), after_item: 4, held: false },
+            WorkerEdit { agent: "Worker".into(), call: edit("w1", "b.rs", Some("b\n"), "B\n"), after_item: 4, held: false, generation: 0 },
             // Arrived during the first turn.
-            WorkerEdit { agent: "Worker".into(), call: edit("w0", "c.rs", Some("c\n"), "C\n"), after_item: 2, held: false },
+            WorkerEdit { agent: "Worker".into(), call: edit("w0", "c.rs", Some("c\n"), "C\n"), after_item: 2, held: false, generation: 0 },
             // Held in an isolated worker's copy: not in the tree.
-            WorkerEdit { agent: "Isolated".into(), call: edit("h0", "d.rs", Some("d\n"), "D\n"), after_item: 4, held: true },
+            WorkerEdit { agent: "Isolated".into(), call: edit("h0", "d.rs", Some("d\n"), "D\n"), after_item: 4, held: true, generation: 0 },
         ];
         let files = turn_changes(&items, 2..6, &workers, cwd);
         let summary: Vec<(&Path, Option<&str>, Option<&str>, usize, usize)> = files
@@ -508,10 +508,10 @@ pub(crate) mod tests {
         failed.status = ToolStatus::Failed;
         let workers = vec![
             // Arrived when the transcript had three items: before item 3.
-            WorkerEdit { agent: "Worker".into(), call: edit("w0", "b.rs", Some("b\n"), "B\n"), after_item: 3, held: false },
-            WorkerEdit { agent: "Worker".into(), call: failed, after_item: 3, held: false },
-            WorkerEdit { agent: "Isolated".into(), call: edit("h0", "d.rs", Some("d\n"), "D\n"), after_item: 3, held: true },
-            WorkerEdit { agent: "Worker".into(), call: edit("w1", "b.rs", Some("B\n"), "BB\n"), after_item: 4, held: false },
+            WorkerEdit { agent: "Worker".into(), call: edit("w0", "b.rs", Some("b\n"), "B\n"), after_item: 3, held: false, generation: 0 },
+            WorkerEdit { agent: "Worker".into(), call: failed, after_item: 3, held: false, generation: 0 },
+            WorkerEdit { agent: "Isolated".into(), call: edit("h0", "d.rs", Some("d\n"), "D\n"), after_item: 3, held: true, generation: 0 },
+            WorkerEdit { agent: "Worker".into(), call: edit("w1", "b.rs", Some("B\n"), "BB\n"), after_item: 4, held: false, generation: 0 },
         ];
         let ids = |edits: &[Edit<'_>]| edits.iter().map(|edit| edit.call.id.to_string()).collect::<Vec<_>>();
         assert_eq!(ids(&session_edits(&items, &workers)), ["e0", "w0", "e1", "w1"]);

@@ -202,9 +202,14 @@ impl ChangeSet {
                 let _ = this.update(cx, |this, cx| {
                     if let Origin::Held(origin) = &mut this.origin {
                         origin.settled = Some(end);
-                        if end == HeldEnd::Merged {
-                            let worker = origin.worker.clone();
-                            let _ = origin.lead.update(cx, |lead, cx| lead.worker_merged(&worker, cx));
+                        let worker = origin.worker.clone();
+                        match end {
+                            HeldEnd::Merged => {
+                                let _ = origin.lead.update(cx, |lead, cx| lead.worker_merged(&worker, cx));
+                            }
+                            HeldEnd::Discarded => {
+                                let _ = origin.lead.update(cx, |lead, cx| lead.worker_discarded(&worker, cx));
+                            }
                         }
                     }
                     this.loading = None;
