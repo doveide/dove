@@ -68,10 +68,21 @@ pub fn live_runs(cx: &App) -> HashMap<String, Entity<AgentSession>> {
     live
 }
 
+/// Whether `session` is still in a state where an in-flight flow run can be
+/// considered live (excludes exited, failed, and interrupted sessions).
+pub(crate) fn session_can_run(session: &AgentSession) -> bool {
+    !matches!(session.status(), dove_agents::Status::Exited | dove_agents::Status::Failed(_) | dove_agents::Status::Interrupted)
+}
+
+/// Whether `run` on `session` is currently live.
+pub(crate) fn is_run_live(session: &AgentSession, run: &RunView) -> bool {
+    run.live() && session_can_run(session)
+}
+
 /// The run `session` goes on with now, and the id of its flow.
 fn live_run(session: &AgentSession) -> Option<(&Arc<str>, &RunView)> {
     let flow = session.flow()?;
-    flow.run.as_ref().filter(|run| run.live()).map(|run| (&flow.id, run))
+    flow.run.as_ref().filter(|run| is_run_live(session, run)).map(|run| (&flow.id, run))
 }
 
 /// A run of flow `id` going on in this dove: the editor's Watch live.
@@ -320,5 +331,21 @@ pub(crate) mod tests {
         let thread = SideThread { root_session_id: Some("root".into()), forked_items: 0, forked_messages: 0, promoted: false };
         apply(&mut side, vec![Event::SideThread(thread), loaded("f"), Event::Status(Status::Working), started("r1")]);
         assert!(running_flow(&side, None).is_none());
+    }
+
+    #[test]
+    fn live_run_clears_when_session_exits_fails_or_is_interrupted() {
+        let mut exited = session_in("/work/demo");
+        apply(&mut exited, vec![loaded("f"), Event::Status(Status::Working), started("r1")]);
+        assert_eq!(live_run(&exited).map(|(_, run)| run.id.as_ref()), Some("r1"));
+        apply(&mut exited, vec![Event::Exited { code: Some(1), error: None }]);
+        assert!(live_run(&exited).is_none(), "exited session must not stay Running live");
+        assert!(exited.flow().unwrap().run.as_ref().unwrap().finished.is_some(), "Event::Exited finalizes flow.run");
+
+        for dead_status in [Status::Exited, Status::Failed("boom".into()), Status::Interrupted] {
+            let mut s = session_in("/work/demo");
+            apply(&mut s, vec![loaded("f"), started("r2"), Event::Status(dead_status)]);
+            assert!(live_run(&s).is_none(), "non-live status must not report a live run");
+        }
     }
 }

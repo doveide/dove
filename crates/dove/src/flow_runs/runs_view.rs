@@ -104,6 +104,80 @@ pub fn wants_runs(flow: &FlowId, cx: &App) -> bool {
     cx.try_global::<OpenRequest>().and_then(|request| request.0.as_ref()).is_some_and(|(wanted, _, _)| wanted == flow)
 }
 
+/// Clear any pending [`OpenRequest`] for `flow` (e.g. when the user switches
+/// to Edit or closes the flow editor before a pending request was consumed).
+pub fn clear_request(flow: &FlowId, cx: &mut App) {
+    if cx.has_global::<OpenRequest>() {
+        let request = cx.global_mut::<OpenRequest>();
+        if request.0.as_ref().is_some_and(|(wanted, _, _)| wanted == flow) {
+            request.0 = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OpenAction {
+    /// Request targets another flow or is still waiting for the initial disk load.
+    Keep,
+    /// Clear the request and open the live run.
+    StartLive(String),
+    /// Clear the request and open the finished run in replay.
+    StartReplay(String),
+    /// Clear the request and select the finished run in the list.
+    Select(String),
+    /// The run ended before `RunsView` rendered and disk runs have not finished
+    /// loading yet: downgrade `Live` to `Replay` so `loaded_runs` opens or clears it.
+    DowngradeToReplay,
+    /// Clear an unresolvable/stale request so future `Edit` clicks are never hijacked.
+    Clear,
+}
+
+fn resolve_open_request(
+    request: Option<&(FlowId, String, OpenMode)>,
+    flow: &FlowId,
+    loaded: bool,
+    is_live: bool,
+    has_record: bool,
+) -> OpenAction {
+    let Some((req_flow, run, mode)) = request else {
+        return OpenAction::Keep;
+    };
+    if req_flow != flow {
+        return OpenAction::Keep;
+    }
+    match mode {
+        OpenMode::Live => {
+            if is_live {
+                OpenAction::StartLive(run.clone())
+            } else if has_record {
+                OpenAction::StartReplay(run.clone())
+            } else if !loaded {
+                OpenAction::DowngradeToReplay
+            } else {
+                OpenAction::Clear
+            }
+        }
+        OpenMode::Replay => {
+            if has_record {
+                OpenAction::StartReplay(run.clone())
+            } else if !loaded {
+                OpenAction::Keep
+            } else {
+                OpenAction::Clear
+            }
+        }
+        OpenMode::Select => {
+            if has_record {
+                OpenAction::Select(run.clone())
+            } else if !loaded {
+                OpenAction::Keep
+            } else {
+                OpenAction::Clear
+            }
+        }
+    }
+}
+
 /// Show run `run` of `flow` in its Runs tab: selected, or replaying. The
 /// flow opens where it is now, else as the run kept it ([`super::open_flow`]).
 pub fn open_run(flow: FlowId, run: String, replay: bool, window: &mut Window, cx: &mut App) {
@@ -189,18 +263,48 @@ impl RunsView {
         }
     }
 
-    /// Consume a pending [`OpenRequest`] for a live run immediately, without
-    /// waiting for disk polling.
-    fn consume_live_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Consume a pending [`OpenRequest`] for this flow on render: opens a live
+    /// run immediately, falls back to the finished run if it already ended, or
+    /// clears/downgrades stale requests so `OpenRequest` is never orphaned.
+    fn consume_open_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let request = cx.try_global::<OpenRequest>().and_then(|request| request.0.clone());
-        let Some((flow, run, OpenMode::Live)) = request else { return };
-        if flow != self.flow {
+        let Some((flow, run_id, _)) = request.as_ref() else { return };
+        if flow != &self.flow {
             return;
         }
-        if let Some(session) = Self::live(cx).remove(&run) {
-            cx.global_mut::<OpenRequest>().0 = None;
-            self.selected = Some(run.clone());
-            self.start_live(session, run, window, cx);
+        let live_session = Self::live(cx).remove(run_id);
+        let found = self.runs.iter().find(|r| r.head.id == *run_id).cloned().or_else(|| super::record(run_id, cx));
+        match resolve_open_request(request.as_ref(), &self.flow, self.loaded, live_session.is_some(), found.is_some()) {
+            OpenAction::Keep => {}
+            OpenAction::StartLive(run) => {
+                cx.global_mut::<OpenRequest>().0 = None;
+                self.selected = Some(run.clone());
+                if let Some(session) = live_session {
+                    self.start_live(session, run, window, cx);
+                }
+            }
+            OpenAction::StartReplay(run) => {
+                cx.global_mut::<OpenRequest>().0 = None;
+                self.selected = Some(run);
+                if let Some(record) = found {
+                    self.start_replay(record, cx);
+                }
+            }
+            OpenAction::Select(run) => {
+                cx.global_mut::<OpenRequest>().0 = None;
+                self.selected = Some(run);
+                self.live_view = None;
+                self.replay = None;
+                cx.notify();
+            }
+            OpenAction::DowngradeToReplay => {
+                if let Some((_, _, mode)) = cx.global_mut::<OpenRequest>().0.as_mut() {
+                    *mode = OpenMode::Replay;
+                }
+            }
+            OpenAction::Clear => {
+                cx.global_mut::<OpenRequest>().0 = None;
+            }
         }
     }
 
@@ -217,17 +321,33 @@ impl RunsView {
             cx.notify();
         }
         let request = cx.try_global::<OpenRequest>().and_then(|request| request.0.clone());
-        if let Some((flow, run, mode)) = request
-            && flow == self.flow
-            && mode != OpenMode::Live
-            && let Some(found) = self.runs.iter().find(|found| found.head.id == run).cloned()
+        if let Some((flow, run_id, _)) = request.as_ref()
+            && flow == &self.flow
         {
-            cx.global_mut::<OpenRequest>().0 = None;
-            self.selected = Some(run);
-            if mode == OpenMode::Replay {
-                self.start_replay(found, cx);
+            let is_live = Self::live(cx).contains_key(run_id);
+            let found = self.runs.iter().find(|found| found.head.id == *run_id).cloned();
+            match resolve_open_request(request.as_ref(), &self.flow, true, is_live, found.is_some()) {
+                OpenAction::StartLive(_) => cx.notify(),
+                OpenAction::StartReplay(run) => {
+                    cx.global_mut::<OpenRequest>().0 = None;
+                    self.selected = Some(run);
+                    if let Some(found) = found {
+                        self.start_replay(found, cx);
+                    }
+                    cx.notify();
+                }
+                OpenAction::Select(run) => {
+                    cx.global_mut::<OpenRequest>().0 = None;
+                    self.selected = Some(run);
+                    self.live_view = None;
+                    self.replay = None;
+                    cx.notify();
+                }
+                OpenAction::Clear => {
+                    cx.global_mut::<OpenRequest>().0 = None;
+                }
+                OpenAction::Keep | OpenAction::DowngradeToReplay => {}
             }
-            cx.notify();
         }
     }
 
@@ -1198,7 +1318,7 @@ impl RunsView {
 impl Render for RunsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drawn = true;
-        self.consume_live_request(window, cx);
+        self.consume_open_request(window, cx);
         let t = tokens(cx);
         let menu = self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx).into_any_element());
         if let Some(live_view) = &self.live_view {
@@ -1599,5 +1719,104 @@ mod tests {
         git(&["branch", "flow-run-21-again-coder"]);
         assert_eq!(free_branch(&dir, "flow-run-21-again-coder"), "flow-run-21-again-coder-2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_open_request_handles_ended_live_runs_without_orphaning() {
+        let flow = FlowId::new("flow-1");
+        let other = FlowId::new("flow-other");
+        let req = (flow.clone(), "run-1".to_owned(), OpenMode::Live);
+
+        // Wrong flow: left untouched.
+        assert_eq!(resolve_open_request(Some(&req), &other, true, false, false), OpenAction::Keep);
+        // Still live: opens LiveRun immediately.
+        assert_eq!(resolve_open_request(Some(&req), &flow, false, true, false), OpenAction::StartLive("run-1".into()));
+        // Run ended before render, disk record already known: falls back directly to Replay.
+        assert_eq!(resolve_open_request(Some(&req), &flow, false, false, true), OpenAction::StartReplay("run-1".into()));
+        // Run ended before render and disk not loaded yet: downgrades to Replay so loaded_runs finishes/clears it.
+        assert_eq!(resolve_open_request(Some(&req), &flow, false, false, false), OpenAction::DowngradeToReplay);
+        // Run ended and disk loaded with no matching record: clears OpenRequest so Edit is never hijacked.
+        assert_eq!(resolve_open_request(Some(&req), &flow, true, false, false), OpenAction::Clear);
+        // Downgraded Replay request once disk finishes loading either opens Replay or clears.
+        let downgraded = (flow.clone(), "run-1".to_owned(), OpenMode::Replay);
+        assert_eq!(resolve_open_request(Some(&downgraded), &flow, true, false, true), OpenAction::StartReplay("run-1".into()));
+        assert_eq!(resolve_open_request(Some(&downgraded), &flow, true, false, false), OpenAction::Clear);
+    }
+
+    #[test]
+    fn open_mode_live_on_ended_run_clears_wants_runs_instead_of_hijacking_edit() {
+        let flow = FlowId::new("flow-ended");
+        let rec = RunRecord {
+            head: runs::RunHead {
+                id: "run-ended".into(),
+                flow: flow.clone(),
+                flow_name: "Demo".into(),
+                number: 1,
+                asked: "do thing".into(),
+                by: runs::StartedBy::Task,
+                try_run: false,
+                session: None,
+                started_at: 0,
+                flow_file: String::new(),
+                again_from: None,
+            },
+            events: Vec::new(),
+        };
+
+        let cx = gpui_test::TestAppContext::single();
+        let (handle, runs_view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            crate::agents::tests::install_store(cx);
+            cx.default_global::<OpenRequest>().0 = Some((flow.clone(), "run-ended".to_owned(), OpenMode::Live));
+            assert!(wants_runs(&flow, cx));
+
+            let mut view = None;
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(800.))))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |window, cx| {
+                    let rv = cx.new(|cx| RunsView::new(flow.clone(), window, cx));
+                    view = Some(rv.clone());
+                    cx.new(|cx| gpui_kit::component::Root::new(rv, window, cx))
+                })
+                .expect("test window opens");
+            (handle, view.expect("RunsView created"))
+        });
+
+        let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+        vcx.update(|window, cx| {
+            // Render before disk load finishes: live session is already gone,
+            // so `OpenMode::Live` must downgrade instead of staying stuck live.
+            let _ = window.draw(cx);
+            assert_eq!(
+                cx.try_global::<OpenRequest>().and_then(|r| r.0.as_ref()).map(|(_, _, mode)| *mode),
+                Some(OpenMode::Replay),
+                "ended live request downgrades to Replay until disk load finishes"
+            );
+
+            // Once disk runs load, it opens Replay and clears `wants_runs`.
+            runs_view.update(cx, |view, cx| view.loaded_runs(vec![rec], cx));
+            assert!(!wants_runs(&flow, cx), "wants_runs must clear so future Edit clicks stay on Edit");
+            assert!(runs_view.read(cx).replay.is_some(), "ended live run falls back cleanly to Replay");
+            assert_eq!(runs_view.read(cx).selected.as_deref(), Some("run-ended"));
+
+            // If another `OpenMode::Live` arrives for a run that is neither live nor on disk
+            // once `loaded == true`, rendering clears `OpenRequest` immediately.
+            cx.default_global::<OpenRequest>().0 = Some((flow.clone(), "run-missing".to_owned(), OpenMode::Live));
+            assert!(wants_runs(&flow, cx));
+            let _ = window.draw(cx);
+            assert!(!wants_runs(&flow, cx), "unresolvable ended live request must be cleared immediately");
+
+            // `clear_request` clears pending requests for the target flow only.
+            let other = FlowId::new("flow-other");
+            cx.default_global::<OpenRequest>().0 = Some((flow.clone(), "run-gone".to_owned(), OpenMode::Live));
+            clear_request(&other, cx);
+            assert!(wants_runs(&flow, cx));
+            clear_request(&flow, cx);
+            assert!(!wants_runs(&flow, cx));
+        });
     }
 }

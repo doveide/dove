@@ -619,6 +619,9 @@ impl FlowEditor {
         if let Some(trying) = self.session.as_ref().and_then(|session| session.trying.clone()) {
             trying.update(cx, |trying, cx| trying.stop(cx));
         }
+        if let Some(flow_id) = self.session.as_ref().map(|session| session.doc.read(cx).flow().id.clone()) {
+            crate::flow_runs::runs_view::clear_request(&flow_id, cx);
+        }
         self.open = false;
         self.session = None;
         self.search = None;
@@ -735,6 +738,9 @@ impl FlowEditor {
         let doc = session.doc.read(cx);
         let id = doc.flow().id.clone();
         let at = flow_ref(doc);
+        if mode == Mode::Edit {
+            crate::flow_runs::runs_view::clear_request(&id, cx);
+        }
         match mode {
             Mode::Runs if session.runs.is_none() => session.runs = Some(cx.new(|cx| RunsView::new(id, window, cx))),
             Mode::Versions if session.versions.is_none() => {

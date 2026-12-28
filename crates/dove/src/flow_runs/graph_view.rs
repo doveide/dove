@@ -148,8 +148,11 @@ impl AgentGraphView {
             return false;
         }
         let s = self.session.read(cx);
+        if !super::session_can_run(s) {
+            return false;
+        }
         s.is_working()
-            || s.flow().and_then(|f| f.run.as_ref()).is_some_and(crate::agents::RunView::live)
+            || s.flow().and_then(|f| f.run.as_ref()).is_some_and(|r| super::is_run_live(s, r))
             || s.subagents().iter().any(|sub| matches!(sub.status, dove_agents::Status::Working | dove_agents::Status::Starting))
     }
 
@@ -183,42 +186,7 @@ impl AgentGraphView {
     }
 
     fn sync_watched_worker(&mut self, cx: &mut Context<Self>) {
-        let wanted = match &self.selected {
-            Some(SelectedItem::Node(id)) => {
-                let s = self.session.read(cx);
-                s.subagents()
-                    .iter()
-                    .rev()
-                    .find(|sub| {
-                        (format!("agent-{}", sub.id) == *id || sub.node.as_deref() == Some(id.as_str()))
-                            && matches!(sub.status, dove_agents::Status::Working | dove_agents::Status::NeedsYou)
-                    })
-                    .or_else(|| {
-                        s.subagents()
-                            .iter()
-                            .rev()
-                            .find(|sub| format!("agent-{}", sub.id) == *id || sub.node.as_deref() == Some(id.as_str()))
-                    })
-                    .map(|sub| sub.name.clone())
-            }
-            Some(SelectedItem::Talk(_)) => None,
-            None => {
-                // Auto-follow: watch whichever active subagent is currently highlighted.
-                let s = self.session.read(cx);
-                s.subagents()
-                    .iter()
-                    .rev()
-                    .find(|sub| matches!(sub.status, dove_agents::Status::NeedsYou))
-                    .or_else(|| {
-                        s.subagents()
-                            .iter()
-                            .rev()
-                            .find(|sub| matches!(sub.status, dove_agents::Status::Working | dove_agents::Status::Starting))
-                    })
-                    .or_else(|| s.subagents().last())
-                    .map(|sub| sub.name.clone())
-            }
-        };
+        let wanted = watched_worker_for(self.session.read(cx), self.selected.as_ref());
         if self.watched_worker.as_ref().map(|(n, _, _)| n.as_str()) == wanted.as_deref() {
             return;
         }
@@ -1859,5 +1827,109 @@ fn paint_dashed_polyline(
 
     if drew && let Ok(built) = builder.build() {
         window.paint_path(built, color);
+    }
+}
+
+/// Pick which subagent name (if any) [`AgentGraphView`] should watch for live
+/// tool streaming, scoping custom flows to the active [`crate::agents::RunView`]
+/// so prior runs' workers are never attached to an unstarted node.
+fn watched_worker_for(session: &AgentSession, selected: Option<&SelectedItem>) -> Option<String> {
+    let scoped: Vec<&dove_agents::Subagent> = match session.flow().filter(|f| f.is_custom()) {
+        Some(fv) => graph_layout::subagents_for_run(session.subagents(), fv.run.as_ref()),
+        None => session.subagents().iter().collect(),
+    };
+    match selected {
+        Some(SelectedItem::Node(id)) => {
+            let matches_node =
+                |sub: &&dove_agents::Subagent| format!("agent-{}", sub.id) == *id || sub.node.as_deref() == Some(id.as_str());
+            scoped
+                .iter()
+                .rev()
+                .find(|sub| matches_node(sub) && matches!(sub.status, dove_agents::Status::Working | dove_agents::Status::NeedsYou))
+                .or_else(|| scoped.iter().rev().find(|sub| matches_node(sub)))
+                .map(|sub| sub.name.clone())
+        }
+        Some(SelectedItem::Talk(_)) => None,
+        None => scoped
+            .iter()
+            .rev()
+            .find(|sub| matches!(sub.status, dove_agents::Status::NeedsYou))
+            .or_else(|| scoped.iter().rev().find(|sub| matches!(sub.status, dove_agents::Status::Working | dove_agents::Status::Starting)))
+            .or_else(|| scoped.last())
+            .map(|sub| sub.name.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::rust_2024::test;
+
+    use dove_agents::{ChosenBy, Event, FlowEvent, NodeState, RunOutcome, Status, Subagent, Usage};
+
+    use super::*;
+
+    fn sub(name: &str, node: &str, status: Status) -> Subagent {
+        Subagent {
+            id: name.into(),
+            name: name.to_owned(),
+            task: "work".into(),
+            status,
+            usage: Usage::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: None,
+            node: Some(node.into()),
+            isolated: false,
+            ran_ms: None,
+        }
+    }
+
+    #[test]
+    fn watched_worker_scopes_custom_flow_to_active_run() {
+        let mut s = crate::agents::tests::session_in("/work/demo");
+        crate::agents::tests::apply(
+            &mut s,
+            vec![
+                Event::Flow(FlowEvent::Loaded {
+                    flow: "custom".into(),
+                    name: "Custom".into(),
+                    rev: 1,
+                    chosen_by: ChosenBy::Project,
+                    file: "".into(),
+                }),
+                Event::Flow(FlowEvent::RunStarted { run: "r1".into(), trigger: "t".into(), at: 10, budget_usd: None }),
+                Event::Flow(FlowEvent::Copy { run: "r1".into(), node: "coder".into(), agent: "Coder".into(), state: NodeState::Done }),
+                Event::Subagents(vec![sub("Coder", "coder", Status::Done)]),
+                Event::Flow(FlowEvent::RunFinished {
+                    run: "r1".into(),
+                    outcome: RunOutcome::Success,
+                    cost_usd: 0.0,
+                    duration_ms: 100,
+                    files: None,
+                }),
+            ],
+        );
+        assert_eq!(watched_worker_for(&s, Some(&SelectedItem::Node("coder".into()))).as_deref(), Some("Coder"));
+
+        // Run #2 starts: unstarted node and auto-follow must NOT fall back to Run #1's Coder.
+        crate::agents::tests::apply(
+            &mut s,
+            vec![Event::Flow(FlowEvent::RunStarted { run: "r2".into(), trigger: "t".into(), at: 20, budget_usd: None })],
+        );
+        assert_eq!(watched_worker_for(&s, Some(&SelectedItem::Node("coder".into()))), None);
+        assert_eq!(watched_worker_for(&s, None), None);
+
+        // Once Run #2 spawns Coder-2, watcher attaches to Coder-2 only.
+        crate::agents::tests::apply(
+            &mut s,
+            vec![
+                Event::Flow(FlowEvent::Copy { run: "r2".into(), node: "coder".into(), agent: "Coder-2".into(), state: NodeState::Running }),
+                Event::Subagents(vec![sub("Coder", "coder", Status::Done), sub("Coder-2", "coder", Status::Working)]),
+            ],
+        );
+        assert_eq!(watched_worker_for(&s, Some(&SelectedItem::Node("coder".into()))).as_deref(), Some("Coder-2"));
+        assert_eq!(watched_worker_for(&s, None).as_deref(), Some("Coder-2"));
     }
 }

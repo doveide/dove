@@ -725,13 +725,14 @@ pub(crate) fn inspect_node_details(flow: &Flow, node_path: &str, node: &Node, cx
 }
 
 /// Human-friendly one-line live activity for a node on the canvas & left panel.
+#[allow(clippy::too_many_arguments)] // why: pure helper grouping live run node inputs without coupling to GPUI view state
 fn node_live_activity(
     node: &Node,
     path: &str,
     state: &NodeState,
     detail: Option<&str>,
     copies: &[(Arc<str>, NodeState)],
-    subagents: &[Subagent],
+    subagents: &[&Subagent],
     session_live_activity: Option<&str>,
     needs_you_title: Option<&str>,
 ) -> Option<String> {
@@ -745,6 +746,7 @@ fn node_live_activity(
         // Prefer the active subagent copy's real-time activity.
         let active_subs: Vec<&Subagent> = subagents
             .iter()
+            .copied()
             .filter(|s| s.node.as_deref() == Some(path) && matches!(s.status, Status::Working | Status::NeedsYou))
             .collect();
         if active_subs.len() > 1 {
@@ -753,7 +755,9 @@ fn node_live_activity(
             }
             return Some(format!("{} copies working", active_subs.len()));
         }
-        if let Some(sub) = active_subs.first().copied().or_else(|| subagents.iter().rev().find(|s| s.node.as_deref() == Some(path))) {
+        if let Some(sub) =
+            active_subs.first().copied().or_else(|| subagents.iter().rev().copied().find(|s| s.node.as_deref() == Some(path)))
+        {
             if let Some(act) = sub.activity.as_deref().filter(|a| !a.is_empty() && *a != "yield") {
                 return Some(act.to_owned());
             }
@@ -790,8 +794,147 @@ fn node_live_activity(
     detail.filter(|d| !d.is_empty()).map(str::to_owned)
 }
 
+/// The session's [`RunView`] only when its id matches `run_id`.
+pub(crate) fn matching_run<'a>(session: &'a AgentSession, run_id: &str) -> Option<&'a RunView> {
+    session.flow().and_then(|f| f.run.as_ref()).filter(|run| run.id.as_ref() == run_id)
+}
+
+/// The session's [`RunView`] only when its id matches `run_id` AND the run is
+/// still live on a live (non-exited/non-failed/non-interrupted) session.
+pub(crate) fn matching_live_run<'a>(session: &'a AgentSession, run_id: &str) -> Option<&'a RunView> {
+    matching_run(session, run_id).filter(|run| super::is_run_live(session, run))
+}
+
+/// Which subagent name (if any) [`LiveRun`] should watch for `selected_node`,
+/// strictly scoped to `run_id` and its `RunView`.
+pub(crate) fn watched_worker_for(session: &AgentSession, run_id: &str, selected_node: Option<&str>) -> Option<Arc<str>> {
+    let path = selected_node?;
+    let run = matching_run(session, run_id)?;
+    let subs = super::graph_layout::subagents_for_run_node(session.subagents(), Some(run), path);
+    subs.iter()
+        .rev()
+        .find(|s| matches!(s.status, Status::Working | Status::NeedsYou))
+        .or_else(|| subs.last())
+        .map(|s| Arc::<str>::from(s.name.as_str()))
+}
+
+fn record_outcome(record: &RunRecord) -> Option<RunOutcome> {
+    record.events.iter().rev().find_map(|stamped| match &stamped.ev {
+        Ev::End { outcome: Outcome::Success, .. } => Some(RunOutcome::Success),
+        Ev::End { outcome: Outcome::Failure { why }, .. } => Some(RunOutcome::Failure(why.as_str().into())),
+        Ev::End { outcome: Outcome::Stopped, .. } => Some(RunOutcome::Stopped),
+        _ => None,
+    })
+}
+
+fn record_node_state(mark: Mark, detail: Option<&str>, finished_outcome: Option<&RunOutcome>) -> NodeState {
+    match mark {
+        Mark::Queued => NodeState::Queued,
+        Mark::Running => match finished_outcome {
+            Some(RunOutcome::Failure(why)) => NodeState::Failed(why.clone()),
+            _ => NodeState::Idle,
+        },
+        Mark::Waiting => NodeState::Waiting,
+        Mark::NeedsYou | Mark::Paused => NodeState::NeedsYou,
+        Mark::Done => NodeState::Done,
+        Mark::Failed => NodeState::Failed(detail.unwrap_or("failed").into()),
+        Mark::Skipped => NodeState::Skipped,
+    }
+}
+
+/// Pure snapshot of a [`LiveRun`]'s header state (status, elapsed, cost, limit,
+/// outcome), strictly scoped to `run_id` so subsequent runs on the same session
+/// never bleed into an earlier run's header.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeaderSnapshot {
+    pub live: bool,
+    pub needs_you: bool,
+    pub paused: bool,
+    pub elapsed: Duration,
+    pub cost_usd: f64,
+    pub limit_usd: Option<f64>,
+    pub outcome: Option<RunOutcome>,
+}
+
+pub(crate) fn header_snapshot(
+    session: &AgentSession,
+    run_id: &str,
+    last_finished: Option<&(RunOutcome, Duration, f64)>,
+    record: Option<&RunRecord>,
+    now: Instant,
+) -> HeaderSnapshot {
+    let run = matching_run(session, run_id);
+    let live = matching_live_run(session, run_id).is_some();
+    if live && let Some(run) = run {
+        return HeaderSnapshot {
+            live: true,
+            needs_you: session.needs_you(),
+            paused: run.budget == BudgetState::Paused,
+            elapsed: run.elapsed(now),
+            cost_usd: run.spent_usd,
+            limit_usd: run.limit_usd,
+            outcome: None,
+        };
+    }
+    let finished = run.and_then(|r| r.finished.as_ref());
+    let outcome =
+        finished.map(|f| f.outcome.clone()).or_else(|| last_finished.map(|(o, ..)| o.clone())).or_else(|| record.and_then(record_outcome));
+    let elapsed = run
+        .map(|r| r.elapsed(now))
+        .or_else(|| last_finished.map(|(_, d, _)| *d))
+        .or_else(|| record.map(|rec| Duration::from_millis(rec.took_ms())))
+        .unwrap_or(Duration::ZERO);
+    let cost_usd = run
+        .map(|r| r.spent_usd)
+        .filter(|c| *c > 0.)
+        .or_else(|| last_finished.map(|(_, _, c)| *c).filter(|c| *c > 0.))
+        .or_else(|| record.map(RunRecord::cost))
+        .unwrap_or(0.);
+    let limit_usd = run.and_then(|r| r.limit_usd);
+    HeaderSnapshot { live: false, needs_you: false, paused: false, elapsed, cost_usd, limit_usd, outcome }
+}
+
+/// Build the finished [`RunOverlay`] purely from a persisted [`RunRecord`] once
+/// the session has moved on to a different run or flow.
+fn build_record_overlay(record: &RunRecord, flow: &Flow) -> RunOverlay {
+    let mut overlay = super::replay::overlay_at(record, Some(flow), u64::MAX);
+    let outcome = record_outcome(record);
+    let step_stats: HashMap<String, (u64, f64)> =
+        record.steps().into_iter().map(|s| (s.node, (s.to.saturating_sub(s.from), s.cost))).collect();
+    for (path, node_run) in overlay.nodes.iter_mut() {
+        if matches!(node_run.state, NodeState::Running) {
+            node_run.state = match &outcome {
+                Some(RunOutcome::Failure(why)) => NodeState::Failed(why.clone()),
+                _ => NodeState::Idle,
+            };
+        }
+        let Some(node) = super::find(Some(flow), path) else { continue };
+        if node.kind.is_trigger() {
+            continue;
+        }
+        let (rec_ms, rec_cost) = step_stats.get(path.as_ref()).copied().unwrap_or((0, 0.));
+        let spend = node_run.spend.unwrap_or(rec_cost);
+        node_run.activity = node_live_activity(node, path, &node_run.state, node_run.detail.as_deref(), &node_run.copies, &[], None, None);
+        node_run.metrics = format_metrics((rec_ms >= 500).then_some(rec_ms), spend);
+    }
+    let mut seen_wires: HashMap<String, String> = HashMap::new();
+    for stamped in &record.events {
+        if let Ev::Wire { wire, label, .. } = &stamped.ev
+            && !label.is_empty()
+        {
+            seen_wires.insert(wire.clone(), label.clone());
+        }
+    }
+    overlay.lit = seen_wires.into_iter().map(|(w, l)| (Arc::from(w), l)).collect();
+    if let Some((wire, reason)) = record.frame(u64::MAX).back {
+        overlay.back = Some((Arc::from(wire.as_str()), reason));
+    }
+    overlay
+}
+
 /// Build the rich live [`RunOverlay`] combining in-memory [`RunView`] state,
 /// persisted [`RunRecord`] wire payloads/timings, and live [`Subagent`] activity.
+#[allow(clippy::too_many_arguments)] // why: pure overlay builder taking explicit immutable inputs for testing
 fn build_live_overlay(
     run: &RunView,
     flow: &Flow,
@@ -803,6 +946,7 @@ fn build_live_overlay(
     now: Instant,
 ) -> RunOverlay {
     let mut overlay = run_view::overlay(run, Some(&flow.graph), now);
+    let scoped_subagents = super::graph_layout::subagents_for_run(subagents, Some(run));
 
     // Enrich each node with live activity, elapsed duration, and spend metrics.
     let step_stats: HashMap<String, (u64, f64)> =
@@ -843,7 +987,7 @@ fn build_live_overlay(
             &node_run.state,
             node_run.detail.as_deref(),
             &node_run.copies,
-            subagents,
+            &scoped_subagents,
             session_live_activity,
             needs_you_title,
         );
@@ -902,6 +1046,14 @@ pub struct LiveRun {
     steer: Entity<InputState>,
     run_number: Option<u32>,
     asked: Option<String>,
+    /// Last disk record observed for `self.run_id`, kept so `&App` header
+    /// methods still render Run #1's outcome/cost/duration after Run #2 starts.
+    last_record: Option<Arc<RunRecord>>,
+    /// Cached finished summary captured when `self.run_id` finished while active.
+    last_finished: Option<(RunOutcome, Duration, f64)>,
+    /// Event count of `last_record` last pushed onto the canvas after detaching
+    /// from a session that moved on to a different run or flow.
+    detached_record_events: Option<usize>,
     fed: Option<u64>,
     /// Optional Auto-Organized Live Agent Graph view toggled inside LiveRun.
     organized: Option<(Entity<super::graph_view::AgentGraphView>, Subscription)>,
@@ -922,9 +1074,11 @@ impl LiveRun {
         let flow = session
             .read(cx)
             .flow()
+            .filter(|fv| fv.run.as_ref().is_some_and(|r| r.id.as_ref() == run_id.as_str()))
             .and_then(|fv| fv.flow.clone())
             .or_else(|| super::record(&run_id, cx).and_then(|r| r.flow()).map(Arc::new))
             .or_else(|| fallback_flow.map(Arc::new))
+            .or_else(|| session.read(cx).flow().and_then(|fv| fv.flow.clone()))
             .unwrap_or_else(|| Arc::new(dove_flow::default_flow(&[], false)));
 
         let doc = cx.new(|_| FlowDoc::new((*flow).clone(), None));
@@ -977,6 +1131,9 @@ impl LiveRun {
             steer,
             run_number: None,
             asked: None,
+            last_record: None,
+            last_finished: None,
+            detached_record_events: None,
             fed: None,
             organized: None,
             _ticker: None,
@@ -987,8 +1144,16 @@ impl LiveRun {
         this
     }
 
+    fn matching_run<'a>(&self, session: &'a AgentSession) -> Option<&'a RunView> {
+        matching_run(session, &self.run_id)
+    }
+
+    fn matching_live_run<'a>(&self, cx: &'a App) -> Option<&'a RunView> {
+        matching_live_run(self.session.read(cx), &self.run_id)
+    }
+
     fn is_live(&self, cx: &App) -> bool {
-        self.session.read(cx).flow().and_then(|f| f.run.as_ref()).is_some_and(|run| run.live())
+        self.matching_live_run(cx).is_some()
     }
 
     fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
@@ -1030,46 +1195,74 @@ impl LiveRun {
             if !rec.head.asked.is_empty() {
                 self.asked = Some(rec.head.asked.clone());
             }
+            self.last_record = Some(rec.clone());
         }
 
-        let (changes, overlay, states_map, is_live) = {
+        let live_state = {
             let session = self.session.read(cx);
-            let Some(fv) = session.flow() else { return };
-            let Some(run) = fv.run.as_ref() else { return };
-            let is_live = run.live();
-
-            // Track local node start/end instants for crisp live clocks.
-            for (path, node) in &run.nodes {
-                let key = path.to_string();
-                match &node.state {
-                    NodeState::Running | NodeState::Waiting | NodeState::NeedsYou => {
-                        self.node_times.entry(key).or_insert((now, None));
-                    }
-                    NodeState::Done | NodeState::Failed(_) | NodeState::Skipped => {
-                        if let Some(entry) = self.node_times.get_mut(&key) {
-                            entry.1.get_or_insert(now);
-                        }
-                    }
-                    NodeState::Idle | NodeState::Queued => {}
+            let fv = session.flow();
+            self.matching_run(session).map(|run| {
+                let is_live = super::is_run_live(session, run);
+                if let Some(finished) = &run.finished {
+                    self.last_finished = Some((finished.outcome.clone(), finished.duration, finished.cost_usd));
                 }
-            }
 
-            let session_act = live_session_activity(session);
-            let needs_title = session.approvals().next().map(|a| a.title.clone());
-            let overlay = build_live_overlay(
-                run,
-                &self.flow,
-                record.as_deref(),
-                session.subagents(),
-                &self.node_times,
-                session_act.as_deref(),
-                needs_title.as_deref(),
-                now,
-            );
-            let states: HashMap<String, NodeState> = run.nodes.iter().map(|(k, v)| (k.to_string(), v.state.clone())).collect();
-            (fv.changes, overlay, states, is_live)
+                // Track local node start/end instants for crisp live clocks.
+                for (path, node) in &run.nodes {
+                    let key = path.to_string();
+                    match &node.state {
+                        NodeState::Running | NodeState::Waiting | NodeState::NeedsYou => {
+                            self.node_times.entry(key).or_insert((now, None));
+                        }
+                        NodeState::Done | NodeState::Failed(_) | NodeState::Skipped => {
+                            if let Some(entry) = self.node_times.get_mut(&key) {
+                                entry.1.get_or_insert(now);
+                            }
+                        }
+                        NodeState::Idle | NodeState::Queued => {}
+                    }
+                }
+
+                let session_act = is_live.then(|| live_session_activity(session)).flatten();
+                let needs_title = is_live.then(|| session.approvals().next().map(|a| a.title.clone())).flatten();
+                let overlay = build_live_overlay(
+                    run,
+                    &self.flow,
+                    record.as_deref(),
+                    session.subagents(),
+                    &self.node_times,
+                    session_act.as_deref(),
+                    needs_title.as_deref(),
+                    now,
+                );
+                let states: HashMap<String, NodeState> = run.nodes.iter().map(|(k, v)| (k.to_string(), v.state.clone())).collect();
+                (fv.map_or(0, |f| f.changes), overlay, states, is_live)
+            })
         };
 
+        let Some((changes, overlay, states_map, is_live)) = live_state else {
+            // The session moved on to a different run or flow: detach cleanly
+            // and display this run's persisted disk record instead of mixing in
+            // the newer run's live state.
+            let rec_events = record.as_ref().map(|r| r.events.len());
+            let already_detached =
+                self.fed.is_none() && self._ticker.is_none() && self.watched_worker.is_none() && self.detached_record_events == rec_events;
+            if already_detached {
+                return;
+            }
+            self.fed = None;
+            self._ticker = None;
+            self.watched_worker = None;
+            self.detached_record_events = rec_events;
+            if let Some(rec) = record.as_deref() {
+                let overlay = build_record_overlay(rec, &self.flow);
+                self.canvas.update(cx, |canvas, cx| canvas.set_run(overlay, cx));
+            }
+            cx.notify();
+            return;
+        };
+
+        self.detached_record_events = None;
         self.fed = Some(changes);
         self.canvas.update(cx, |canvas, cx| canvas.set_run(overlay, cx));
 
@@ -1101,6 +1294,8 @@ impl LiveRun {
         self.sync_watched_worker(cx);
         if is_live {
             self.ensure_ticker(cx);
+        } else {
+            self._ticker = None;
         }
         cx.notify();
     }
@@ -1108,16 +1303,7 @@ impl LiveRun {
     /// Watch the currently inspected subagent's own transcript so its tool calls and
     /// edits stream live into the inspector.
     fn sync_watched_worker(&mut self, cx: &mut Context<Self>) {
-        let wanted: Option<Arc<str>> = self.selected_node.as_deref().and_then(|path| {
-            let session = self.session.read(cx);
-            session
-                .subagents()
-                .iter()
-                .rev()
-                .find(|s| s.node.as_deref() == Some(path) && matches!(s.status, Status::Working | Status::NeedsYou))
-                .or_else(|| session.subagents().iter().rev().find(|s| s.node.as_deref() == Some(path)))
-                .map(|s| Arc::<str>::from(s.name.as_str()))
-        });
+        let wanted = watched_worker_for(self.session.read(cx), &self.run_id, self.selected_node.as_deref());
 
         match (wanted, self.watched_worker.as_ref().map(|(n, ..)| n.clone())) {
             (Some(name), Some(current)) if name == current => {}
@@ -1155,6 +1341,9 @@ impl LiveRun {
     }
 
     fn send_steer(&mut self, cx: &mut Context<Self>) {
+        if !self.is_live(cx) {
+            return;
+        }
         let text = self.steer.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
@@ -1176,11 +1365,14 @@ impl LiveRun {
     }
 
     fn stop_run(&self, cx: &mut Context<Self>) {
+        if !self.is_live(cx) {
+            return;
+        }
         self.session.update(cx, |session, cx| session.cancel(cx));
     }
 
     fn continue_budget(&self, limit: f64, cx: &mut Context<Self>) {
-        let Some(run) = self.session.read(cx).flow().and_then(|f| f.run.as_ref()).map(|r| r.id.clone()) else { return };
+        let Some(run) = self.matching_live_run(cx).map(|r| r.id.clone()) else { return };
         self.session.update(cx, |session, cx| session.set_run_budget(run, Some(limit), cx));
     }
 
@@ -1224,11 +1416,11 @@ impl LiveRun {
             .clone()
             .or_else(|| session.initial_prompt_preview().map(str::to_owned))
             .unwrap_or_else(|| session.title().to_string());
-        let live = session.flow().and_then(|f| f.run.as_ref()).is_some_and(RunView::live);
-        let sub_state = if live {
-            if session.needs_you() { "waiting on you" } else { "running live" }
+        let snap = header_snapshot(session, &self.run_id, self.last_finished.as_ref(), self.last_record.as_deref(), Instant::now());
+        let sub_state = if snap.live {
+            if snap.needs_you { "waiting on you" } else { "running live" }
         } else {
-            match session.flow().and_then(|f| f.run.as_ref()).and_then(|r| r.finished.as_ref()).map(|f| &f.outcome) {
+            match snap.outcome {
                 Some(RunOutcome::Success) => "finished",
                 Some(RunOutcome::Failure(_)) => "failed",
                 Some(RunOutcome::Stopped) => "stopped",
@@ -1253,13 +1445,13 @@ impl LiveRun {
     pub fn header_right(&self, cx: &App) -> AnyElement {
         let t = tokens(cx);
         let session = self.session.read(cx);
-        let run = session.flow().and_then(|f| f.run.as_ref());
-        let live = run.is_some_and(RunView::live);
-        let needs_you = live && session.needs_you();
-        let paused = live && run.is_some_and(|r| r.budget == BudgetState::Paused);
-        let elapsed = run.map(|r| clock(r.elapsed(Instant::now()))).unwrap_or_else(|| "0s".to_owned());
-        let cost = run.map(|r| r.spent_usd).unwrap_or(0.);
-        let limit = run.and_then(|r| r.limit_usd);
+        let snap = header_snapshot(session, &self.run_id, self.last_finished.as_ref(), self.last_record.as_deref(), Instant::now());
+        let live = snap.live;
+        let needs_you = snap.needs_you;
+        let paused = snap.paused;
+        let elapsed = clock(snap.elapsed);
+        let cost = snap.cost_usd;
+        let limit = snap.limit_usd;
         let spend = match limit {
             Some(lim) => format!("{} of {}", usd(cost), usd(lim)),
             None if cost > 0. => usd(cost),
@@ -1272,7 +1464,7 @@ impl LiveRun {
         } else if live {
             (with_alpha(t.blue, 0x24), t.blue, format!("Live · {elapsed}"))
         } else {
-            match run.and_then(|r| r.finished.as_ref()).map(|f| &f.outcome) {
+            match snap.outcome {
                 Some(RunOutcome::Failure(_)) => (with_alpha(t.red, 0x22), t.red, format!("Failed · {elapsed}")),
                 Some(RunOutcome::Stopped) => (t.surface_active, t.text_muted, format!("Stopped · {elapsed}")),
                 _ => (with_alpha(t.green, 0x1c), t.green, format!("Done · {elapsed}")),
@@ -1367,19 +1559,27 @@ impl LiveRun {
 
     fn render_left(&self, record: Option<&RunRecord>, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let session = self.session.read(cx);
-        let run = session.flow().and_then(|f| f.run.as_ref());
+        let run = self.matching_run(session);
+        let live = self.matching_live_run(cx).is_some();
+        let scoped_subagents = super::graph_layout::subagents_for_run(session.subagents(), run);
         let steps = runs::steps_of(&self.flow);
         let now = Instant::now();
-        let session_act = live_session_activity(session);
-        let needs_title = session.approvals().next().map(|a| a.title.clone());
+        let session_act = live.then(|| live_session_activity(session)).flatten();
+        let needs_title = live.then(|| session.approvals().next().map(|a| a.title.clone())).flatten();
 
         let rec_marks = record.map(RunRecord::marks).unwrap_or_default();
+        let rec_outcome = record.and_then(record_outcome);
+        let rec_steps: HashMap<String, (u64, f64)> =
+            record.map(|r| r.steps().into_iter().map(|s| (s.node, (s.to.saturating_sub(s.from), s.cost))).collect()).unwrap_or_default();
         let mut state_map: HashMap<String, NodeState> = HashMap::with_capacity(steps.len());
         let step_rows: Vec<(String, String, NodeState, Option<String>, Option<String>)> = steps
             .iter()
             .map(|id| {
                 let node_run = run.and_then(|r| r.nodes.get(id.as_str()));
-                let state = node_run.map(|n| n.state.clone()).unwrap_or(NodeState::Queued);
+                let state = node_run
+                    .map(|n| n.state.clone())
+                    .or_else(|| rec_marks.get(id.as_str()).map(|(m, d)| record_node_state(*m, d.as_deref(), rec_outcome.as_ref())))
+                    .unwrap_or(NodeState::Queued);
                 state_map.insert(id.clone(), state.clone());
                 let detail = resolved_node_detail(&state, node_run.and_then(|nr| nr.detail.as_deref()), rec_marks.get(id.as_str()));
                 let node = super::find(Some(&self.flow), id);
@@ -1391,7 +1591,7 @@ impl LiveRun {
                         &state,
                         detail.as_deref(),
                         node_run.map(|nr| nr.copies.as_slice()).unwrap_or(&[]),
-                        session.subagents(),
+                        &scoped_subagents,
                         session_act.as_deref(),
                         needs_title.as_deref(),
                     )
@@ -1405,12 +1605,9 @@ impl LiveRun {
                     .get(id.as_str())
                     .map(|(s, e)| e.unwrap_or(now).saturating_duration_since(*s).as_millis() as u64)
                     .filter(|ms| *ms >= 500);
-                let rec_ms = record
-                    .and_then(|r| r.steps().into_iter().find(|s| s.node == *id))
-                    .map(|s| s.to.saturating_sub(s.from))
-                    .filter(|ms| *ms >= 500);
+                let rec_ms = rec_steps.get(id.as_str()).map(|(ms, _)| *ms).filter(|ms| *ms >= 500);
                 let elapsed_ms = if is_active { live_ms.or(rec_ms) } else { rec_ms.or(live_ms) };
-                let spend = node_run.map(|n| n.spend_usd).unwrap_or(0.);
+                let spend = node_run.map(|n| n.spend_usd).or_else(|| rec_steps.get(id.as_str()).map(|(_, c)| *c)).unwrap_or(0.);
                 let metrics = format_metrics(elapsed_ms, spend);
                 (id.clone(), title, state, activity, metrics)
             })
@@ -1714,13 +1911,21 @@ impl LiveRun {
 
     fn render_bottom_bar(&self, record: Option<&RunRecord>, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let session = self.session.read(cx);
-        let run = session.flow().and_then(|f| f.run.as_ref());
-        let live = run.is_some_and(RunView::live);
+        let run = self.matching_run(session);
+        let live = self.matching_live_run(cx).is_some();
         let now = Instant::now();
-        let elapsed_ms = run.map(|r| r.elapsed(now).as_millis() as u64).or_else(|| record.map(RunRecord::took_ms)).unwrap_or(0).max(1);
-        let running_nodes: Vec<String> = run
-            .map(|r| r.nodes.iter().filter(|(_, nr)| matches!(nr.state, NodeState::Running)).map(|(id, _)| id.to_string()).collect())
-            .unwrap_or_default();
+        let elapsed_ms = run
+            .map(|r| r.elapsed(now).as_millis() as u64)
+            .or_else(|| self.last_finished.as_ref().map(|(_, d, _)| d.as_millis() as u64))
+            .or_else(|| record.map(RunRecord::took_ms))
+            .unwrap_or(0)
+            .max(1);
+        let running_nodes: Vec<String> = if live {
+            run.map(|r| r.nodes.iter().filter(|(_, nr)| matches!(nr.state, NodeState::Running)).map(|(id, _)| id.to_string()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let segments = live_segments(record, &running_nodes, elapsed_ms);
         let moments = record.map(RunRecord::moments).unwrap_or_default();
         let x_of = |t_ms: u64| (t_ms as f32 / elapsed_ms as f32).clamp(0., 1.);
@@ -1818,7 +2023,13 @@ impl LiveRun {
                 }))
                 .into_any_element()
         } else {
-            let summary = format!("Finished in {} · {}", runs::took(elapsed_ms, false), runs::money(run.map_or(0., |r| r.spent_usd)));
+            let done_cost = run
+                .map(|r| r.spent_usd)
+                .filter(|c| *c > 0.)
+                .or_else(|| self.last_finished.as_ref().map(|(_, _, c)| *c).filter(|c| *c > 0.))
+                .or_else(|| record.map(RunRecord::cost))
+                .unwrap_or(0.);
+            let summary = format!("Finished in {} · {}", runs::took(elapsed_ms, false), runs::money(done_cost));
             let canvas_fit = self.canvas.clone();
             let session_open = self.session.clone();
             h_flex()
@@ -1890,22 +2101,29 @@ impl LiveRun {
         };
 
         let session_ref = self.session.read(cx);
-        let run = session_ref.flow().and_then(|f| f.run.as_ref());
+        let run = self.matching_run(session_ref);
+        let live = self.matching_live_run(cx).is_some();
         let node = super::find(Some(&self.flow), &node_path);
         let title = node.map(|n| dove_flow::validate::node_title(n, &self.flow.swarms)).unwrap_or_else(|| node_path.clone());
         let color = node.map(|n| hue(geometry::node_color(n), t)).unwrap_or(t.text_muted);
         let icon = node.map(node_icon).unwrap_or(IconName::Sparkles);
 
+        let rec_marks = record.map(RunRecord::marks).unwrap_or_default();
+        let rec_outcome = record.and_then(record_outcome);
         let node_run = run.and_then(|r| r.nodes.get(node_path.as_str()));
-        let state = node_run.map(|n| n.state.clone()).unwrap_or(NodeState::Queued);
+        let state = node_run
+            .map(|n| n.state.clone())
+            .or_else(|| rec_marks.get(node_path.as_str()).map(|(m, d)| record_node_state(*m, d.as_deref(), rec_outcome.as_ref())))
+            .unwrap_or(NodeState::Queued);
         let copies = node_run.map(|n| n.copies.clone()).unwrap_or_default();
 
-        let sub = session_ref
-            .subagents()
+        let matching_subs = super::graph_layout::subagents_for_run_node(session_ref.subagents(), run, &node_path);
+        let sub = matching_subs
             .iter()
             .rev()
-            .find(|s| s.node.as_deref() == Some(node_path.as_str()) && matches!(s.status, Status::Working | Status::NeedsYou))
-            .or_else(|| session_ref.subagents().iter().rev().find(|s| s.node.as_deref() == Some(node_path.as_str())))
+            .copied()
+            .find(|s| matches!(s.status, Status::Working | Status::NeedsYou))
+            .or_else(|| matching_subs.last().copied())
             .cloned();
 
         let selector =
@@ -1913,17 +2131,13 @@ impl LiveRun {
         let (model_label, model_logo) = selector.as_deref().map(models::label).unwrap_or_default();
 
         let now = Instant::now();
+        let rec_step = record.and_then(|r| r.steps().into_iter().find(|s| s.node == node_path));
         let elapsed_ms = self
             .node_times
             .get(node_path.as_str())
             .map(|(s, e)| e.unwrap_or(now).saturating_duration_since(*s).as_millis() as u64)
-            .or_else(|| {
-                record
-                    .and_then(|r| r.steps().into_iter().find(|s| s.node == node_path))
-                    .map(|s| s.to.saturating_sub(s.from))
-                    .filter(|ms| *ms > 0)
-            });
-        let spend = node_run.map(|n| n.spend_usd).unwrap_or(0.);
+            .or_else(|| rec_step.as_ref().map(|s| s.to.saturating_sub(s.from)).filter(|ms| *ms > 0));
+        let spend = node_run.map(|n| n.spend_usd).or_else(|| rec_step.as_ref().map(|s| s.cost)).unwrap_or(0.);
 
         let state_word = match &state {
             NodeState::Running => "Running",
@@ -1959,7 +2173,8 @@ impl LiveRun {
                 .filter(|(name, ..)| sub.as_ref().is_some_and(|s| s.name.as_str() == name.as_ref()))
                 .map(|(_, worker, _)| worker.read(cx))
                 .or_else(|| {
-                    (!node_path.contains('/')
+                    (run.is_some()
+                        && !node_path.contains('/')
                         && !matches!(state, NodeState::Idle | NodeState::Queued | NodeState::Skipped)
                         && dove_flow::validate::entry_agent(&self.flow).as_ref().map(|id| id.as_str()) == Some(node_path.as_str()))
                     .then_some(session_ref)
@@ -1982,10 +2197,10 @@ impl LiveRun {
         };
 
         // Pending approvals / Ask-me / Pauses on the session so the user can unblock right here!
-        let all_approvals: Vec<Approval> = session_ref.approvals().cloned().collect();
+        let all_approvals: Vec<Approval> = if live { session_ref.approvals().cloned().collect() } else { Vec::new() };
+        let run_messages = if run.is_some() { session_ref.run_messages() } else { &[] };
         let bus_messages: Vec<_> = if let Some(sub) = &sub {
-            session_ref
-                .messages()
+            run_messages
                 .iter()
                 .filter(|m| m.kind != MessageKind::Result && (&*m.from == sub.name.as_str() || &*m.to == sub.name.as_str()))
                 .cloned()
@@ -1994,8 +2209,7 @@ impl LiveRun {
             Vec::new()
         };
         let handed_result = sub.as_ref().and_then(|sub| {
-            session_ref
-                .messages()
+            run_messages
                 .iter()
                 .rev()
                 .find(|m| m.kind == MessageKind::Result && *m.from == *sub.name)
@@ -2004,8 +2218,9 @@ impl LiveRun {
         let sub_activity = sub.as_ref().and_then(|s| s.activity.clone()).filter(|a| !a.is_empty() && a != "yield");
         let sub_task_excerpt = sub.as_ref().map(|s| s.task.clone());
         let sub_name = sub.as_ref().map(|s| s.name.clone());
-        let entry_done = dove_flow::validate::entry_agent(&self.flow)
-            .is_some_and(|entry| run.and_then(|r| r.nodes.get(entry.as_str())).is_some_and(|nr| matches!(nr.state, NodeState::Done)));
+        let entry_done = run.is_some()
+            && dove_flow::validate::entry_agent(&self.flow)
+                .is_some_and(|entry| run.and_then(|r| r.nodes.get(entry.as_str())).is_some_and(|nr| matches!(nr.state, NodeState::Done)));
         let lead_reply = entry_done
             .then(|| {
                 let items = session_ref.items();
@@ -2019,6 +2234,7 @@ impl LiveRun {
         let deliveries: Vec<(String, bool, bool, String)> = run
             .map(|r| r.reports.iter().map(|rep| (rep.destination.clone(), rep.ok, rep.preview, rep.detail.clone())).collect())
             .unwrap_or_default();
+        let resolved_outcome = run.and_then(|r| r.finished.as_ref()).map(|f| f.outcome.clone()).or(rec_outcome);
         let node_details = node.map(|n| {
             inspect_node_details(
                 &self.flow,
@@ -2030,7 +2246,7 @@ impl LiveRun {
                     record,
                     deliveries: &deliveries,
                     lead_reply: lead_reply.as_deref(),
-                    run_outcome: run.and_then(|r| r.finished.as_ref()).map(|f| &f.outcome),
+                    run_outcome: resolved_outcome.as_ref(),
                 },
             )
         });
@@ -2649,6 +2865,9 @@ impl Render for LiveRun {
         }
         let t = tokens(cx);
         let record = super::record(&self.run_id, cx);
+        if let Some(rec) = &record {
+            self.last_record = Some(rec.clone());
+        }
         let left = self.render_left(record.as_deref(), &t, cx);
         let bar = self.render_bottom_bar(record.as_deref(), &t, cx);
         let right = self.render_inspector(record.as_deref(), &t, window, cx);
@@ -3606,5 +3825,292 @@ mod tests {
             "failed tool node must not duplicate banner text in Result row: {:?}",
             failed_cmd.rows
         );
+    }
+
+    #[test]
+    fn live_run_ignores_different_run_id_on_same_session_and_flow_switch() {
+        use dove_agents::{ChosenBy, Event, FlowEvent, Usage};
+
+        let mut session = crate::agents::tests::session_in("/work/demo");
+        let mk_sub = |name: &str, node: &str, status: Status| Subagent {
+            id: name.into(),
+            name: name.to_owned(),
+            task: format!("{name} work"),
+            status,
+            usage: Usage::default(),
+            role: None,
+            model: None,
+            activity: Some(format!("{name} busy")),
+            parent: None,
+            agent: None,
+            node: Some(node.into()),
+            isolated: false,
+            ran_ms: None,
+        };
+
+        // Run #1 runs and finishes cleanly.
+        crate::agents::tests::apply(
+            &mut session,
+            vec![
+                Event::Flow(FlowEvent::Loaded {
+                    flow: "flow-1".into(),
+                    name: "Skate Builder".into(),
+                    rev: 1,
+                    chosen_by: ChosenBy::Project,
+                    file: "".into(),
+                }),
+                Event::Status(Status::Working),
+                Event::Flow(FlowEvent::RunStarted { run: "run-1".into(), trigger: "trig".into(), at: 100, budget_usd: None }),
+                Event::Flow(FlowEvent::Copy {
+                    run: "run-1".into(),
+                    node: "coder".into(),
+                    agent: "Coder".into(),
+                    state: NodeState::Running,
+                }),
+                Event::Subagents(vec![mk_sub("Coder", "coder", Status::Working)]),
+            ],
+        );
+        assert!(matching_live_run(&session, "run-1").is_some());
+        assert_eq!(watched_worker_for(&session, "run-1", Some("coder")).as_deref(), Some("Coder"));
+
+        // Run #1 finishes; Run #2 starts on the SAME session with budget pause & a new worker.
+        let rec1 = test_record(vec![
+            Stamped { t: 0, ev: Ev::Node { node: "coder".into(), mark: Mark::Running, detail: None } },
+            Stamped { t: 12_000, ev: Ev::Node { node: "coder".into(), mark: Mark::Done, detail: None } },
+            Stamped { t: 12_000, ev: Ev::End { outcome: Outcome::Success, cost: 0.25 } },
+        ]);
+        crate::agents::tests::apply(
+            &mut session,
+            vec![
+                Event::Flow(FlowEvent::RunFinished {
+                    run: "run-1".into(),
+                    outcome: RunOutcome::Success,
+                    cost_usd: 0.25,
+                    duration_ms: 12_000,
+                    files: None,
+                }),
+                Event::Flow(FlowEvent::RunStarted { run: "run-2".into(), trigger: "trig".into(), at: 200, budget_usd: Some(2.0) }),
+                Event::Flow(FlowEvent::Copy {
+                    run: "run-2".into(),
+                    node: "coder".into(),
+                    agent: "Coder-2".into(),
+                    state: NodeState::Running,
+                }),
+                Event::Flow(FlowEvent::Budget { run: "run-2".into(), total_usd: 2.10, limit_usd: 2.0, state: BudgetState::Paused }),
+                Event::Subagents(vec![mk_sub("Coder", "coder", Status::Done), mk_sub("Coder-2", "coder", Status::Working)]),
+            ],
+        );
+
+        // LiveRun opened for Run #1 must NOT match Run #2 or attach to Run #2's worker!
+        assert!(matching_run(&session, "run-1").is_none());
+        assert!(matching_live_run(&session, "run-1").is_none());
+        assert_eq!(watched_worker_for(&session, "run-1", Some("coder")), None);
+
+        // Header snapshot for Run #1 falls back cleanly to Run #1's finished record, NOT Run #2's live pause/spend.
+        let snap = header_snapshot(&session, "run-1", None, Some(&rec1), Instant::now());
+        assert!(!snap.live);
+        assert!(!snap.paused);
+        assert!(!snap.needs_you);
+        assert_eq!(snap.outcome, Some(RunOutcome::Success));
+        assert_eq!(snap.elapsed, Duration::from_secs(12));
+        assert!((snap.cost_usd - 0.25).abs() < 1e-6);
+
+        // LiveRun opened for Run #2 DOES match Run #2 and ONLY watches Run #2's Coder-2.
+        assert!(matching_live_run(&session, "run-2").is_some());
+        assert_eq!(watched_worker_for(&session, "run-2", Some("coder")).as_deref(), Some("Coder-2"));
+
+        // Switching flows via SetFlow (Loaded rev 2 / different flow) also detaches Run #2 cleanly.
+        crate::agents::tests::apply(
+            &mut session,
+            vec![Event::Flow(FlowEvent::Loaded {
+                flow: "flow-other".into(),
+                name: "Other".into(),
+                rev: 1,
+                chosen_by: ChosenBy::Chat,
+                file: "".into(),
+            })],
+        );
+        assert!(matching_run(&session, "run-2").is_none());
+        assert!(matching_live_run(&session, "run-2").is_none());
+        assert_eq!(watched_worker_for(&session, "run-2", Some("coder")), None);
+    }
+
+    #[test]
+    fn build_live_overlay_does_not_leak_prior_run_subagent_activity() {
+        use dove_agents::{ChosenBy, Event, FlowEvent, Usage};
+
+        let (mut flow, trig) = empty_trigger_flow();
+        let coder = NodeId::new("coder");
+        flow.graph.nodes.push(Node {
+            id: coder.clone(),
+            at: [200., 0.],
+            kind: NodeKind::Agent(dove_flow::AgentNode::default()),
+            name: "Coder".into(),
+            color: None,
+            off: false,
+        });
+        let _ = trig;
+
+        let mut session = crate::agents::tests::session_in("/work/demo");
+        crate::agents::tests::apply(
+            &mut session,
+            vec![
+                Event::Flow(FlowEvent::Loaded {
+                    flow: "f".into(),
+                    name: "F".into(),
+                    rev: 1,
+                    chosen_by: ChosenBy::Project,
+                    file: "".into(),
+                }),
+                Event::Flow(FlowEvent::RunStarted { run: "r2".into(), trigger: "trig".into(), at: 200, budget_usd: None }),
+                Event::Flow(FlowEvent::Node { run: "r2".into(), node: "coder".into(), state: NodeState::Running, detail: None }),
+                // Prior Run #1 subagent on node "coder" is NOT in run r2's `agents`.
+                Event::Subagents(vec![Subagent {
+                    id: "Coder-old".into(),
+                    name: "Coder-old".into(),
+                    task: "old task".into(),
+                    status: Status::Done,
+                    usage: Usage::default(),
+                    role: None,
+                    model: None,
+                    activity: Some("Stale Run 1 activity".into()),
+                    parent: None,
+                    agent: None,
+                    node: Some("coder".into()),
+                    isolated: false,
+                    ran_ms: None,
+                }]),
+            ],
+        );
+        let run2 = session.flow().unwrap().run.as_ref().unwrap();
+        let overlay = build_live_overlay(run2, &flow, None, session.subagents(), &HashMap::new(), None, None, Instant::now());
+        assert_ne!(
+            overlay.nodes.get("coder").and_then(|n| n.activity.as_deref()),
+            Some("Stale Run 1 activity"),
+            "Run #2 overlay must not display Run #1 subagent activity"
+        );
+    }
+
+    #[test]
+    fn live_run_entity_detaches_when_session_starts_second_run() {
+        use dove_agents::{ChosenBy, Event, FlowEvent, Usage};
+        use dove_flow::model::{PortId, PortRef, Wire, WireId};
+
+        let (mut flow, trig) = empty_trigger_flow();
+        flow.id = dove_flow::FlowId::new("flow-live-test");
+        flow.graph.nodes.push(Node {
+            id: NodeId::new("coder"),
+            at: [200., 0.],
+            kind: NodeKind::Agent(dove_flow::AgentNode::default()),
+            name: "Coder".into(),
+            color: None,
+            off: false,
+        });
+        flow.graph.wires.push(Wire::new(
+            WireId::new("w1"),
+            WireKind::RunsNext,
+            PortRef { node: trig.clone(), port: PortId::new("then") },
+            PortRef { node: NodeId::new("coder"), port: PortId::new("start") },
+        ));
+        let flow_json = dove_flow::to_json(&flow);
+        let mk_sub = |name: &str, status: Status| Subagent {
+            id: name.into(),
+            name: name.to_owned(),
+            task: "code".into(),
+            status,
+            usage: Usage::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: None,
+            node: Some("coder".into()),
+            isolated: false,
+            ran_ms: None,
+        };
+
+        let cx = gpui_test::TestAppContext::single();
+        let (handle, session, live_view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeKey::dark(), cx);
+            let session = cx.new(|_| crate::agents::tests::session_in("/work/demo"));
+            crate::agents::tests::install_store_with(vec![session.clone()], cx);
+            crate::agents::tests::feed(
+                &session,
+                vec![
+                    Event::Flow(FlowEvent::Loaded {
+                        flow: "flow-live-test".into(),
+                        name: "Test".into(),
+                        rev: 1,
+                        chosen_by: ChosenBy::Project,
+                        file: flow_json.into(),
+                    }),
+                    Event::Status(Status::Working),
+                    Event::Flow(FlowEvent::RunStarted { run: "run-1".into(), trigger: trig.as_str().into(), at: 100, budget_usd: None }),
+                    Event::Flow(FlowEvent::Copy {
+                        run: "run-1".into(),
+                        node: "coder".into(),
+                        agent: "Coder-1".into(),
+                        state: NodeState::Running,
+                    }),
+                    Event::Flow(FlowEvent::Node { run: "run-1".into(), node: "coder".into(), state: NodeState::Running, detail: None }),
+                    Event::Subagents(vec![mk_sub("Coder-1", Status::Working)]),
+                ],
+                cx,
+            );
+            let mut view = None;
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(800.))))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |window, cx| {
+                    let lv = cx.new(|cx| LiveRun::new(session.clone(), "run-1".to_owned(), Some(flow.clone()), window, cx));
+                    view = Some(lv.clone());
+                    cx.new(|cx| gpui_kit::component::Root::new(lv, window, cx))
+                })
+                .expect("test window opens");
+            (handle, session, view.expect("LiveRun created"))
+        });
+
+        let mut vcx = gpui_test::VisualTestContext::from_window(handle.into(), &cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(live_view.read(cx).is_live(cx));
+            assert_eq!(live_view.read(cx).watched_worker.as_ref().map(|(n, ..)| n.as_ref()), Some("Coder-1"));
+
+            // Session finishes Run #1 and immediately starts Run #2 with a new worker.
+            crate::agents::tests::feed(
+                &session,
+                vec![
+                    Event::Flow(FlowEvent::RunFinished {
+                        run: "run-1".into(),
+                        outcome: RunOutcome::Success,
+                        cost_usd: 0.15,
+                        duration_ms: 5_000,
+                        files: None,
+                    }),
+                    Event::Flow(FlowEvent::RunStarted { run: "run-2".into(), trigger: trig.as_str().into(), at: 200, budget_usd: None }),
+                    Event::Flow(FlowEvent::Copy {
+                        run: "run-2".into(),
+                        node: "coder".into(),
+                        agent: "Coder-2".into(),
+                        state: NodeState::Running,
+                    }),
+                    Event::Flow(FlowEvent::Node { run: "run-2".into(), node: "coder".into(), state: NodeState::Running, detail: None }),
+                    Event::Subagents(vec![mk_sub("Coder-1", Status::Done), mk_sub("Coder-2", Status::Working)]),
+                ],
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let lv = live_view.read(cx);
+            assert!(!lv.is_live(cx), "Run #1 LiveRun must not treat Run #2 as live");
+            assert!(lv.watched_worker.is_none(), "Run #1 LiveRun must not watch Run #2's worker");
+            assert!(lv._ticker.is_none(), "detached LiveRun must stop ticking");
+        });
     }
 }

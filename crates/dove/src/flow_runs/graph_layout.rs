@@ -611,12 +611,38 @@ pub fn rounded_polyline(waypoints: &[Point2], radius: f32) -> Vec<Point2> {
     out
 }
 
+/// Subagents belonging to `run`: for non-replayed runs, strictly those
+/// recorded in `run.agents`; for replayed runs from a reopened chat (which
+/// replay `FlowEvent::Node` without `FlowEvent::Copy`), restored subagents
+/// whose node appeared in `run.nodes`; empty when `run` is `None`.
+pub(crate) fn subagents_for_run<'a>(subagents: &'a [Subagent], run: Option<&crate::agents::RunView>) -> Vec<&'a Subagent> {
+    let Some(run) = run else { return Vec::new() };
+    if run.replayed {
+        return subagents.iter().filter(|s| s.node.as_deref().is_some_and(|nid| run.nodes.contains_key(nid))).collect();
+    }
+    let allowed: HashSet<&str> = run.agents.iter().map(|(agent, _)| agent.as_ref()).collect();
+    subagents.iter().filter(|s| allowed.contains(s.id.as_ref()) || allowed.contains(s.name.as_str())).collect()
+}
+
+/// Subagents belonging to `run` and assigned to flow node `nid`.
+pub(crate) fn subagents_for_run_node<'a>(subagents: &'a [Subagent], run: Option<&crate::agents::RunView>, nid: &str) -> Vec<&'a Subagent> {
+    let Some(run) = run else { return Vec::new() };
+    if run.replayed {
+        if !run.nodes.contains_key(nid) {
+            return Vec::new();
+        }
+        return subagents.iter().filter(|s| s.node.as_deref() == Some(nid)).collect();
+    }
+    let allowed: HashSet<&str> = run.agents.iter().filter(|(_, node)| node.as_ref() == nid).map(|(agent, _)| agent.as_ref()).collect();
+    subagents.iter().filter(|s| allowed.contains(s.id.as_ref()) || allowed.contains(s.name.as_str())).collect()
+}
+
 /// Build a live [`GraphScene`] directly from an [`AgentSession`] (supporting
 /// both custom Flock flows and the default Flock team).
 pub fn build_from_session(session: &AgentSession, title: &str, cx: &App) -> GraphScene {
     let custom_flow = session.flow().filter(|fv| fv.is_custom()).and_then(|fv| fv.flow.as_ref().map(|f| (fv, f)));
     if let Some((fv, flow)) = custom_flow {
-        build_custom_flow_scene(session, title, fv, flow, cx)
+        build_custom_flow_scene(session, title, fv, flow)
     } else {
         build_flock_team_scene(session, title, cx)
     }
@@ -737,10 +763,10 @@ fn partition_flow_wires<'a>(
     (dag_wires, loop_wires, can_talk_wires, col_of)
 }
 
-fn build_custom_flow_scene(session: &AgentSession, title: &str, fv: &crate::agents::FlowView, flow: &Flow, _cx: &App) -> GraphScene {
+pub(crate) fn build_custom_flow_scene(session: &AgentSession, title: &str, fv: &crate::agents::FlowView, flow: &Flow) -> GraphScene {
     let run = fv.run.as_ref();
     let subagents = session.subagents();
-    let messages = session.messages();
+    let messages = session.run_messages();
     let visible_nodes: Vec<&Node> = flow.graph.nodes.iter().collect();
 
     // 1-2. Partition wires into DAG, loop-back, and can-talk wires and assign columns.
@@ -784,10 +810,17 @@ fn build_custom_flow_scene(session: &AgentSession, title: &str, fv: &crate::agen
     for node in &visible_nodes {
         let nid = node.id.as_str();
         let nr = run.and_then(|r| r.nodes.get(nid));
-        let matching_subs: Vec<&Subagent> = subagents.iter().filter(|s| s.node.as_deref() == Some(nid)).collect();
+        let matching_subs = subagents_for_run_node(subagents, run, nid);
         for sub in &matching_subs {
             agent_to_node.insert(sub.name.clone(), nid.to_owned());
             agent_to_node.insert(sub.id.to_string(), nid.to_owned());
+        }
+        if let Some(run) = run {
+            for (agent, node_path) in &run.agents {
+                if node_path.as_ref() == nid {
+                    agent_to_node.insert(agent.to_string(), nid.to_owned());
+                }
+            }
         }
         let primary_sub = matching_subs
             .iter()
@@ -801,7 +834,8 @@ fn build_custom_flow_scene(session: &AgentSession, title: &str, fv: &crate::agen
             Some(NodeState::Waiting) => GraphStatus::Waiting,
             Some(NodeState::Done) => GraphStatus::Done,
             Some(NodeState::Failed(_)) => GraphStatus::Failed,
-            Some(NodeState::Idle | NodeState::Queued | NodeState::Skipped) | None => {
+            Some(NodeState::Queued | NodeState::Skipped) => GraphStatus::Queued,
+            Some(NodeState::Idle) | None => {
                 if let Some(sub) = primary_sub {
                     status_of_subagent(sub)
                 } else {
@@ -911,7 +945,14 @@ fn build_custom_flow_scene(session: &AgentSession, title: &str, fv: &crate::agen
     }
 
     // 6. Group live agent-to-agent messages into GraphTalks (plus configured can-ask wires).
-    let mut talks = group_messages_into_talks(messages, &nodes, &agent_to_node);
+    if let Some(lead_id) =
+        nodes.iter().find(|n| n.is_lead).map(|n| n.id.clone()).or_else(|| dove_flow::validate::entry_agent(flow).map(|id| id.to_string()))
+    {
+        agent_to_node.entry("lead".to_owned()).or_insert_with(|| lead_id.clone());
+        agent_to_node.entry("Lead".to_owned()).or_insert(lead_id);
+    }
+    let allow_name_fallback = run.is_some_and(|r| r.replayed);
+    let mut talks = group_messages_into_talks(messages, &nodes, &agent_to_node, allow_name_fallback);
     for w in can_talk_wires {
         let from = w.from.node.as_str();
         let to = w.to.node.as_str();
@@ -1187,7 +1228,7 @@ fn build_flock_team_scene(session: &AgentSession, title: &str, cx: &App) -> Grap
     }
 
     // Group agent-to-agent messages into GraphTalks.
-    let talks = group_messages_into_talks(messages, &nodes, &agent_to_node);
+    let talks = group_messages_into_talks(messages, &nodes, &agent_to_node, true);
     for node in &mut nodes {
         node.talk_count = talks.iter().filter(|t| t.from == node.id || t.to == node.id).count();
     }
@@ -1252,17 +1293,34 @@ pub fn build_timeline(session: &AgentSession, scene: &GraphScene) -> (Vec<Timeli
     (lanes, talks)
 }
 
-fn group_messages_into_talks(messages: &[FlockMessage], nodes: &[GraphNode], agent_to_node: &HashMap<String, String>) -> Vec<GraphTalk> {
+fn group_messages_into_talks(
+    messages: &[FlockMessage],
+    nodes: &[GraphNode],
+    agent_to_node: &HashMap<String, String>,
+    allow_name_fallback: bool,
+) -> Vec<GraphTalk> {
     let resolve = |raw: &str| -> Option<String> {
         let trimmed = raw.trim();
         if let Some(found) = agent_to_node.get(trimmed) {
             return Some(found.clone());
         }
-        // Fallback: case-insensitive match against node names or ids.
         let lower = trimmed.to_ascii_lowercase();
         if lower == "lead" || lower == "team lead" || lower == "flock lead" {
-            return nodes.iter().find(|n| n.is_lead).or_else(|| nodes.first()).map(|n| n.id.clone());
+            if let Some(lead) = agent_to_node.get("lead").or_else(|| agent_to_node.get("Lead")) {
+                return Some(lead.clone());
+            }
+            if let Some(lead) = nodes.iter().find(|n| n.is_lead) {
+                return Some(lead.id.clone());
+            }
+            if allow_name_fallback {
+                return nodes.first().map(|n| n.id.clone());
+            }
+            return None;
         }
+        if !allow_name_fallback {
+            return None;
+        }
+        // Fallback: case-insensitive match against node names or ids.
         nodes.iter().find(|n| n.name.to_ascii_lowercase() == lower || n.id.to_ascii_lowercase() == lower).map(|n| n.id.clone())
     };
 
@@ -1744,5 +1802,181 @@ mod tests {
         assert!(dag.iter().any(|w| w.id.as_str() == "w3"), "forward 'no' wire stays in DAG");
         assert_eq!(loops.len(), 1);
         assert_eq!(loops[0].id.as_str(), "w4", "true back-edge becomes a loop wire");
+    }
+
+    #[test]
+    fn custom_flow_scene_scopes_subagents_and_talks_to_active_run() {
+        use dove_agents::{ChosenBy, Event, FlowEvent, RunOutcome, Usage};
+        use dove_flow::{AfterLimit, AgentNode, NodeId, PortId, PortRef, Wire, WireId};
+
+        let mut flow = dove_flow::default_flow(&[], false);
+        flow.id = dove_flow::FlowId::new("custom-pipeline");
+        flow.name = "Build Pipeline".into();
+        flow.graph.nodes = vec![
+            Node { id: NodeId::new("trig"), at: [0., 0.], kind: NodeKind::OnPrompt, name: "On prompt".into(), color: None, off: false },
+            Node {
+                id: NodeId::new("coder"),
+                at: [200., 0.],
+                kind: NodeKind::Agent(AgentNode::default()),
+                name: "Coder".into(),
+                color: None,
+                off: false,
+            },
+            Node {
+                id: NodeId::new("reviewer"),
+                at: [400., 0.],
+                kind: NodeKind::Agent(AgentNode::default()),
+                name: "Reviewer".into(),
+                color: None,
+                off: false,
+            },
+        ];
+        flow.graph.wires = vec![
+            Wire {
+                id: WireId::new("w1"),
+                kind: WireKind::RunsNext,
+                from: PortRef { node: NodeId::new("trig"), port: PortId::new("then") },
+                to: PortRef { node: NodeId::new("coder"), port: PortId::new("start") },
+                via: Vec::new(),
+                ask: None,
+                retry: None,
+                after_limit: AfterLimit::default(),
+            },
+            Wire {
+                id: WireId::new("w2"),
+                kind: WireKind::RunsNext,
+                from: PortRef { node: NodeId::new("coder"), port: PortId::new("then") },
+                to: PortRef { node: NodeId::new("reviewer"), port: PortId::new("start") },
+                via: Vec::new(),
+                ask: None,
+                retry: None,
+                after_limit: AfterLimit::default(),
+            },
+        ];
+        let flow_json = dove_flow::to_json(&flow);
+        let mk_sub = |name: &str, node: &str, status: Status, task: &str| Subagent {
+            id: name.into(),
+            name: name.to_owned(),
+            task: task.to_owned(),
+            status,
+            usage: Usage::default(),
+            role: None,
+            model: Some("openai/gpt-5".into()),
+            activity: Some(format!("{name} activity")),
+            parent: None,
+            agent: None,
+            node: Some(node.into()),
+            isolated: false,
+            ran_ms: Some(4_000),
+        };
+
+        let mut session = crate::agents::tests::session_in("/work/demo");
+        // Run #1 completes both Coder and Reviewer and exchanges a talk message.
+        crate::agents::tests::apply(
+            &mut session,
+            vec![
+                Event::Flow(FlowEvent::Loaded {
+                    flow: "custom-pipeline".into(),
+                    name: "Build Pipeline".into(),
+                    rev: 1,
+                    chosen_by: ChosenBy::Project,
+                    file: flow_json.into(),
+                }),
+                Event::Flow(FlowEvent::RunStarted { run: "r1".into(), trigger: "trig".into(), at: 100, budget_usd: None }),
+                Event::Flow(FlowEvent::Node { run: "r1".into(), node: "trig".into(), state: NodeState::Done, detail: None }),
+                Event::Flow(FlowEvent::Copy { run: "r1".into(), node: "coder".into(), agent: "Coder".into(), state: NodeState::Done }),
+                Event::Flow(FlowEvent::Node { run: "r1".into(), node: "coder".into(), state: NodeState::Done, detail: None }),
+                Event::Flow(FlowEvent::Copy {
+                    run: "r1".into(),
+                    node: "reviewer".into(),
+                    agent: "Reviewer".into(),
+                    state: NodeState::Done,
+                }),
+                Event::Flow(FlowEvent::Node { run: "r1".into(), node: "reviewer".into(), state: NodeState::Done, detail: None }),
+                Event::Subagents(vec![
+                    mk_sub("Coder", "coder", Status::Done, "Run 1 coder task"),
+                    mk_sub("Reviewer", "reviewer", Status::Done, "Run 1 reviewer task"),
+                ]),
+                Event::AgentMessage {
+                    id: "m1".into(),
+                    from: "Coder".into(),
+                    to: "Reviewer".into(),
+                    body: "Run 1 question".into(),
+                    at: 110,
+                    kind: MessageKind::Question,
+                    reply_to: None,
+                },
+                Event::Flow(FlowEvent::RunFinished {
+                    run: "r1".into(),
+                    outcome: RunOutcome::Success,
+                    cost_usd: 0.12,
+                    duration_ms: 4_000,
+                    files: None,
+                }),
+            ],
+        );
+
+        let fv1 = session.flow().unwrap();
+        let scene1 = build_custom_flow_scene(&session, "Task", fv1, &flow);
+        assert_eq!(scene1.nodes.iter().find(|n| n.id == "coder").unwrap().status, GraphStatus::Done);
+        assert_eq!(scene1.nodes.iter().find(|n| n.id == "reviewer").unwrap().status, GraphStatus::Done);
+        assert_eq!(scene1.talks.len(), 1, "Run #1 shows its talk line");
+
+        // Run #2 starts: trigger is Done, coder & reviewer have NOT started yet.
+        crate::agents::tests::apply(
+            &mut session,
+            vec![
+                Event::Flow(FlowEvent::RunStarted { run: "r2".into(), trigger: "trig".into(), at: 500, budget_usd: None }),
+                Event::Flow(FlowEvent::Node { run: "r2".into(), node: "trig".into(), state: NodeState::Done, detail: None }),
+            ],
+        );
+
+        let fv2 = session.flow().unwrap();
+        let scene2 = build_custom_flow_scene(&session, "Task", fv2, &flow);
+        let coder2 = scene2.nodes.iter().find(|n| n.id == "coder").unwrap();
+        let reviewer2 = scene2.nodes.iter().find(|n| n.id == "reviewer").unwrap();
+        assert_eq!(coder2.status, GraphStatus::Queued, "unstarted Run #2 node must not inherit Run #1 Done");
+        assert_eq!(coder2.agent_name, None, "unstarted Run #2 node must not inherit Run #1 subagent");
+        assert_eq!(reviewer2.status, GraphStatus::Queued);
+        assert!(scene2.talks.is_empty(), "Run #2 must not inherit Run #1 talk lines");
+
+        // Run #2 spawns Coder-2 and Reviewer-2 and exchanges a Run #2 talk message.
+        crate::agents::tests::apply(
+            &mut session,
+            vec![
+                Event::Flow(FlowEvent::Copy { run: "r2".into(), node: "coder".into(), agent: "Coder-2".into(), state: NodeState::Running }),
+                Event::Flow(FlowEvent::Node { run: "r2".into(), node: "coder".into(), state: NodeState::Running, detail: None }),
+                Event::Subagents(vec![
+                    mk_sub("Coder", "coder", Status::Done, "Run 1 coder task"),
+                    mk_sub("Reviewer", "reviewer", Status::Done, "Run 1 reviewer task"),
+                    mk_sub("Coder-2", "coder", Status::Working, "Run 2 coder task"),
+                ]),
+                Event::Flow(FlowEvent::Copy {
+                    run: "r2".into(),
+                    node: "reviewer".into(),
+                    agent: "Reviewer-2".into(),
+                    state: NodeState::Running,
+                }),
+                Event::AgentMessage {
+                    id: "m2".into(),
+                    from: "Coder-2".into(),
+                    to: "Reviewer-2".into(),
+                    body: "Run 2 question".into(),
+                    at: 520,
+                    kind: MessageKind::Question,
+                    reply_to: None,
+                },
+            ],
+        );
+
+        let fv2_active = session.flow().unwrap();
+        let scene2_active = build_custom_flow_scene(&session, "Task", fv2_active, &flow);
+        let coder2 = scene2_active.nodes.iter().find(|n| n.id == "coder").unwrap();
+        assert_eq!(coder2.status, GraphStatus::Working);
+        assert_eq!(coder2.agent_name.as_deref(), Some("Coder-2"));
+        assert_eq!(coder2.detail, "Run 2 coder task");
+        assert_eq!(scene2_active.talks.len(), 1);
+        assert_eq!(scene2_active.talks[0].messages.len(), 1);
+        assert_eq!(scene2_active.talks[0].messages[0].body, "Run 2 question");
     }
 }
