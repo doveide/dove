@@ -1271,7 +1271,8 @@ impl Agent {
             // A Flock flow switch queued during the turn takes effect now,
             // before any waiting follow-up prompt or trigger runs.
             self.apply_pending_flow();
-            // Follow-ups left waiting for a flow switch run on the new flow.
+            // Follow-ups queued while a turn or flow run was active run as
+            // fresh prompts through `on_prompt` once the run settles.
             while !self.closed
                 && !self.flow_busy()
                 && let Some(next) = self.follow_ups.pop_front()
@@ -1654,10 +1655,15 @@ impl Agent {
             let kept = self.kept_warm.take().filter(|_| end == TurnEnd::Done);
             // Follow-ups run once the turn finished; after a stop or a
             // failure they stay in the conversation without running. When a
-            // Flock flow switch is pending, let this turn settle first so the
-            // switch installs before any queued follow-ups start on it.
-            let switch_pending = end == TurnEnd::Done && !self.closed && self.pending_flow.is_some();
-            let next = if end == TurnEnd::Done && !self.closed && !switch_pending { self.follow_ups.pop_front() } else { None };
+            // Flock flow switch is pending, or a flow run / On prompt trigger
+            // is active, let this turn settle first so post-entry steps finish
+            // and queued follow-ups start fresh runs through `on_prompt`.
+            let defer_follow_ups = end == TurnEnd::Done
+                && !self.closed
+                && (self.pending_flow.is_some()
+                    || self.prompt_trigger().is_some()
+                    || self.flow_run.as_ref().is_some_and(|run| !run.settled()));
+            let next = if end == TurnEnd::Done && !self.closed && !defer_follow_ups { self.follow_ups.pop_front() } else { None };
             let status = match end {
                 TurnEnd::Done => Status::Done,
                 TurnEnd::Aborted => Status::Idle,
@@ -1671,7 +1677,7 @@ impl Agent {
                     asked = true;
                 }
                 None => {
-                    if !switch_pending {
+                    if !defer_follow_ups {
                         self.flush_queues();
                     }
                     // A turn dove's closing cut off stays open, for Resume.
@@ -2652,24 +2658,38 @@ impl Agent {
         self.kept_warm.take_if(|kept| kept.idle);
         self.abort = AbortSignal::default();
         self.set_status(Status::Working);
-        self.compact(&model, manual, true);
+        let compacted = self.compact(&model, manual, true);
         self.compact_requested = false;
-        let next = self.steering.pop_front().or_else(|| self.follow_ups.pop_front());
-        match next {
-            Some(next) if !self.closed => {
-                let switched = self.held.is_none()
-                    && self.flow_run.as_ref().is_none_or(|run| run.settled())
-                    && self.pending_flow.take().is_some_and(|choice| {
-                        self.set_flow(choice);
-                        true
-                    });
-                if switched {
-                    self.on_prompt(next);
-                } else {
-                    self.prompt(next, true);
-                }
+        if matches!(compacted, Compacted::Aborted) {
+            self.flush_queues();
+            if self.held.is_some() {
+                self.held = Some(Status::Idle);
             }
-            _ => self.set_status(before.filter(|status| *status != Status::Working).unwrap_or(Status::Idle)),
+            self.set_status(before.filter(|status| *status != Status::Working).unwrap_or(Status::Idle));
+            return;
+        }
+        // Any prompt or steer that arrived during compaction runs as a fresh
+        // prompt through `on_prompt` rather than mid-step steering.
+        while let Some(steer) = self.steering.pop_back() {
+            self.follow_ups.push_front(steer);
+        }
+        let run_busy = self.held.is_some() || self.flow_run.as_ref().is_some_and(|run| !run.settled());
+        let next = (!self.closed && !run_busy).then(|| self.follow_ups.pop_front()).flatten();
+        match next {
+            Some(next) => {
+                if let Some(choice) = self.pending_flow.take() {
+                    self.set_flow(choice);
+                }
+                self.on_prompt(next);
+            }
+            None => {
+                let status = if self.held.is_some() {
+                    Status::Working
+                } else {
+                    before.filter(|status| *status != Status::Working).unwrap_or(Status::Idle)
+                };
+                self.set_status(status);
+            }
         }
     }
 

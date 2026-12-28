@@ -2461,3 +2461,470 @@ fn off_id_as_project_and_global_default_starts_sessions_with_flow_off() {
         "{loaded:?}"
     );
 }
+
+/// Whether `ctx` is an in-place compaction notes request.
+fn is_compaction_notes(ctx: &Context) -> bool {
+    user_texts(ctx).last().is_some_and(|text| text.starts_with(crate::session::COMPACTION_IN_PLACE_PROMPT.trim()))
+}
+
+/// Issue #916: on an Entry-mode custom flow (`OnPrompt -> AskMeFirst -> Lead ->
+/// PostReviewer -> ReportToYou`), queueing a follow-up prompt while the entry
+/// agent is working must let Prompt 1 settle and run its post-entry agent, and
+/// must run Prompt 2 as a fresh flow run (including `AskMeFirst` and a new run
+/// id) through `on_prompt`.
+#[test]
+fn entry_flow_queued_follow_up_waits_for_post_entry_and_starts_fresh_run() {
+    let dir = scratch();
+    let nodes = vec![
+        on_prompt(),
+        json!({ "id": "gate", "at": [0, 0], "kind": "askMeFirst", "question": "Proceed with task?" }),
+        agent("lead", "teamLead", "Orchestrator", "Handles the task.", &[], 1, None),
+        agent("post", "agent", "Auditor", "Reviews the lead's answer.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("gate", "ask")),
+        wire("w2", "runsNext", ("gate", "approved"), ("lead", "start")),
+        wire("w3", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w4", "runsNext", ("lead", "then"), ("post", "start")),
+        wire("w5", "results", ("lead", "result"), ("post", "inputs")),
+        wire("w6", "runsNext", ("post", "then"), ("rep", "report")),
+        wire("w7", "results", ("post", "result"), ("rep", "results")),
+    ];
+    let path = whole_flow_file(&dir, "PreAndPost", nodes, wires);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, move |ctx| match me(ctx).as_str() {
+        "Flock" => {
+            let last = user_texts(ctx).pop().unwrap_or_default();
+            if last.contains("first task") {
+                if let Some(tx) = entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                say("first answer")
+            } else {
+                say("second answer")
+            }
+        }
+        name if name.starts_with("Auditor") => {
+            let input = user_texts(ctx).join("\n");
+            tool("yield", json!({ "result": format!("reviewed: {input}") }))
+        }
+        other => panic!("unexpected agent: {other}"),
+    });
+    h.until_idle();
+
+    // Prompt 1 starts Run 1 and pauses at AskMeFirst.
+    h.prompt("first task");
+    let Event::ApprovalRequested(gate1) = h.until("first AskMeFirst", |event| matches!(event, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    assert_eq!(gate1.title, "Proceed with task?");
+    h.send(Command::Respond { approval: gate1.id, option: "approve".into() });
+
+    // Wait until the entry agent is actively running Prompt 1's turn and drain
+    // its initial `Event::Effort`, then queue Prompt 2 and synchronize via
+    // `SetThinking` so `busy_command` has already pushed Prompt 2 into
+    // `follow_ups` before Prompt 1 finishes.
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("entry agent started Prompt 1");
+    h.until("first turn effort", |event| matches!(event, Event::Effort(_)));
+    h.prompt("second task");
+    h.send(Command::SetThinking { level: None });
+    h.until("follow-up queued", |event| matches!(event, Event::Effort(_)));
+
+    release_tx.send(()).unwrap();
+
+    // Prompt 1 must settle its post-entry node and emit RunFinished before Run 2
+    // starts, and Prompt 2 must hit AskMeFirst again in a fresh run.
+    let Event::Flow(FlowEvent::RunFinished { run: run1, .. }) =
+        h.until("first run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })))
+    else {
+        unreachable!()
+    };
+    let Event::ApprovalRequested(gate2) = h.until("second AskMeFirst", |event| matches!(event, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    assert_eq!(gate2.title, "Proceed with task?");
+    h.send(Command::Respond { approval: gate2.id, option: "approve".into() });
+
+    let Event::Flow(FlowEvent::RunFinished { run: run2, .. }) =
+        h.until("second run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })))
+    else {
+        unreachable!()
+    };
+
+    assert_ne!(run1, run2, "Prompt 2 must start a fresh FlowRun rather than reusing Run 1");
+
+    let run1_start = h.seen.iter().position(|e| matches!(e, Event::Flow(FlowEvent::RunStarted { run, .. }) if *run == run1)).unwrap();
+    let run1_end = h.seen.iter().position(|e| matches!(e, Event::Flow(FlowEvent::RunFinished { run, .. }) if *run == run1)).unwrap();
+    let run2_start = h.seen.iter().position(|e| matches!(e, Event::Flow(FlowEvent::RunStarted { run, .. }) if *run == run2)).unwrap();
+    let run2_end = h.seen.iter().position(|e| matches!(e, Event::Flow(FlowEvent::RunFinished { run, .. }) if *run == run2)).unwrap();
+    assert!(run1_start < run1_end && run1_end < run2_start && run2_start < run2_end, "runs must execute strictly sequentially");
+
+    let post_inputs: Vec<String> = h
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ctx| me(ctx).starts_with("Auditor"))
+        .map(|ctx| user_texts(ctx).join("\n"))
+        .collect();
+    assert_eq!(post_inputs.len(), 2, "post-entry reviewer must run once per prompt: {post_inputs:?}");
+    assert!(post_inputs[0].contains("first answer"), "Run 1 post-entry node must see Prompt 1's answer: {:?}", post_inputs[0]);
+    assert!(post_inputs[1].contains("second answer"), "Run 2 post-entry node must see Prompt 2's answer: {:?}", post_inputs[1]);
+}
+
+/// Issue #916: prompts (and steers) queued while `/compact` runs in a
+/// Conductor-mode flow must dispatch through `on_prompt` and run the flow graph
+/// rather than executing solo LLM turns on the conductor.
+#[test]
+fn prompt_queued_during_compact_runs_conductor_flow() {
+    let dir = scratch();
+    std::fs::write(
+        dir.join("agent").join("config.json"),
+        r#"{"guards":{"off":["builtin/spend-velocity"]},"compaction":{"keepRecentTokens":1}}"#,
+    )
+    .unwrap();
+    let nodes = vec![
+        on_prompt(),
+        agent("a1", "agent", "Alpha", "Does part one.", &[], 1, None),
+        agent("a2", "agent", "Beta", "Does part two.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("a1", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("a1", "task")),
+        wire("w3", "runsNext", ("p", "then"), ("a2", "start")),
+        wire("w4", "handsWorkTo", ("p", "task"), ("a2", "task")),
+        wire("w5", "runsNext", ("a1", "then"), ("rep", "report")),
+        wire("w6", "runsNext", ("a2", "then"), ("rep", "report")),
+        wire("w7", "results", ("a1", "result"), ("rep", "results")),
+        wire("w8", "results", ("a2", "result"), ("rep", "results")),
+    ];
+    let path = whole_flow_file(&dir, "CompactConductor", nodes, wires);
+
+    let (compacting_tx, compacting_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let compacting = Mutex::new(Some(compacting_tx));
+    let release = Mutex::new(Some(release_rx));
+
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, move |ctx| {
+        if is_compaction_notes(ctx) {
+            if let Some(tx) = compacting.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            return say("## Goal\nCompacted conductor history.");
+        }
+        match me(ctx).as_str() {
+            name if name.starts_with("Alpha") => {
+                let task = user_texts(ctx).join("\n");
+                tool("yield", json!({ "result": format!("alpha: {task}") }))
+            }
+            name if name.starts_with("Beta") => {
+                let task = user_texts(ctx).join("\n");
+                tool("yield", json!({ "result": format!("beta: {task}") }))
+            }
+            // Conductor report summarizer (no agent prompt block) vs unexpected solo turn.
+            "" => say(&format!("conductor summary {}", "x".repeat(400))),
+            other => say(&format!("UNEXPECTED SOLO TURN FOR {other}")),
+        }
+    });
+    h.until_idle();
+
+    for prompt in ["one", "two", "three"] {
+        h.prompt(prompt);
+        h.until("conductor run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+        h.until("conductor done", |event| matches!(event, Event::Status(Status::Done)));
+    }
+
+    // Trigger `/compact`, block in compaction notes, queue both a Steer and a
+    // Prompt while compacting, synchronize with `SetThinking`, then release.
+    h.send(Command::Compact);
+    compacting_rx.recv_timeout(Duration::from_secs(10)).expect("compaction notes started");
+    h.send(Command::Steer { text: "after compact steer".into(), attachments: Vec::new() });
+    h.prompt("after compact prompt");
+    h.send(Command::SetThinking { level: None });
+    h.until("queued during compact", |event| matches!(event, Event::Effort(_)));
+    release_tx.send(()).unwrap();
+
+    let compaction = h.until("compaction done", |event| {
+        matches!(
+            event,
+            Event::Compaction(dove_agent_model::CompactionEvent::Done { .. } | dove_agent_model::CompactionEvent::Failed { .. })
+        )
+    });
+    assert!(matches!(compaction, Event::Compaction(dove_agent_model::CompactionEvent::Done { .. })), "{compaction:?}");
+
+    // Both queued prompts must execute as full Conductor flow runs (#4 and #5).
+    h.until("fourth conductor run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    h.until("fifth conductor run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    let finished_runs: Vec<_> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Flow(FlowEvent::RunFinished { run, .. }) => Some(run.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished_runs.len(), 5, "expected 3 initial + 2 post-compact conductor runs: {finished_runs:?}");
+
+    let reqs = h.provider.requests.lock().unwrap();
+    let alpha_tasks: Vec<String> = reqs.iter().filter(|ctx| me(ctx).starts_with("Alpha")).map(|ctx| user_texts(ctx).join("\n")).collect();
+    let beta_tasks: Vec<String> = reqs.iter().filter(|ctx| me(ctx).starts_with("Beta")).map(|ctx| user_texts(ctx).join("\n")).collect();
+    assert!(alpha_tasks.iter().any(|t| t.contains("after compact steer")), "{alpha_tasks:?}");
+    assert!(beta_tasks.iter().any(|t| t.contains("after compact steer")), "{beta_tasks:?}");
+    assert!(alpha_tasks.iter().any(|t| t.contains("after compact prompt")), "{alpha_tasks:?}");
+    assert!(beta_tasks.iter().any(|t| t.contains("after compact prompt")), "{beta_tasks:?}");
+
+    let solo_turns: Vec<Context> = reqs.iter().filter(|ctx| me(ctx) == "Flock" && !is_compaction_notes(ctx)).cloned().collect();
+    assert!(solo_turns.is_empty(), "conductor must not execute solo LLM turns: {solo_turns:?}");
+}
+
+/// Issue #916: a prompt queued while `/compact` runs in an Entry-mode custom
+/// flow must dispatch through `on_prompt` so a fresh `FlowRun`, pre-entry nodes
+/// (`AskMeFirst`), and post-entry nodes all execute normally.
+#[test]
+fn prompt_queued_during_compact_runs_entry_flow_with_pre_and_post_nodes() {
+    let dir = scratch();
+    std::fs::write(
+        dir.join("agent").join("config.json"),
+        r#"{"guards":{"off":["builtin/spend-velocity"]},"compaction":{"keepRecentTokens":1}}"#,
+    )
+    .unwrap();
+    let nodes = vec![
+        on_prompt(),
+        json!({ "id": "gate", "at": [0, 0], "kind": "askMeFirst", "question": "Approve entry run?" }),
+        agent("lead", "teamLead", "Orchestrator", "Handles the task.", &[], 1, None),
+        agent("post", "agent", "Auditor", "Reviews the lead's answer.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("gate", "ask")),
+        wire("w2", "runsNext", ("gate", "approved"), ("lead", "start")),
+        wire("w3", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w4", "runsNext", ("lead", "then"), ("post", "start")),
+        wire("w5", "results", ("lead", "result"), ("post", "inputs")),
+        wire("w6", "runsNext", ("post", "then"), ("rep", "report")),
+        wire("w7", "results", ("post", "result"), ("rep", "results")),
+    ];
+    let path = whole_flow_file(&dir, "CompactEntry", nodes, wires);
+
+    let (compacting_tx, compacting_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let compacting = Mutex::new(Some(compacting_tx));
+    let release = Mutex::new(Some(release_rx));
+
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, move |ctx| {
+        if is_compaction_notes(ctx) {
+            if let Some(tx) = compacting.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            return say("## Goal\nCompacted entry history.");
+        }
+        match me(ctx).as_str() {
+            "Flock" => {
+                let last = user_texts(ctx).pop().unwrap_or_default();
+                say(&format!("entry reply to {last} {}", "x".repeat(400)))
+            }
+            name if name.starts_with("Auditor") => {
+                let input = user_texts(ctx).join("\n");
+                tool("yield", json!({ "result": format!("post ok: {input}") }))
+            }
+            other => panic!("unexpected agent: {other}"),
+        }
+    });
+    h.until_idle();
+
+    for prompt in ["one", "two", "three"] {
+        h.prompt(prompt);
+        let Event::ApprovalRequested(gate) = h.until("AskMeFirst", |event| matches!(event, Event::ApprovalRequested(_))) else {
+            unreachable!()
+        };
+        h.send(Command::Respond { approval: gate.id, option: "approve".into() });
+        h.until("entry run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    }
+
+    h.send(Command::Compact);
+    compacting_rx.recv_timeout(Duration::from_secs(10)).expect("compaction notes started");
+    h.prompt("after compact entry");
+    h.send(Command::SetThinking { level: None });
+    h.until("queued during compact", |event| matches!(event, Event::Effort(_)));
+    release_tx.send(()).unwrap();
+
+    let compaction = h.until("compaction done", |event| {
+        matches!(
+            event,
+            Event::Compaction(dove_agent_model::CompactionEvent::Done { .. } | dove_agent_model::CompactionEvent::Failed { .. })
+        )
+    });
+    assert!(matches!(compaction, Event::Compaction(dove_agent_model::CompactionEvent::Done { .. })), "{compaction:?}");
+
+    // The queued prompt must enter a fresh flow run and hit AskMeFirst first.
+    let Event::ApprovalRequested(gate4) = h.until("post-compact AskMeFirst", |event| matches!(event, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    assert_eq!(gate4.title, "Approve entry run?");
+    h.send(Command::Respond { approval: gate4.id, option: "approve".into() });
+
+    h.until("fourth entry run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    let finished_runs: Vec<_> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Flow(FlowEvent::RunFinished { run, .. }) => Some(run.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished_runs.len(), 4, "expected 3 initial + 1 post-compact entry run: {finished_runs:?}");
+
+    let post_inputs: Vec<String> = h
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ctx| me(ctx).starts_with("Auditor"))
+        .map(|ctx| user_texts(ctx).join("\n"))
+        .collect();
+    assert_eq!(post_inputs.len(), 4, "post-entry reviewer must run for the post-compact prompt too");
+    assert!(
+        post_inputs[3].contains("entry reply to after compact entry"),
+        "Run 4 post-entry node must see the post-compact entry reply: {:?}",
+        post_inputs[3]
+    );
+}
+
+/// Issue #916: Default team follow-ups queued during a turn still run cleanly
+/// after the first turn settles, each in its own flow run with conversation
+/// history preserved.
+#[test]
+fn default_team_queued_follow_up_runs_after_first_turn_as_fresh_run() {
+    let dir = scratch();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+
+    let mut h = Harness::start(dir, None, None, move |ctx| {
+        let last = user_texts(ctx).pop().unwrap_or_default();
+        if last == "first default" {
+            if let Some(tx) = entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        say(&format!("reply to {last}"))
+    });
+    h.until_idle();
+
+    h.prompt("first default");
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("Default team started first turn");
+    h.until("first default effort", |event| matches!(event, Event::Effort(_)));
+    h.prompt("second default");
+    h.send(Command::SetThinking { level: None });
+    h.until("follow-up queued", |event| matches!(event, Event::Effort(_)));
+    release_tx.send(()).unwrap();
+
+    let Event::Flow(FlowEvent::RunFinished { run: run1, .. }) =
+        h.until("first default run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })))
+    else {
+        unreachable!()
+    };
+    let Event::Flow(FlowEvent::RunFinished { run: run2, .. }) =
+        h.until("second default run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })))
+    else {
+        unreachable!()
+    };
+
+    assert_ne!(run1, run2, "each Default team prompt should settle its own FlowRun");
+    let lead_reqs = h.requests_of("Flock");
+    assert_eq!(lead_reqs.len(), 2);
+    assert_eq!(user_texts(&lead_reqs[0]), ["first default"]);
+    assert_eq!(user_texts(&lead_reqs[1]), ["first default", "second default"]);
+}
+
+/// Issue #916: on an Entry-mode flow with no post-entry nodes (so `entry_done`
+/// settles synchronously inside `settle()`), a follow-up queued during Prompt 1
+/// still drains immediately via `on_prompt` and runs pre-entry nodes for
+/// Prompt 2.
+#[test]
+fn entry_flow_without_post_nodes_drains_queued_follow_up_through_on_prompt() {
+    let dir = scratch();
+    let nodes = vec![
+        on_prompt(),
+        json!({ "id": "gate", "at": [0, 0], "kind": "askMeFirst", "question": "Confirm sync entry?" }),
+        agent("lead", "teamLead", "Orchestrator", "Handles the task.", &[], 1, None),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("gate", "ask")),
+        wire("w2", "runsNext", ("gate", "approved"), ("lead", "start")),
+        wire("w3", "handsWorkTo", ("p", "task"), ("lead", "task")),
+    ];
+    let path = whole_flow_file(&dir, "PreOnlySync", nodes, wires);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, move |ctx| {
+        let last = user_texts(ctx).pop().unwrap_or_default();
+        if last == "sync one" {
+            if let Some(tx) = entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        say(&format!("done {last}"))
+    });
+    h.until_idle();
+
+    h.prompt("sync one");
+    let Event::ApprovalRequested(gate1) = h.until("first gate", |event| matches!(event, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    h.send(Command::Respond { approval: gate1.id, option: "approve".into() });
+
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("entry started sync one");
+    h.until("sync one effort", |event| matches!(event, Event::Effort(_)));
+    h.prompt("sync two");
+    h.send(Command::SetThinking { level: None });
+    h.until("follow-up queued", |event| matches!(event, Event::Effort(_)));
+    release_tx.send(()).unwrap();
+
+    let Event::Flow(FlowEvent::RunFinished { run: run1, .. }) =
+        h.until("run1 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })))
+    else {
+        unreachable!()
+    };
+    let Event::ApprovalRequested(gate2) = h.until("second gate", |event| matches!(event, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    h.send(Command::Respond { approval: gate2.id, option: "approve".into() });
+    let Event::Flow(FlowEvent::RunFinished { run: run2, .. }) =
+        h.until("run2 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })))
+    else {
+        unreachable!()
+    };
+    assert_ne!(run1, run2);
+}
