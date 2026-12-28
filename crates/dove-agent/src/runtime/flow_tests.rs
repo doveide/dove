@@ -3570,3 +3570,206 @@ fn set_flow_before_fire_waits_for_entry_mode_post_entry_steps_before_switching()
     assert!(first.system.iter().any(|block| block.contains("Entry v1 rules.")), "firing 1 should run v1: {:?}", first.system);
     assert!(second.system.iter().any(|block| block.contains("Entry v2 rules.")), "firing 2 should run v2: {:?}", second.system);
 }
+
+/// Firing a custom flow twice in one reused session (as `OnFileSave`,
+/// `OnPrComment`, and `OnSchedule` triggers do) isolates `#brief`, board tasks,
+/// `agents` roster visibility, and `ask_agent` revivals across runs while
+/// keeping same-run `ask_agent` revivals working inside each run.
+#[test]
+fn repeated_custom_flow_runs_in_reused_session_isolate_bus_state() {
+    let dir = scratch();
+    let mut ask = wire("w6", "canTalk", ("n3", "talk"), ("n2", "talk"));
+    ask["ask"] = json!({ "purpose": "to clarify analysis", "max": 2, "bothWays": false });
+    let nodes = vec![
+        on_prompt(),
+        json!({ "id": "s", "at": [0, 0], "kind": "onFileSave", "pattern": "**/*.rs" }),
+        agent("n2", "agent", "Analyst", "Analyzes the change.", &[], 1, None),
+        agent("n3", "agent", "Reverser", "Checks the analysis.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w0", "runsNext", ("p", "then"), ("rep", "report")),
+        wire("w1", "runsNext", ("s", "then"), ("n2", "start")),
+        wire("w2", "handsWorkTo", ("s", "task"), ("n2", "task")),
+        wire("w3", "runsNext", ("n2", "then"), ("n3", "start")),
+        wire("w4", "results", ("n2", "result"), ("n3", "inputs")),
+        ask,
+        wire("w5", "runsNext", ("n3", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "TriggerFlow", nodes, wires);
+
+    let script = |ctx: &Context| {
+        let done = results(ctx);
+        let ran = |name: &str| done.iter().any(|(tool, ..)| tool == name);
+        match me(ctx).as_str() {
+            "Analyst1" if user_texts(ctx).last().is_some_and(|t| t.contains("asks you (question")) => {
+                tool("yield", json!({ "result": "run1-clarification" }))
+            }
+            "Analyst1" if !ran("message") => tool("message", json!({ "to": "#brief", "body": "run1_secret: LEAK_CHECK_RUN1" })),
+            "Analyst1" if !ran("task_add") => tool("task_add", json!({ "tasks": [{ "title": "run1 open board item" }] })),
+            "Analyst1" => tool("yield", json!({ "result": "run1 analysis" })),
+
+            "Reverser1" if !ran("agents") => tool("agents", json!({})),
+            "Reverser1" if !ran("ask_agent") => {
+                tool("ask_agent", json!({ "to": "Analyst1", "question": "clarify run 1?", "timeout_seconds": 30 }))
+            }
+            "Reverser1" => tool("yield", json!({ "result": "run1 done" })),
+
+            "Analyst1-2" if user_texts(ctx).last().is_some_and(|t| t.contains("asks you (question")) => {
+                tool("yield", json!({ "result": "run2-clarification" }))
+            }
+            "Analyst1-2" if !ran("message") => tool("message", json!({ "to": "#brief", "body": "run2_fact: FRESH_RUN2" })),
+            "Analyst1-2" => tool("yield", json!({ "result": "run2 analysis" })),
+
+            "Reverser1-2" if !ran("agents") => tool("agents", json!({})),
+            "Reverser1-2" if !ran("tasks") => tool("tasks", json!({})),
+            "Reverser1-2" if done.iter().filter(|(t, ..)| t == "ask_agent").count() == 0 => {
+                // Attempt to ask Run 1's finished worker: must fail cleanly.
+                tool("ask_agent", json!({ "to": "Analyst1", "question": "leak from run 1?", "timeout_seconds": 30 }))
+            }
+            "Reverser1-2" if done.iter().filter(|(t, ..)| t == "ask_agent").count() == 1 => {
+                // Asking Run 2's own finished worker must still succeed.
+                tool("ask_agent", json!({ "to": "Analyst1-2", "question": "clarify run 2?", "timeout_seconds": 30 }))
+            }
+            "Reverser1-2" => tool("yield", json!({ "result": "run2 done" })),
+            _ => say("ok"),
+        }
+    };
+
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, script);
+    h.until_idle();
+
+    let fire = |text: &str| Command::Fire {
+        trigger: "s".into(),
+        payload: dove_agent_model::TriggerPayload { text: text.into(), files: vec!["src/lib.rs".into()], data: None },
+    };
+
+    h.send(fire("first save"));
+    h.until("run 1 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    h.send(fire("second save"));
+    h.until("run 2 finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    // Run 1: same-run revival worked once; Analyst1 was NEVER revived during Run 2.
+    assert_eq!(h.requests_of("Analyst1").len(), 4, "Analyst1: 3 steps in Run 1 + 1 same-run revival only");
+    let rev1_calls = results(&h.last_of("Reverser1"));
+    let rev1_ask = rev1_calls.iter().find(|(t, ..)| t == "ask_agent").unwrap();
+    assert!(!rev1_ask.2 && rev1_ask.1.contains("run1-clarification"), "{rev1_ask:?}");
+
+    // Run 2: no #brief or board task leaked from Run 1 into fresh Run 2 workers.
+    for worker in ["Analyst1-2", "Reverser1-2"] {
+        let all_prompts = user_texts(&h.last_of(worker)).join("\n");
+        assert!(
+            !all_prompts.contains("LEAK_CHECK_RUN1") && !all_prompts.contains("run1 open board item"),
+            "Run 1 brief/board leaked into {worker}: {all_prompts}"
+        );
+    }
+    assert!(user_texts(&h.last_of("Reverser1-2")).join("\n").contains("FRESH_RUN2"), "Run 2's own #brief must still reach Reverser1-2");
+
+    let rev2_calls = results(&h.last_of("Reverser1-2"));
+    let rev2_roster = &rev2_calls.iter().find(|(t, ..)| t == "agents").unwrap().1;
+    assert!(rev2_roster.contains("- @Analyst1-2 "), "{rev2_roster}");
+    assert!(
+        !rev2_roster.contains("- @Analyst1 ") && !rev2_roster.contains("- @Reverser1 "),
+        "Run 1 seats leaked into Run 2 roster: {rev2_roster}"
+    );
+    let rev2_tasks = &rev2_calls.iter().find(|(t, ..)| t == "tasks").unwrap().1;
+    assert!(!rev2_tasks.contains("run1 open board item"), "Run 1 board task leaked into Run 2 tasks: {rev2_tasks}");
+
+    let rev2_asks: Vec<_> = rev2_calls.iter().filter(|(t, ..)| t == "ask_agent").collect();
+    assert_eq!(rev2_asks.len(), 2, "{rev2_asks:?}");
+    assert!(rev2_asks[0].2 && rev2_asks[0].1.contains("No agent `Analyst1`"), "Run 1 worker must not be revivable: {:?}", rev2_asks[0]);
+    assert!(!rev2_asks[1].2 && rev2_asks[1].1.contains("run2-clarification"), "Run 2 same-run revival must work: {:?}", rev2_asks[1]);
+    assert_eq!(h.requests_of("Analyst1-2").len(), 3, "Analyst1-2: 2 steps in Run 2 + 1 same-run revival");
+}
+
+/// Switching flows via `Command::SetFlow` from Flow A to Flow B (when both use
+/// the same sequential node IDs `n2` and `n3` with a `CanTalk(n3, n2)` wire)
+/// isolates Flow A's `#brief`, board tasks, roster seats, and `ask_agent`
+/// revival targets from Flow B.
+#[test]
+fn set_flow_between_flows_with_matching_node_ids_isolates_bus_state() {
+    let dir = scratch();
+    let make_flow = |name: &str, role_a: &str, role_b: &str| {
+        let mut ask = wire("w6", "canTalk", ("n3", "talk"), ("n2", "talk"));
+        ask["ask"] = json!({ "purpose": "to clarify", "max": 2, "bothWays": false });
+        let nodes = vec![
+            on_prompt(),
+            json!({ "id": "s", "at": [0, 0], "kind": "onFileSave", "pattern": "**/*.rs" }),
+            agent("n2", "agent", role_a, "Step one.", &[], 1, None),
+            agent("n3", "agent", role_b, "Step two.", &[], 1, None),
+            report(),
+        ];
+        let wires = vec![
+            wire("w0", "runsNext", ("p", "then"), ("rep", "report")),
+            wire("w1", "runsNext", ("s", "then"), ("n2", "start")),
+            wire("w2", "handsWorkTo", ("s", "task"), ("n2", "task")),
+            wire("w3", "runsNext", ("n2", "then"), ("n3", "start")),
+            wire("w4", "results", ("n2", "result"), ("n3", "inputs")),
+            ask,
+            wire("w5", "runsNext", ("n3", "then"), ("rep", "report")),
+        ];
+        whole_flow_file(&dir, name, nodes, wires)
+    };
+    let flow_a = make_flow("FlowA", "Analyst", "Reverser");
+    let flow_b = make_flow("FlowB", "Builder", "Tester");
+
+    let script = |ctx: &Context| {
+        let done = results(ctx);
+        let ran = |name: &str| done.iter().any(|(tool, ..)| tool == name);
+        match me(ctx).as_str() {
+            "Analyst1" if !ran("message") => tool("message", json!({ "to": "#brief", "body": "flow_a: SECRET_FROM_FLOW_A" })),
+            "Analyst1" if !ran("task_add") => tool("task_add", json!({ "tasks": [{ "title": "flow A open task" }] })),
+            "Analyst1" => tool("yield", json!({ "result": "flow A analyzed" })),
+            "Reverser1" => tool("yield", json!({ "result": "flow A done" })),
+
+            "Builder1" => tool("yield", json!({ "result": "flow B built" })),
+            "Tester1" if !ran("agents") => tool("agents", json!({})),
+            "Tester1" if !ran("tasks") => tool("tasks", json!({})),
+            "Tester1" if !ran("ask_agent") => {
+                tool("ask_agent", json!({ "to": "Analyst1", "question": "leak from Flow A?", "timeout_seconds": 30 }))
+            }
+            "Tester1" => tool("yield", json!({ "result": "flow B done" })),
+            _ => say("ok"),
+        }
+    };
+
+    let mut h = Harness::start(dir, Some(FlowChoice::File(flow_a)), None, script);
+    h.until("FlowA loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "FlowA"));
+    h.until_idle();
+
+    let fire = |text: &str| Command::Fire {
+        trigger: "s".into(),
+        payload: dove_agent_model::TriggerPayload { text: text.into(), files: vec!["src/lib.rs".into()], data: None },
+    };
+
+    h.send(fire("run flow A"));
+    h.until("FlowA run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    h.send(Command::SetFlow { flow: FlowChoice::File(flow_b) });
+    h.until("FlowB loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { name, .. }) if name == "FlowB"));
+
+    h.send(fire("run flow B"));
+    h.until("FlowB run finished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    // Flow A's #brief and board task must not appear in Flow B's prompts.
+    for worker in ["Builder1", "Tester1"] {
+        let all_prompts = user_texts(&h.last_of(worker)).join("\n");
+        assert!(
+            !all_prompts.contains("SECRET_FROM_FLOW_A") && !all_prompts.contains("flow A open task"),
+            "Flow A brief/board leaked into Flow B's {worker}: {all_prompts}"
+        );
+    }
+
+    let tester_calls = results(&h.last_of("Tester1"));
+    let roster = &tester_calls.iter().find(|(t, ..)| t == "agents").unwrap().1;
+    assert!(roster.contains("@Builder1"), "{roster}");
+    assert!(!roster.contains("@Analyst1") && !roster.contains("@Reverser1"), "Flow A seats leaked into Flow B roster: {roster}");
+
+    let tasks = &tester_calls.iter().find(|(t, ..)| t == "tasks").unwrap().1;
+    assert!(!tasks.contains("flow A open task"), "Flow A board task leaked into Flow B tasks: {tasks}");
+
+    let ask = tester_calls.iter().find(|(t, ..)| t == "ask_agent").unwrap();
+    assert!(ask.2 && ask.1.contains("No agent `Analyst1`"), "Flow A worker must not be revivable in Flow B: {ask:?}");
+    assert_eq!(h.requests_of("Analyst1").len(), 3, "Flow A's Analyst1 must never be revived in Flow B");
+}
