@@ -135,12 +135,17 @@ fn now_ms() -> i64 {
 
 fn project_roots_for(root: &Path) -> Vec<PathBuf> {
     let mut roots = vec![root.to_path_buf()];
-    // Git reports the canonical worktree path; the project root may use a
-    // symlinked spelling (for example /var versus /private/var on macOS).
-    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // Git reports canonical worktree paths; the project root may use a
+    // symlinked spelling (/var vs /private/var on macOS) or an 8.3 short path
+    // on Windows while canonicalize adds a `\\?\` prefix.
+    let mut canonical_roots = vec![std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())];
     if let Ok(out) = git_read(root, &["worktree", "list", "--porcelain"]) {
         for (tree, _) in parse_worktrees(&out) {
-            if !dove_os::paths::same_path(&canonical_root, &tree) && !roots.iter().any(|known| dove_os::paths::same_path(known, &tree)) {
+            let canonical_tree = std::fs::canonicalize(&tree).unwrap_or_else(|_| tree.clone());
+            if !canonical_roots.iter().any(|known| dove_os::paths::same_path(known, &canonical_tree))
+                && !roots.iter().any(|known| dove_os::paths::same_path(known, &tree))
+            {
+                canonical_roots.push(canonical_tree);
                 roots.push(tree);
             }
         }

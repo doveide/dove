@@ -120,7 +120,9 @@ pub fn diff_no_index(root: &Path, old: &Path, new: &Path) -> Result<String> {
         std::fs::File::open(operand).with_context(|| format!("opening diff operand {}", operand.display()))?;
     }
     let output = command("git", root)
-        .args(["diff", "--no-index", "--no-color", "-U4", "--"])
+        // Neutralize CRLF conversion warnings (Windows defaults to autocrlf=true)
+        // so clean diffs don't emit stderr noise and fail the empty-stderr check.
+        .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "diff", "--no-index", "--no-color", "-U4", "--"])
         .arg(old)
         .arg(new)
         .output()
@@ -285,6 +287,27 @@ mod tests {
         let error = format!("{:#}", diff_no_index(&dir, &a, &b).unwrap_err());
         assert!(error.contains("b.txt"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_index_ignores_autocrlf_warnings_on_lf_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "dove-no-index-crlf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        git_checked(&dir, &["init", "-q"]).unwrap();
+        git_checked(&dir, &["config", "core.autocrlf", "true"]).unwrap();
+        git_checked(&dir, &["config", "core.safecrlf", "warn"]).unwrap();
+        let (a, b) = (dir.join("a.json"), dir.join("b.json"));
+        std::fs::write(&a, "same\n").unwrap();
+        std::fs::write(&b, "same\n").unwrap();
+        assert_eq!(diff_no_index(&dir, &a, &b).unwrap(), "");
+        std::fs::write(&b, "changed\n").unwrap();
+        let patch = diff_no_index(&dir, &a, &b).unwrap();
+        assert!(patch.starts_with("diff --git ") && patch.contains("-same") && patch.contains("+changed"), "{patch}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
