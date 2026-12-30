@@ -714,10 +714,15 @@ mod tests {
         let (a, b) = (dir.join("old"), dir.join("new"));
         std::fs::write(&a, "old").unwrap();
         std::fs::write(&b, "new").unwrap();
-        let spawned = see_as_text_file_with(&slug, || dove_git::cli::diff_no_index(&dir.join("missing-cwd"), &a, &b));
+        let missing_cwd = dir.join("missing-cwd");
+        let expected_os_error = std::process::Command::new("git").current_dir(&missing_cwd).output().unwrap_err().to_string();
+        let spawned = see_as_text_file_with(&slug, || dove_git::cli::diff_no_index(&missing_cwd, &a, &b));
         let outcome = see_as_text_outcome(spawned);
         assert!(
-            matches!(&outcome, SeeTextOutcome::Notify(message) if message.contains("No such file") || message.contains("not found")),
+            matches!(
+                &outcome,
+                SeeTextOutcome::Notify(message) if message.contains("running git diff --no-index") && message.contains(&expected_os_error)
+            ),
             "{outcome:?}"
         );
         let prefix = format!("{slug}-{}-", std::process::id());
