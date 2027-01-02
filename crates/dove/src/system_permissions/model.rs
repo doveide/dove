@@ -138,9 +138,11 @@ impl Row {
         let note = if !permission.reported() {
             Some("Click + under the list and choose Dove. macOS doesn't tell apps whether this one is on.")
         } else if !permission.has_prompt() && status != Status::Granted {
-            Some("Dove not in the list? Click + under it and choose Dove.")
+            Some(
+                "Dove not in the list? Click + under it and choose Dove. Already on there? That's for another build of Dove: remove it with −, then add Dove again.",
+            )
         } else if needs_restart(permission) && status != Status::Granted && asked {
-            Some("Once it's on, restart Dove: macOS applies it then.")
+            Some("Once it's on, restart Dove: macOS applies it then. Dove not in the list? Click + under it and choose Dove.")
         } else {
             None
         };
@@ -310,7 +312,7 @@ mod tests {
         }
         assert_eq!(
             Row::new(Permission::ScreenRecording, Status::NotAsked, true).note,
-            Some("Once it's on, restart Dove: macOS applies it then.")
+            Some("Once it's on, restart Dove: macOS applies it then. Dove not in the list? Click + under it and choose Dove.")
         );
         assert_eq!(Row::new(Permission::ScreenRecording, Status::Granted, true).note, None);
         assert_eq!(Row::new(Permission::Accessibility, Status::NotAsked, true).note, None);
@@ -321,8 +323,9 @@ mod tests {
         for status in [Status::NotAsked, Status::Denied] {
             let row = Row::new(Permission::FullDiskAccess, status, false);
             assert_eq!((row.chip, row.action), (Chip::Off, Some(Action::OpenSettings)));
-            // macOS lists an app here only once it is added with +.
-            assert_eq!(row.note, Some("Dove not in the list? Click + under it and choose Dove."));
+            // macOS lists an app here only once it is added with +, and
+            // keeps an entry for the build it was added for.
+            assert!(row.note.is_some_and(|note| note.starts_with("Dove not in the list?") && note.contains("remove it with −")));
         }
         let row = Row::new(Permission::FullDiskAccess, Status::Granted, false);
         assert_eq!((row.action, row.note), (None, None));

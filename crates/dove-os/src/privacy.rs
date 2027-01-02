@@ -111,7 +111,9 @@ pub fn status(permission: Permission) -> Status {
 /// Bring up the system's prompt for `permission`; `done` runs (on any
 /// thread) once it is answered, or at once when there is no prompt to wait
 /// for. The Accessibility and Screen Recording prompts point at System
-/// Settings and return at once; each shows only the first time.
+/// Settings and aren't waited for; when not granted, dove's entry for them
+/// is cleared first, as one left by a build signed differently looks
+/// switched on but refuses this one. So call it only on the user's click.
 pub fn ask(permission: Permission, done: impl FnOnce() + Send + 'static) {
     imp::ask(permission, Box::new(done));
 }

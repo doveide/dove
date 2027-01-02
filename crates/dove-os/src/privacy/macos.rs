@@ -5,7 +5,7 @@
 //!
 //! The completion handlers run on the system's threads.
 
-use std::{fs::File, io::ErrorKind, path::PathBuf, ptr::NonNull, sync::mpsc, time::Duration};
+use std::{fs::File, io::ErrorKind, path::PathBuf, process::Command, ptr::NonNull, sync::mpsc, time::Duration};
 
 use block2::RcBlock;
 use core_foundation::{base::TCFType, boolean::CFBoolean, dictionary::CFDictionary, string::CFString};
@@ -88,20 +88,56 @@ pub fn ask(permission: Permission, done: Box<dyn FnOnce() + Send>) {
             let () =
                 unsafe { msg_send![class!(AVCaptureDevice), requestAccessForMediaType: AVMediaTypeAudio, completionHandler: &*answered] };
         }
+        // On a thread of their own: clearing the old entry runs a command.
         Permission::Accessibility => {
-            let key = CFString::from_static_string("AXTrustedCheckOptionPrompt");
-            let options = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFBoolean::true_value().as_CFType())]);
-            // SAFETY: a valid options dictionary; shows the system's dialog
-            // (and lists dove in System Settings) when not trusted yet.
-            unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
-            done();
+            std::thread::spawn(move || {
+                forget_other_build(permission);
+                let key = CFString::from_static_string("AXTrustedCheckOptionPrompt");
+                let options = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFBoolean::true_value().as_CFType())]);
+                // SAFETY: a valid options dictionary; shows the system's dialog
+                // (and lists dove in System Settings) when not trusted yet.
+                unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+                done();
+            });
         }
         Permission::ScreenRecording => {
-            // SAFETY: takes nothing; prompts the first time only.
-            unsafe { CGRequestScreenCaptureAccess() };
-            done();
+            std::thread::spawn(move || {
+                forget_other_build(permission);
+                // SAFETY: takes nothing; prompts the first time only.
+                unsafe { CGRequestScreenCaptureAccess() };
+                done();
+            });
         }
         _ => done(),
+    }
+}
+
+/// Clear dove's entry for `permission` when it isn't granted. macOS keeps an
+/// entry for the build it was given to, by code signature: one left by a
+/// build signed differently looks switched on in System Settings, refuses
+/// this build, and stays in the way of a new answer. Nothing tells such an
+/// entry from a refusal, so call this only when the user asks to allow it.
+fn forget_other_build(permission: Permission) {
+    let (Some(service), Some(bundle)) = (tcc_service(permission), bundle_id()) else {
+        return;
+    };
+    if status(permission) == Status::Granted {
+        return;
+    }
+    match Command::new("/usr/bin/tccutil").args(["reset", service, &bundle]).output() {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => eprintln!("dove: tccutil reset {service}: {}", String::from_utf8_lossy(&output.stderr).trim()),
+        Err(err) => eprintln!("dove: tccutil reset {service}: {err}"),
+    }
+}
+
+/// What `tccutil` calls a permission whose old entry Allow clears: those
+/// that can't tell an entry of another build from never asked.
+fn tcc_service(permission: Permission) -> Option<&'static str> {
+    match permission {
+        Permission::Accessibility => Some("Accessibility"),
+        Permission::ScreenRecording => Some("ScreenCapture"),
+        _ => None,
     }
 }
 
@@ -162,4 +198,18 @@ fn full_disk_access() -> Status {
 /// A check that answers only yes or no: no can't be told from never asked.
 fn yes_or_no(granted: bool) -> Status {
     if granted { Status::Granted } else { Status::NotAsked }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_clears_only_the_entries_that_cannot_tell_a_refusal() {
+        assert_eq!(tcc_service(Permission::Accessibility), Some("Accessibility"));
+        assert_eq!(tcc_service(Permission::ScreenRecording), Some("ScreenCapture"));
+        for permission in Permission::ALL {
+            assert_eq!(tcc_service(permission).is_some(), permission.has_prompt() && !permission.tells_refused(), "{permission:?}");
+        }
+    }
 }
