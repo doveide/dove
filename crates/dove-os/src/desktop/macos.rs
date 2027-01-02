@@ -59,13 +59,16 @@ use super::{
 use crate::{Error, Result};
 
 /// What a call that drives or reads another app says without the
-/// Accessibility permission.
+/// Accessibility permission. An entry left by a build signed differently
+/// looks switched on but doesn't count; Allow in dove's settings clears it.
 const ACCESSIBILITY: &str = "dove needs the Accessibility permission to read and drive other apps: turn dove on in System \
-Settings › Privacy & Security › Accessibility, then restart dove";
+Settings › Privacy & Security › Accessibility, then restart dove. If dove already looks on there, macOS kept that for another \
+build of dove: click Allow in dove's Settings › Permissions, then turn it on again";
 /// What a call that sees other apps' windows says without the Screen
 /// Recording permission.
 const SCREEN_RECORDING: &str = "dove needs the Screen Recording permission to see other apps' windows: turn dove on in \
-System Settings › Privacy & Security › Screen & System Audio Recording, then restart dove";
+System Settings › Privacy & Security › Screen & System Audio Recording, then restart dove. If dove already looks on there, \
+macOS kept that for another build of dove: click Allow in dove's Settings › Permissions, turn it on again, then restart dove";
 
 type AXUIElementRef = CFTypeRef;
 type AXError = i32;

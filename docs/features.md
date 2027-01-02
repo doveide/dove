@@ -1290,6 +1290,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   every row was answered; every row may be skipped. When macOS refuses microphone access, the
   dictation error has Open Settings. If a permission Dove had is off at the next launch (macOS forgets them when a
   new build is signed differently), Dove says so once, with the button that turns it on again.
+  System Settings can still show such a permission switched on for the old build; for
+  Accessibility and Screen Recording, **Allow** clears that entry before macOS asks again.
 - **Closing while agents work** — closing the last window (×, Alt+F4, Ctrl+Shift+W), or the
   window's last project, while agents work in it asks once: keep them working (Dove stays in
   the tray), pause them (they go on when the project opens again) or stop them (their work
