@@ -13,11 +13,10 @@ use crate::{ALPN, Api, PROTOCOL, PeerId, PeerInfo, Peers, ShareEvent};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The pause between connection attempts.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
-/// How long an initial join waits for the host to approve (matches the host's
-/// 5-minute admission window plus a small margin for its denial to arrive).
+/// How long a join, or a reconnect the host has to approve again, waits for the
+/// host to answer (matches the host's 5-minute admission window plus a small
+/// margin for its denial to arrive).
 const JOIN_WELCOME_TIMEOUT: Duration = Duration::from_secs(5 * 60 + 10);
-/// How long a reconnect waits for the host's immediate welcome.
-const RECONNECT_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 pub(crate) struct GuestTimeouts {
@@ -25,7 +24,6 @@ pub(crate) struct GuestTimeouts {
     pub(crate) retry_pause: Duration,
     pub(crate) reconnect_window: Duration,
     pub(crate) join_welcome: Duration,
-    pub(crate) reconnect_welcome: Duration,
     pub(crate) tick: Duration,
 }
 
@@ -36,7 +34,6 @@ impl Default for GuestTimeouts {
             retry_pause: RETRY_PAUSE,
             reconnect_window: RECONNECT_WINDOW,
             join_welcome: JOIN_WELCOME_TIMEOUT,
-            reconnect_welcome: RECONNECT_WELCOME_TIMEOUT,
             tick: Duration::from_secs(1),
         }
     }
@@ -333,7 +330,9 @@ impl Guest {
     }
 
     fn tick(&mut self) -> Flow {
-        if !self.welcomed && self.offline_expired() {
+        // Only while no connection is up: once the host is reached, the wait
+        // for its approval is bounded by `join_welcome`, not the window.
+        if self.wire.is_none() && self.offline_expired() {
             if let Some(wire) = self.wire.take() {
                 drop(wire.close(None));
             }
@@ -343,18 +342,16 @@ impl Guest {
         if !self.welcomed
             && self.wire.is_some()
             && let Some(connected_at) = self.connected_at
+            && connected_at.elapsed() >= self.timeouts.join_welcome
         {
-            let limit = if self.admitted { self.timeouts.reconnect_welcome } else { self.timeouts.join_welcome };
-            if connected_at.elapsed() >= limit {
-                if let Some(wire) = self.wire.take() {
-                    drop(wire.close(None));
-                }
-                self.connected_at = None;
-                if !self.admitted {
-                    return Flow::Stop(ShareEvent::Ended("The host didn't answer in time.".into()));
-                }
-                return self.lost("the host didn't answer in time".into());
+            if let Some(wire) = self.wire.take() {
+                drop(wire.close(None));
             }
+            self.connected_at = None;
+            if !self.admitted {
+                return Flow::Stop(ShareEvent::Ended("The host didn't answer in time.".into()));
+            }
+            return self.lost("the host didn't answer in time".into());
         }
         if self.welcomed && self.last_ping.is_none_or(|at| at.elapsed() >= PING_EVERY) {
             self.last_ping = Some(Instant::now());
