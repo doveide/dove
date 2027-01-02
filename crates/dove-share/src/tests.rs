@@ -768,7 +768,7 @@ fn guest_reconnect_window_is_bounded_across_failed_attempts() {
                         // Drop right after Hello without sending Welcome.
                         conn.close(1u32.into(), b"flaky-drop");
                     } else {
-                        // Stall without Welcome to exercise reconnect_welcome timeout.
+                        // Stall without Welcome to exercise the welcome timeout.
                         held.push((conn, send, recv));
                     }
                 }
@@ -779,7 +779,7 @@ fn guest_reconnect_window_is_bounded_across_failed_attempts() {
 
     let timeouts = GuestTimeouts {
         reconnect_window: Duration::from_millis(900),
-        reconnect_welcome: Duration::from_millis(250),
+        join_welcome: Duration::from_millis(250),
         retry_pause: Duration::from_millis(50),
         tick: Duration::from_millis(50),
         ..GuestTimeouts::default()
@@ -798,6 +798,69 @@ fn guest_reconnect_window_is_bounded_across_failed_attempts() {
     let seen_attempts = reconnect_attempts.load(Ordering::SeqCst);
     assert!(seen_attempts >= 2, "expected multiple failed reconnect attempts, saw {seen_attempts}");
     assert!(elapsed < Duration::from_secs(10), "offline reconnect window was not bounded: elapsed={elapsed:?}, attempts={seen_attempts}");
+
+    server_task.abort();
+    net::RUNTIME.block_on(server.close());
+}
+
+#[test]
+fn guest_slow_approval_on_reconnect_is_not_cut_short() {
+    let host_ident = Identity::generate();
+    let host_info = PeerInfo { id: host_ident.id(), name: "SlowHost".into(), version: "test".into() };
+    let host_bg = host_info.clone();
+    // Connections the guest opened while the host was still deciding on the reconnect.
+    let extra = Arc::new(AtomicUsize::new(0));
+    let extra_bg = extra.clone();
+
+    let (server, link, server_task) = net::RUNTIME.block_on(async {
+        let server = net::bind(&host_ident, Network::Local, true).await.expect("bind slow host");
+        let ticket = net::ticket(&server, Network::Local).await;
+        let server_bg = server.clone();
+        let task = tokio::spawn(async move {
+            // Connection 0: admit the guest, then drop the connection.
+            let incoming = server_bg.accept().await.expect("initial incoming");
+            let conn = incoming.await.expect("initial conn");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("initial bi");
+            let _ = frame::read_raw(&mut recv, CONTROL_CAP).await;
+            let welcome = frame::encode(&Frame::Welcome { host: host_bg.clone(), peers: Vec::new() }).expect("welcome");
+            send.write_all(&welcome).await.expect("write welcome");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            conn.close(1u32.into(), b"network-drop");
+
+            // The reconnect: the host takes a while to approve it, then welcomes.
+            let incoming = server_bg.accept().await.expect("reconnect incoming");
+            let conn = incoming.await.expect("reconnect conn");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("reconnect bi");
+            let _ = frame::read_raw(&mut recv, CONTROL_CAP).await;
+            // While the approval is pending the guest must not send another request.
+            if let Ok(Some(_)) = tokio::time::timeout(Duration::from_secs(3), server_bg.accept()).await {
+                extra_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            let welcome = frame::encode(&Frame::Welcome { host: host_bg, peers: Vec::new() }).expect("welcome");
+            send.write_all(&welcome).await.expect("write late welcome");
+            // Keep the connection open until the guest has read it.
+            let _held = (conn, send, recv);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        (server, format!("dove://join/{ticket}"), task)
+    });
+
+    // A window shorter than the approval: the wait must not be ended by it.
+    let timeouts = GuestTimeouts {
+        reconnect_window: Duration::from_secs(1),
+        join_welcome: Duration::from_secs(20),
+        retry_pause: Duration::from_millis(50),
+        tick: Duration::from_millis(50),
+        ..GuestTimeouts::default()
+    };
+    let guest = Session::join_with_timeouts(&Identity::generate(), &link, info("Sleeper"), Network::Local, timeouts).expect("join");
+
+    assert!(matches!(next(&guest), ShareEvent::Admitted { .. }), "expected the first join to be admitted");
+    match next(&guest) {
+        ShareEvent::Admitted { .. } => {}
+        other => panic!("expected Admitted after a slow approval on reconnect, got {other:?}"),
+    }
+    assert_eq!(extra.load(Ordering::SeqCst), 0, "the guest sent a second request while the host was deciding");
 
     server_task.abort();
     net::RUNTIME.block_on(server.close());
