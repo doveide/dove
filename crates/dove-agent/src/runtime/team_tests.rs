@@ -11,7 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use dove_agent_model::{Command, Event, GuardResponse, Status};
+use dove_agent_model::{Command, Event, GuardAnswer, GuardResponse, Status};
 use dove_llm::{Json, StopReason};
 use serde_json::json;
 
@@ -318,9 +318,36 @@ fn message_and_timed_out_ask_agent_do_not_clear_team_overlap_guard() {
             current: Some(FileText::new(theirs.as_bytes())),
         }]),
     );
+    team.set_agents(
+        "peer-alice",
+        vec![AgentInfo {
+            name: "Flock".into(),
+            role: "main".into(),
+            lead: true,
+            status: "working".into(),
+            task: Some("edit src/lib.rs".into()),
+            activity: None,
+            files: vec!["src/lib.rs".into()],
+        }],
+    );
 
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "edit line 11".into(), attachments: Vec::new() });
+    // e1 rewinds; after fire-and-forget message, e2 climbs to Pause (not cleared).
+    let Event::ApprovalRequested(e2_pause) =
+        h.until("pause on e2 after message", |event| matches!(event, Event::ApprovalRequested(a) if a.id.starts_with("guard-")))
+    else {
+        unreachable!()
+    };
+    h.send(Command::GuardAnswer { approval: e2_pause.id.clone(), answer: GuardAnswer::ChangeApproach(String::new()) });
+    // After timed-out ask_agent, e3 still pauses (not cleared).
+    let Event::ApprovalRequested(e3_pause) = h.until(
+        "pause on e3 after timeout",
+        |event| matches!(event, Event::ApprovalRequested(a) if a.id.starts_with("guard-") && a.id != e2_pause.id),
+    ) else {
+        unreachable!()
+    };
+    h.send(Command::GuardAnswer { approval: e3_pause.id, answer: GuardAnswer::ChangeApproach(String::new()) });
     h.until_status(Status::Done);
     registry().close(&h.cwd);
 
@@ -332,9 +359,114 @@ fn message_and_timed_out_ask_agent_do_not_clear_team_overlap_guard() {
             _ => None,
         })
         .collect();
-    assert_eq!(firings.len(), 3, "e1, e2 (after message), and e3 (after timeout) must all rewind; got {firings:?}");
+    assert!(firings.iter().any(|f| f.response == GuardResponse::Rewind), "e1 must rewind: {firings:?}");
+    assert_eq!(
+        firings.iter().filter(|f| f.response == GuardResponse::Pause && f.answer.is_some()).count(),
+        2,
+        "e2 (after message) and e3 (after timeout) must both pause: {firings:?}"
+    );
     assert_eq!(sent.lock().unwrap().len(), 1);
     assert_eq!(asked.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(h.cwd.join("src/lib.rs")).unwrap(), base.replace("l10\n", "mine\n"));
+}
+
+#[test]
+fn no_agent_conflict_tells_agent_not_to_ask_agent_and_stops_cleanly() {
+    let base = numbered(20);
+    let theirs = base.replace("l10\n", "theirs\n");
+    let edit = json!({ "kind": "replace", "path": "src/lib.rs", "edits": [{ "old": "l10\n", "new": "mine\n" }] });
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let questions = asked.clone();
+    let script = edit.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let corrected = user_texts(ctx).iter().any(|text| text.contains("@alice has no agent running"));
+        if corrected {
+            reply(sink, vec![text("Alice changed line 11 without an agent running; should I allow this edit?")], StopReason::Stop);
+        } else {
+            reply(sink, vec![call("e1", "edit", script.clone())], StopReason::ToolUse);
+        }
+    });
+    setup.tools =
+        Some(Box::new(move || vec![Arc::new(EditTool::default()) as Arc<dyn Tool>, Arc::new(AskAgentTool::answering(questions.clone()))]));
+    let mut h = Harness::start_with_files(setup, &[("src/lib.rs", &base)]);
+
+    let team = registry().open(&h.cwd);
+    team.set_mine(work(Vec::new()));
+    team.upsert_person(Person { id: "peer-alice".into(), name: "Alice".into(), handle: "alice".into() });
+    team.set_work(
+        "peer-alice",
+        work(vec![FileChange {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            base: Some(FileText::new(base.as_bytes())),
+            current: Some(FileText::new(theirs.as_bytes())),
+        }]),
+    );
+
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "edit line 11".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    registry().close(&h.cwd);
+
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2, "edit (rewound), then clean stop telling user");
+    let correction = user_texts(&requests[1]).pop().unwrap();
+    assert!(correction.contains("@alice has no agent running"), "{correction}");
+    assert!(!correction.contains("Agree with"), "must not tell agent to ask_agent: {correction}");
+    assert!(asked.lock().unwrap().is_empty(), "must not call ask_agent when teammate has no agent");
+    assert_eq!(std::fs::read_to_string(h.cwd.join("src/lib.rs")).unwrap(), base);
+}
+
+#[test]
+fn no_agent_conflict_escalates_to_pause_on_retry_so_user_decides() {
+    let base = numbered(20);
+    let theirs = base.replace("l10\n", "theirs\n");
+    let edit = json!({ "kind": "replace", "path": "src/lib.rs", "edits": [{ "old": "l10\n", "new": "mine\n" }] });
+    let script = edit.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let ran: Vec<String> = results(ctx).into_iter().map(|(tool, _, _)| tool).collect();
+        if ran.iter().any(|tool| tool == "edit") {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        } else {
+            reply(sink, vec![call("e1", "edit", script.clone())], StopReason::ToolUse);
+        }
+    });
+    setup.tools = Some(Box::new(|| vec![Arc::new(EditTool::default()) as Arc<dyn Tool>]));
+    let mut h = Harness::start_with_files(setup, &[("src/lib.rs", &base)]);
+
+    let team = registry().open(&h.cwd);
+    team.set_mine(work(Vec::new()));
+    team.upsert_person(Person { id: "peer-alice".into(), name: "Alice".into(), handle: "alice".into() });
+    team.set_work(
+        "peer-alice",
+        work(vec![FileChange {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            base: Some(FileText::new(base.as_bytes())),
+            current: Some(FileText::new(theirs.as_bytes())),
+        }]),
+    );
+
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "edit line 11".into(), attachments: Vec::new() });
+    let Event::ApprovalRequested(approval) =
+        h.until("pause on retry with no agent", |event| matches!(event, Event::ApprovalRequested(a) if a.id.starts_with("guard-")))
+    else {
+        unreachable!()
+    };
+    assert!(approval.detail.as_deref().unwrap_or_default().contains("@alice has no agent running"), "{approval:?}");
+    h.send(Command::GuardAnswer { approval: approval.id, answer: GuardAnswer::Continue });
+    h.until_status(Status::Done);
+    registry().close(&h.cwd);
+
     assert_eq!(std::fs::read_to_string(h.cwd.join("src/lib.rs")).unwrap(), base.replace("l10\n", "mine\n"));
 }
 

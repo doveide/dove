@@ -416,12 +416,16 @@ pub(crate) fn correction(overlap: &Overlap, deleting: bool) -> String {
             "it can't be compared line by line"
         };
         let _ = writeln!(text, " They changed this file too ({why}).");
-        let _ = write!(
-            text,
-            "Agree with {target} before changing this file: ask_agent what they're doing with {} and say what you need, \
-             then make the change you agreed on. Once they answer (in a step before the edit), the edit goes through.",
-            overlap.path
-        );
+        if agent.is_none() {
+            text.push_str(&unanswerable(&handle, &person_name, &overlap.path));
+        } else {
+            let _ = write!(
+                text,
+                "Agree with {target} before changing this file: ask_agent what they're doing with {} and say what you need, \
+                 then make the change you agreed on. Once they answer (in a step before the edit), the edit goes through.",
+                overlap.path
+            );
+        }
         return text;
     }
     for region in overlap.regions.iter().take(SHOWN_REGIONS) {
@@ -436,14 +440,29 @@ pub(crate) fn correction(overlap: &Overlap, deleting: bool) -> String {
     if overlap.regions.len() > SHOWN_REGIONS {
         let _ = writeln!(text, "…and {} more places.", overlap.regions.len() - SHOWN_REGIONS);
     }
-    let _ = write!(
-        text,
-        "Agree with {target} before changing these lines: ask_agent what they're doing in {} and say what you need, \
-         then make the change you agreed on (one of you makes it, or combine both). Once they answer (in a step before \
-         the edit), the edit goes through.",
-        overlap.path
-    );
+    if agent.is_none() {
+        let scope = format!("the lines you both change in {}", overlap.path);
+        text.push_str(&unanswerable(&handle, &person_name, &scope));
+    } else {
+        let _ = write!(
+            text,
+            "Agree with {target} before changing these lines: ask_agent what they're doing in {} and say what you need, \
+             then make the change you agreed on (one of you makes it, or combine both). Once they answer (in a step before \
+             the edit), the edit goes through.",
+            overlap.path
+        );
+    }
     text
+}
+
+/// The instruction when the teammate has no agent that can answer
+/// `ask_agent`: retrying can't clear the overlap, so the user decides.
+fn unanswerable(handle: &str, person_name: &str, scope: &str) -> String {
+    format!(
+        "@{handle} has no agent running, so ask_agent can't reach them, and retrying this edit won't clear it. Don't ask_agent \
+         them and don't retry: stop, and tell the user what {person_name} changed in {scope} and what this edit would change. \
+         The user decides whether to allow this edit or leave {scope} alone."
+    )
 }
 
 /// The correction when a remote peer holds a winning pre-write [`IntentClaim`]
@@ -545,7 +564,7 @@ mod tests {
         assert!(text.contains("Agree with @alice/Flock before changing these lines"), "{text}");
         let whole = correction(&Overlap { regions: Vec::new(), their_hash: 0, agent: None, ..overlap(0) }, false);
         assert!(whole.contains("would conflict with Alice's work. They changed this file too (they deleted it)"), "{whole}");
-        assert!(whole.contains("Agree with @alice before"), "{whole}");
+        assert!(whole.contains("@alice has no agent running"), "{whole}");
     }
 
     #[test]

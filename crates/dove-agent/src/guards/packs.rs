@@ -229,8 +229,11 @@ const DEFS: &[Def] = &[
                       fires in a shared repository.",
         detector: Detector::TeamOverlap,
         threshold: None,
-        // `guards.teamAskFirst` makes it a pause (load.rs).
-        ladder: &[Rewind],
+        // The first attempt is rewound with the correction. Retrying the same
+        // edit climbs to a pause, so the user decides when the teammate has
+        // no agent, or their agent doesn't answer. `guards.teamAskFirst`
+        // makes it a pause from the start (load.rs).
+        ladder: &[Rewind, Pause],
         repeat: Repeat::Turn,
         models: &[],
         message: "{detail}",

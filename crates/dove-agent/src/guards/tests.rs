@@ -171,6 +171,29 @@ fn settings_turn_guards_and_packs_on_and_off() {
 }
 
 #[test]
+fn a_teammate_without_an_agent_is_not_sent_to_ask_agent() {
+    use crate::team::{
+        predict::Region,
+        state::{Overlap, Person},
+    };
+    let overlap = |regions: Vec<Region>| Overlap {
+        path: "src/api.rs".into(),
+        person: Person { id: "peer-1".into(), name: "Alice".into(), handle: "alice".into() },
+        agent: None,
+        task: None,
+        regions,
+        their_hash: 7,
+    };
+    let region = Region { ours: 39..52, theirs: 40..41, ours_text: "mine\n".into(), theirs_text: "theirs\n".into() };
+    let text = super::team::correction(&overlap(vec![region]), false);
+    assert!(!text.contains("Agree with"), "a teammate with no agent must not be sent to ask_agent: {text}");
+    assert!(text.contains("has no agent running") && text.contains("tell the user"), "{text}");
+    let whole = super::team::correction(&overlap(Vec::new()), false);
+    assert!(!whole.contains("Agree with"), "a teammate with no agent must not be sent to ask_agent: {whole}");
+    assert!(whole.contains("tell the user what Alice changed in src/api.rs"), "{whole}");
+}
+
+#[test]
 fn the_team_guard_rewinds_unless_the_user_asked_to_be_asked_first() {
     let tmp = Tmp::new("team-ask-first");
     let ladder = |found: &super::Catalog| {
@@ -178,7 +201,7 @@ fn the_team_guard_rewinds_unless_the_user_asked_to_be_asked_first() {
         assert!(guard.enabled, "on by default");
         guard.ladder.clone()
     };
-    assert_eq!(ladder(&catalog(&tmp.0, &tmp.0)), [GuardResponse::Rewind]);
+    assert_eq!(ladder(&catalog(&tmp.0, &tmp.0)), [GuardResponse::Rewind, GuardResponse::Pause]);
     super::set_team_ask_first(&tmp.0, true).unwrap();
     assert!(super::team_ask_first(&tmp.0));
     assert_eq!(ladder(&catalog(&tmp.0, &tmp.0)), [GuardResponse::Pause]);
